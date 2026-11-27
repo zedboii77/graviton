@@ -2713,6 +2713,7 @@ export function App() {
                     models={models}
                     skills={skills}
                     onRefreshModels={handleRefreshModels}
+                    onOpenSettings={handleOpenSettings}
                     onSearchFiles={handleSearchFiles}
                     onSend={handleComposerSend}
                     onRemoveQueuedPrompt={handleRemoveQueuedPrompt}

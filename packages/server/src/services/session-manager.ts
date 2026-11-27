@@ -153,6 +153,7 @@ function deriveTitle(prompt: string): string {
 
 export interface SessionManagerOptions {
   getDefaultModel?: () => { model?: string; effort?: ReasoningEffort };
+  getModelContextWindow?: (modelId: string) => number | undefined;
   onModeChanged?: (
     session: Session,
     prevMode: ExecutionMode,
@@ -543,8 +544,19 @@ export class SessionManager {
       sessionPatch.archived = session.archived;
     }
     if (patch.model !== undefined) {
+      const prevModel = session.model;
       session.model = patch.model;
       sessionPatch.model = session.model;
+      if (patch.model !== prevModel && session.contextUsage) {
+        const nextWindow = this.options?.getModelContextWindow?.(patch.model);
+        if (nextWindow && nextWindow > 0) {
+          session.contextUsage = {
+            used: session.turns.length === 0 ? 0 : session.contextUsage.used,
+            size: nextWindow,
+          };
+          sessionPatch.contextUsage = session.contextUsage;
+        }
+      }
     }
     if (patch.effort !== undefined) {
       session.effort = patch.effort;

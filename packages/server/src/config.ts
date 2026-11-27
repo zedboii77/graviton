@@ -434,12 +434,12 @@ export async function probeAgyRuntime(
     acpSupported = acpRes.ok;
 
     if (auth.authMethod === 'openai-compatible') {
-      const openaiModels = buildOpenAiModelDescriptors(auth.openai);
+      const openaiModels = buildOpenAiModelDescriptors(auth.openai, { namespaceIds: false });
       if (openaiModels.length > 0) {
         availableModels = openaiModels;
         modelsSource = 'account';
         defaultModelId = openaiModels[0]?.id;
-        defaultEffort = 'medium';
+        defaultEffort = openaiModels[0]?.defaultEffort ?? 'medium';
       }
     } else if (acpSupported && !authConfigIssue) {
       const acpProbe = await probeAcpAccount(agyPath, config.defaultCwd, profile, auth, probeEnv);
@@ -510,6 +510,11 @@ export async function probeAgyRuntime(
         : 'Sign in with your Google account in Settings → Connection to load your available models.';
   }
 
+  const taggedModels =
+    auth.authMethod === 'openai-compatible'
+      ? availableModels
+      : availableModels.map((m) => (m.provider ? m : { ...m, provider: 'antigravity' as const }));
+
   return {
     agyInstalled,
     agyPath,
@@ -520,7 +525,12 @@ export async function probeAgyRuntime(
     authMethod: auth.authMethod,
     ...(auth.gcpProject ? { gcpProject: auth.gcpProject } : {}),
     ...(auth.gcpLocation ? { gcpLocation: auth.gcpLocation } : {}),
-    ...(auth.openai && (auth.openai.baseUrl || auth.openai.model || auth.openai.apiKey || auth.authMethod === 'openai-compatible')
+    ...(auth.openai &&
+    (auth.openai.baseUrl ||
+      auth.openai.model ||
+      auth.openai.apiKey ||
+      (auth.openai.modelCatalog && auth.openai.modelCatalog.length > 0) ||
+      auth.authMethod === 'openai-compatible')
       ? { openaiProvider: toPublicOpenAiConfig(auth.openai) }
       : {}),
     authConfigIssue,
@@ -530,7 +540,7 @@ export async function probeAgyRuntime(
     recommendedAgyVersion: RECOMMENDED_AGY_VERSION,
     authRequired,
     authHint,
-    availableModels,
+    availableModels: taggedModels,
     modelsSource,
     ...(defaultModelId ? { defaultModelId } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),

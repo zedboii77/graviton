@@ -139,6 +139,7 @@ export function applyObservedContextWindows(
   observed?: Record<string, number>,
 ): ModelDescriptor[] {
   return models.map((m) => {
+    if (m.provider === 'openai-compatible') return m;
     const baseKey = canonicalModelContextKey(m.id);
     const liveSize = observed?.[m.id] ?? (baseKey ? observed?.[baseKey] : undefined);
     if (typeof liveSize === 'number' && Number.isFinite(liveSize) && liveSize > 0) {

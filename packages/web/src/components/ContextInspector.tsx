@@ -96,7 +96,13 @@ export const ContextInspector = memo(function ContextInspector({
   const allSubagents = session.turns.flatMap((t) => t.subagents);
 
   const authMethod: AntigravityAuthMethod = runtime?.authMethod ?? 'oauth-personal';
-  const signInLabel = runtime && !runtime.agyInstalled ? 'Not installed' : AUTH_LABELS[authMethod];
+  const isOpenAiModel = modelMeta?.provider === 'openai-compatible';
+  const signInLabel =
+    runtime && !runtime.agyInstalled
+      ? 'Not installed'
+      : isOpenAiModel
+        ? `OpenAI-compatible (${modelMeta?.providerName || 'bridge'})`
+        : AUTH_LABELS[authMethod];
   const lastTurnBits: string[] = [];
   if (lastAssistant) {
     if (lastTokPerSec !== undefined) lastTurnBits.push(`~${lastTokPerSec} tok/s`);

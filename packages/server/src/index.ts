@@ -5,17 +5,21 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
 import { WebSocketServer, WebSocket } from 'ws';
-import type {
-  AntigravityAuthMethod,
-  AntigravityCliSettings,
-  ClientEvent,
-  ExecutionMode,
-  ImageAttachment,
-  ReasoningEffort,
-  RuntimeStatus,
-  SecretAnswerPayload,
-  ServerEvent,
-  Session,
+import {
+  findModelDescriptor,
+  isOpenAiModelId,
+  type AntigravityAuthMethod,
+  type AntigravityCliSettings,
+  type ClientEvent,
+  type ExecutionMode,
+  type ImageAttachment,
+  type ModelDescriptor,
+  type OpenAiModelConfig,
+  type ReasoningEffort,
+  type RuntimeStatus,
+  type SecretAnswerPayload,
+  type ServerEvent,
+  type Session,
 } from '@graviton/shared';
 import {
   getAgySettingsPath,
@@ -40,8 +44,14 @@ import {
 } from './services/model-catalog.js';
 import {
   OpenAiGeminiBridge,
-  fetchOpenAiModels,
+  buildOpenAiModelDescriptors,
+  fetchOpenAiModelCatalog,
+  getOpenAiModelContextWindow,
+  isOpenAiProviderEnabled,
+  mergeFetchedOpenAiModels,
   normalizeOpenAiBaseUrl,
+  normalizeOpenAiModelCatalog,
+  sanitizeOpenAiModelCatalog,
   toPublicOpenAiConfig,
   type OpenAiProviderConfig,
 } from './services/openai-bridge.js';
@@ -183,9 +193,14 @@ const GCP_PROJECT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
 const GCP_LOCATION_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 
 interface PersistedOpenAiSettings {
+  enabled?: boolean;
+  name?: string;
   baseUrl?: string;
   model?: string;
   models?: string[];
+  modelCatalog?: OpenAiModelConfig[];
+  autoFetchModels?: boolean;
+  lastFetchedAt?: number;
   fastModel?: string;
   extraHeaders?: Record<string, string>;
   maxTokens?: number;
@@ -275,6 +290,12 @@ async function loadRuntimeSettings(dataDir: string): Promise<PersistedRuntimeSet
     if (parsed.openaiProvider && typeof parsed.openaiProvider === 'object' && !Array.isArray(parsed.openaiProvider)) {
       const o = parsed.openaiProvider as Record<string, unknown>;
       const oa: PersistedOpenAiSettings = {};
+      if (typeof o.enabled === 'boolean') {
+        oa.enabled = o.enabled;
+      }
+      if (typeof o.name === 'string' && o.name.trim()) {
+        oa.name = o.name.trim().slice(0, 64);
+      }
       if (typeof o.baseUrl === 'string' && o.baseUrl.trim()) {
         try {
           oa.baseUrl = normalizeOpenAiBaseUrl(o.baseUrl);
@@ -287,6 +308,14 @@ async function loadRuntimeSettings(dataDir: string): Promise<PersistedRuntimeSet
       }
       const models = sanitizeModelList(o.models);
       if (models.length > 0) oa.models = models;
+      const catalog = sanitizeOpenAiModelCatalog(o.modelCatalog);
+      if (catalog.length > 0) oa.modelCatalog = catalog;
+      if (typeof o.autoFetchModels === 'boolean') {
+        oa.autoFetchModels = o.autoFetchModels;
+      }
+      if (typeof o.lastFetchedAt === 'number' && Number.isFinite(o.lastFetchedAt) && o.lastFetchedAt > 0) {
+        oa.lastFetchedAt = Math.round(o.lastFetchedAt);
+      }
       if (typeof o.fastModel === 'string' && o.fastModel.trim()) {
         oa.fastModel = o.fastModel.trim().slice(0, 200);
       }
@@ -326,9 +355,18 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   let gcpLocation = persisted.gcpLocation ?? '';
   // API keys live in server memory only and are never written to disk.
   let apiKey = '';
+  let openaiEnabled = persisted.openaiProvider?.enabled !== false;
+  let openaiName = persisted.openaiProvider?.name ?? '';
   let openaiBaseUrl = persisted.openaiProvider?.baseUrl ?? '';
   let openaiModel = persisted.openaiProvider?.model ?? '';
   let openaiModels: string[] = persisted.openaiProvider?.models ?? [];
+  let openaiModelCatalog: OpenAiModelConfig[] = normalizeOpenAiModelCatalog({
+    model: openaiModel,
+    models: openaiModels,
+    modelCatalog: persisted.openaiProvider?.modelCatalog,
+  });
+  let openaiAutoFetchModels = persisted.openaiProvider?.autoFetchModels !== false;
+  let openaiLastFetchedAt = persisted.openaiProvider?.lastFetchedAt;
   let openaiFastModel = persisted.openaiProvider?.fastModel ?? '';
   let openaiExtraHeaders = persisted.openaiProvider?.extraHeaders;
   let openaiMaxTokens = persisted.openaiProvider?.maxTokens;
@@ -338,9 +376,14 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     persisted.observedContextWindows ?? {};
 
   const getOpenAiConfig = (): OpenAiProviderConfig => ({
+    enabled: openaiEnabled,
+    ...(openaiName ? { name: openaiName } : {}),
     baseUrl: openaiBaseUrl,
     model: openaiModel,
     models: openaiModels,
+    ...(openaiModelCatalog.length > 0 ? { modelCatalog: openaiModelCatalog } : {}),
+    autoFetchModels: openaiAutoFetchModels,
+    ...(openaiLastFetchedAt !== undefined ? { lastFetchedAt: openaiLastFetchedAt } : {}),
     ...(openaiFastModel ? { fastModel: openaiFastModel } : {}),
     apiKey: openaiApiKey,
     ...(openaiExtraHeaders ? { extraHeaders: openaiExtraHeaders } : {}),
@@ -365,16 +408,39 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   const profileRegistry = new ProfileRegistry(config.dataDir);
   await profileRegistry.init();
   const activeProfileDir = () => profileRegistry.getActiveProfileDir();
+  const openaiProfileDir = path.join(config.dataDir, 'agy-openai-profile');
   const currentContextWindowScope = (): string =>
     authMethod === 'openai-compatible'
       ? 'openai-compatible'
       : `${authMethod}:${profileRegistry.getActiveProfileId()}`;
   const attachProfileMeta = (rt: RuntimeStatus): RuntimeStatus => {
     const active = profileRegistry.getActive();
+    const oaiCfg = getOpenAiConfig();
     const observed = observedContextWindows[currentContextWindowScope()];
+    let availableModels: ModelDescriptor[];
+    if (authMethod === 'openai-compatible') {
+      availableModels = buildOpenAiModelDescriptors(oaiCfg, { namespaceIds: false });
+    } else {
+      const primaryOnly = rt.availableModels
+        .filter((m) => m.provider !== 'openai-compatible')
+        .map((m) => (m.provider ? m : { ...m, provider: 'antigravity' as const }));
+      const primaryWithObserved = applyObservedContextWindows(primaryOnly, observed);
+      const coexistingOpenAi = isOpenAiProviderEnabled(oaiCfg)
+        ? buildOpenAiModelDescriptors(oaiCfg, { namespaceIds: true })
+        : [];
+      availableModels = [...primaryWithObserved, ...coexistingOpenAi];
+    }
+    const hasOpenAiMeta = Boolean(
+      oaiCfg.baseUrl ||
+        oaiCfg.model ||
+        oaiCfg.apiKey ||
+        (oaiCfg.modelCatalog && oaiCfg.modelCatalog.length > 0) ||
+        authMethod === 'openai-compatible',
+    );
     return {
       ...rt,
-      availableModels: applyObservedContextWindows(rt.availableModels, observed),
+      availableModels,
+      ...(hasOpenAiMeta ? { openaiProvider: toPublicOpenAiConfig(oaiCfg) } : { openaiProvider: undefined }),
       activeProfileId: active.id,
       activeProfileName: active.name,
       profiles: profileRegistry.list(),
@@ -382,17 +448,41 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   };
   let runtimePersistQueue: Promise<void> = Promise.resolve();
   const persistRuntimeSettings = (): Promise<void> => {
-    const openaiPersisted: PersistedOpenAiSettings = {
-      ...(openaiBaseUrl ? { baseUrl: openaiBaseUrl } : {}),
-      ...(openaiModel ? { model: openaiModel } : {}),
-      ...(openaiModels.length > 0 ? { models: openaiModels } : {}),
-      ...(openaiFastModel ? { fastModel: openaiFastModel } : {}),
-      ...(openaiExtraHeaders && Object.keys(openaiExtraHeaders).length > 0
-        ? { extraHeaders: openaiExtraHeaders }
-        : {}),
-      ...(openaiMaxTokens !== undefined ? { maxTokens: openaiMaxTokens } : {}),
-      ...(openaiSendReasoningEffort ? { sendReasoningEffort: true } : {}),
-    };
+    const visibleModels = openaiModelCatalog.filter((m) => m.visible).map((m) => m.id);
+    const hasOpenAiContent = Boolean(
+      openaiBaseUrl ||
+        openaiModel ||
+        openaiModels.length > 0 ||
+        openaiModelCatalog.length > 0 ||
+        openaiName ||
+        openaiFastModel ||
+        openaiMaxTokens !== undefined ||
+        openaiSendReasoningEffort ||
+        !openaiEnabled ||
+        !openaiAutoFetchModels,
+    );
+    const openaiPersisted: PersistedOpenAiSettings = hasOpenAiContent
+      ? {
+          enabled: openaiEnabled,
+          ...(openaiName ? { name: openaiName } : {}),
+          ...(openaiBaseUrl ? { baseUrl: openaiBaseUrl } : {}),
+          ...(openaiModel ? { model: openaiModel } : {}),
+          ...(visibleModels.length > 0
+            ? { models: visibleModels }
+            : openaiModels.length > 0
+              ? { models: openaiModels }
+              : {}),
+          ...(openaiModelCatalog.length > 0 ? { modelCatalog: openaiModelCatalog } : {}),
+          autoFetchModels: openaiAutoFetchModels,
+          ...(openaiLastFetchedAt !== undefined ? { lastFetchedAt: openaiLastFetchedAt } : {}),
+          ...(openaiFastModel ? { fastModel: openaiFastModel } : {}),
+          ...(openaiExtraHeaders && Object.keys(openaiExtraHeaders).length > 0
+            ? { extraHeaders: openaiExtraHeaders }
+            : {}),
+          ...(openaiMaxTokens !== undefined ? { maxTokens: openaiMaxTokens } : {}),
+          ...(openaiSendReasoningEffort ? { sendReasoningEffort: true } : {}),
+        }
+      : {};
     const hasObserved = Object.keys(observedContextWindows).length > 0;
     const snapshot: PersistedRuntimeSettings = {
       authMethod,
@@ -507,6 +597,8 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   };
 
   const recordObservedContextWindow = (modelId: string, contextWindow: number): void => {
+    // Never overwrite custom OpenAI-compatible model windows with agy's internal Gemini slot window.
+    if (authMethod === 'openai-compatible' || isOpenAiModelId(modelId)) return;
     if (!Number.isFinite(contextWindow) || contextWindow <= 0 || contextWindow > 100_000_000) return;
     const key = canonicalModelContextKey(modelId);
     if (!key) return;
@@ -531,6 +623,36 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     }
   };
 
+  const serverAbort = new AbortController();
+  const autoFetchOpenAiCatalog = async (timeoutMs = 6_000): Promise<boolean> => {
+    if (!openaiBaseUrl || !openaiAutoFetchModels) return false;
+    if (!openaiEnabled && authMethod !== 'openai-compatible') return false;
+    try {
+      const fetched = await fetchOpenAiModelCatalog({
+        baseUrl: openaiBaseUrl,
+        apiKey: openaiApiKey,
+        extraHeaders: openaiExtraHeaders,
+        timeoutMs,
+        signal: serverAbort.signal,
+      });
+      if (fetched.length === 0) return false;
+      const merged = mergeFetchedOpenAiModels(
+        normalizeOpenAiModelCatalog(getOpenAiConfig()),
+        fetched,
+      );
+      openaiModelCatalog = merged;
+      openaiModels = merged.filter((m) => m.visible).map((m) => m.id);
+      if (!openaiModel && openaiModels.length > 0) {
+        openaiModel = openaiModels[0];
+      }
+      openaiLastFetchedAt = Date.now();
+      await persistRuntimeSettings();
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   let resolveSecretProjectId: (sessionId: string, cwd: string) => Promise<string | null> = async () => null;
   const secretService = new SecretService({
     dataDir: config.dataDir,
@@ -540,12 +662,25 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   const secretBridge = new SecretMcpBridge(secretService);
   await secretBridge.start();
 
+  const isOpenAiSessionModel = (modelId: string): boolean => {
+    if (authMethod === 'openai-compatible' || isOpenAiModelId(modelId)) return true;
+    if (!isOpenAiProviderEnabled(getOpenAiConfig())) return false;
+    const primaryMatch = runtime.availableModels.some(
+      (m) => m.provider !== 'openai-compatible' && m.id === modelId,
+    );
+    if (primaryMatch) return false;
+    return openaiModelCatalog.some((m) => m.id === modelId);
+  };
+
   const createDriver = (): CliDriver =>
     new AcpCliDriver(config.agyBin, {
       profileDir: activeProfileDir,
+      openaiProfileDir,
       getAuth,
       userHome: config.userHome,
       onAccountModels: applyAccountModels,
+      isOpenAiModel: isOpenAiSessionModel,
+      getOpenAiContextWindow: (modelId) => getOpenAiModelContextWindow(getOpenAiConfig(), modelId),
       getSessionBridgeBaseUrl: (sessionId) => openaiBridge.getBaseUrl(sessionId),
       onSessionTarget: (sessionId, target) => openaiBridge.setSessionTarget(sessionId, target),
       onSessionClosed: (sessionId) => {
@@ -557,11 +692,15 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   let driver: CliDriver = createDriver();
   const getDriver = (): CliDriver => driver;
 
-  const refreshRuntime = async (): Promise<RuntimeStatus> => {
+  const refreshRuntime = async (opts?: { fetchOpenAi?: boolean }): Promise<RuntimeStatus> => {
     await driver.dispose();
     driver = createDriver();
     quotaService.invalidate();
-    runtime = attachProfileMeta(await probeAgyRuntime(config, getAuth(), activeProfileDir()));
+    const [probed] = await Promise.all([
+      probeAgyRuntime(config, getAuth(), activeProfileDir()),
+      opts?.fetchOpenAi ? autoFetchOpenAiCatalog(5_000) : Promise.resolve(false),
+    ]);
+    runtime = attachProfileMeta(probed);
     if (runtime.accountTier) {
       await profileRegistry.recordAccountTier(profileRegistry.getActiveProfileId(), runtime.accountTier);
       runtime = attachProfileMeta(runtime);
@@ -687,6 +826,14 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       model: runtime.defaultModelId ?? runtime.availableModels[0]?.id,
       effort: runtime.defaultEffort ?? runtime.availableModels[0]?.defaultEffort,
     }),
+    getModelContextWindow: (modelId) => {
+      const desc = findModelDescriptor(runtime.availableModels, modelId);
+      if (desc?.contextWindow) return desc.contextWindow;
+      if (isOpenAiSessionModel(modelId)) {
+        return getOpenAiModelContextWindow(getOpenAiConfig(), modelId);
+      }
+      return undefined;
+    },
     onModeChanged: syncTurboCliSettings,
     onModelContextWindow: recordObservedContextWindow,
   });
@@ -815,7 +962,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         }
 
         if (pathname === '/api/runtime/refresh' && method === 'POST') {
-          await refreshRuntime();
+          await refreshRuntime({ fetchOpenAi: true });
           sendJson(res, 200, runtime);
           return;
         }
@@ -905,9 +1052,13 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
 
         if (pathname === '/api/runtime/openai' && method === 'POST') {
           const body = await readJsonBody<{
+            enabled?: boolean;
+            name?: string;
             baseUrl?: string;
             model?: string;
             models?: string[];
+            modelCatalog?: OpenAiModelConfig[];
+            autoFetchModels?: boolean;
             fastModel?: string;
             apiKey?: string;
             extraHeaders?: Record<string, string>;
@@ -916,6 +1067,12 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             activate?: boolean;
           }>(req);
 
+          if (typeof body.enabled === 'boolean') {
+            openaiEnabled = body.enabled;
+          }
+          if (typeof body.name === 'string') {
+            openaiName = body.name.trim().slice(0, 64);
+          }
           if (typeof body.baseUrl === 'string') {
             const trimmed = body.baseUrl.trim();
             if (!trimmed) {
@@ -935,11 +1092,37 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           if (typeof body.model === 'string') {
             openaiModel = body.model.trim().slice(0, 200);
           }
-          if (body.models !== undefined) {
+          if (body.modelCatalog !== undefined) {
+            openaiModelCatalog = normalizeOpenAiModelCatalog({
+              model: openaiModel,
+              models: [],
+              modelCatalog: sanitizeOpenAiModelCatalog(body.modelCatalog),
+            });
+            openaiModels = openaiModelCatalog.filter((m) => m.visible).map((m) => m.id);
+            if (!openaiModel || !openaiModelCatalog.some((m) => m.id === openaiModel)) {
+              openaiModel = openaiModels[0] ?? openaiModelCatalog[0]?.id ?? '';
+            }
+          } else if (body.models !== undefined) {
             openaiModels = sanitizeModelList(body.models);
+            const existingById = new Map(openaiModelCatalog.map((m) => [m.id, m]));
+            const orderedIds = openaiModel
+              ? [openaiModel, ...openaiModels.filter((m) => m !== openaiModel)]
+              : openaiModels;
+            const nextCatalog: OpenAiModelConfig[] = orderedIds.map((id) => {
+              const prev = existingById.get(id);
+              return prev ? { ...prev, visible: true } : { id, visible: true, source: 'manual' };
+            });
+            openaiModelCatalog = normalizeOpenAiModelCatalog({
+              model: openaiModel,
+              models: openaiModels,
+              modelCatalog: nextCatalog,
+            });
           }
           if (!openaiModel && openaiModels.length > 0) {
             openaiModel = openaiModels[0];
+          }
+          if (typeof body.autoFetchModels === 'boolean') {
+            openaiAutoFetchModels = body.autoFetchModels;
           }
           if (typeof body.fastModel === 'string') {
             openaiFastModel = body.fastModel.trim().slice(0, 200);
@@ -953,7 +1136,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           if (body.maxTokens === null || body.maxTokens === 0) {
             openaiMaxTokens = undefined;
           } else if (typeof body.maxTokens === 'number') {
-            if (!Number.isInteger(body.maxTokens) || body.maxTokens < 1 || body.maxTokens > 1_000_000) {
+            if (!Number.isInteger(body.maxTokens) || body.maxTokens < 1 || body.maxTokens > 10_000_000) {
               sendJson(res, 400, { error: 'maxTokens must be a positive integer.' });
               return;
             }
@@ -962,13 +1145,20 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           if (typeof body.sendReasoningEffort === 'boolean') {
             openaiSendReasoningEffort = body.sendReasoningEffort;
           }
+          const prevAuthMethod = authMethod;
           if (body.activate) {
             authMethod = 'openai-compatible';
           }
 
           await persistRuntimeSettings();
-          await syncProfile();
-          await refreshRuntime();
+          if (authMethod === 'openai-compatible' || prevAuthMethod !== authMethod) {
+            await syncProfile();
+            await refreshRuntime();
+          } else {
+            runtime = attachProfileMeta(runtime);
+            runtime.serverPort = actualPortRef.value ?? runtime.serverPort;
+            broadcast({ type: 'connected', runtime });
+          }
           sendJson(res, 200, {
             openaiProvider: toPublicOpenAiConfig(getOpenAiConfig()),
             runtime,
@@ -981,6 +1171,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             baseUrl?: string;
             apiKey?: string;
             extraHeaders?: Record<string, string>;
+            detailed?: boolean;
           }>(req);
           const targetBase =
             typeof body.baseUrl === 'string' && body.baseUrl.trim()
@@ -995,12 +1186,21 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
               ? sanitizeExtraHeaders(body.extraHeaders)
               : openaiExtraHeaders;
           try {
-            const models = await fetchOpenAiModels({
+            const catalog = await fetchOpenAiModelCatalog({
               baseUrl: targetBase,
               apiKey: targetKey,
               extraHeaders: targetHeaders,
             });
-            sendJson(res, 200, { models });
+            const models = catalog.map((m) => m.id);
+            if (body.detailed) {
+              const fetchedAt = Date.now();
+              if (!body.baseUrl || normalizeOpenAiBaseUrl(targetBase) === openaiBaseUrl) {
+                openaiLastFetchedAt = fetchedAt;
+              }
+              sendJson(res, 200, { models, catalog, fetchedAt });
+            } else {
+              sendJson(res, 200, { models });
+            }
           } catch (err) {
             sendJson(res, 400, {
               error: err instanceof Error ? err.message : 'Failed to fetch models from provider.',
@@ -1743,6 +1943,17 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     `[Graviton] listening on http://${config.host}:${actualPort} (agy=${runtime.agyInstalled ? runtime.agyVersion ?? 'installed' : 'not found'})`,
   );
 
+  // Non-blocking startup auto-fetch of OpenAI-compatible `/models` when enabled.
+  if (openaiBaseUrl && openaiAutoFetchModels && (openaiEnabled || authMethod === 'openai-compatible')) {
+    void autoFetchOpenAiCatalog(6_000).then((updated) => {
+      if (updated && !serverAbort.signal.aborted) {
+        runtime = attachProfileMeta(runtime);
+        runtime.serverPort = actualPortRef.value ?? runtime.serverPort;
+        broadcast({ type: 'connected', runtime });
+      }
+    });
+  }
+
   return {
     server,
     wss,
@@ -1750,6 +1961,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     host: config.host,
     secretBridge,
     close: async () => {
+      serverAbort.abort();
       authService.clearSessions();
       secretService.dispose();
       await secretBridge.close();

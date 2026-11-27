@@ -1,31 +1,36 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import readline from 'node:readline';
-import type {
-  AcpInitializeResult,
-  AcpSessionNewResult,
-  AntigravityAuthMethod,
-  ExecutionMode,
-  JsonRpcMessage,
-  JsonRpcRequest,
-  PermissionOption,
-  PermissionRequest,
-  PlanStep,
-  ReasoningEffort,
-  SubagentActivity,
-  TokenUsage,
-  ToolCallItem,
+import {
+  isOpenAiModelId,
+  stripOpenAiModelPrefix,
+  type AcpInitializeResult,
+  type AcpSessionNewResult,
+  type AntigravityAuthMethod,
+  type ExecutionMode,
+  type JsonRpcMessage,
+  type JsonRpcRequest,
+  type PermissionOption,
+  type PermissionRequest,
+  type PlanStep,
+  type ReasoningEffort,
+  type SubagentActivity,
+  type TokenUsage,
+  type ToolCallItem,
 } from '@graviton/shared';
 import type { CliDriver, DriverCallbacks, DriverSessionConfig } from './types.js';
 import {
   AUTH_STDOUT_PREFIX,
+  MANAGED_SETTINGS_KEYS,
   PERSONAL_AUTH,
   agyAuthConfigIssue,
   buildAcpArgs,
   buildAgySpawnEnv,
   prepareAgyProfile,
+  readProfileSettingsFile,
   resolveAgyProfile,
   resolveAgyWireAuthMethod,
+  writeProfileSettings,
   type AgyAuthConfig,
 } from '../services/agy-profile.js';
 import {
@@ -59,6 +64,7 @@ interface AcpSessionSlot {
   acpSessionId?: string;
   cwd: string;
   mode: ExecutionMode;
+  usesOpenAiBridge: boolean;
   currentModel?: string;
   currentEffort?: ReasoningEffort;
   nextId: number;
@@ -77,6 +83,8 @@ interface AcpSessionSlot {
 export interface AcpDriverOptions {
   /** Graviton's isolated agy profile (`--gemini-dir` / GEMINI_HOME), or a getter for the active profile. */
   profileDir: string | (() => string);
+  /** Dedicated isolated agy profile used for OpenAI bridge sessions when coexisting alongside primary auth. */
+  openaiProfileDir?: string;
   getAuth?: () => AgyAuthConfig;
   /** Home whose ~/.gemini skills and rules are linked into the profile. */
   userHome?: string;
@@ -84,7 +92,11 @@ export interface AcpDriverOptions {
   baseEnv?: NodeJS.ProcessEnv;
   /** Called whenever ACP advertises the account's live model catalog. */
   onAccountModels?: (discovery: AccountModelDiscovery) => void;
-  /** Returns a session-scoped bridge URL when `authMethod === 'openai-compatible'`. */
+  /** Determines whether a given session model ID should route through the localhost OpenAI bridge. */
+  isOpenAiModel?: (modelId: string) => boolean;
+  /** Returns the configured/discovered context window for an OpenAI-compatible model ID. */
+  getOpenAiContextWindow?: (modelId: string) => number | undefined;
+  /** Returns a session-scoped bridge URL when routing through the OpenAI bridge. */
   getSessionBridgeBaseUrl?: (sessionId: string) => string | undefined;
   /** Updates the bridge's target OpenAI model & effort for a session. */
   onSessionTarget?: (sessionId: string, target: { model: string; effort?: ReasoningEffort }) => void;
@@ -450,6 +462,33 @@ export class AcpCliDriver implements CliDriver {
     return this.options.getAuth ? this.options.getAuth() : PERSONAL_AUTH;
   }
 
+  private resolveSessionAuth(modelId?: string): {
+    baseAuth: AgyAuthConfig;
+    auth: AgyAuthConfig;
+    usesOpenAiBridge: boolean;
+  } {
+    const baseAuth = this.currentAuth();
+    const usesOpenAiBridge =
+      baseAuth.authMethod === 'openai-compatible' ||
+      Boolean(
+        modelId &&
+          (this.options.isOpenAiModel
+            ? this.options.isOpenAiModel(modelId)
+            : isOpenAiModelId(modelId)),
+      );
+    if (!usesOpenAiBridge) {
+      return { baseAuth, auth: baseAuth, usesOpenAiBridge: false };
+    }
+    return {
+      baseAuth,
+      auth:
+        baseAuth.authMethod === 'openai-compatible'
+          ? baseAuth
+          : { ...baseAuth, authMethod: 'openai-compatible' },
+      usesOpenAiBridge: true,
+    };
+  }
+
   private sendRpc(
     slot: AcpSessionSlot,
     method: string,
@@ -498,30 +537,56 @@ export class AcpCliDriver implements CliDriver {
   }
 
   private async ensureSlot(config: DriverSessionConfig, callbacks: DriverCallbacks): Promise<AcpSessionSlot> {
+    const { baseAuth, auth, usesOpenAiBridge } = this.resolveSessionAuth(config.model);
     const existing = this.slots.get(config.sessionId);
     if (existing && !existing.closed) {
-      existing.activeCallbacks = callbacks;
-      return existing;
+      if (existing.usesOpenAiBridge === usesOpenAiBridge) {
+        existing.activeCallbacks = callbacks;
+        return existing;
+      }
+      // Provider changed between primary account and OpenAI-compatible bridge: recycle slot cleanly.
+      await this.closeSession(config.sessionId);
     }
 
-    const auth = this.currentAuth();
     const configIssue = agyAuthConfigIssue(auth);
     if (configIssue) throw new Error(configIssue);
     const baseEnv = this.options.baseEnv ?? process.env;
-    const rawProfileDir =
+    const primaryProfileDir =
       typeof this.options.profileDir === 'function' ? this.options.profileDir() : this.options.profileDir;
+    const useDedicatedOpenAiProfile =
+      usesOpenAiBridge &&
+      baseAuth.authMethod !== 'openai-compatible' &&
+      Boolean(this.options.openaiProfileDir);
+    const rawProfileDir = useDedicatedOpenAiProfile
+      ? this.options.openaiProfileDir!
+      : primaryProfileDir;
     const profile = resolveAgyProfile(rawProfileDir, baseEnv);
     await prepareAgyProfile({ profile, auth, userHome: this.options.userHome });
-    if (auth.authMethod === 'openai-compatible') {
+
+    // Mirror non-managed user CLI preferences (permissions, MCP servers, verbosity) from the
+    // active primary profile so coexisting OpenAI sessions inherit Turbo/tool/MCP settings without
+    // touching the primary profile's OAuth settings.json.
+    if (useDedicatedOpenAiProfile) {
+      const sourceProfile = resolveAgyProfile(primaryProfileDir, baseEnv);
+      const sourceSettings = await readProfileSettingsFile(sourceProfile.settingsPath);
+      const nonManaged: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(sourceSettings)) {
+        if (!(MANAGED_SETTINGS_KEYS as readonly string[]).includes(k)) {
+          nonManaged[k] = v;
+        }
+      }
+      await writeProfileSettings(profile.settingsPath, auth, nonManaged);
+    }
+
+    if (usesOpenAiBridge) {
       this.options.onSessionTarget?.(config.sessionId, {
-        model: config.model,
+        model: stripOpenAiModelPrefix(config.model),
         effort: config.effort,
       });
     }
-    const bridgeBaseUrl =
-      auth.authMethod === 'openai-compatible'
-        ? this.options.getSessionBridgeBaseUrl?.(config.sessionId)
-        : undefined;
+    const bridgeBaseUrl = usesOpenAiBridge
+      ? this.options.getSessionBridgeBaseUrl?.(config.sessionId)
+      : undefined;
     const spawnEnv = buildAgySpawnEnv(baseEnv, profile, auth, bridgeBaseUrl);
 
     const proc = spawn(this.agyBin, buildAcpArgs(profile), {
@@ -535,6 +600,7 @@ export class AcpCliDriver implements CliDriver {
       proc,
       cwd: config.cwd,
       mode: config.mode,
+      usesOpenAiBridge,
       currentModel: config.model,
       currentEffort: config.effort,
       nextId: 1,
@@ -652,7 +718,7 @@ export class AcpCliDriver implements CliDriver {
       slot.sessionModels = sessionResult.models;
     }
 
-    if (sessionResult && auth.authMethod !== 'openai-compatible') {
+    if (sessionResult && !usesOpenAiBridge) {
       const discovery = parseAcpModels(sessionResult, authResult);
       if (discovery.models.length > 0) {
         this.options.onAccountModels?.(discovery);
@@ -685,15 +751,22 @@ export class AcpCliDriver implements CliDriver {
       slot.mode = patch.mode;
     }
     if (patch.model) {
+      const { usesOpenAiBridge: nextUsesOpenAi } = this.resolveSessionAuth(patch.model);
+      if (nextUsesOpenAi !== slot.usesOpenAiBridge) {
+        // Switching between primary Google/Antigravity account and OpenAI bridge requires recycling
+        // the ACP process so the next turn launches with the right profile & bridge environment.
+        await this.closeSession(sessionId);
+        return;
+      }
       slot.currentModel = patch.model;
     }
     if (patch.effort) {
       slot.currentEffort = patch.effort;
     }
     const auth = this.currentAuth();
-    if (auth.authMethod === 'openai-compatible' && (patch.model || patch.effort)) {
+    if (slot.usesOpenAiBridge && (patch.model || patch.effort)) {
       this.options.onSessionTarget?.(sessionId, {
-        model: slot.currentModel ?? auth.openai?.model ?? '',
+        model: stripOpenAiModelPrefix(slot.currentModel ?? auth.openai?.model ?? ''),
         effort: slot.currentEffort,
       });
     }
@@ -711,7 +784,7 @@ export class AcpCliDriver implements CliDriver {
     }
     // When routing through the localhost Gemini→OpenAI bridge, agy keeps its internal Gemini
     // model slot while the bridge routes every request to the session's selected OpenAI model.
-    if (auth.authMethod === 'openai-compatible') {
+    if (slot.usesOpenAiBridge) {
       return;
     }
     if (patch.model) {
@@ -770,7 +843,13 @@ export class AcpCliDriver implements CliDriver {
       if (pending && msg.id !== null) {
         slot.pending.delete(msg.id);
         if ('error' in msg) {
-          pending.reject(formatAcpRpcError(msg.error.code, msg.error.message, this.currentAuth().authMethod));
+          pending.reject(
+            formatAcpRpcError(
+              msg.error.code,
+              msg.error.message,
+              slot.usesOpenAiBridge ? 'openai-compatible' : this.currentAuth().authMethod,
+            ),
+          );
         } else {
           pending.resolve(msg.result);
         }
@@ -1016,7 +1095,12 @@ export class AcpCliDriver implements CliDriver {
 
     if (updateType === 'usage_update') {
       const used = Number(update.used ?? 0);
-      const size = Number(update.size ?? 0);
+      const rawSize = Number(update.size ?? 0);
+      const bridgeSize =
+        slot.usesOpenAiBridge && slot.currentModel
+          ? this.options.getOpenAiContextWindow?.(slot.currentModel)
+          : undefined;
+      const size = bridgeSize && bridgeSize > 0 ? bridgeSize : rawSize;
       if (Number.isFinite(used) && Number.isFinite(size) && size > 0) {
         callbacks.onContextUsage?.({ used: Math.max(0, used), size });
       }
@@ -1025,7 +1109,7 @@ export class AcpCliDriver implements CliDriver {
 
     if (updateType === 'config_option_update' && Array.isArray(update.configOptions)) {
       slot.configOptions = update.configOptions as AcpConfigOptionEntry[];
-      if (this.currentAuth().authMethod !== 'openai-compatible') {
+      if (!slot.usesOpenAiBridge) {
         const discovery = parseAcpModels({
           sessionId: slot.acpSessionId ?? '',
           configOptions: slot.configOptions,
@@ -1051,10 +1135,10 @@ export class AcpCliDriver implements CliDriver {
   ): Promise<void> {
     const startedAt = Date.now();
     try {
-      const auth = this.currentAuth();
-      if (auth.authMethod === 'openai-compatible') {
+      const { usesOpenAiBridge } = this.resolveSessionAuth(config.model);
+      if (usesOpenAiBridge) {
         this.options.onSessionTarget?.(config.sessionId, {
-          model: config.model,
+          model: stripOpenAiModelPrefix(config.model),
           effort: config.effort,
         });
       }

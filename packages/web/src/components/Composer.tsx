@@ -60,6 +60,7 @@ export interface ComposerProps {
   models: ModelDescriptor[];
   skills: SkillDescriptor[];
   onRefreshModels?: () => Promise<void> | void;
+  onOpenSettings?: () => void;
   onSearchFiles: (q: string) => Promise<string[]>;
   onSend: (behavior: 'send' | 'queue' | 'steer', text: string) => void;
   onRemoveQueuedPrompt: (queueId: string) => void;
@@ -174,6 +175,7 @@ export const Composer = memo(function Composer({
   models,
   skills,
   onRefreshModels,
+  onOpenSettings,
   onSearchFiles,
   onSend,
   onRemoveQueuedPrompt,
@@ -401,12 +403,78 @@ export const Composer = memo(function Composer({
       (m) =>
         m.label.toLowerCase().includes(q) ||
         m.id.toLowerCase().includes(q) ||
-        m.family.toLowerCase().includes(q),
+        (m.upstreamModelId?.toLowerCase().includes(q) ?? false) ||
+        m.family.toLowerCase().includes(q) ||
+        (m.providerName?.toLowerCase().includes(q) ?? false) ||
+        (m.provider === 'openai-compatible' && 'openai custom bridge'.includes(q)) ||
+        (m.capabilities?.vision && 'vision'.includes(q)) ||
+        (m.capabilities?.reasoning && 'reasoning thinking'.includes(q)),
     );
   }, [models, modelSearch]);
 
   const favoriteModels = filteredModels.filter((m) => favorites.includes(m.id));
   const otherModels = filteredModels.filter((m) => !favorites.includes(m.id));
+  const primaryOtherModels = otherModels.filter((m) => m.provider !== 'openai-compatible');
+  const openAiOtherModels = otherModels.filter((m) => m.provider === 'openai-compatible');
+  const hasMultipleProviders =
+    models.some((m) => m.provider !== 'openai-compatible') &&
+    models.some((m) => m.provider === 'openai-compatible');
+  const openAiProviderLabel =
+    models.find((m) => m.provider === 'openai-compatible')?.providerName ||
+    runtime?.openaiProvider?.name ||
+    'OpenAI-compatible';
+
+  const formatCtxTooltip = (m: ModelDescriptor): string => {
+    const n = m.contextWindow.toLocaleString();
+    switch (m.contextWindowSource) {
+      case 'observed':
+        return `${n} tokens (reported by Antigravity)`;
+      case 'provider':
+        return `${n} tokens (reported by provider /models)`;
+      case 'custom':
+        return `${n} tokens (custom setting)`;
+      default:
+        return `~${n} tokens (estimated)`;
+    }
+  };
+
+  const renderModelRow = (m: ModelDescriptor, isFavorite: boolean, showProviderTag: boolean) => (
+    <div
+      key={m.id}
+      className={`oc-model-row ${m.id === currentModel?.id ? 'selected' : ''}`}
+    >
+      <button
+        type="button"
+        className="oc-model-row-btn"
+        onClick={() => {
+          onUpdateSessionConfig({ model: m.id, effort: m.defaultEffort });
+          setModelPickerOpen(false);
+        }}
+      >
+        <span className="oc-model-row-name">
+          <span className="oc-model-row-label-text">{m.label}</span>
+          {showProviderTag && m.provider === 'openai-compatible' && (
+            <span className="oc-model-provider-tag">
+              {m.providerName || 'OpenAI'}
+            </span>
+          )}
+          {m.id === currentModel?.id && <Check size={12} className="text-accent" />}
+        </span>
+        <span className="oc-model-row-ctx" title={formatCtxTooltip(m)}>
+          {m.contextWindowSource === 'estimated' ? '~' : ''}
+          {formatTokens(m.contextWindow)}
+        </span>
+      </button>
+      <button
+        type="button"
+        className="icon-btn xs"
+        title={isFavorite ? 'Remove from favorites' : 'Star model'}
+        onClick={() => toggleFavorite(m.id)}
+      >
+        <Star size={12} className={isFavorite ? 'star-filled' : ''} />
+      </button>
+    </div>
+  );
 
   const applySlash = (cmd: string) => {
     updateDraft(`${cmd} `);
@@ -834,91 +902,68 @@ export const Composer = memo(function Composer({
                 {favoriteModels.length > 0 && (
                   <>
                     <div className="composer-popover-title">Favorites</div>
-                    {favoriteModels.map((m) => (
-                      <div
-                        key={m.id}
-                        className={`oc-model-row ${m.id === currentModel?.id ? 'selected' : ''}`}
-                      >
-                        <button
-                          type="button"
-                          className="oc-model-row-btn"
-                          onClick={() => {
-                            onUpdateSessionConfig({ model: m.id, effort: m.defaultEffort });
-                            setModelPickerOpen(false);
-                          }}
-                        >
-                          <span className="oc-model-row-name">
-                            {m.label}
-                            {m.id === currentModel?.id && <Check size={12} className="text-accent" />}
-                          </span>
-                          <span
-                            className="oc-model-row-ctx"
-                            title={
-                              m.contextWindowSource === 'observed'
-                                ? `${m.contextWindow.toLocaleString()} tokens (reported by Antigravity)`
-                                : `~${m.contextWindow.toLocaleString()} tokens (estimated until first turn)`
-                            }
-                          >
-                            {m.contextWindowSource === 'estimated' ? '~' : ''}
-                            {formatTokens(m.contextWindow)}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn xs"
-                          title="Remove from favorites"
-                          onClick={() => toggleFavorite(m.id)}
-                        >
-                          <Star size={12} className="star-filled" />
-                        </button>
-                      </div>
-                    ))}
+                    {favoriteModels.map((m) => renderModelRow(m, true, hasMultipleProviders))}
                   </>
                 )}
 
-                {otherModels.length > 0 && (
+                {hasMultipleProviders ? (
                   <>
-                    <div className="composer-popover-title">All models</div>
-                    {otherModels.map((m) => (
-                      <div
-                        key={m.id}
-                        className={`oc-model-row ${m.id === currentModel?.id ? 'selected' : ''}`}
-                      >
-                        <button
-                          type="button"
-                          className="oc-model-row-btn"
-                          onClick={() => {
-                            onUpdateSessionConfig({ model: m.id, effort: m.defaultEffort });
-                            setModelPickerOpen(false);
-                          }}
-                        >
-                          <span className="oc-model-row-name">
-                            {m.label}
-                            {m.id === currentModel?.id && <Check size={12} className="text-accent" />}
-                          </span>
-                          <span
-                            className="oc-model-row-ctx"
-                            title={
-                              m.contextWindowSource === 'observed'
-                                ? `${m.contextWindow.toLocaleString()} tokens (reported by Antigravity)`
-                                : `~${m.contextWindow.toLocaleString()} tokens (estimated until first turn)`
-                            }
-                          >
-                            {m.contextWindowSource === 'estimated' ? '~' : ''}
-                            {formatTokens(m.contextWindow)}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn xs"
-                          title="Star model"
-                          onClick={() => toggleFavorite(m.id)}
-                        >
-                          <Star size={12} />
-                        </button>
-                      </div>
-                    ))}
+                    {primaryOtherModels.length > 0 && (
+                      <>
+                        <div className="composer-popover-title">
+                          {runtime?.accountTier
+                            ? `Google account · ${runtime.accountTier}`
+                            : 'Primary account'}
+                        </div>
+                        {primaryOtherModels.map((m) => renderModelRow(m, false, false))}
+                      </>
+                    )}
+                    {openAiOtherModels.length > 0 && (
+                      <>
+                        <div className="composer-popover-title oc-model-group-head">
+                          <span>{openAiProviderLabel}</span>
+                          {onOpenSettings && (
+                            <button
+                              type="button"
+                              className="oc-model-manage-link"
+                              onClick={() => {
+                                setModelPickerOpen(false);
+                                onOpenSettings();
+                              }}
+                            >
+                              Manage
+                            </button>
+                          )}
+                        </div>
+                        {openAiOtherModels.map((m) => renderModelRow(m, false, false))}
+                      </>
+                    )}
                   </>
+                ) : (
+                  otherModels.length > 0 && (
+                    <>
+                      <div className="composer-popover-title oc-model-group-head">
+                        <span>All models</span>
+                        {onOpenSettings && runtime?.openaiProvider?.baseUrl && (
+                          <button
+                            type="button"
+                            className="oc-model-manage-link"
+                            onClick={() => {
+                              setModelPickerOpen(false);
+                              onOpenSettings();
+                            }}
+                          >
+                            Manage
+                          </button>
+                        )}
+                      </div>
+                      {otherModels.map((m) => renderModelRow(m, false, false))}
+                    </>
+                  )
+                )}
+
+                {filteredModels.length === 0 && (
+                  <div className="oc-model-empty">No models match “{modelSearch}”.</div>
                 )}
               </div>
             </div>
@@ -1094,10 +1139,19 @@ export const Composer = memo(function Composer({
                   setOptionsOpen(false);
                   setModePickerOpen(false);
                 }}
-                title="Choose model"
+                title={
+                  currentModel?.provider === 'openai-compatible'
+                    ? `${currentModel.label} · ${currentModel.providerName || 'OpenAI-compatible'}`
+                    : 'Choose model'
+                }
                 aria-haspopup="dialog"
                 aria-expanded={modelPickerOpen}
               >
+                {currentModel?.provider === 'openai-compatible' && hasMultipleProviders && (
+                  <span className="model-trigger-provider" aria-hidden="true">
+                    {currentModel.providerName || 'OpenAI'}
+                  </span>
+                )}
                 <span className="model-trigger-label">{currentModel?.label ?? 'Model'}</span>
                 <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
               </button>

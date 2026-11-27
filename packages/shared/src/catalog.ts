@@ -48,6 +48,25 @@ export function estimateSessionContextUsage(
 
 const EFFORT_SUFFIX_RE = /^(.+)-(low|medium|high|xhigh|max)$/i;
 
+/** Namespace prefix applied to OpenAI-compatible model IDs when coexisting with a primary account. */
+export const OPENAI_MODEL_PREFIX = 'openai:';
+
+export function isOpenAiModelId(modelId?: string): boolean {
+  return Boolean(modelId && modelId.startsWith(OPENAI_MODEL_PREFIX));
+}
+
+export function toOpenAiModelId(rawId: string): string {
+  const clean = rawId.trim();
+  if (!clean) return '';
+  return clean.startsWith(OPENAI_MODEL_PREFIX) ? clean : `${OPENAI_MODEL_PREFIX}${clean}`;
+}
+
+export function stripOpenAiModelPrefix(modelId: string): string {
+  return modelId.startsWith(OPENAI_MODEL_PREFIX)
+    ? modelId.slice(OPENAI_MODEL_PREFIX.length)
+    : modelId;
+}
+
 /** Splits a legacy or variant model ID (e.g. `gemini-4-neon-medium`) into its base ID and effort. */
 export function splitModelEffortSuffix(
   modelId: string,
@@ -60,7 +79,7 @@ export function splitModelEffortSuffix(
   };
 }
 
-/** Finds a model descriptor by exact ID, or falls back to matching its base ID (stripping effort suffix). */
+/** Finds a model descriptor by exact ID, OpenAI namespace/upstream ID, or primary-account effort-stripped base ID. */
 export function findModelDescriptor(
   models: ModelDescriptor[],
   modelId: string | undefined,
@@ -68,12 +87,29 @@ export function findModelDescriptor(
   if (!modelId || models.length === 0) return undefined;
   const exact = models.find((m) => m.id === modelId);
   if (exact) return exact;
+
+  if (isOpenAiModelId(modelId)) {
+    const raw = stripOpenAiModelPrefix(modelId);
+    return models.find(
+      (m) =>
+        m.provider === 'openai-compatible' &&
+        (m.upstreamModelId === raw || m.id === raw),
+    );
+  }
+
+  const primaryModels = models.filter((m) => m.provider !== 'openai-compatible');
   const { baseId } = splitModelEffortSuffix(modelId);
   if (baseId !== modelId) {
-    const byBase = models.find((m) => m.id === baseId);
+    const byBase = primaryModels.find((m) => m.id === baseId);
     if (byBase) return byBase;
   }
-  return models.find((m) => splitModelEffortSuffix(m.id).baseId === baseId);
+  const byPrimaryBase = primaryModels.find((m) => splitModelEffortSuffix(m.id).baseId === baseId);
+  if (byPrimaryBase) return byPrimaryBase;
+
+  // Legacy unprefixed OpenAI model ID saved in an older session
+  return models.find(
+    (m) => m.provider === 'openai-compatible' && (m.upstreamModelId === modelId || m.id === modelId),
+  );
 }
 
 export const DEFAULT_MODELS: ModelDescriptor[] = [

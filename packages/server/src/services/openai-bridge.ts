@@ -15,16 +15,25 @@
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
-import type {
-  ModelDescriptor,
-  OpenAiProviderPublicConfig,
-  ReasoningEffort,
+import {
+  stripOpenAiModelPrefix,
+  toOpenAiModelId,
+  type ModelDescriptor,
+  type OpenAiModelCapabilities,
+  type OpenAiModelConfig,
+  type OpenAiProviderPublicConfig,
+  type ReasoningEffort,
 } from '@graviton/shared';
 
 export interface OpenAiProviderConfig {
+  enabled?: boolean;
+  name?: string;
   baseUrl: string;
   model: string;
   models: string[];
+  modelCatalog?: OpenAiModelConfig[];
+  autoFetchModels?: boolean;
+  lastFetchedAt?: number;
   fastModel?: string;
   apiKey: string;
   extraHeaders?: Record<string, string>;
@@ -37,11 +46,327 @@ export interface SessionModelTarget {
   effort?: ReasoningEffort;
 }
 
-export function toPublicOpenAiConfig(cfg: OpenAiProviderConfig): OpenAiProviderPublicConfig {
+const VALID_OPENAI_EFFORTS: readonly ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const VALID_OPENAI_EFFORT_SET = new Set<string>(VALID_OPENAI_EFFORTS);
+
+export interface InferredOpenAiModelMeta {
+  family: ModelDescriptor['family'];
+  contextWindow: number;
+  efforts: ReasoningEffort[];
+  defaultEffort: ReasoningEffort;
+  capabilities: OpenAiModelCapabilities;
+}
+
+/** Infers sensible family, context window, and capability defaults from an OpenAI-compatible model ID. */
+export function inferOpenAiModelMetadata(id: string): InferredOpenAiModelMeta {
+  const lower = id.toLowerCase();
+
+  let family: ModelDescriptor['family'] = 'Custom';
+  if (lower.includes('claude')) family = 'Claude';
+  else if (lower.includes('gemini-4')) family = 'Gemini 4';
+  else if (lower.includes('gemini')) family = 'Gemini 3';
+  else if (
+    lower.includes('gpt') ||
+    /(?:^|[/:-])o[1-9](?:$|[-._])/.test(lower) ||
+    lower.includes('openai/')
+  ) {
+    family = 'OpenAI';
+  }
+
+  let contextWindow = 128_000;
+  let vision = /vision|vl\b|-vl|multimodal|omni/i.test(lower);
+  let tools = true;
+  let reasoning = /think|reason|r1\b|qwq|o1\b|o3\b|o4\b/i.test(lower);
+
+  if (lower.includes('gemini-4') || lower.includes('gemini-3') || lower.includes('gemini-2.5') || lower.includes('gemini-2') || lower.includes('gemini-1.5')) {
+    contextWindow = 1_048_576;
+    vision = true;
+    tools = true;
+    reasoning = /neon|carbon|argon|hydrogen|2\.5|gemini-3|gemini-4|thinking|pro/i.test(lower);
+  } else if (lower.includes('claude')) {
+    contextWindow = /1m|1000k/i.test(lower) ? 1_000_000 : 200_000;
+    vision = true;
+    tools = true;
+    reasoning = /3[.-]7|4[.-]|5[.-]|thinking|opus|sonnet/i.test(lower);
+  } else if (lower.includes('gpt-5')) {
+    contextWindow = 400_000;
+    vision = true;
+    tools = true;
+    reasoning = true;
+  } else if (lower.includes('gpt-4.1')) {
+    contextWindow = 1_047_576;
+    vision = true;
+    tools = true;
+  } else if (lower.includes('gpt-4o') || lower.includes('gpt-4-turbo')) {
+    contextWindow = 128_000;
+    vision = true;
+    tools = true;
+  } else if (/(?:^|[/:-])o[1-9](?:$|[-._])/.test(lower)) {
+    contextWindow = 200_000;
+    vision = !/o1-mini|o3-mini/i.test(lower);
+    tools = true;
+    reasoning = true;
+  } else if (lower.includes('gpt-oss')) {
+    contextWindow = 128_000;
+    tools = true;
+    reasoning = true;
+  } else if (lower.includes('deepseek')) {
+    contextWindow = 131_072;
+    tools = true;
+    reasoning = /r1|reasoner|v4|thinking|think/i.test(lower);
+  } else if (lower.includes('qwen') || lower.includes('qwq')) {
+    contextWindow = 131_072;
+    tools = true;
+    reasoning = /qwq|qwen3|qwen-3|thinking/i.test(lower);
+  } else if (lower.includes('llama-4') || lower.includes('llama4')) {
+    contextWindow = lower.includes('scout') ? 1_000_000 : 131_072;
+    vision = true;
+    tools = true;
+  } else if (lower.includes('llama-3') || lower.includes('llama3')) {
+    contextWindow = 131_072;
+    tools = true;
+  } else if (lower.includes('grok')) {
+    contextWindow = /grok-?4/i.test(lower) ? 256_000 : 131_072;
+    vision = /vision|grok-?4|grok-?3/i.test(lower);
+    tools = true;
+    reasoning = /mini|grok-?4|grok-?3|thinking/i.test(lower);
+  } else if (lower.includes('codestral') || lower.includes('devstral')) {
+    contextWindow = 256_000;
+    tools = true;
+  } else if (lower.includes('mistral') || lower.includes('pixtral')) {
+    contextWindow = 128_000;
+    vision = lower.includes('pixtral');
+    tools = true;
+    reasoning = lower.includes('magistral');
+  } else if (lower.includes('kimi') || lower.includes('moonshot')) {
+    contextWindow = 131_072;
+    tools = true;
+    reasoning = /k2|thinking/i.test(lower);
+  } else if (lower.includes('glm') || lower.includes('minimax')) {
+    contextWindow = 128_000;
+    tools = true;
+    reasoning = /z1|m1|thinking|reason/i.test(lower);
+  } else if (lower === 'auto') {
+    contextWindow = 200_000;
+    vision = true;
+    tools = true;
+    reasoning = true;
+  }
+
+  const efforts: ReasoningEffort[] = reasoning ? ['low', 'medium', 'high'] : [];
   return {
+    family,
+    contextWindow,
+    efforts,
+    defaultEffort: 'medium',
+    capabilities: { reasoning, vision, tools },
+  };
+}
+
+export function getOpenAiProviderDisplayName(
+  cfg?: Pick<OpenAiProviderConfig, 'name' | 'baseUrl'>,
+): string {
+  if (cfg?.name?.trim()) return cfg.name.trim();
+  if (cfg?.baseUrl?.trim()) {
+    try {
+      const host = new URL(cfg.baseUrl.trim()).host;
+      if (host) return host;
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return 'OpenAI-compatible';
+}
+
+export function sanitizeOpenAiModelEntry(raw: unknown): OpenAiModelConfig | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 200) : '';
+  if (!id) return null;
+
+  const label =
+    typeof obj.label === 'string' && obj.label.trim() && obj.label.trim() !== id
+      ? obj.label.trim().slice(0, 120)
+      : undefined;
+  const visible = typeof obj.visible === 'boolean' ? obj.visible : true;
+
+  let contextWindow: number | undefined;
+  if (
+    typeof obj.contextWindow === 'number' &&
+    Number.isFinite(obj.contextWindow) &&
+    obj.contextWindow >= 256 &&
+    obj.contextWindow <= 100_000_000
+  ) {
+    contextWindow = Math.round(obj.contextWindow);
+  }
+
+  const rawSource = obj.contextWindowSource;
+  const contextWindowSource: OpenAiModelConfig['contextWindowSource'] =
+    rawSource === 'provider' ||
+    rawSource === 'custom' ||
+    rawSource === 'estimated' ||
+    rawSource === 'observed'
+      ? rawSource
+      : undefined;
+
+  let maxOutputTokens: number | undefined;
+  if (
+    typeof obj.maxOutputTokens === 'number' &&
+    Number.isFinite(obj.maxOutputTokens) &&
+    obj.maxOutputTokens >= 1 &&
+    obj.maxOutputTokens <= 10_000_000
+  ) {
+    maxOutputTokens = Math.round(obj.maxOutputTokens);
+  }
+
+  let efforts: ReasoningEffort[] | undefined;
+  if (Array.isArray(obj.efforts)) {
+    const valid = new Set<ReasoningEffort>();
+    for (const e of obj.efforts) {
+      if (typeof e === 'string' && VALID_OPENAI_EFFORT_SET.has(e.toLowerCase())) {
+        valid.add(e.toLowerCase() as ReasoningEffort);
+      }
+    }
+    efforts = VALID_OPENAI_EFFORTS.filter((e) => valid.has(e));
+  }
+
+  let defaultEffort: ReasoningEffort | undefined;
+  if (typeof obj.defaultEffort === 'string' && VALID_OPENAI_EFFORT_SET.has(obj.defaultEffort.toLowerCase())) {
+    defaultEffort = obj.defaultEffort.toLowerCase() as ReasoningEffort;
+  }
+
+  let capabilities: OpenAiModelCapabilities | undefined;
+  if (obj.capabilities && typeof obj.capabilities === 'object' && !Array.isArray(obj.capabilities)) {
+    const cap = obj.capabilities as Record<string, unknown>;
+    const nextCap: OpenAiModelCapabilities = {};
+    if (typeof cap.reasoning === 'boolean') nextCap.reasoning = cap.reasoning;
+    if (typeof cap.vision === 'boolean') nextCap.vision = cap.vision;
+    if (typeof cap.tools === 'boolean') nextCap.tools = cap.tools;
+    if (Object.keys(nextCap).length > 0) capabilities = nextCap;
+  }
+
+  const ownedBy =
+    typeof obj.ownedBy === 'string' && obj.ownedBy.trim()
+      ? obj.ownedBy.trim().slice(0, 80)
+      : undefined;
+  const description =
+    typeof obj.description === 'string' && obj.description.trim()
+      ? obj.description.trim().slice(0, 300)
+      : undefined;
+  const source: OpenAiModelConfig['source'] =
+    obj.source === 'fetched' || obj.source === 'manual' ? obj.source : undefined;
+
+  return {
+    id,
+    ...(label ? { label } : {}),
+    visible,
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(contextWindowSource ? { contextWindowSource } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    ...(efforts !== undefined ? { efforts } : {}),
+    ...(defaultEffort ? { defaultEffort } : {}),
+    ...(capabilities ? { capabilities } : {}),
+    ...(ownedBy ? { ownedBy } : {}),
+    ...(description ? { description } : {}),
+    ...(source ? { source } : {}),
+  };
+}
+
+export function sanitizeOpenAiModelCatalog(raw: unknown): OpenAiModelConfig[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: OpenAiModelConfig[] = [];
+  for (const item of raw) {
+    const clean = sanitizeOpenAiModelEntry(item);
+    if (clean && !seen.has(clean.id)) {
+      seen.add(clean.id);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+/** Hydrates and normalizes the managed model catalog from `modelCatalog` or legacy `model`/`models`. */
+export function normalizeOpenAiModelCatalog(
+  cfg?: Pick<OpenAiProviderConfig, 'model' | 'models' | 'modelCatalog'>,
+): OpenAiModelConfig[] {
+  if (!cfg) return [];
+  const existing = sanitizeOpenAiModelCatalog(cfg.modelCatalog);
+  if (existing.length > 0) {
+    return existing.map((entry) => {
+      const inferred = inferOpenAiModelMetadata(entry.id);
+      return {
+        ...entry,
+        contextWindow: entry.contextWindow ?? inferred.contextWindow,
+        contextWindowSource: entry.contextWindowSource ?? 'estimated',
+        efforts: entry.efforts ?? inferred.efforts,
+        defaultEffort: entry.defaultEffort ?? inferred.defaultEffort,
+        capabilities: {
+          ...inferred.capabilities,
+          ...(entry.capabilities ?? {}),
+        },
+      };
+    });
+  }
+
+  const seen = new Set<string>();
+  const out: OpenAiModelConfig[] = [];
+  for (const raw of [cfg.model, ...(cfg.models ?? [])]) {
+    const id = typeof raw === 'string' ? raw.trim() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const inferred = inferOpenAiModelMetadata(id);
+    out.push({
+      id,
+      visible: true,
+      contextWindow: inferred.contextWindow,
+      contextWindowSource: 'estimated',
+      efforts: inferred.efforts,
+      defaultEffort: inferred.defaultEffort,
+      capabilities: inferred.capabilities,
+      source: 'manual',
+    });
+  }
+  return out;
+}
+
+/** True when the OpenAI-compatible provider is configured and enabled to appear alongside primary auth. */
+export function isOpenAiProviderEnabled(cfg?: OpenAiProviderConfig): boolean {
+  if (!cfg || !cfg.baseUrl.trim() || cfg.enabled === false) return false;
+  try {
+    normalizeOpenAiBaseUrl(cfg.baseUrl);
+  } catch {
+    return false;
+  }
+  const catalog = normalizeOpenAiModelCatalog(cfg);
+  return catalog.some((m) => m.visible);
+}
+
+/** Looks up the configured/discovered context window for a given OpenAI-compatible model ID. */
+export function getOpenAiModelContextWindow(
+  cfg: OpenAiProviderConfig | undefined,
+  modelId: string,
+): number | undefined {
+  if (!cfg || !modelId.trim()) return undefined;
+  const rawId = stripOpenAiModelPrefix(modelId.trim());
+  const catalog = normalizeOpenAiModelCatalog(cfg);
+  const match = catalog.find((m) => m.id === rawId);
+  if (match?.contextWindow && match.contextWindow > 0) return match.contextWindow;
+  return inferOpenAiModelMetadata(rawId).contextWindow;
+}
+
+export function toPublicOpenAiConfig(cfg: OpenAiProviderConfig): OpenAiProviderPublicConfig {
+  const catalog = normalizeOpenAiModelCatalog(cfg);
+  const visibleIds = catalog.filter((m) => m.visible).map((m) => m.id);
+  return {
+    enabled: cfg.enabled !== false,
+    ...(cfg.name?.trim() ? { name: cfg.name.trim() } : {}),
     baseUrl: cfg.baseUrl,
-    model: cfg.model,
-    models: [...cfg.models],
+    model: cfg.model || visibleIds[0] || catalog[0]?.id || '',
+    models: visibleIds.length > 0 ? visibleIds : [...cfg.models],
+    modelCatalog: catalog,
+    autoFetchModels: cfg.autoFetchModels !== false,
+    ...(cfg.lastFetchedAt !== undefined ? { lastFetchedAt: cfg.lastFetchedAt } : {}),
     ...(cfg.fastModel ? { fastModel: cfg.fastModel } : {}),
     hasApiKey: Boolean(cfg.apiKey),
     ...(cfg.extraHeaders && Object.keys(cfg.extraHeaders).length > 0
@@ -84,42 +409,49 @@ export function validateOpenAiProviderConfig(cfg?: OpenAiProviderConfig): string
   } catch (err) {
     return err instanceof Error ? err.message : 'Invalid Base URL.';
   }
-  if (!cfg.model.trim() && cfg.models.length === 0) {
+  const catalog = normalizeOpenAiModelCatalog(cfg);
+  if (!cfg.model.trim() && cfg.models.length === 0 && catalog.length === 0) {
     return 'Enter at least one model ID in Settings → Connection.';
   }
   return null;
 }
 
-export function buildOpenAiModelDescriptors(cfg?: OpenAiProviderConfig): ModelDescriptor[] {
+export function buildOpenAiModelDescriptors(
+  cfg?: OpenAiProviderConfig,
+  opts?: { namespaceIds?: boolean },
+): ModelDescriptor[] {
   if (!cfg) return [];
-  const seen = new Set<string>();
-  const ids: string[] = [];
-  for (const raw of [cfg.model, ...cfg.models]) {
-    const id = raw.trim();
-    if (id && !seen.has(id)) {
-      seen.add(id);
-      ids.push(id);
-    }
-  }
-  return ids.map((id) => {
-    const lower = id.toLowerCase();
-    const family: ModelDescriptor['family'] =
-      lower.includes('claude')
-        ? 'Claude'
-        : lower.includes('gemini')
-          ? 'Gemini 3'
-          : lower.includes('gpt') || /^o[1-9]/.test(lower) || lower.includes('openai/')
-            ? 'OpenAI'
-            : 'Custom';
+  const catalog = normalizeOpenAiModelCatalog(cfg);
+  const visibleEntries = catalog.filter((m) => m.visible);
+  const providerName = getOpenAiProviderDisplayName(cfg);
+  const namespaceIds = Boolean(opts?.namespaceIds);
+
+  return visibleEntries.map((entry) => {
+    const inferred = inferOpenAiModelMetadata(entry.id);
+    const efforts = entry.efforts ?? inferred.efforts;
+    const defaultEffort =
+      entry.defaultEffort && (efforts.length === 0 || efforts.includes(entry.defaultEffort))
+        ? entry.defaultEffort
+        : efforts.includes('medium')
+          ? 'medium'
+          : efforts[0] ?? 'medium';
+
     return {
-      id,
-      label: id,
-      family,
-      contextWindow: 128_000,
-      efforts: ['low', 'medium', 'high'],
-      defaultEffort: 'medium',
-      description: `OpenAI-compatible model via ${cfg.baseUrl || 'custom endpoint'}`,
-      badge: 'OpenAI bridge',
+      id: namespaceIds ? toOpenAiModelId(entry.id) : entry.id,
+      upstreamModelId: entry.id,
+      label: entry.label?.trim() || entry.id,
+      family: inferred.family,
+      provider: 'openai-compatible',
+      providerName,
+      contextWindow: entry.contextWindow ?? inferred.contextWindow,
+      contextWindowSource: entry.contextWindowSource ?? 'estimated',
+      ...(entry.maxOutputTokens !== undefined ? { maxOutputTokens: entry.maxOutputTokens } : {}),
+      ...(entry.capabilities ? { capabilities: entry.capabilities } : {}),
+      efforts,
+      defaultEffort,
+      description:
+        entry.description || `OpenAI-compatible model via ${cfg.name?.trim() || cfg.baseUrl || 'custom endpoint'}`,
+      badge: cfg.name?.trim() || 'OpenAI',
     };
   });
 }
@@ -216,7 +548,7 @@ export interface OpenAiChatRequest {
   stop?: string[];
   max_tokens?: number;
   response_format?: { type: 'json_object' };
-  reasoning_effort?: 'low' | 'medium' | 'high';
+  reasoning_effort?: ReasoningEffort;
 }
 
 const GEMINI_SCHEMA_TYPES: Record<string, string> = {
@@ -322,10 +654,17 @@ function serializeFunctionResponse(fr: NonNullable<GeminiPart['functionResponse'
   return '';
 }
 
-function mapEffortToOpenAi(effort?: ReasoningEffort): 'low' | 'medium' | 'high' | undefined {
+function mapEffortToOpenAi(effort?: ReasoningEffort): ReasoningEffort | undefined {
   if (!effort) return undefined;
-  if (effort === 'low' || effort === 'medium' || effort === 'high') return effort;
-  if (effort === 'xhigh' || effort === 'max') return 'high';
+  if (
+    effort === 'low' ||
+    effort === 'medium' ||
+    effort === 'high' ||
+    effort === 'xhigh' ||
+    effort === 'max'
+  ) {
+    return effort;
+  }
   return undefined;
 }
 
@@ -785,13 +1124,234 @@ export function createOpenAiStreamTranslator() {
   };
 }
 
-/** Fetches available model IDs from `<baseUrl>/models`. */
-export async function fetchOpenAiModels(input: {
+function parsePositiveInt(value: unknown, min = 1, max = 100_000_000): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const rounded = Math.round(value);
+    if (rounded >= min && rounded <= max) return rounded;
+  }
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const parsed = Number.parseInt(value.trim(), 10);
+    if (parsed >= min && parsed <= max) return parsed;
+  }
+  return undefined;
+}
+
+function parseProviderModelItem(item: Record<string, unknown>): OpenAiModelConfig | null {
+  const rawId =
+    typeof item.id === 'string' && item.id.trim()
+      ? item.id.trim()
+      : typeof item.name === 'string' && item.name.trim()
+        ? item.name.trim()
+        : '';
+  if (!rawId) return null;
+
+  const id = rawId.slice(0, 200);
+  const inferred = inferOpenAiModelMetadata(id);
+
+  const topProvider =
+    item.top_provider && typeof item.top_provider === 'object' && !Array.isArray(item.top_provider)
+      ? (item.top_provider as Record<string, unknown>)
+      : undefined;
+  const limits =
+    (item.limits && typeof item.limits === 'object' && !Array.isArray(item.limits)
+      ? (item.limits as Record<string, unknown>)
+      : item.limit && typeof item.limit === 'object' && !Array.isArray(item.limit)
+        ? (item.limit as Record<string, unknown>)
+        : undefined);
+  const meta =
+    item.meta && typeof item.meta === 'object' && !Array.isArray(item.meta)
+      ? (item.meta as Record<string, unknown>)
+      : undefined;
+
+  const providerCtx =
+    parsePositiveInt(item.context_length, 256) ??
+    parsePositiveInt(item.context_window, 256) ??
+    parsePositiveInt(item.max_model_len, 256) ??
+    parsePositiveInt(item.max_context_length, 256) ??
+    parsePositiveInt(item.input_token_limit, 256) ??
+    parsePositiveInt(item.n_ctx, 256) ??
+    parsePositiveInt(topProvider?.context_length, 256) ??
+    parsePositiveInt(limits?.context, 256) ??
+    parsePositiveInt(meta?.n_ctx_train, 256);
+
+  const maxOutputTokens =
+    parsePositiveInt(item.max_output_tokens, 1, 10_000_000) ??
+    parsePositiveInt(item.max_completion_tokens, 1, 10_000_000) ??
+    parsePositiveInt(item.output_token_limit, 1, 10_000_000) ??
+    parsePositiveInt(topProvider?.max_completion_tokens, 1, 10_000_000) ??
+    parsePositiveInt(limits?.output, 1, 10_000_000);
+
+  const supportedParams = Array.isArray(item.supported_parameters)
+    ? item.supported_parameters
+        .filter((p): p is string => typeof p === 'string')
+        .map((p) => p.toLowerCase())
+    : [];
+  const capObj =
+    item.capabilities && typeof item.capabilities === 'object' && !Array.isArray(item.capabilities)
+      ? (item.capabilities as Record<string, unknown>)
+      : undefined;
+  const archObj =
+    item.architecture && typeof item.architecture === 'object' && !Array.isArray(item.architecture)
+      ? (item.architecture as Record<string, unknown>)
+      : undefined;
+
+  let vision = inferred.capabilities.vision;
+  if (typeof capObj?.vision === 'boolean') vision = capObj.vision;
+  else if (typeof item.vision === 'boolean') vision = item.vision;
+  else if (Array.isArray(archObj?.input_modalities)) {
+    vision = archObj.input_modalities.some(
+      (m) => typeof m === 'string' && /image|vision/i.test(m),
+    );
+  } else if (typeof archObj?.modality === 'string') {
+    vision = /image/i.test(archObj.modality);
+  }
+
+  let reasoning = inferred.capabilities.reasoning;
+  if (typeof capObj?.reasoning === 'boolean') reasoning = capObj.reasoning;
+  else if (typeof capObj?.thinking === 'boolean') reasoning = capObj.thinking;
+  else if (
+    supportedParams.some((p) =>
+      p === 'reasoning' || p === 'reasoning_effort' || p === 'include_reasoning',
+    )
+  ) {
+    reasoning = true;
+  }
+
+  let tools = inferred.capabilities.tools;
+  if (typeof capObj?.tools === 'boolean') tools = capObj.tools;
+  else if (typeof capObj?.function_calling === 'boolean') tools = capObj.function_calling;
+  else if (typeof capObj?.tool_use === 'boolean') tools = capObj.tool_use;
+  else if (supportedParams.length > 0) {
+    tools = supportedParams.includes('tools') || supportedParams.includes('tool_choice');
+  }
+
+  const displayName =
+    typeof item.display_name === 'string' && item.display_name.trim() && item.display_name.trim() !== id
+      ? item.display_name.trim().slice(0, 120)
+      : typeof item.name === 'string' && item.name.trim() && item.name.trim() !== id
+        ? item.name.trim().slice(0, 120)
+        : undefined;
+  const ownedBy =
+    typeof item.owned_by === 'string' && item.owned_by.trim()
+      ? item.owned_by.trim().slice(0, 80)
+      : typeof item.provider === 'string' && item.provider.trim()
+        ? item.provider.trim().slice(0, 80)
+        : undefined;
+  const description =
+    typeof item.description === 'string' && item.description.trim()
+      ? item.description.trim().slice(0, 300)
+      : undefined;
+
+  const efforts: ReasoningEffort[] = reasoning ? ['low', 'medium', 'high'] : [];
+
+  return {
+    id,
+    ...(displayName ? { label: displayName } : {}),
+    visible: false,
+    contextWindow: providerCtx ?? inferred.contextWindow,
+    contextWindowSource: providerCtx ? 'provider' : 'estimated',
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    efforts,
+    defaultEffort: 'medium',
+    capabilities: { reasoning, vision, tools },
+    ...(ownedBy ? { ownedBy } : {}),
+    ...(description ? { description } : {}),
+    source: 'fetched',
+  };
+}
+
+/**
+ * Merges newly fetched `/models` entries into an existing managed catalog while preserving
+ * user visibility choices, custom labels, and custom context window / capability overrides.
+ */
+export function mergeFetchedOpenAiModels(
+  existing: OpenAiModelConfig[],
+  fetched: OpenAiModelConfig[],
+  opts?: { defaultVisibleLimit?: number },
+): OpenAiModelConfig[] {
+  const defaultVisibleLimit = opts?.defaultVisibleLimit ?? 12;
+  const hadExisting = existing.length > 0;
+  const autoShowNew = !hadExisting && fetched.length <= defaultVisibleLimit;
+
+  const fetchedById = new Map<string, OpenAiModelConfig>();
+  for (const item of fetched) {
+    if (!fetchedById.has(item.id)) fetchedById.set(item.id, item);
+  }
+
+  const out: OpenAiModelConfig[] = [];
+  const seen = new Set<string>();
+
+  // 1. Preserve existing order, visibility, and user customizations
+  for (const cur of existing) {
+    seen.add(cur.id);
+    const live = fetchedById.get(cur.id);
+    if (!live) {
+      out.push(cur);
+      continue;
+    }
+    const keepCustomContext = cur.contextWindowSource === 'custom' && cur.contextWindow !== undefined;
+    const contextWindow = keepCustomContext
+      ? cur.contextWindow
+      : live.contextWindowSource === 'provider'
+        ? live.contextWindow
+        : (cur.contextWindow ?? live.contextWindow);
+    const contextWindowSource = keepCustomContext
+      ? 'custom'
+      : live.contextWindowSource === 'provider'
+        ? 'provider'
+        : (cur.contextWindowSource ?? live.contextWindowSource);
+
+    out.push({
+      ...live,
+      ...cur,
+      id: cur.id,
+      visible: cur.visible,
+      ...(cur.label ? { label: cur.label } : live.label ? { label: live.label } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(contextWindowSource ? { contextWindowSource } : {}),
+      ...(cur.maxOutputTokens !== undefined
+        ? { maxOutputTokens: cur.maxOutputTokens }
+        : live.maxOutputTokens !== undefined
+          ? { maxOutputTokens: live.maxOutputTokens }
+          : {}),
+      ...(cur.ownedBy ? { ownedBy: cur.ownedBy } : live.ownedBy ? { ownedBy: live.ownedBy } : {}),
+      ...(cur.description
+        ? { description: cur.description }
+        : live.description
+          ? { description: live.description }
+          : {}),
+      capabilities: {
+        ...(live.capabilities ?? {}),
+        ...(cur.capabilities ?? {}),
+      },
+      efforts: cur.efforts !== undefined ? cur.efforts : live.efforts,
+      defaultEffort: cur.defaultEffort ?? live.defaultEffort,
+      source: cur.source ?? 'fetched',
+    });
+  }
+
+  // 2. Append newly discovered models
+  for (const live of fetched) {
+    if (seen.has(live.id)) continue;
+    seen.add(live.id);
+    out.push({
+      ...live,
+      visible: autoShowNew,
+      source: 'fetched',
+    });
+  }
+
+  return out;
+}
+
+/** Fetches available models and rich metadata (context window, capabilities, owner) from `<baseUrl>/models`. */
+export async function fetchOpenAiModelCatalog(input: {
   baseUrl: string;
   apiKey?: string;
   extraHeaders?: Record<string, string>;
   timeoutMs?: number;
-}): Promise<string[]> {
+  signal?: AbortSignal;
+}): Promise<OpenAiModelConfig[]> {
   const base = normalizeOpenAiBaseUrl(input.baseUrl);
   if (!base) throw new Error('Base URL is required.');
   const headers: Record<string, string> = {
@@ -802,6 +1362,11 @@ export async function fetchOpenAiModels(input: {
     headers.Authorization = `Bearer ${input.apiKey.trim()}`;
   }
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (input.signal) {
+    if (input.signal.aborted) controller.abort();
+    else input.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), input.timeoutMs ?? 10_000);
   try {
     const res = await fetch(`${base}/models`, {
@@ -816,24 +1381,39 @@ export async function fetchOpenAiModels(input: {
       );
     }
     const json = (await res.json()) as {
-      data?: Array<{ id?: string }>;
-      models?: Array<{ id?: string; name?: string }>;
+      data?: Array<Record<string, unknown>>;
+      models?: Array<Record<string, unknown>>;
     };
-    const rawIds: string[] = [];
-    if (Array.isArray(json.data)) {
-      for (const item of json.data) {
-        if (typeof item?.id === 'string' && item.id.trim()) rawIds.push(item.id.trim());
-      }
-    } else if (Array.isArray(json.models)) {
-      for (const item of json.models) {
-        const id = item?.id ?? item?.name;
-        if (typeof id === 'string' && id.trim()) rawIds.push(id.trim());
+    const rawItems = Array.isArray(json.data)
+      ? json.data
+      : Array.isArray(json.models)
+        ? json.models
+        : [];
+    const byId = new Map<string, OpenAiModelConfig>();
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      const parsed = parseProviderModelItem(raw);
+      if (parsed && !byId.has(parsed.id)) {
+        byId.set(parsed.id, parsed);
       }
     }
-    return [...new Set(rawIds)].sort((a, b) => a.localeCompare(b));
+    return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
   } finally {
     clearTimeout(timer);
+    input.signal?.removeEventListener('abort', onExternalAbort);
   }
+}
+
+/** Fetches available model IDs from `<baseUrl>/models`. */
+export async function fetchOpenAiModels(input: {
+  baseUrl: string;
+  apiKey?: string;
+  extraHeaders?: Record<string, string>;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<string[]> {
+  const catalog = await fetchOpenAiModelCatalog(input);
+  return catalog.map((m) => m.id);
 }
 
 // ---------------------------------------------------------------------------
@@ -951,20 +1531,26 @@ export class OpenAiGeminiBridge {
     sessionId: string | undefined,
     geminiModel: string,
     hasTools: boolean,
-  ): { config: OpenAiProviderConfig; model: string; effort?: ReasoningEffort } {
+  ): { config: OpenAiProviderConfig; model: string; effort?: ReasoningEffort; maxTokens?: number } {
     const config = this.getConfig();
     const sessionTarget = sessionId ? this.sessionTargets.get(sessionId) : undefined;
     const isAuxCall = !hasTools && /flash-lite|lite/i.test(geminiModel);
-    const chosenModel =
+    const rawChosen =
       (isAuxCall && config.fastModel?.trim()) ||
       sessionTarget?.model?.trim() ||
       config.model.trim() ||
       config.models[0]?.trim() ||
+      config.modelCatalog?.find((m) => m.visible)?.id ||
+      config.modelCatalog?.[0]?.id ||
       '';
+    const chosenModel = stripOpenAiModelPrefix(rawChosen);
+    const catalogEntry = config.modelCatalog?.find((m) => m.id === chosenModel);
+    const effectiveMaxTokens = catalogEntry?.maxOutputTokens ?? config.maxTokens;
     return {
       config,
       model: chosenModel,
       effort: isAuxCall ? undefined : sessionTarget?.effort,
+      maxTokens: effectiveMaxTokens,
     };
   }
 
@@ -1025,7 +1611,7 @@ export class OpenAiGeminiBridge {
     const hasTools = Boolean(
       geminiReq.tools?.some((t) => Array.isArray(t.functionDeclarations) && t.functionDeclarations.length > 0),
     );
-    const { config, model, effort } = this.resolveTarget(sessionId, geminiModel, hasTools);
+    const { config, model, effort, maxTokens } = this.resolveTarget(sessionId, geminiModel, hasTools);
 
     const issue = validateOpenAiProviderConfig(config);
     if (issue || !model) {
@@ -1051,12 +1637,16 @@ export class OpenAiGeminiBridge {
       if (!res.writableEnded) controller.abort();
     });
 
-    const callUpstream = async (includeUsage: boolean, sendEffort: boolean): Promise<Response> => {
+    const callUpstream = async (
+      includeUsage: boolean,
+      sendEffort: boolean,
+      effortOverride?: ReasoningEffort,
+    ): Promise<Response> => {
       const openAiReq = convertGeminiRequestToOpenAi(geminiReq, {
         model,
         stream: isStream,
-        effort,
-        maxTokens: config.maxTokens,
+        effort: effortOverride ?? effort,
+        maxTokens,
         sendReasoningEffort: sendEffort,
         includeUsage,
       });
@@ -1069,22 +1659,30 @@ export class OpenAiGeminiBridge {
     };
 
     try {
-      let upstreamRes = await callUpstream(true, Boolean(config.sendReasoningEffort));
+      let includeUsage = true;
+      let sendEffort = Boolean(config.sendReasoningEffort);
+      let activeEffort = effort;
+      let upstreamRes = await callUpstream(includeUsage, sendEffort, activeEffort);
 
-      // Graceful compatibility retry if upstream rejects `stream_options` or `reasoning_effort`.
-      if (upstreamRes.status === 400) {
+      // Graceful compatibility retry if upstream rejects `stream_options` or `reasoning_effort`
+      // (downgrades `xhigh`/`max` to `high` before omitting `reasoning_effort` altogether).
+      for (let attempt = 0; attempt < 2 && upstreamRes.status === 400; attempt++) {
         const errText = await upstreamRes.text().catch(() => '');
-        const rejectsStreamOpts = /stream_options/i.test(errText);
-        const rejectsEffort = /reasoning_effort/i.test(errText);
-        if (rejectsStreamOpts || rejectsEffort) {
-          upstreamRes = await callUpstream(
-            !rejectsStreamOpts,
-            Boolean(config.sendReasoningEffort) && !rejectsEffort,
-          );
-        } else {
+        const rejectsStreamOpts = includeUsage && /stream_options/i.test(errText);
+        const rejectsEffort = sendEffort && /reasoning_effort/i.test(errText);
+        if (!rejectsStreamOpts && !rejectsEffort) {
           sendGeminiError(res, 400, extractUpstreamErrorMessage(errText, 400));
           return;
         }
+        if (rejectsStreamOpts) includeUsage = false;
+        if (rejectsEffort) {
+          if (activeEffort === 'xhigh' || activeEffort === 'max') {
+            activeEffort = 'high';
+          } else {
+            sendEffort = false;
+          }
+        }
+        upstreamRes = await callUpstream(includeUsage, sendEffort, activeEffort);
       }
 
       if (!upstreamRes.ok) {

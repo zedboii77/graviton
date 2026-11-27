@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { OpenAiProviderPublicConfig, RuntimeStatus } from '@graviton/shared';
+import type { OpenAiModelConfig, OpenAiProviderPublicConfig, RuntimeStatus } from '@graviton/shared';
 import {
   OpenAiGeminiBridge,
   buildOpenAiModelDescriptors,
@@ -14,6 +14,8 @@ import {
   convertGeminiSchemaToJsonSchema,
   convertOpenAiResponseToGemini,
   createOpenAiStreamTranslator,
+  fetchOpenAiModelCatalog,
+  mergeFetchedOpenAiModels,
   normalizeOpenAiBaseUrl,
   type OpenAiProviderConfig,
 } from '../services/openai-bridge.js';
@@ -132,6 +134,12 @@ describe('OpenAI-compatible localhost Gemini bridge (Option B)', () => {
     assert.equal(openAiReq.model, 'gpt-4.1');
     assert.equal(openAiReq.max_tokens, undefined);
     assert.equal(openAiReq.reasoning_effort, 'high');
+
+    const maxEffortReq = convertGeminiRequestToOpenAi(
+      { contents: [{ role: 'user', parts: [{ text: 'think hard' }] }] },
+      { model: 'o3', stream: true, effort: 'max', sendReasoningEffort: true },
+    );
+    assert.equal(maxEffortReq.reasoning_effort, 'max');
     assert.equal(openAiReq.temperature, 0.2);
     assert.equal(openAiReq.tools?.length, 1);
     assert.equal('$schema' in (openAiReq.tools?.[0].function.parameters ?? {}), false);
@@ -576,6 +584,207 @@ describe('OpenAI-compatible localhost Gemini bridge (Option B)', () => {
       await bridge.close();
       await new Promise<void>((r) => mockOpenAi.close(() => r()));
       await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('supports coexisting OpenAI models alongside primary Google account, rich /models metadata fetch, visibility toggles, and isolated OpenAI profile', async () => {
+    const mockOpenAi = http.createServer(async (req, res) => {
+      if (req.url === '/v1/models' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: 'anthropic/claude-sonnet-4.5',
+                name: 'Claude Sonnet 4.5',
+                owned_by: 'anthropic',
+                context_length: 200000,
+                top_provider: { context_length: 200000, max_completion_tokens: 64000 },
+                architecture: { input_modalities: ['text', 'image'] },
+                supported_parameters: ['tools', 'reasoning'],
+              },
+              {
+                id: 'gemini-4-neon',
+                owned_by: 'proxy',
+                context_window: 1048576,
+              },
+              {
+                id: 'deepseek/deepseek-r1',
+                owned_by: 'deepseek',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+        }),
+      );
+    });
+    await new Promise<void>((r) => mockOpenAi.listen(0, '127.0.0.1', () => r()));
+    const mockPort = (mockOpenAi.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${mockPort}/v1`;
+
+    // 1. Rich metadata discovery & smart merge preserving custom overrides + visibility
+    const fetched = await fetchOpenAiModelCatalog({ baseUrl });
+    const claude = fetched.find((m) => m.id === 'anthropic/claude-sonnet-4.5');
+    assert.ok(claude);
+    assert.equal(claude.label, 'Claude Sonnet 4.5');
+    assert.equal(claude.contextWindow, 200_000);
+    assert.equal(claude.contextWindowSource, 'provider');
+    assert.equal(claude.maxOutputTokens, 64_000);
+    assert.equal(claude.capabilities?.vision, true);
+    assert.equal(claude.capabilities?.reasoning, true);
+    assert.equal(claude.capabilities?.tools, true);
+
+    const deepseek = fetched.find((m) => m.id === 'deepseek/deepseek-r1');
+    assert.ok(deepseek);
+    assert.equal(deepseek.contextWindow, 131_072);
+    assert.equal(deepseek.contextWindowSource, 'estimated');
+    assert.equal(deepseek.capabilities?.reasoning, true);
+
+    const existing: OpenAiModelConfig[] = [
+      {
+        id: 'anthropic/claude-sonnet-4.5',
+        label: 'My Sonnet',
+        visible: true,
+        contextWindow: 180_000,
+        contextWindowSource: 'custom',
+      },
+    ];
+    const merged = mergeFetchedOpenAiModels(existing, fetched);
+    const mergedClaude = merged.find((m) => m.id === 'anthropic/claude-sonnet-4.5');
+    assert.equal(mergedClaude?.label, 'My Sonnet');
+    assert.equal(mergedClaude?.visible, true);
+    assert.equal(mergedClaude?.contextWindow, 180_000);
+    assert.equal(mergedClaude?.contextWindowSource, 'custom');
+    // Newly discovered models stay hidden when user already curated models
+    const mergedDeepseek = merged.find((m) => m.id === 'deepseek/deepseek-r1');
+    assert.equal(mergedDeepseek?.visible, false);
+
+    // 2. Coexisting with oauth-personal over HTTP API
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'gc-oai-coexist-'));
+    const ws = path.join(tmp, 'ws');
+    const dataDir = path.join(tmp, 'data');
+    await mkdir(ws);
+    const fakeBin = await writeFakeAgy(tmp);
+    const srv = await startServer({
+      port: 0,
+      host: '127.0.0.1',
+      defaultCwd: ws,
+      dataDir,
+      agyBin: fakeBin,
+      userHome: tmp,
+    });
+
+    try {
+      const apiBase = `http://127.0.0.1:${srv.port}`;
+
+      // Detailed discovery endpoint returns rich catalog
+      const detailedRes = await fetch(`${apiBase}/api/runtime/openai/models`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ baseUrl, detailed: true }),
+      });
+      assert.equal(detailedRes.status, 200);
+      const detailed = (await detailedRes.json()) as {
+        models: string[];
+        catalog: OpenAiModelConfig[];
+        fetchedAt: number;
+      };
+      assert.equal(detailed.catalog.length, 3);
+      assert.ok(detailed.fetchedAt > 0);
+
+      // Save OpenAI provider with activate: false (coexisting alongside primary oauth-personal)
+      // Mark two visible (including one colliding name `gemini-4-neon`) and one hidden
+      const saveRes = await fetch(`${apiBase}/api/runtime/openai`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: true,
+          name: 'My Proxy',
+          baseUrl,
+          model: 'anthropic/claude-sonnet-4.5',
+          autoFetchModels: true,
+          modelCatalog: [
+            {
+              id: 'anthropic/claude-sonnet-4.5',
+              label: 'Claude Sonnet 4.5',
+              visible: true,
+              contextWindow: 200_000,
+              contextWindowSource: 'provider',
+              maxOutputTokens: 64_000,
+              capabilities: { reasoning: true, vision: true, tools: true },
+            },
+            {
+              id: 'gemini-4-neon',
+              visible: true,
+              contextWindow: 1_048_576,
+              contextWindowSource: 'provider',
+            },
+            {
+              id: 'deepseek/deepseek-r1',
+              visible: false,
+              contextWindow: 131_072,
+              contextWindowSource: 'estimated',
+            },
+          ],
+          activate: false,
+        }),
+      });
+      assert.equal(saveRes.status, 200);
+      const saved = (await saveRes.json()) as {
+        openaiProvider: OpenAiProviderPublicConfig;
+        runtime: RuntimeStatus;
+      };
+
+      // Primary auth stays oauth-personal!
+      assert.equal(saved.runtime.authMethod, 'oauth-personal');
+      // Both primary Antigravity models AND visible namespaced OpenAI models are present!
+      const primaryModels = saved.runtime.availableModels.filter((m) => m.provider !== 'openai-compatible');
+      const openAiModels = saved.runtime.availableModels.filter((m) => m.provider === 'openai-compatible');
+      assert.ok(primaryModels.length >= 1, 'Primary Google/Antigravity models must remain visible');
+      assert.deepEqual(
+        openAiModels.map((m) => [m.id, m.upstreamModelId, m.providerName, m.contextWindow]),
+        [
+          ['openai:anthropic/claude-sonnet-4.5', 'anthropic/claude-sonnet-4.5', 'My Proxy', 200_000],
+          ['openai:gemini-4-neon', 'gemini-4-neon', 'My Proxy', 1_048_576],
+        ],
+      );
+      // Hidden model is excluded from availableModels, but kept in openaiProvider.modelCatalog
+      assert.equal(
+        saved.runtime.availableModels.some((m) => m.upstreamModelId === 'deepseek/deepseek-r1'),
+        false,
+      );
+      assert.equal(saved.openaiProvider.modelCatalog?.length, 3);
+
+      // Primary agy profile settings.json still has oauth-personal (never clobbered)
+      const primarySettings = JSON.parse(
+        await readFile(path.join(dataDir, 'agy-profile', 'antigravity-acp', 'settings.json'), 'utf8'),
+      ) as { auth?: { type?: string } };
+      assert.equal(primarySettings.auth?.type, 'oauth-personal');
+
+      // Disabling coexisting provider removes OpenAI models from picker while keeping config
+      const disableRes = await fetch(`${apiBase}/api/runtime/openai`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      });
+      assert.equal(disableRes.status, 200);
+      const disabled = (await disableRes.json()) as { runtime: RuntimeStatus };
+      assert.equal(
+        disabled.runtime.availableModels.some((m) => m.provider === 'openai-compatible'),
+        false,
+      );
+      assert.equal(disabled.runtime.openaiProvider?.enabled, false);
+      assert.equal(disabled.runtime.openaiProvider?.modelCatalog?.length, 3);
+    } finally {
+      await srv.close();
+      await rm(tmp, { recursive: true, force: true });
+      await new Promise<void>((r) => mockOpenAi.close(() => r()));
     }
   });
 });

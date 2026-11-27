@@ -426,8 +426,8 @@ export function CommandPalette({
       group: 'Models',
       label: m.label,
       subtitle: m.description,
-      keywords: `${m.id} ${m.family}`,
-      badge: m.badge,
+      keywords: `${m.id} ${m.upstreamModelId ?? ''} ${m.family} ${m.providerName ?? ''} ${m.provider === 'openai-compatible' ? 'openai custom' : ''}`,
+      badge: m.provider === 'openai-compatible' ? (m.providerName || m.badge || 'OpenAI') : m.badge,
       icon: <Sparkles size={16} strokeWidth={1.75} />,
       onSelect: () => {
         onSelectModel(m.id);

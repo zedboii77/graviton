@@ -5,14 +5,57 @@ export type AntigravityAuthMethod =
   | 'agent-platform'
   | 'openai-compatible';
 
+export interface OpenAiModelCapabilities {
+  reasoning?: boolean;
+  vision?: boolean;
+  tools?: boolean;
+}
+
+export interface OpenAiModelConfig {
+  /** Upstream model ID sent to the OpenAI-compatible provider. */
+  id: string;
+  /** Optional friendly display name shown in the model picker (defaults to `id`). */
+  label?: string;
+  /** Whether this model is visible in the Composer / Command Palette model picker. */
+  visible: boolean;
+  /** Context window size in tokens (discovered from provider, inferred, or customized). */
+  contextWindow?: number;
+  /** How `contextWindow` was determined. */
+  contextWindowSource?: 'provider' | 'custom' | 'estimated' | 'observed';
+  /** Optional per-model max output tokens cap (overrides provider-level `maxTokens`). */
+  maxOutputTokens?: number;
+  /** Supported reasoning efforts for this model (empty hides the effort selector). */
+  efforts?: ReasoningEffort[];
+  /** Default reasoning effort when selecting this model. */
+  defaultEffort?: ReasoningEffort;
+  /** Optional model capability flags. */
+  capabilities?: OpenAiModelCapabilities;
+  /** Provider owner/org reported by `/models` (e.g. `openai`, `anthropic`, `deepseek`). */
+  ownedBy?: string;
+  /** Short description shown in the picker / command palette. */
+  description?: string;
+  /** Whether discovered from `/models` or added manually. */
+  source?: 'fetched' | 'manual';
+}
+
 /** Non-secret configuration for Graviton's localhost Gemini→OpenAI bridge (`openai-compatible`). */
 export interface OpenAiProviderPublicConfig {
+  /** Whether the OpenAI-compatible provider is active alongside the primary sign-in method. */
+  enabled?: boolean;
+  /** Optional friendly provider label shown in the model picker (e.g. "OpenRouter", "Ollama"). */
+  name?: string;
   /** Base URL of the OpenAI-compatible API (e.g. https://openrouter.ai/api/v1). */
   baseUrl: string;
-  /** Default model ID used for new sessions. */
+  /** Default model ID used when OpenAI-compatible is active. */
   model: string;
-  /** Models offered in the Composer model picker. */
+  /** Visible model IDs offered in the Composer model picker (kept in sync with `modelCatalog`). */
   models: string[];
+  /** Full managed catalog of OpenAI-compatible models (fetched + manual, with visibility and metadata). */
+  modelCatalog?: OpenAiModelConfig[];
+  /** Automatically fetch `/models` from the provider on startup and runtime refresh. */
+  autoFetchModels?: boolean;
+  /** Unix timestamp (ms) of the last successful `/models` fetch. */
+  lastFetchedAt?: number;
   /** Optional lightweight model used for auxiliary non-tool calls (such as title generation). */
   fastModel?: string;
   /** True when an upstream API key is held in server memory (never written to disk). */
@@ -52,9 +95,19 @@ export interface ModelDescriptor {
   id: string;
   label: string;
   family: 'Gemini 4' | 'Orchestrator' | 'Gemini 3' | 'Claude' | 'OpenAI' | 'Custom';
+  /** Which backend serves this model (`'antigravity'` primary account or `'openai-compatible'` bridge). */
+  provider?: 'antigravity' | 'openai-compatible';
+  /** Human-readable provider label (e.g. "OpenRouter", "cpa.zcoding.my.id"). */
+  providerName?: string;
+  /** Raw upstream model ID sent to an OpenAI-compatible provider when `id` is namespaced (`openai:<id>`). */
+  upstreamModelId?: string;
   contextWindow: number;
-  /** `'observed'` when populated from a live ACP `usage_update`, `'estimated'` when using a static fallback. */
-  contextWindowSource?: 'observed' | 'estimated';
+  /** Source of `contextWindow`: live ACP observation, provider metadata, user override, or estimate. */
+  contextWindowSource?: 'observed' | 'estimated' | 'provider' | 'custom';
+  /** Optional per-model max output tokens cap. */
+  maxOutputTokens?: number;
+  /** Optional capability flags (primarily for custom OpenAI-compatible models). */
+  capabilities?: OpenAiModelCapabilities;
   efforts: ReasoningEffort[];
   defaultEffort: ReasoningEffort;
   description: string;

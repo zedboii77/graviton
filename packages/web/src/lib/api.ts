@@ -11,6 +11,7 @@ import type {
   ImageAttachment,
   McpServerDescriptor,
   MessageSearchHit,
+  OpenAiModelConfig,
   OpenAiProviderPublicConfig,
   PendingSecretRequest,
   ReasoningEffort,
@@ -123,9 +124,13 @@ export const api = {
 
   getOpenAiProvider: () => request<OpenAiProviderPublicConfig>('/api/runtime/openai'),
   saveOpenAiProvider: (payload: {
+    enabled?: boolean;
+    name?: string;
     baseUrl?: string;
     model?: string;
     models?: string[];
+    modelCatalog?: OpenAiModelConfig[];
+    autoFetchModels?: boolean;
     fastModel?: string;
     apiKey?: string;
     extraHeaders?: Record<string, string>;
@@ -149,6 +154,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload ?? {}),
     }),
+  discoverOpenAiModels: (payload?: {
+    baseUrl?: string;
+    apiKey?: string;
+    extraHeaders?: Record<string, string>;
+  }) =>
+    request<{ models: string[]; catalog: OpenAiModelConfig[]; fetchedAt: number }>(
+      '/api/runtime/openai/models',
+      {
+        method: 'POST',
+        body: JSON.stringify({ ...(payload ?? {}), detailed: true }),
+      },
+    ),
 
   listProfiles: () =>
     request<{ activeProfileId: string; profiles: AccountProfileSummary[] }>('/api/agy/profiles'),

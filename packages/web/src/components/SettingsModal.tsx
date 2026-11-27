@@ -27,19 +27,24 @@ import {
   type AntigravityAuthMethod,
   type AntigravityCliSettings,
   type ChatWidth,
+  type OpenAiModelConfig,
   type OpenAiProviderPublicConfig,
   type RuntimeStatus,
   type ToolPermissionPreset,
   type WorkspaceProject,
 } from '@graviton/shared';
-import { api } from '../lib/api';
 import type { FontSizeScale, UiDensity, UiPreferences } from '../lib/ui-prefs';
 import { GoogleSignIn } from './GoogleSignIn';
+import { OpenAiModelManager } from './OpenAiModelManager';
 
 export interface OpenAiProviderDraftPayload {
+  enabled?: boolean;
+  name?: string;
   baseUrl: string;
   model: string;
   models: string[];
+  modelCatalog?: OpenAiModelConfig[];
+  autoFetchModels?: boolean;
   fastModel?: string;
   apiKey?: string;
   maxTokens?: number | null;
@@ -109,18 +114,43 @@ const AUTH_METHOD_OPTIONS: Array<{
   },
   {
     id: 'openai-compatible',
-    label: 'OpenAI-compatible / Custom provider',
-    desc: 'Route unmodified agy acp through Graviton’s localhost Gemini→OpenAI bridge (OpenRouter, OpenAI, DeepSeek, Ollama, LM Studio, vLLM).',
+    label: 'OpenAI-compatible only (no Google sign-in)',
+    desc: 'Use only your OpenAI-compatible provider as the sole backend. To use it alongside Google, keep Google account selected and enable the provider below.',
   },
 ];
 
-const OPENAI_PRESETS: Array<{ label: string; baseUrl: string; sampleModel: string }> = [
-  { label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', sampleModel: 'anthropic/claude-sonnet-4.5' },
-  { label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', sampleModel: 'gpt-4.1' },
-  { label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', sampleModel: 'deepseek-chat' },
-  { label: 'Ollama (local)', baseUrl: 'http://127.0.0.1:11434/v1', sampleModel: 'qwen2.5-coder:32b' },
-  { label: 'LM Studio (local)', baseUrl: 'http://127.0.0.1:1234/v1', sampleModel: 'local-model' },
+const OPENAI_PRESETS: Array<{ label: string; name: string; baseUrl: string; sampleModel: string }> = [
+  { label: 'OpenRouter', name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', sampleModel: 'anthropic/claude-sonnet-4.5' },
+  { label: 'OpenAI', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', sampleModel: 'gpt-4.1' },
+  { label: 'DeepSeek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', sampleModel: 'deepseek-chat' },
+  { label: 'Ollama (local)', name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', sampleModel: 'qwen2.5-coder:32b' },
+  { label: 'LM Studio (local)', name: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', sampleModel: 'local-model' },
 ];
+
+function hydrateInitialCatalog(cfg?: OpenAiProviderPublicConfig): OpenAiModelConfig[] {
+  if (!cfg) return [];
+  if (Array.isArray(cfg.modelCatalog) && cfg.modelCatalog.length > 0) {
+    return cfg.modelCatalog.map((m) => ({ ...m }));
+  }
+  const seen = new Set<string>();
+  const out: OpenAiModelConfig[] = [];
+  for (const raw of [cfg.model, ...(cfg.models ?? [])]) {
+    const id = raw?.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      visible: true,
+      contextWindow: 128_000,
+      contextWindowSource: 'estimated',
+      efforts: ['low', 'medium', 'high'],
+      defaultEffort: 'medium',
+      capabilities: { tools: true, reasoning: true, vision: false },
+      source: 'manual',
+    });
+  }
+  return out;
+}
 
 const INSTALL_CMD = 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
 
@@ -301,9 +331,17 @@ export function SettingsModal({
 
   // OpenAI-compatible bridge state
   const effectiveOpenAi = openaiProvider ?? runtime?.openaiProvider;
+  const [oaiEnabled, setOaiEnabled] = useState(effectiveOpenAi?.enabled !== false);
+  const [oaiName, setOaiName] = useState(effectiveOpenAi?.name ?? '');
   const [oaiBaseUrl, setOaiBaseUrl] = useState(effectiveOpenAi?.baseUrl ?? '');
   const [oaiModel, setOaiModel] = useState(effectiveOpenAi?.model ?? '');
-  const [oaiExtraModels, setOaiExtraModels] = useState((effectiveOpenAi?.models ?? []).join(', '));
+  const [oaiCatalog, setOaiCatalog] = useState<OpenAiModelConfig[]>(() =>
+    hydrateInitialCatalog(effectiveOpenAi),
+  );
+  const [oaiAutoFetch, setOaiAutoFetch] = useState(effectiveOpenAi?.autoFetchModels !== false);
+  const [oaiLastFetchedAt, setOaiLastFetchedAt] = useState<number | undefined>(
+    effectiveOpenAi?.lastFetchedAt,
+  );
   const [oaiFastModel, setOaiFastModel] = useState(effectiveOpenAi?.fastModel ?? '');
   const [oaiApiKey, setOaiApiKey] = useState('');
   const [oaiMaxTokens, setOaiMaxTokens] = useState(
@@ -311,8 +349,6 @@ export function SettingsModal({
   );
   const [oaiSendEffort, setOaiSendEffort] = useState(Boolean(effectiveOpenAi?.sendReasoningEffort));
   const [oaiBusy, setOaiBusy] = useState(false);
-  const [oaiFetchingModels, setOaiFetchingModels] = useState(false);
-  const [oaiDiscoveredModels, setOaiDiscoveredModels] = useState<string[]>([]);
 
   // CLI Settings state
   const [draftSettings, setDraftSettings] = useState<AntigravityCliSettings>(cliSettings);
@@ -351,14 +387,17 @@ export function SettingsModal({
     setRenamingProfileId(null);
     setRenameDraft('');
     const curOai = openaiProvider ?? runtime?.openaiProvider;
+    setOaiEnabled(curOai?.enabled !== false);
+    setOaiName(curOai?.name ?? '');
     setOaiBaseUrl(curOai?.baseUrl ?? '');
     setOaiModel(curOai?.model ?? '');
-    setOaiExtraModels((curOai?.models ?? []).join(', '));
+    setOaiCatalog(hydrateInitialCatalog(curOai));
+    setOaiAutoFetch(curOai?.autoFetchModels !== false);
+    setOaiLastFetchedAt(curOai?.lastFetchedAt);
     setOaiFastModel(curOai?.fastModel ?? '');
     setOaiApiKey('');
     setOaiMaxTokens(curOai?.maxTokens ? String(curOai.maxTokens) : '');
     setOaiSendEffort(Boolean(curOai?.sendReasoningEffort));
-    setOaiDiscoveredModels([]);
     setSignInProfileId((prev) => {
       const list = runtime?.profiles ?? [];
       if (list.some((p) => p.id === prev)) return prev;
@@ -677,36 +716,42 @@ export function SettingsModal({
     }
   };
 
-  const handleSaveOpenAi = async (clearKey = false) => {
+  const handleSaveOpenAi = async (clearKey = false, enabledOverride?: boolean) => {
     if (!onSaveOpenAiProvider) return;
     setOaiBusy(true);
     setFeedback(null);
     try {
-      const parsedModels = oaiExtraModels
-        .split(/[,\n]+/)
-        .map((m) => m.trim())
-        .filter(Boolean);
-      const primaryModel = oaiModel.trim() || parsedModels[0] || '';
-      const mergedModels = primaryModel
-        ? [primaryModel, ...parsedModels.filter((m) => m !== primaryModel)]
-        : parsedModels;
+      const nextEnabled = enabledOverride !== undefined ? enabledOverride : oaiEnabled;
+      const visibleIds = oaiCatalog.filter((m) => m.visible).map((m) => m.id);
+      const primaryModel =
+        (oaiModel.trim() && oaiCatalog.some((m) => m.id === oaiModel.trim())
+          ? oaiModel.trim()
+          : visibleIds[0] || oaiCatalog[0]?.id || oaiModel.trim()) || '';
       const maxTokNum = oaiMaxTokens.trim() ? Number.parseInt(oaiMaxTokens.trim(), 10) : null;
       await onSaveOpenAiProvider({
+        enabled: nextEnabled,
+        name: oaiName.trim(),
         baseUrl: oaiBaseUrl.trim(),
         model: primaryModel,
-        models: mergedModels,
+        models: visibleIds,
+        modelCatalog: oaiCatalog,
+        autoFetchModels: oaiAutoFetch,
         fastModel: oaiFastModel.trim(),
         ...(clearKey ? { apiKey: '' } : oaiApiKey.trim() ? { apiKey: oaiApiKey.trim() } : {}),
         maxTokens: maxTokNum && Number.isFinite(maxTokNum) && maxTokNum > 0 ? maxTokNum : null,
         sendReasoningEffort: oaiSendEffort,
-        activate: true,
+        activate: currentAuth === 'openai-compatible',
       });
       setOaiApiKey('');
       setFeedback({
         kind: 'ok',
         text: clearKey
           ? 'OpenAI-compatible API key cleared from server memory.'
-          : 'OpenAI-compatible provider saved. agy acp will route through the localhost bridge.',
+          : currentAuth === 'openai-compatible'
+            ? `OpenAI-compatible provider saved (${visibleIds.length} visible model${visibleIds.length === 1 ? '' : 's'}).`
+            : nextEnabled
+              ? `OpenAI-compatible provider saved (${visibleIds.length} model${visibleIds.length === 1 ? '' : 's'} visible alongside your primary account).`
+              : 'OpenAI-compatible provider disabled in the model picker.',
       });
     } catch (err) {
       setFeedback({
@@ -715,48 +760,6 @@ export function SettingsModal({
       });
     } finally {
       setOaiBusy(false);
-    }
-  };
-
-  const handleFetchOpenAiModels = async () => {
-    setOaiFetchingModels(true);
-    setFeedback(null);
-    try {
-      const res = await api.fetchOpenAiModels({
-        baseUrl: oaiBaseUrl.trim(),
-        ...(oaiApiKey.trim() ? { apiKey: oaiApiKey.trim() } : {}),
-      });
-      setOaiDiscoveredModels(res.models);
-      if (res.models.length > 0 && !oaiModel.trim()) {
-        setOaiModel(res.models[0]);
-      }
-      setFeedback({
-        kind: 'ok',
-        text:
-          res.models.length > 0
-            ? `Discovered ${res.models.length} model${res.models.length === 1 ? '' : 's'} from ${oaiBaseUrl.trim()}.`
-            : 'Connected, but the provider returned an empty model list. Enter a model ID manually.',
-      });
-    } catch (err) {
-      setFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to fetch models from provider',
-      });
-    } finally {
-      setOaiFetchingModels(false);
-    }
-  };
-
-  const addDiscoveredModel = (modelId: string) => {
-    if (!oaiModel.trim()) {
-      setOaiModel(modelId);
-    }
-    const existing = oaiExtraModels
-      .split(/[,\n]+/)
-      .map((m) => m.trim())
-      .filter(Boolean);
-    if (!existing.includes(modelId)) {
-      setOaiExtraModels([...existing, modelId].join(', '));
     }
   };
 
@@ -1273,215 +1276,6 @@ export function SettingsModal({
                     </SettingsRow>
                   )}
 
-                  {currentAuth === 'openai-compatible' && (
-                    <>
-                      <SettingsRow
-                        stacked
-                        label="Provider presets"
-                        help="Quick-fill an OpenAI-compatible endpoint, or enter any custom /v1 URL below."
-                      >
-                        <div className="oai-presets">
-                          {OPENAI_PRESETS.map((preset) => (
-                            <button
-                              key={preset.label}
-                              type="button"
-                              className={`btn btn-ghost xs${oaiBaseUrl.trim() === preset.baseUrl ? ' active' : ''}`}
-                              disabled={oaiBusy}
-                              onClick={() => {
-                                setOaiBaseUrl(preset.baseUrl);
-                                if (!oaiModel.trim()) setOaiModel(preset.sampleModel);
-                              }}
-                            >
-                              {preset.label}
-                            </button>
-                          ))}
-                        </div>
-                      </SettingsRow>
-
-                      <SettingsRow
-                        stacked
-                        label="Base URL"
-                        help="OpenAI-compatible API root (e.g. https://openrouter.ai/api/v1 or http://127.0.0.1:11434/v1). Saved on the server."
-                      >
-                        <input
-                          type="url"
-                          className="field-input"
-                          placeholder="https://openrouter.ai/api/v1"
-                          aria-label="OpenAI-compatible Base URL"
-                          value={oaiBaseUrl}
-                          onChange={(e) => setOaiBaseUrl(e.target.value)}
-                          autoComplete="off"
-                          autoCapitalize="none"
-                          spellCheck={false}
-                        />
-                      </SettingsRow>
-
-                      <SettingsRow
-                        stacked
-                        label="API key (optional for local servers)"
-                        help={
-                          effectiveOpenAi?.hasApiKey
-                            ? 'An API key is stored in server memory only. It is never written to disk or passed to agy.'
-                            : 'Leave blank for local Ollama / LM Studio / vLLM. Kept in server memory only.'
-                        }
-                      >
-                        <div className="settings-auth-key-row">
-                          <input
-                            type="password"
-                            className="field-input"
-                            placeholder={effectiveOpenAi?.hasApiKey ? '•••••••• (set in memory)' : 'sk-...'}
-                            aria-label="OpenAI-compatible API key"
-                            value={oaiApiKey}
-                            onChange={(e) => setOaiApiKey(e.target.value)}
-                            autoComplete="off"
-                          />
-                          {effectiveOpenAi?.hasApiKey && (
-                            <button
-                              type="button"
-                              className="btn btn-ghost"
-                              disabled={oaiBusy}
-                              onClick={() => void handleSaveOpenAi(true)}
-                            >
-                              <X size={14} />
-                              <span>Clear key</span>
-                            </button>
-                          )}
-                        </div>
-                      </SettingsRow>
-
-                      <SettingsRow
-                        stacked
-                        label="Default model ID"
-                        help="Model sent to the OpenAI-compatible provider. Click Fetch models to discover models from /models."
-                      >
-                        <div className="settings-auth-key-row">
-                          <input
-                            type="text"
-                            className="field-input"
-                            placeholder="e.g. anthropic/claude-sonnet-4.5 or qwen2.5-coder:32b"
-                            aria-label="Default model ID"
-                            value={oaiModel}
-                            onChange={(e) => setOaiModel(e.target.value)}
-                            autoComplete="off"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                          />
-                          <button
-                            type="button"
-                            className="btn btn-ghost"
-                            disabled={oaiFetchingModels || !oaiBaseUrl.trim()}
-                            onClick={() => void handleFetchOpenAiModels()}
-                          >
-                            <RefreshCw size={14} className={oaiFetchingModels ? 'spin' : ''} />
-                            <span>{oaiFetchingModels ? 'Fetching...' : 'Fetch models'}</span>
-                          </button>
-                        </div>
-
-                        {oaiDiscoveredModels.length > 0 && (
-                          <div className="oai-discovered" aria-label="Discovered models">
-                            {oaiDiscoveredModels.slice(0, 24).map((m) => (
-                              <button
-                                key={m}
-                                type="button"
-                                className="oai-model-chip"
-                                title={`Use ${m}`}
-                                onClick={() => addDiscoveredModel(m)}
-                              >
-                                <Plus size={11} />
-                                <span>{m}</span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </SettingsRow>
-
-                      <SettingsRow
-                        stacked
-                        label="Additional models for Composer picker (optional)"
-                        help="Comma-separated model IDs you want to switch between without re-entering settings."
-                      >
-                        <input
-                          type="text"
-                          className="field-input"
-                          placeholder="e.g. gpt-4.1, gpt-4.1-mini, o3-mini"
-                          aria-label="Additional models"
-                          value={oaiExtraModels}
-                          onChange={(e) => setOaiExtraModels(e.target.value)}
-                          autoComplete="off"
-                          spellCheck={false}
-                        />
-                      </SettingsRow>
-
-                      <details className="settings-more">
-                        <summary>
-                          <ChevronRight size={14} className="ci-chev" aria-hidden="true" />
-                          <span>Bridge options (fast title model, max tokens, reasoning effort)</span>
-                        </summary>
-                        <div className="oai-advanced">
-                          <SettingsRow
-                            stacked
-                            label="Fast / title model (optional)"
-                            help="Used for lightweight non-tool calls like conversation title generation. Defaults to your selected model."
-                          >
-                            <input
-                              type="text"
-                              className="field-input"
-                              placeholder="e.g. gpt-4.1-mini or openai/gpt-4o-mini"
-                              aria-label="Fast model ID"
-                              value={oaiFastModel}
-                              onChange={(e) => setOaiFastModel(e.target.value)}
-                              autoComplete="off"
-                              spellCheck={false}
-                            />
-                          </SettingsRow>
-                          <SettingsRow
-                            label="Max output tokens"
-                            help="Optional cap. Blank omits max_tokens so the provider uses its model default."
-                          >
-                            <input
-                              type="number"
-                              min={1}
-                              max={1000000}
-                              className="field-input"
-                              placeholder="Provider default"
-                              aria-label="Max output tokens"
-                              value={oaiMaxTokens}
-                              onChange={(e) => setOaiMaxTokens(e.target.value)}
-                            />
-                          </SettingsRow>
-                          <label className="settings-row">
-                            <div className="settings-row-text">
-                              <div className="settings-row-label">Forward reasoning effort</div>
-                              <div className="settings-row-help">
-                                Send <code>reasoning_effort</code> (for o-series / OpenRouter reasoning models). Automatically retries without it if rejected.
-                              </div>
-                            </div>
-                            <div className="settings-row-control">
-                              <input
-                                type="checkbox"
-                                className="gc-switch"
-                                checked={oaiSendEffort}
-                                onChange={(e) => setOaiSendEffort(e.target.checked)}
-                              />
-                            </div>
-                          </label>
-                        </div>
-                      </details>
-
-                      <div className="oai-save-row">
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          disabled={oaiBusy || !oaiBaseUrl.trim() || (!oaiModel.trim() && !oaiExtraModels.trim())}
-                          onClick={() => void handleSaveOpenAi(false)}
-                        >
-                          <Check size={14} />
-                          <span>{oaiBusy ? 'Saving...' : 'Save OpenAI provider'}</span>
-                        </button>
-                      </div>
-                    </>
-                  )}
-
                   {currentAuth === 'oauth-business' && (
                     <div className="settings-note">
                       <span>
@@ -1498,6 +1292,236 @@ export function SettingsModal({
                     </summary>
                     <p className="settings-more-text">{learnMore}</p>
                   </details>
+                </SettingsGroup>
+
+                <SettingsGroup
+                  title="OpenAI-compatible provider"
+                  desc={
+                    currentAuth === 'openai-compatible'
+                      ? 'Active as your sole provider through Graviton’s localhost Gemini→OpenAI bridge.'
+                      : 'Use custom OpenAI-compatible models (OpenRouter, OpenAI, DeepSeek, Ollama, LM Studio, vLLM, or custom proxies) directly in the model picker alongside your primary account.'
+                  }
+                  action={
+                    currentAuth === 'openai-compatible' ? (
+                      <span className="badge badge-ok">Primary</span>
+                    ) : (
+                      <label className="oai-header-toggle">
+                        <span>{oaiEnabled && oaiBaseUrl.trim() ? 'Enabled' : 'Off'}</span>
+                        <input
+                          type="checkbox"
+                          className="gc-switch"
+                          aria-label="Enable OpenAI-compatible provider alongside primary account"
+                          checked={oaiEnabled}
+                          disabled={oaiBusy}
+                          onChange={(e) => {
+                            const next = e.target.checked;
+                            setOaiEnabled(next);
+                            if (oaiBaseUrl.trim() && oaiCatalog.length > 0) {
+                              void handleSaveOpenAi(false, next);
+                            }
+                          }}
+                        />
+                      </label>
+                    )
+                  }
+                >
+                  <SettingsRow
+                    stacked
+                    label="Provider presets"
+                    help="Quick-fill an OpenAI-compatible endpoint, or enter any custom /v1 URL below."
+                  >
+                    <div className="oai-presets">
+                      {OPENAI_PRESETS.map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          className={`btn btn-ghost xs${oaiBaseUrl.trim() === preset.baseUrl ? ' active' : ''}`}
+                          disabled={oaiBusy}
+                          onClick={() => {
+                            setOaiBaseUrl(preset.baseUrl);
+                            if (!oaiName.trim()) setOaiName(preset.name);
+                            if (oaiCatalog.length === 0 && !oaiModel.trim()) {
+                              setOaiModel(preset.sampleModel);
+                            }
+                          }}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </SettingsRow>
+
+                  <SettingsRow
+                    stacked
+                    label="Provider name & Base URL"
+                    help="Display label is shown as the provider group in the model picker. Base URL is your OpenAI-compatible API root (e.g. https://openrouter.ai/api/v1)."
+                  >
+                    <div className="oai-conn-grid">
+                      <input
+                        type="text"
+                        className="field-input"
+                        placeholder="Label (optional, e.g. OpenRouter)"
+                        aria-label="OpenAI-compatible provider name"
+                        maxLength={64}
+                        value={oaiName}
+                        onChange={(e) => setOaiName(e.target.value)}
+                        autoComplete="off"
+                      />
+                      <input
+                        type="url"
+                        className="field-input"
+                        placeholder="https://openrouter.ai/api/v1"
+                        aria-label="OpenAI-compatible Base URL"
+                        value={oaiBaseUrl}
+                        onChange={(e) => setOaiBaseUrl(e.target.value)}
+                        autoComplete="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                      />
+                    </div>
+                  </SettingsRow>
+
+                  <SettingsRow
+                    stacked
+                    label="API key (optional for local servers)"
+                    help={
+                      effectiveOpenAi?.hasApiKey
+                        ? 'An API key is stored in server memory only. It is never written to disk or passed to agy.'
+                        : 'Leave blank for local Ollama / LM Studio / vLLM. Kept in server memory only.'
+                    }
+                  >
+                    <div className="settings-auth-key-row">
+                      <input
+                        type="password"
+                        className="field-input"
+                        placeholder={effectiveOpenAi?.hasApiKey ? '•••••••• (set in memory)' : 'sk-...'}
+                        aria-label="OpenAI-compatible API key"
+                        value={oaiApiKey}
+                        onChange={(e) => setOaiApiKey(e.target.value)}
+                        autoComplete="off"
+                      />
+                      {effectiveOpenAi?.hasApiKey && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          disabled={oaiBusy}
+                          onClick={() => void handleSaveOpenAi(true)}
+                        >
+                          <X size={14} />
+                          <span>Clear key</span>
+                        </button>
+                      )}
+                    </div>
+                  </SettingsRow>
+
+                  <label className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Auto-fetch models & context windows</div>
+                      <div className="settings-row-help">
+                        Automatically sync <code>/models</code> on server startup and model picker refresh while keeping your visibility toggles and custom overrides.
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        checked={oaiAutoFetch}
+                        onChange={(e) => setOaiAutoFetch(e.target.checked)}
+                      />
+                    </div>
+                  </label>
+
+                  <OpenAiModelManager
+                    baseUrl={oaiBaseUrl}
+                    apiKeyDraft={oaiApiKey}
+                    catalog={oaiCatalog}
+                    defaultModel={oaiModel}
+                    fastModel={oaiFastModel}
+                    lastFetchedAt={oaiLastFetchedAt}
+                    busy={oaiBusy}
+                    onChangeCatalog={setOaiCatalog}
+                    onChangeDefaultModel={setOaiModel}
+                    onChangeFastModel={setOaiFastModel}
+                    onFetched={({ total, added, fetchedAt }) => {
+                      setOaiLastFetchedAt(fetchedAt);
+                      setFeedback({
+                        kind: 'ok',
+                        text:
+                          total > 0
+                            ? `Fetched ${total} model${total === 1 ? '' : 's'} from /models${added > 0 ? ` (${added} new)` : ''}. Toggle visibility below and save.`
+                            : 'Connected, but /models returned an empty list. Add a model ID manually.',
+                      });
+                    }}
+                    onError={(msg) => setFeedback({ kind: 'err', text: msg })}
+                  />
+
+                  <details className="settings-more">
+                    <summary>
+                      <ChevronRight size={14} className="ci-chev" aria-hidden="true" />
+                      <span>Bridge options (fast title model, max tokens, reasoning effort)</span>
+                    </summary>
+                    <div className="oai-advanced">
+                      <SettingsRow
+                        stacked
+                        label="Fast / title model (optional)"
+                        help="Used for lightweight non-tool calls like conversation title generation. Defaults to your selected model."
+                      >
+                        <input
+                          type="text"
+                          className="field-input"
+                          placeholder="e.g. gpt-4.1-mini or openai/gpt-4o-mini"
+                          aria-label="Fast model ID"
+                          value={oaiFastModel}
+                          onChange={(e) => setOaiFastModel(e.target.value)}
+                          autoComplete="off"
+                          spellCheck={false}
+                        />
+                      </SettingsRow>
+                      <SettingsRow
+                        label="Default max output tokens"
+                        help="Fallback cap when a model has no per-model max output override. Blank omits max_tokens."
+                      >
+                        <input
+                          type="number"
+                          min={1}
+                          max={10000000}
+                          className="field-input"
+                          placeholder="Provider default"
+                          aria-label="Max output tokens"
+                          value={oaiMaxTokens}
+                          onChange={(e) => setOaiMaxTokens(e.target.value)}
+                        />
+                      </SettingsRow>
+                      <label className="settings-row">
+                        <div className="settings-row-text">
+                          <div className="settings-row-label">Forward reasoning effort</div>
+                          <div className="settings-row-help">
+                            Send <code>reasoning_effort</code> (for o-series / OpenRouter reasoning models). Automatically retries without it if rejected.
+                          </div>
+                        </div>
+                        <div className="settings-row-control">
+                          <input
+                            type="checkbox"
+                            className="gc-switch"
+                            checked={oaiSendEffort}
+                            onChange={(e) => setOaiSendEffort(e.target.checked)}
+                          />
+                        </div>
+                      </label>
+                    </div>
+                  </details>
+
+                  <div className="oai-save-row">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={oaiBusy || (!oaiBaseUrl.trim() && oaiEnabled)}
+                      onClick={() => void handleSaveOpenAi(false)}
+                    >
+                      <Check size={14} />
+                      <span>{oaiBusy ? 'Saving...' : 'Save OpenAI provider'}</span>
+                    </button>
+                  </div>
                 </SettingsGroup>
 
                 <SettingsGroup title="agy location" desc="Where Graviton finds the agy command.">
