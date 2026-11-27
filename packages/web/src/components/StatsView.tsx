@@ -121,10 +121,16 @@ export function StatsView({ stats, workspaces = [], loading, onRefresh }: StatsV
         { label: 'Projects', value: Math.max(sortedProjects.length, workspaces.length) },
         { label: 'Sessions', value: stats.totalSessions },
         {
-          label: 'Active / archived',
+          label: stats.deletedSessions ? 'Active / archived / deleted' : 'Active / archived',
           value: (
             <>
               {stats.activeSessions} <span className="stat-kpi-sep">/</span> {stats.archivedSessions}
+              {stats.deletedSessions ? (
+                <>
+                  {' '}
+                  <span className="stat-kpi-sep">/</span> {stats.deletedSessions}
+                </>
+              ) : null}
             </>
           ),
         },

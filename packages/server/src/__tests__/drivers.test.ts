@@ -747,4 +747,110 @@ rl.on('line', (line) => {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('SessionManager preserves token usage, model/project/day breakdowns across session deletion and restart', async () => {
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'graviton-deleted-stats-'));
+    try {
+      const fakeDriver: CliDriver = {
+        async sendPrompt(_config, _prompt, _attachments, callbacks) {
+          callbacks.onToolUpdate({
+            id: 'tc-1',
+            name: 'read_file',
+            kind: 'read',
+            status: 'done',
+            title: 'Read file',
+            startedAt: Date.now(),
+            finishedAt: Date.now(),
+          });
+          callbacks.onTextDelta('Done');
+          callbacks.onTurnComplete({
+            status: 'done',
+            durationSeconds: 1.5,
+            usage: {
+              inputTokens: 1_200,
+              outputTokens: 300,
+              thinkingTokens: 150,
+              cacheReadTokens: 800,
+              totalTokens: 2_450,
+            },
+          });
+        },
+        async cancelTurn() {},
+        async closeSession() {},
+        async dispose() {},
+      };
+
+      const sm = new SessionManager(tmpData, () => fakeDriver, () => {});
+      await sm.init();
+
+      const usedSession = await sm.create({
+        workspaceId: 'ws-alpha',
+        cwd: tmpData,
+        model: 'gemini-4-neon',
+      });
+      await sm.sendPrompt(usedSession.id, 'Analyze project');
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Also create and delete an empty session (should not pollute deleted stats)
+      const emptySession = await sm.create({
+        workspaceId: 'ws-empty',
+        cwd: tmpData,
+        model: 'gemini-4-hydrogen',
+      });
+
+      const beforeDelete = sm.getStats();
+      assert.equal(beforeDelete.totalTokens, 2_450);
+      assert.equal(beforeDelete.inputTokens, 1_200);
+      assert.equal(beforeDelete.outputTokens, 300);
+      assert.equal(beforeDelete.thinkingTokens, 150);
+      assert.equal(beforeDelete.cacheReadTokens, 800);
+      assert.equal(beforeDelete.totalTurns, 1);
+      assert.equal(beforeDelete.totalToolCalls, 1);
+
+      await sm.delete(usedSession.id);
+      await sm.delete(emptySession.id);
+
+      const afterDelete = sm.getStats();
+      assert.equal(afterDelete.totalTokens, 2_450);
+      assert.equal(afterDelete.inputTokens, 1_200);
+      assert.equal(afterDelete.outputTokens, 300);
+      assert.equal(afterDelete.thinkingTokens, 150);
+      assert.equal(afterDelete.cacheReadTokens, 800);
+      assert.equal(afterDelete.totalTurns, 1);
+      assert.equal(afterDelete.totalToolCalls, 1);
+      assert.equal(afterDelete.activeSessions, 0);
+      assert.equal(afterDelete.archivedSessions, 0);
+      assert.equal(afterDelete.deletedSessions, 1);
+      assert.equal(afterDelete.totalSessions, 1);
+      assert.deepEqual(afterDelete.byModel, [
+        { model: 'gemini-4-neon', sessions: 1, turns: 1, tokens: 2_450 },
+      ]);
+      assert.deepEqual(afterDelete.byWorkspace, [
+        { workspaceId: 'ws-alpha', sessions: 1, turns: 1, tokens: 2_450 },
+      ]);
+      assert.equal(
+        afterDelete.byDay.reduce((sum, d) => sum + d.tokens, 0),
+        2_450,
+      );
+
+      // Verify workspace-filtered stats also keep deleted usage
+      const wsStats = sm.getStats('ws-alpha');
+      assert.equal(wsStats.totalTokens, 2_450);
+      assert.equal(sm.getStats('ws-other').totalTokens, 0);
+
+      // Verify stats survive a full SessionManager restart from disk
+      const sm2 = new SessionManager(tmpData, () => fakeDriver, () => {});
+      await sm2.init();
+      const afterRestart = sm2.getStats();
+      assert.equal(afterRestart.totalTokens, 2_450);
+      assert.equal(afterRestart.totalTurns, 1);
+      assert.equal(afterRestart.totalToolCalls, 1);
+      assert.equal(afterRestart.deletedSessions, 1);
+      assert.deepEqual(afterRestart.byModel, [
+        { model: 'gemini-4-neon', sessions: 1, turns: 1, tokens: 2_450 },
+      ]);
+    } finally {
+      await rm(tmpData, { recursive: true, force: true });
+    }
+  });
 });

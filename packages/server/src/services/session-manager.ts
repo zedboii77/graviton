@@ -38,6 +38,18 @@ interface DeltaBatch {
   timer: NodeJS.Timeout;
 }
 
+interface DeletedSessionStatsRecord {
+  sessionId: string;
+  workspaceId: string;
+  model: string;
+  deletedAt: number;
+  turns: number;
+  toolCalls: number;
+  usage: TokenUsage;
+  byModel: Array<{ model: string; turns: number; tokens: number }>;
+  byDay: Array<{ date: string; turns: number; tokens: number }>;
+}
+
 const SAVE_DEBOUNCE_MS = 500;
 const DELTA_BATCH_MS = 24;
 const COMPACT_PARAM_PREVIEW_MAX_CHARS = 256;
@@ -152,6 +164,83 @@ function deriveTitle(prompt: string): string {
   return clean.length > 56 ? `${clean.slice(0, 55)}…` : clean;
 }
 
+function extractDeletedSessionStats(s: Session): DeletedSessionStatsRecord | null {
+  let turns = 0;
+  let toolCalls = 0;
+  let turnTokenSum = 0;
+
+  const modelMap = new Map<string, { model: string; turns: number; tokens: number }>();
+  const dayMap = new Map<string, { date: string; turns: number; tokens: number }>();
+
+  const ensureModel = (model: string) => {
+    let entry = modelMap.get(model);
+    if (!entry) {
+      entry = { model, turns: 0, tokens: 0 };
+      modelMap.set(model, entry);
+    }
+    return entry;
+  };
+  const ensureDay = (date: string) => {
+    let entry = dayMap.get(date);
+    if (!entry) {
+      entry = { date, turns: 0, tokens: 0 };
+      dayMap.set(date, entry);
+    }
+    return entry;
+  };
+
+  for (const t of s.turns) {
+    const turnModel = t.model || s.model;
+    const mEntry = ensureModel(turnModel);
+    const dateKey = new Date(t.createdAt).toISOString().slice(0, 10);
+    const dEntry = ensureDay(dateKey);
+
+    if (t.role === 'user') {
+      turns += 1;
+      mEntry.turns += 1;
+      dEntry.turns += 1;
+    } else if (t.role === 'assistant') {
+      toolCalls += t.toolCalls.length;
+      const tTokens = t.usage?.totalTokens ?? 0;
+      turnTokenSum += tTokens;
+      mEntry.tokens += tTokens;
+      dEntry.tokens += tTokens;
+    }
+  }
+
+  const usage: TokenUsage = {
+    inputTokens: s.cumulativeUsage?.inputTokens ?? 0,
+    outputTokens: s.cumulativeUsage?.outputTokens ?? 0,
+    thinkingTokens: s.cumulativeUsage?.thinkingTokens ?? 0,
+    cacheReadTokens: s.cumulativeUsage?.cacheReadTokens ?? 0,
+    totalTokens: s.cumulativeUsage?.totalTokens ?? 0,
+  };
+
+  // Skip recording completely empty sessions (no prompts, tool calls, or token usage)
+  if (turns === 0 && toolCalls === 0 && usage.totalTokens === 0) {
+    return null;
+  }
+
+  const remainder = usage.totalTokens - turnTokenSum;
+  if (remainder > 0) {
+    ensureModel(s.model).tokens += remainder;
+    const fallbackDate = new Date(s.updatedAt || s.createdAt).toISOString().slice(0, 10);
+    ensureDay(fallbackDate).tokens += remainder;
+  }
+
+  return {
+    sessionId: s.id,
+    workspaceId: s.workspaceId || 'default',
+    model: s.model,
+    deletedAt: Date.now(),
+    turns,
+    toolCalls,
+    usage,
+    byModel: [...modelMap.values()],
+    byDay: [...dayMap.values()],
+  };
+}
+
 export interface SessionManagerOptions {
   getDefaultModel?: () => { model?: string; effort?: ReasoningEffort };
   getModelContextWindow?: (modelId: string) => number | undefined;
@@ -165,11 +254,14 @@ export interface SessionManagerOptions {
 
 export class SessionManager {
   private readonly sessions = new Map<string, Session>();
+  private readonly deletedSessionStats = new Map<string, DeletedSessionStatsRecord>();
   private readonly pendingPermissions = new Map<string, PendingPermissionResolver>();
   private readonly dirtySessionIds = new Set<string>();
   private readonly deltaBatches = new Map<string, DeltaBatch>();
   private readonly sessionsDir: string;
+  private readonly deletedStatsPath: string;
   private indexDirty = false;
+  private deletedStatsDirty = false;
   private saveTimer?: NodeJS.Timeout;
   private persistQueue: Promise<void> = Promise.resolve();
 
@@ -180,6 +272,7 @@ export class SessionManager {
     private readonly options?: SessionManagerOptions,
   ) {
     this.sessionsDir = path.join(this.dataDir, 'sessions');
+    this.deletedStatsPath = path.join(this.dataDir, 'deleted-session-stats.json');
   }
 
   private sessionFilePath(sessionId: string): string | undefined {
@@ -243,6 +336,26 @@ export class SessionManager {
     } catch {
       // No legacy sessions.json or unreadable store
     }
+
+    // Load persisted usage stats from deleted sessions so lifetime stats are preserved
+    try {
+      const raw = await readFile(this.deletedStatsPath, 'utf8');
+      const parsed = JSON.parse(raw) as DeletedSessionStatsRecord[];
+      if (Array.isArray(parsed)) {
+        for (const rec of parsed) {
+          if (
+            rec &&
+            typeof rec.sessionId === 'string' &&
+            rec.usage &&
+            !this.sessions.has(rec.sessionId)
+          ) {
+            this.deletedSessionStats.set(rec.sessionId, rec);
+          }
+        }
+      }
+    } catch {
+      // No deleted-session-stats.json yet
+    }
   }
 
   private scheduleSave(sessionId?: string): void {
@@ -259,11 +372,13 @@ export class SessionManager {
 
   private persistNow(): Promise<void> {
     const run = async () => {
-      if (this.dirtySessionIds.size === 0 && !this.indexDirty) return;
+      if (this.dirtySessionIds.size === 0 && !this.indexDirty && !this.deletedStatsDirty) return;
       const dirtyIds = [...this.dirtySessionIds];
       this.dirtySessionIds.clear();
       const needIndex = this.indexDirty;
       this.indexDirty = false;
+      const needDeletedStats = this.deletedStatsDirty;
+      this.deletedStatsDirty = false;
       try {
         await mkdir(this.sessionsDir, { recursive: true });
         for (const id of dirtyIds) {
@@ -272,6 +387,15 @@ export class SessionManager {
           const filePath = this.sessionFilePath(id);
           if (!filePath) continue;
           await writeFile(filePath, JSON.stringify(session), 'utf8');
+        }
+        if (needDeletedStats) {
+          const tmpPath = `${this.deletedStatsPath}.tmp`;
+          await writeFile(
+            tmpPath,
+            JSON.stringify([...this.deletedSessionStats.values()]),
+            'utf8',
+          );
+          await rename(tmpPath, this.deletedStatsPath);
         }
         if (needIndex) {
           await writeFile(
@@ -641,6 +765,7 @@ export class SessionManager {
       toolCalls: t.toolCalls.map((tc) => ({ ...tc })),
       subagents: t.subagents.map((sa) => ({ ...sa })),
       ...(t.images ? { images: t.images.map((img) => ({ ...img })) } : {}),
+      ...(t.quotes ? { quotes: t.quotes.map((q) => ({ ...q })) } : {}),
     }));
     cloned.numTurns = cloned.turns.filter((t) => t.role === 'user').length;
     this.emitSession(cloned);
@@ -670,8 +795,12 @@ export class SessionManager {
     const filtered = [...this.sessions.values()].filter(
       (s) => !workspaceId || s.workspaceId === workspaceId,
     );
+    const deletedFiltered = [...this.deletedSessionStats.values()].filter(
+      (r) => (!workspaceId || r.workspaceId === workspaceId) && !this.sessions.has(r.sessionId),
+    );
 
-    const totalSessions = filtered.length;
+    const deletedSessions = deletedFiltered.length;
+    const totalSessions = filtered.length + deletedSessions;
     let archivedSessions = 0;
     let totalTurns = 0;
     let totalTokens = 0;
@@ -756,12 +885,49 @@ export class SessionManager {
         }
       }
 
-      if (turnTokenSum === 0 && s.cumulativeUsage.totalTokens > 0) {
-        sessionModelEntry.tokens += s.cumulativeUsage.totalTokens;
+      const remainder = s.cumulativeUsage.totalTokens - turnTokenSum;
+      if (remainder > 0) {
+        sessionModelEntry.tokens += remainder;
       }
     }
 
-    const activeSessions = totalSessions - archivedSessions;
+    for (const r of deletedFiltered) {
+      inputTokens += r.usage.inputTokens;
+      outputTokens += r.usage.outputTokens;
+      thinkingTokens += r.usage.thinkingTokens;
+      cacheReadTokens += r.usage.cacheReadTokens;
+      totalTokens += r.usage.totalTokens;
+      totalTurns += r.turns;
+      totalToolCalls += r.toolCalls;
+
+      const wsEntry = ensureWorkspace(r.workspaceId || 'default');
+      wsEntry.sessions += 1;
+      wsEntry.turns += r.turns;
+      wsEntry.tokens += r.usage.totalTokens;
+
+      if (r.byModel.length > 0) {
+        for (const m of r.byModel) {
+          const mEntry = ensureModel(m.model);
+          mEntry.sessionIds.add(r.sessionId);
+          mEntry.turns += m.turns;
+          mEntry.tokens += m.tokens;
+        }
+      } else {
+        const mEntry = ensureModel(r.model);
+        mEntry.sessionIds.add(r.sessionId);
+        mEntry.tokens += r.usage.totalTokens;
+      }
+
+      for (const d of r.byDay) {
+        const dayEntry = dayMap.get(d.date);
+        if (dayEntry) {
+          dayEntry.turns += d.turns;
+          dayEntry.tokens += d.tokens;
+        }
+      }
+    }
+
+    const activeSessions = filtered.length - archivedSessions;
     const cacheHitRate = computeCacheHitRate(inputTokens, cacheReadTokens);
 
     const byModel = [...modelMap.values()]
@@ -783,6 +949,7 @@ export class SessionManager {
       totalSessions,
       activeSessions,
       archivedSessions,
+      deletedSessions,
       totalTurns,
       totalTokens,
       inputTokens,
@@ -802,10 +969,18 @@ export class SessionManager {
     if (!session) return false;
     await this.getDriver().closeSession(sessionId);
     this.clearSessionDeltas(sessionId);
+
+    const archivedStats = extractDeletedSessionStats(session);
+    if (archivedStats) {
+      this.deletedSessionStats.set(sessionId, archivedStats);
+      this.deletedStatsDirty = true;
+    }
+
     this.sessions.delete(sessionId);
     this.dirtySessionIds.delete(sessionId);
     this.indexDirty = true;
-    await this.persistQueue;
+    // Persist the deleted-session usage snapshot before removing the session file so a crash cannot lose stats.
+    await this.persistNow();
     const filePath = this.sessionFilePath(sessionId);
     if (filePath) {
       try {
@@ -814,7 +989,6 @@ export class SessionManager {
         // Non-fatal delete failure
       }
     }
-    this.scheduleSave();
     this.broadcast({ type: 'session:deleted', sessionId });
     return true;
   }

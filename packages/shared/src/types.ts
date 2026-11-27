@@ -559,6 +559,7 @@ export interface WorkspaceStats {
   totalSessions: number;
   activeSessions: number;
   archivedSessions: number;
+  deletedSessions?: number;
   totalTurns: number;
   totalTokens: number;
   inputTokens: number;
