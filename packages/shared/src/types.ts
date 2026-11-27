@@ -161,6 +161,46 @@ export interface PermissionRequest {
   };
 }
 
+export type SecretRequestKind = 'run' | 'request' | 'forget';
+
+export interface SecretInputField {
+  env: string;
+  label: string;
+  placeholder?: string;
+}
+
+export interface PendingSecretRequest {
+  id: string;
+  sessionId: string;
+  kind: SecretRequestKind;
+  title: string;
+  reason: string;
+  program?: string;
+  commandPreview?: string;
+  inputs?: SecretInputField[];
+  missingEnvs?: string[];
+  reusedEnvs?: string[];
+  savedEnvs?: string[];
+  savedGlobalEnvs?: string[];
+  placeholder?: string;
+  canSaveProject?: boolean;
+  canSaveGlobal?: boolean;
+  createdAt: number;
+}
+
+export interface SecretAnswerPayload {
+  declined?: boolean;
+  value?: string;
+  values?: Record<string, string>;
+  /** Env names to remember in this chat for 10 minutes. */
+  remember?: string[];
+  /** Env names to remember in server memory for the whole session (until forgotten, deleted, or restart). */
+  rememberSession?: string[];
+  save?: string[];
+  saveGlobally?: string[];
+  saved?: string[];
+}
+
 export interface PlanStep {
   id: string;
   title: string;
@@ -433,6 +473,9 @@ export type ServerEvent =
   | { type: 'subagent:update'; sessionId: string; turnId: string; subagent: SubagentActivity }
   | { type: 'permission:requested'; sessionId: string; permission: PermissionRequest }
   | { type: 'permission:resolved'; sessionId: string; permissionId: string; optionId: string }
+  | { type: 'secret:requested'; request: PendingSecretRequest }
+  | { type: 'secret:updated'; request: PendingSecretRequest }
+  | { type: 'secret:resolved'; sessionId: string; requestId: string }
   | { type: 'terminal:output'; terminalId: string; data: string; stream: 'stdout' | 'stderr' | 'system' }
   | { type: 'terminal:exit'; terminalId: string; code: number | null };
 

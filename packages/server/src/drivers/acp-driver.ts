@@ -90,6 +90,16 @@ export interface AcpDriverOptions {
   onSessionTarget?: (sessionId: string, target: { model: string; effort?: ReasoningEffort }) => void;
   /** Called when a session slot is closed so bridge routing metadata can be cleaned up. */
   onSessionClosed?: (sessionId: string) => void;
+  /** Optional stdio MCP servers attached to each ACP session (e.g. built-in secret ask tool). */
+  getSessionMcpServers?: (
+    sessionId: string,
+    cwd: string,
+  ) => Array<{
+    name: string;
+    command: string;
+    args: string[];
+    env: Array<{ name: string; value: string }>;
+  }>;
 }
 
 export function mapAntigravitySessionMode(
@@ -602,9 +612,10 @@ export class AcpCliDriver implements CliDriver {
     })) as Record<string, unknown> | undefined;
 
     const sessionMeta = agySessionMeta(initResult, config.systemPromptAppend);
+    const mcpServers = this.options.getSessionMcpServers?.(config.sessionId, config.cwd) ?? [];
     const sessionParams = {
       cwd: config.cwd,
-      mcpServers: [] as unknown[],
+      mcpServers,
       ...(sessionMeta ? { _meta: sessionMeta } : {}),
     };
 

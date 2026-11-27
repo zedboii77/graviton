@@ -12,8 +12,10 @@ import type {
   McpServerDescriptor,
   MessageSearchHit,
   OpenAiProviderPublicConfig,
+  PendingSecretRequest,
   ReasoningEffort,
   RuntimeStatus,
+  SecretAnswerPayload,
   ServerEvent,
   Session,
   SessionSummary,
@@ -335,6 +337,24 @@ export const api = {
         body: JSON.stringify({ optionId }),
       },
     ),
+
+  // Private Secret Ask cards
+  listPendingSecrets: (sessionId?: string) =>
+    request<PendingSecretRequest[]>(
+      sessionId
+        ? `/api/secrets/pending?sessionId=${encodeURIComponent(sessionId)}`
+        : '/api/secrets/pending',
+    ),
+  answerSecretRequest: (requestId: string, payload: SecretAnswerPayload) =>
+    request<{ status: string }>(`/api/secrets/${encodeURIComponent(requestId)}/answer`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  forgetSavedSecret: (requestId: string, env: string) =>
+    request<PendingSecretRequest>(`/api/secrets/${encodeURIComponent(requestId)}/forget-saved`, {
+      method: 'POST',
+      body: JSON.stringify({ env }),
+    }),
 
   // Stats, Skills, MCP & Notes
   getStats: (workspaceId?: string) =>

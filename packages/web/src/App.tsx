@@ -19,9 +19,11 @@ import {
   type ImageAttachment,
   type McpServerDescriptor,
   type MessageTurn,
+  type PendingSecretRequest,
   type QuoteContext,
   type ReasoningEffort,
   type RuntimeStatus,
+  type SecretAnswerPayload,
   type ServerEvent,
   type Session,
   type SessionStatus,
@@ -410,6 +412,7 @@ export function App() {
     archived?: boolean;
   } | null>(null);
   const [deletingSession, setDeletingSession] = useState(false);
+  const [pendingSecrets, setPendingSecrets] = useState<PendingSecretRequest[]>([]);
 
   const activeDraftKey = draftKeyForSession(activeSessionId);
   const activeDraftKeyRef = useRef(activeDraftKey);
@@ -760,13 +763,15 @@ export function App() {
   );
 
   const bootstrapData = useCallback(async () => {
-    const [rt, rtEnv, wsList, settings] = await Promise.all([
+    const [rt, rtEnv, wsList, settings, secretsPending] = await Promise.all([
       api.getRuntime(),
       api.getRuntimeEnv().catch(() => ({ hasGeminiApiKey: false, authMethod: undefined, gcpProject: '', gcpLocation: '' })),
       api.listWorkspaces(),
       api.getCliSettings(),
+      api.listPendingSecrets().catch(() => [] as PendingSecretRequest[]),
     ]);
     setRuntime(rt);
+    setPendingSecrets(secretsPending);
     setHasGeminiApiKey(rtEnv.hasGeminiApiKey);
     if (rtEnv.authMethod) setAuthMethod(rtEnv.authMethod);
     else if (rt.authMethod) setAuthMethod(rt.authMethod);
@@ -1266,6 +1271,25 @@ export function App() {
             return copy;
           });
           setActiveSessionId((prev) => (prev === evt.sessionId ? null : prev));
+          setPendingSecrets((prev) => prev.filter((r) => r.sessionId !== evt.sessionId));
+          break;
+        }
+        case 'secret:requested': {
+          setPendingSecrets((prev) =>
+            prev.some((r) => r.id === evt.request.id)
+              ? prev.map((r) => (r.id === evt.request.id ? evt.request : r))
+              : [...prev, evt.request],
+          );
+          break;
+        }
+        case 'secret:updated': {
+          setPendingSecrets((prev) =>
+            prev.map((r) => (r.id === evt.request.id ? evt.request : r)),
+          );
+          break;
+        }
+        case 'secret:resolved': {
+          setPendingSecrets((prev) => prev.filter((r) => r.id !== evt.requestId));
           break;
         }
         case 'turn:delta': {
@@ -2443,6 +2467,24 @@ export function App() {
     void api.resolvePermission(id, permissionId, optionId);
   }, []);
 
+  const handleAnswerSecret = useCallback(
+    async (requestId: string, payload: SecretAnswerPayload) => {
+      await api.answerSecretRequest(requestId, payload);
+      setPendingSecrets((prev) => prev.filter((r) => r.id !== requestId));
+    },
+    [],
+  );
+
+  const handleForgetSavedSecret = useCallback(async (requestId: string, env: string) => {
+    const updated = await api.forgetSavedSecret(requestId, env);
+    setPendingSecrets((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+  }, []);
+
+  const activePendingSecrets = useMemo(
+    () => (activeSessionId ? pendingSecrets.filter((r) => r.sessionId === activeSessionId) : []),
+    [pendingSecrets, activeSessionId],
+  );
+
   const handleUpdateConfigFromComposer = useCallback(
     (patch: { model?: string; effort?: ReasoningEffort; mode?: ExecutionMode }) => {
       void handleUpdateSessionConfig(patch);
@@ -2677,6 +2719,9 @@ export function App() {
                     onSendQueuedNow={handleSendQueuedNow}
                     onCancel={handleCancelTurn}
                     onResolvePermission={handleResolvePermission}
+                    pendingSecrets={activePendingSecrets}
+                    onAnswerSecret={handleAnswerSecret}
+                    onForgetSavedSecret={handleForgetSavedSecret}
                     chatWidth={chatWidth}
                     onChatWidthChange={setChatWidth}
                     onUpdateSessionConfig={handleUpdateConfigFromComposer}

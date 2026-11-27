@@ -31,15 +31,18 @@ import {
   type ExecutionMode,
   type ImageAttachment,
   type ModelDescriptor,
+  type PendingSecretRequest,
   type PermissionRequest,
   type QuoteContext,
   type ReasoningEffort,
   type RuntimeStatus,
+  type SecretAnswerPayload,
   type Session,
   type SkillDescriptor,
 } from '@graviton/shared';
 import { formatTokens } from '../lib/format';
 import { draftKeyForSession, getComposerDraft, setComposerDraft } from '../lib/composer-drafts';
+import { SecretRequestCard } from './SecretRequestCard';
 
 export interface ComposerProps {
   session: Session | null;
@@ -68,6 +71,9 @@ export interface ComposerProps {
   ) => void;
   onCancel: () => void;
   onResolvePermission: (permissionId: string, optionId: string) => void;
+  pendingSecrets?: PendingSecretRequest[];
+  onAnswerSecret?: (requestId: string, payload: SecretAnswerPayload) => Promise<void>;
+  onForgetSavedSecret?: (requestId: string, env: string) => Promise<void>;
   chatWidth?: ChatWidth;
   onChatWidthChange?: (width: ChatWidth) => void;
   onUpdateSessionConfig: (patch: {
@@ -174,6 +180,9 @@ export const Composer = memo(function Composer({
   onSendQueuedNow,
   onCancel,
   onResolvePermission,
+  pendingSecrets = [],
+  onAnswerSecret,
+  onForgetSavedSecret,
   chatWidth,
   onChatWidthChange,
   onUpdateSessionConfig,
@@ -479,6 +488,20 @@ export const Composer = memo(function Composer({
   return (
     <div className="composer-dock">
       <div className="chat-input-column">
+        {/* Private Secret Ask Cards (OpenChamber-style) */}
+        {pendingSecrets.length > 0 && onAnswerSecret && onForgetSavedSecret && (
+          <div className="oc-permission-dock oc-secret-dock">
+            {pendingSecrets.map((req) => (
+              <SecretRequestCard
+                key={req.id}
+                request={req}
+                onAnswer={onAnswerSecret}
+                onForgetSaved={onForgetSavedSecret}
+              />
+            ))}
+          </div>
+        )}
+
         {/* Permission requests */}
         {activePermissions.length > 0 && (
           <div className="oc-permission-dock" role="alert">

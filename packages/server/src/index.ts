@@ -13,6 +13,7 @@ import type {
   ImageAttachment,
   ReasoningEffort,
   RuntimeStatus,
+  SecretAnswerPayload,
   ServerEvent,
   Session,
 } from '@graviton/shared';
@@ -59,6 +60,11 @@ import {
   isSameOriginRequest,
   parseRequestUrl,
 } from './services/auth-service.js';
+import {
+  SecretMcpBridge,
+  SecretService,
+  SecretServiceError,
+} from './services/secret-service.js';
 
 const gzipAsync = promisify(gzip);
 const GZIP_MIN_BYTES = 2048;
@@ -169,6 +175,7 @@ export interface GravitonServer {
   wss: WebSocketServer;
   port: number;
   host: string;
+  secretBridge: SecretMcpBridge;
   close: () => Promise<void>;
 }
 
@@ -524,6 +531,15 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     }
   };
 
+  let resolveSecretProjectId: (sessionId: string, cwd: string) => Promise<string | null> = async () => null;
+  const secretService = new SecretService({
+    dataDir: config.dataDir,
+    emit: broadcast,
+    resolveProjectId: (sessionId, cwd) => resolveSecretProjectId(sessionId, cwd),
+  });
+  const secretBridge = new SecretMcpBridge(secretService);
+  await secretBridge.start();
+
   const createDriver = (): CliDriver =>
     new AcpCliDriver(config.agyBin, {
       profileDir: activeProfileDir,
@@ -532,7 +548,11 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       onAccountModels: applyAccountModels,
       getSessionBridgeBaseUrl: (sessionId) => openaiBridge.getBaseUrl(sessionId),
       onSessionTarget: (sessionId, target) => openaiBridge.setSessionTarget(sessionId, target),
-      onSessionClosed: (sessionId) => openaiBridge.clearSessionTarget(sessionId),
+      onSessionClosed: (sessionId) => {
+        openaiBridge.clearSessionTarget(sessionId);
+        secretService.cancelSession(sessionId);
+      },
+      getSessionMcpServers: (sessionId, cwd) => [secretBridge.getMcpServerSpec(sessionId, cwd)],
     });
   let driver: CliDriver = createDriver();
   const getDriver = (): CliDriver => driver;
@@ -671,6 +691,13 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     onModelContextWindow: recordObservedContextWindow,
   });
   await sessionManager.init();
+  resolveSecretProjectId = async (sessionId, cwd) => {
+    const sess = sessionManager.get(sessionId);
+    if (sess?.workspaceId) return sess.workspaceId;
+    const list = await workspaceService.list();
+    const match = list.find((w) => w.path === cwd);
+    return match?.id ?? null;
+  };
 
   const authService = new WebUiAuthService(config.uiPassword, {
     trustProxy: config.trustProxy,
@@ -1313,6 +1340,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             return;
           }
           if (method === 'DELETE') {
+            secretService.clearSession(sessionId);
             const ok = await sessionManager.delete(sessionId);
             await sendJson(res, ok ? 200 : 404, { ok });
             return;
@@ -1369,6 +1397,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         const steerMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/steer$/);
         if (steerMatch && method === 'POST') {
           const sessionId = decodeURIComponent(steerMatch[1]);
+          secretService.cancelSession(sessionId);
           const body = await readJsonBody<{
             prompt: string;
             attachments?: string[];
@@ -1387,6 +1416,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         const promptMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/prompt$/);
         if (promptMatch && method === 'POST') {
           const sessionId = decodeURIComponent(promptMatch[1]);
+          secretService.cancelSession(sessionId);
           const body = await readJsonBody<{
             prompt: string;
             attachments?: string[];
@@ -1405,6 +1435,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         const cancelMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/cancel$/);
         if (cancelMatch && method === 'POST') {
           const sessionId = decodeURIComponent(cancelMatch[1]);
+          secretService.cancelSession(sessionId);
           const ok = await sessionManager.cancelTurn(sessionId);
           await sendJson(res, ok ? 200 : 404, { ok });
           return;
@@ -1441,6 +1472,34 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           const body = await readJsonBody<{ optionId: string }>(req);
           const ok = sessionManager.resolvePermission(sessionId, permissionId, body.optionId);
           sendJson(res, ok ? 200 : 404, { ok });
+          return;
+        }
+
+        // ---- Private Secret Ask Cards ----
+        if (pathname === '/api/secrets/pending' && method === 'GET') {
+          const sessionId = url.searchParams.get('sessionId') || undefined;
+          await sendJson(res, 200, secretService.listPending(sessionId));
+          return;
+        }
+
+        const secretAnswerMatch = pathname.match(/^\/api\/secrets\/([^/]+)\/answer$/);
+        if (secretAnswerMatch && method === 'POST') {
+          const requestId = decodeURIComponent(secretAnswerMatch[1]);
+          const body = await readJsonBody<SecretAnswerPayload>(req, { maxBytes: 512 * 1024 });
+          await sendJson(res, 200, secretService.answer(requestId, body));
+          return;
+        }
+
+        const secretForgetMatch = pathname.match(/^\/api\/secrets\/([^/]+)\/forget-saved$/);
+        if (secretForgetMatch && method === 'POST') {
+          const requestId = decodeURIComponent(secretForgetMatch[1]);
+          const body = await readJsonBody<{ env?: string }>(req, { maxBytes: 4 * 1024 });
+          const env = typeof body.env === 'string' ? body.env.trim() : '';
+          if (!env) {
+            await sendJson(res, 400, { error: 'env is required' });
+            return;
+          }
+          await sendJson(res, 200, await secretService.forgetSavedOnCard(requestId, env));
           return;
         }
 
@@ -1537,6 +1596,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       }
     } catch (err) {
       if (err instanceof HttpError) {
+        await sendJson(res, err.statusCode, { error: err.message });
+        return;
+      }
+      if (err instanceof SecretServiceError) {
         await sendJson(res, err.statusCode, { error: err.message });
         return;
       }
@@ -1685,8 +1748,11 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     wss,
     port: actualPort,
     host: config.host,
+    secretBridge,
     close: async () => {
       authService.clearSessions();
+      secretService.dispose();
+      await secretBridge.close();
       terminalService.dispose();
       await googleSignIn.dispose();
       await driver.dispose();
