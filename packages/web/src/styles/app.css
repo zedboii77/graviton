@@ -3345,6 +3345,140 @@ label.option-row:hover {
 :root[data-theme='light'] .ansi-fg-bright-cyan { color: #12848c; }
 :root[data-theme='light'] .ansi-fg-bright-white { color: #191815; font-weight: 600; }
 
+/* =========================
+   Light Theme Surface & Contrast Refinements
+   ========================= */
+
+:root[data-theme='light'] .sidebar {
+  border-right: 1px solid var(--border-subtle);
+}
+
+:root[data-theme='light'] .new-session-btn {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  box-shadow: 0 1px 2px rgba(24, 22, 18, 0.04);
+}
+
+:root[data-theme='light'] .new-session-btn:hover {
+  background: #ffffff;
+  border-color: var(--border-strong);
+}
+
+:root[data-theme='light'] .sidebar-search-input,
+:root[data-theme='light'] .sidebar-profile-select {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+}
+
+:root[data-theme='light'] .oc-session-row.active {
+  background: var(--bg-surface);
+  box-shadow: 0 0 0 1px var(--border-subtle), 0 1px 2px rgba(24, 22, 18, 0.05);
+}
+
+:root[data-theme='light'] .oc-session-tab {
+  color: var(--text-secondary);
+}
+
+:root[data-theme='light'] .oc-session-tab.active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 0 0 1px var(--border-default), 0 1px 2px rgba(24, 22, 18, 0.05);
+}
+
+:root[data-theme='light'] .sidebar-quota-tabs {
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+}
+
+:root[data-theme='light'] .sidebar-quota-tab {
+  color: var(--text-secondary);
+}
+
+:root[data-theme='light'] .sidebar-quota-tab.active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(24, 22, 18, 0.08);
+}
+
+:root[data-theme='light'] .sidebar-quota-tier {
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
+  color: var(--text-secondary);
+}
+
+:root[data-theme='light'] .oc-context-panel {
+  border: 1px solid var(--border-subtle);
+}
+
+:root[data-theme='light'] .oc-rail-btn {
+  color: var(--text-secondary);
+}
+
+:root[data-theme='light'] .oc-rail-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+:root[data-theme='light'] .user-bubble {
+  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+:root[data-theme='light'] .user-turn-actions {
+  opacity: 0.78;
+}
+
+:root[data-theme='light'] .turn-footer {
+  opacity: 0.88;
+  color: var(--text-secondary);
+}
+
+:root[data-theme='light'] .turn-meta-ico {
+  opacity: 0.9;
+}
+
+:root[data-theme='light'] .turn-action-btn {
+  color: var(--text-secondary);
+}
+
+:root[data-theme='light'] .oc-act-body {
+  border: 1px solid var(--border-subtle);
+}
+
+:root[data-theme='light'] .composer-shell.oc-composer-surface {
+  background: var(--bg-surface);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--foreground) 15%, transparent),
+    0 2px 10px -2px rgba(24, 22, 18, 0.06);
+}
+
+:root[data-theme='light'] .composer-shell.oc-composer-surface:focus-within {
+  box-shadow:
+    inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 65%, transparent),
+    0 3px 14px -2px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+:root[data-theme='light'] .composer-icon-btn {
+  color: var(--text-secondary);
+}
+
+:root[data-theme='light'] .composer-select svg {
+  opacity: 0.88;
+}
+
+:root[data-theme='light'] .oc-action-disc:disabled {
+  background: color-mix(in srgb, var(--foreground) 12%, transparent);
+  color: var(--text-secondary);
+}
+
+:root[data-theme='light'] .context-ring-pill,
+:root[data-theme='light'] .driver-pill {
+  color: var(--text-secondary);
+}
+
+:root[data-theme='light'] .oc-popover,
+:root[data-theme='light'] .composer-popover,
+:root[data-theme='light'] .row-menu {
+  background: var(--bg-surface);
+}
+
 /* Workspace Notes Panel */
 .notes-panel {
   flex: 1;

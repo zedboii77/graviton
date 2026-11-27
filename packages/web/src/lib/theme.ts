@@ -31,10 +31,12 @@ export function applyThemePalette(themeId: string): ThemePalette {
     '--text-primary': theme.foreground,
     '--text-secondary': theme.mutedForeground,
     '--text-muted': isDark
-      ? `color-mix(in srgb, ${theme.mutedForeground} 78%, ${theme.bgCanvas})`
-      : `color-mix(in srgb, ${theme.mutedForeground} 82%, ${theme.bgCanvas})`,
+      ? `color-mix(in srgb, ${theme.mutedForeground} 82%, ${theme.bgCanvas})`
+      : `color-mix(in srgb, ${theme.mutedForeground} 88%, ${theme.bgCanvas})`,
 
-    '--border-subtle': `color-mix(in srgb, ${theme.border} 52%, transparent)`,
+    '--border-subtle': isDark
+      ? `color-mix(in srgb, ${theme.border} 52%, transparent)`
+      : `color-mix(in srgb, ${theme.border} 72%, transparent)`,
     '--border-default': theme.border,
     '--border-strong': theme.borderHover,
     '--selection': theme.selection,
@@ -63,7 +65,9 @@ export function applyThemePalette(themeId: string): ThemePalette {
     '--md-blockquote': theme.blockquote ?? theme.mutedForeground,
     '--md-blockquote-border': theme.blockquoteBorder ?? theme.border,
     '--md-list-marker': theme.listMarker ?? `color-mix(in srgb, ${theme.primary} 65%, transparent)`,
-    '--md-body': `color-mix(in oklab, ${theme.foreground} 88%, ${theme.mutedForeground})`,
+    '--md-body': isDark
+      ? `color-mix(in oklab, ${theme.foreground} 88%, ${theme.mutedForeground})`
+      : `color-mix(in oklab, ${theme.foreground} 95%, ${theme.mutedForeground})`,
     '--chat-divider': theme.chatDivider ?? theme.border,
 
     '--syn-comment': theme.syntax.comment,

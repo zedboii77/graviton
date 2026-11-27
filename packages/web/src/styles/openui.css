@@ -749,6 +749,93 @@
 }
 
 /* =========================
+   Light Theme Readability & Surface Polish
+   ========================= */
+
+:root[data-theme='light'] .md-inline-code {
+  background: var(--md-inline-code-bg);
+  border-color: color-mix(in srgb, var(--foreground) 11%, transparent);
+}
+
+:root[data-theme='light'] .md-file-chip {
+  background: color-mix(in srgb, var(--md-link) 7%, #ffffff);
+  border-color: color-mix(in srgb, var(--md-link) 30%, transparent);
+  color: color-mix(in srgb, var(--md-link) 62%, var(--text-primary));
+}
+
+:root[data-theme='light'] .md-file-chip:not(.is-static):hover {
+  background: color-mix(in srgb, var(--md-link) 14%, #ffffff);
+  border-color: color-mix(in srgb, var(--md-link) 52%, transparent);
+  color: var(--md-link-hover, var(--md-link));
+}
+
+:root[data-theme='light'] .md-file-chip-line {
+  color: var(--text-secondary);
+  border-left-color: color-mix(in srgb, var(--foreground) 18%, transparent);
+}
+
+:root[data-theme='light'] .md-code-block,
+:root[data-theme='light'] .md-diff-block {
+  background: #ffffff;
+  border-color: var(--border-default);
+}
+
+:root[data-theme='light'] .md-code-header {
+  background: var(--bg-elevated);
+  border-bottom-color: var(--border-subtle);
+}
+
+:root[data-theme='light'] .md-code-ln,
+:root[data-theme='light'] .md-diff-ln {
+  opacity: 0.72;
+  color: var(--text-muted);
+}
+
+:root[data-theme='light'] .md-copy-btn {
+  color: var(--text-secondary);
+}
+
+:root[data-theme='light'] .md-table-container,
+:root[data-theme='light'] .oc-table-wrap {
+  background: #ffffff;
+  border-color: var(--border-default);
+}
+
+:root[data-theme='light'] .md-table-toolbar {
+  background: var(--bg-elevated);
+}
+
+:root[data-theme='light'] .md-table th,
+:root[data-theme='light'] .oc-table th {
+  background: color-mix(in srgb, var(--foreground) 3.5%, transparent);
+  color: var(--text-secondary);
+}
+
+:root[data-theme='light'] .md-blockquote {
+  background: color-mix(in srgb, var(--foreground) 3%, transparent);
+}
+
+:root[data-theme='light'] .md-alert {
+  background: color-mix(in srgb, var(--info) 9%, #ffffff);
+}
+
+:root[data-theme='light'] .md-alert-tip {
+  background: color-mix(in srgb, var(--ok) 9%, #ffffff);
+}
+
+:root[data-theme='light'] .md-alert-important {
+  background: color-mix(in srgb, var(--accent) 9%, #ffffff);
+}
+
+:root[data-theme='light'] .md-alert-warning {
+  background: color-mix(in srgb, var(--warn) 10%, #ffffff);
+}
+
+:root[data-theme='light'] .md-alert-caution {
+  background: color-mix(in srgb, var(--danger) 9%, #ffffff);
+}
+
+/* =========================
    OpenChamber openui-lang UI Blocks
    ========================= */
 
