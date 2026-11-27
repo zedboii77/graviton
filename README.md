@@ -1,69 +1,167 @@
-# Graviton — Antigravity WebUI
+<div align="center">
 
-A cloud-first web UI for **Google Antigravity CLI (`agy`)**. It drives the unmodified `agy acp` over the official Agent Client Protocol, following the approach of `pingdotgg/t3code`'s Antigravity integration.
+# Graviton
 
-## Architecture
+### Antigravity WebUI
 
-Graviton decouples the browser workspace from the Antigravity CLI execution engine across three TypeScript workspaces:
+A sleek, cloud-first web interface for **Google Antigravity CLI (`agy`)**, built on the official Agent Client Protocol (ACP v1).
 
-- `packages/shared` (`@graviton/shared`): Wire protocol types (ACP v1 JSON-RPC 2.0), domain models, 6 OpenChamber theme presets, OpenUI reporting grammar, Antigravity model catalog, and slash commands.
-- `packages/server` (`@graviton/server`): HTTP + WebSocket harness server managing official Antigravity CLI subprocesses (`agy acp`) in their own profile, session persistence (`~/.graviton/`), remote Google sign-in, interactive tool permission & user-input queues, safe workspace file reading/editing, persistent-CWD ANSI multi-shell terminal, per-workspace Markdown notes, and editing of the profile's agy `settings.json`.
-- `packages/web` (`@graviton/web`): React + Vanilla CSS studio interface with OpenChamber's exact shell (Sidebar, Session Tabs strip, Context Ring, docked resizable Context Panel + 44px rail, `⌘K` Command Palette with full-text message search, `?` Keyboard Shortcuts modal), 22-component `openui-lang` visual report renderer, Vitesse syntax highlighting, mid-turn Queue/Steer composer with image paste/drop & code quotes, inline file editor (`⌘S`), multi-shell ANSI terminal, Workspace Notes, Stats dashboard, Archive, and Skills/MCP explorer.
+![Node.js 20+](https://img.shields.io/badge/Node.js-20%2B-339933?style=flat-square&logo=node.js&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white)
+![Protocol](https://img.shields.io/badge/Protocol-ACP%20v1-5A67D8?style=flat-square)
+![agy](https://img.shields.io/badge/agy-1.5.1%2B-4285F4?style=flat-square)
 
-## How Graviton runs agy
+[Features](#features) · [Screenshots](#screenshots) · [Quick Start](#quick-start) · [Providers](#providers--sign-in) · [CLI & Configuration](#cli--configuration) · [Architecture](#architecture)
 
-Graviton starts the official `agy` binary as `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp` and talks ACP to it. It does not patch agy, read or copy its tokens, or poll it in the background.
+<br />
 
-- **Prompts are never modified.** What you type is what agy receives (attachments and images are sent as ACP content blocks). Visual reports (`openui-lang` charts and tables) are requested through agy's own system-prompt extension: when `initialize` advertises `agentCapabilities._meta.antigravity.systemPrompt.append`, the guidance is sent as `_meta.antigravity.systemPrompt.append` on `session/new` (and on resume/load). If your agy does not advertise it, visual reports are simply not requested. The per-session "Visual reports" toggle in the context panel controls it (default on), for every sign-in method.
-- **Spawn arguments.** Only `acp --gemini-dir … --app-data-dir antigravity-acp` (plus `--login` for the sign-in flow). Permissions work through ACP modes and Graviton's interactive permission prompts. Use agy's native `/goal <objective>` for long-running goals.
-- **Honest identity.** `clientInfo` is `{ name: "graviton", title: "Graviton", version: <server package version> }`. File and terminal client capabilities are off, so agy uses its own tools.
-- **Isolated profile.** agy runs with `GEMINI_HOME` pointing at `<data dir>/agy-profile` (default `~/.graviton/agy-profile`), separate from your terminal or IDE sign-in. The profile's `antigravity-acp/settings.json` holds `auth.type` and, for Gemini Enterprise and Agent Platform, a `gcp` block with project and location. It never holds credentials. Your global skills and rules in `~/.gemini` (`config/skills`, `antigravity-cli/skills`, `AGENTS.md`, `GEMINI.md`, `config/skills.json`) are symlinked into the profile on a best-effort basis.
-- **Scrubbed environment.** Ambient `GEMINI_API_KEY`, `GOOGLE_API_KEY`, Google Cloud credentials and project variables, `GEMINI_HOME`, `BROWSER` and similar are removed (case-insensitively), then only what the chosen sign-in method needs is added back: `GEMINI_API_KEY` for a Gemini API key, `GOOGLE_API_KEY` for Agent Platform with a key. Graviton also sets `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `AGY_ACP_FORCE_FILE_STORAGE=1`, `PYTHONUNBUFFERED=1` and, for a Google account, a placeholder `SSH_CONNECTION` so sign-ins are stored in the profile rather than an OS keyring. API keys live in server memory only.
-- **Skills.** The Skills view lists project skills (`.gemini/skills`, `.agents/skills`, `.agent/skills`) and your global skills from `~/.gemini/config/skills` and `~/.gemini/antigravity-cli/skills`, which is what agy loads through the profile links.
-- **Version gate.** agy 1.5.1 or newer is required; 1.5.12 or newer is recommended.
-- **Reopening conversations.** Saved conversations are reopened with `session/resume` when agy advertises `sessionCapabilities.resume`, otherwise `session/load` when it advertises `loadSession`, otherwise a fresh `session/new`.
+<img src="docs/screenshots/hero-dark.png" alt="Graviton — Antigravity WebUI in Dark Mode" width="100%" />
 
-Whether a given usage pattern is acceptable under Google's terms for your account or plan is for you to check; Graviton just avoids altering prompts or the agy binary.
+</div>
 
-### Signing in
+---
 
-Open **Settings → Connection** and pick a sign-in method:
+## Overview
 
-- **Google account**: choose *Sign in with Google*. Graviton runs `agy acp --login` on the server and shows you Google's link. Open it on any device (a phone works), sign in, and paste the code Google shows (or the full page address) back. Only one sign-in runs at a time and it times out after 10 minutes. If agy reports "No browser is available here", this is the fix.
-  - **Fallback / secondary Google account profiles (ToS-friendly)**: you can add named fallback accounts (e.g., *Work*, *Backup*) under **Settings → Connection**. Each profile runs in its own isolated `--gemini-dir` (`~/.graviton/agy-profiles/<id>`) using the official `agy acp --login` flow—Graviton never copies tokens, rotates accounts automatically on quota errors, or polls inactive accounts in the background. Switching is always explicit (in Settings or the Sidebar Quota account switcher). For automatic overage fallback on a single personal account, enable **Use AI credits for quota overages** (`useG1Credits`) under **Settings → Agent & tools**.
-- **Gemini Enterprise**: needs a GCP project and location (saved on the server, not secret). Sign in from a terminal on the server with the command shown under *Setup commands*.
-- **Gemini API key**: paste a key (kept in memory only).
-- **Agent Platform (Vertex AI)**: an API key, or a GCP project and location.
-- **OpenAI-compatible / Custom provider**: enter any OpenAI-compatible Base URL (OpenRouter, OpenAI, DeepSeek, Ollama, LM Studio, vLLM, etc.), optional memory-only API key, and model IDs (or click *Fetch models*). Graviton runs an authenticated localhost-only Gemini↔OpenAI bridge (`127.0.0.1`, ephemeral port & per-process random token) and spawns unmodified `agy acp` with `GOOGLE_GEMINI_BASE_URL` pointing at that bridge—keeping 100% of `agy`'s native agent loop, tools, diffs, subagents, skills, MCP servers, and permissions while never writing your upstream API key to disk or exposing it to `agy`.
+**Graviton** gives `agy` a fast, desktop-grade browser studio for local and remote machines. It launches the **unmodified `agy acp` binary** inside an isolated profile and communicates strictly over standard JSON-RPC ACP—no binary patching, no prompt rewriting, and no credential scraping.
 
-## Requirements
+## Features
 
-`agy` 1.5.1+ (1.5.12+ recommended). If `agy` is not installed, the UI, files, terminal and notes still work; prompts end with an error until you install it or pass `--agy-bin <path>`.
+- **Clean Studio Workspace** — Collapsible session sidebar, multi-session tab strip, live context-window usage ring, and 6 curated themes across Dark and Light modes (OpenChamber & Flexoki presets).
+- **Rich Markdown & Clickable File Chips** — `file://` references render with file-type icons and jump directly to the referenced `#L` line in the docked Files viewer. Includes Vitesse syntax highlighting, GFM tables, task checklists, GitHub callout alerts, and one-click copy on prompts and responses.
+- **Tool Activity, Diffs & Permissions** — Color-coded tool rows (*Thinking*, *Read*, *Edit*, *Bash*, *Search*, *Subagents*) with expandable unified diffs (`+add / -del`), interactive permission approval prompts, and mid-turn **Queue / Steer** with image paste & drag-and-drop.
+- **Docked Workspace Tools** — Resizable right-hand drawer with a File Tree & inline editor (`⌘S`), persistent-CWD multi-shell ANSI Terminal, per-workspace Markdown Notes, Context controls, and Skills/MCP inspector.
+- **Visual Reports (`openui-lang`)** — Optional 22-component interactive UI renderer for charts, KPI cards, tables, and structured reports delivered via `agy`'s native system-prompt extension.
+- **Live Quota & Account Profiles** — Sidebar Quota monitor (`5h` and `Weekly` windows) with explicit manual switching between isolated Google account profiles.
+- **Fast Navigation** — `⌘K` command palette with full-text message search, session forking & rewinding, Markdown export, workspace stats, and keyboard shortcuts (`?`).
+
+---
+
+## Screenshots
+
+### Light Mode & Docked File Viewer
+Click any file chip in chat to open the file inline and highlight the exact referenced line—paired with crisp WCAG-tuned light surfaces.
+
+<img src="docs/screenshots/workspace-light.png" alt="Graviton Light Mode with Docked File Viewer" width="100%" />
+
+### Tool Activity, Unified Diffs & Structured Tables
+Inspect reasoning, file reads, shell commands, and syntax-highlighted unified diffs cleanly inline without cluttering the conversation.
+
+<img src="docs/screenshots/tools-and-diffs.png" alt="Expanded Tool Calls, Diffs, and Markdown Tables" width="100%" />
+
+### Multi-Provider Sign-In & Isolated Account Profiles
+Switch between Google Account (remote browserless login), Gemini Enterprise, Gemini API Key, Vertex AI, or any OpenAI-compatible endpoint from **Settings → Connection**.
+
+<img src="docs/screenshots/settings-connection.png" alt="Settings Connection and Multi-Provider Configuration" width="100%" />
+
+---
 
 ## Quick Start
 
+### Prerequisites
+
+- **Node.js 20+**
+- **Google Antigravity CLI (`agy`) `1.5.1+`** (`1.5.12+` recommended)
+
 ```bash
-# Install dependencies and build all packages
+# Install Antigravity CLI if not already installed
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+agy --version
+```
+
+> **Note:** Even without `agy` installed, the WebUI, file explorer, terminal, and workspace notes still run normally until you install `agy` or pass `--agy-bin <path>`.
+
+### Install & Run
+
+```bash
+# 1. Clone and install dependencies
+git clone https://github.com/zedboii77/graviton.git
+cd graviton
 npm install
+
+# 2. Build all packages
 npm run build
 
-# Run tests (ACP integration, sign-in flow, profile/env handling and HTTP API)
-npm test
-
-# Launch the production server + WebUI
+# 3. Start Graviton
 node ./bin/graviton.mjs --port 3456 --dir /path/to/your/project
+```
 
-# Optional: protect remote access with a UI password or point at a specific agy binary
-node ./bin/graviton.mjs --port 3456 --agy-bin /usr/local/bin/agy --ui-password my-secret
+Open `http://127.0.0.1:3456` in your browser and sign in under **Settings → Connection**.
 
-# Development mode (hot reload server + Vite frontend)
+### Remote Server Example
+
+```bash
+node ./bin/graviton.mjs \
+  --host 0.0.0.0 \
+  --port 3456 \
+  --dir /path/to/workspace \
+  --ui-password "your-strong-password"
+```
+
+### Development Mode
+
+```bash
+# Hot-reloading server + Vite web frontend
 npm run dev
 ```
 
-## Installing Antigravity CLI (`agy`)
+---
+
+## Providers & Sign-In
+
+Configure your provider in **Settings → Connection**:
+
+| Provider | How It Connects | Credential Storage |
+| --- | --- | --- |
+| **Google Account** | Runs `agy acp --login` on the server and displays a sign-in link you can complete on any device (including a phone). Supports multiple named isolated profiles. | Stored by `agy` inside its isolated profile directory |
+| **Gemini Enterprise** | Uses your configured GCP project & location with server-side CLI authentication. | Managed by `agy` / `gcloud` |
+| **Gemini API Key** | Direct API key authentication passed only to the `agy acp` subprocess environment. | **Server memory only** (never written to disk) |
+| **Agent Platform (Vertex AI)** | Authenticates via API key or GCP project + location. | **Server memory only** (API key) or GCP metadata |
+| **OpenAI-Compatible / Custom** | Works with OpenRouter, OpenAI, DeepSeek, Ollama, LM Studio, vLLM, etc. via a localhost-only (`127.0.0.1`) Gemini↔OpenAI bridge with ephemeral port & per-process token—preserving 100% of `agy`'s native tools, diffs, subagents, skills, and MCP servers. | **Server memory only** (never exposed to `agy` or written to disk) |
+
+<details>
+<summary><strong>How Graviton runs <code>agy</code> safely & cleanly</strong></summary>
+
+- **Unmodified binary & prompts:** Graviton spawns `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp` with honest `clientInfo` (`graviton`). User prompts are never rewritten; attachments and images are sent as standard ACP content blocks, and visual reports (`openui-lang`) use `agy`'s own `_meta.antigravity.systemPrompt.append` capability when advertised.
+- **Isolated profiles:** Runs with `GEMINI_HOME` pointed at `<data-dir>/agy-profile` (default `~/.graviton/agy-profile`), separate from your terminal or IDE session. Global skills and rules from `~/.gemini` (`config/skills`, `antigravity-cli/skills`, `AGENTS.md`, `GEMINI.md`) are symlinked automatically on a best-effort basis.
+- **Scrubbed subprocess environment:** Ambient `GEMINI_API_KEY`, `GOOGLE_API_KEY`, GCP variables, `GEMINI_HOME`, and `BROWSER` are stripped before spawning `agy`, then only the selected provider's variables are injected.
+- **Manual profile switching:** Named secondary Google profiles (`~/.graviton/agy-profiles/<id>`) never share or copy tokens, never auto-rotate on quota errors, and are never polled in the background. For automatic overage fallback on a single account, toggle **Use AI credits for quota overages** (`useG1Credits`) in **Settings → Agent & tools**.
+
+</details>
+
+---
+
+## CLI & Configuration
+
+All options can be passed via CLI flags or environment variables:
+
+| CLI Flag | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `--port <number>` | `GRAVITON_PORT` | `3456` | HTTP & WebSocket server port |
+| `--host <address>` | `GRAVITON_HOST` | `127.0.0.1` | Bind address (`0.0.0.0` for remote access) |
+| `--dir <path>` | `GRAVITON_CWD` | Current working directory | Default workspace directory |
+| `--data-dir <path>` | `GRAVITON_DATA_DIR` | `~/.graviton` | Sessions, notes, and isolated `agy` profiles |
+| `--agy-bin <path>` | `GRAVITON_AGY_BIN` | `agy` | Path or command name of the `agy` binary |
+| `--ui-password <secret>` | `GRAVITON_PASSWORD` | *(none)* | Optional password gate for remote WebUI access |
+
+---
+
+## Architecture
+
+Graviton is structured as a 3-package TypeScript monorepo:
+
+| Workspace | Package | Responsibilities |
+| --- | --- | --- |
+| `packages/shared` | `@graviton/shared` | ACP v1 JSON-RPC types, domain models, 6 theme presets, `openui-lang` grammar, model catalog, and slash command metadata |
+| `packages/server` | `@graviton/server` | HTTP + WebSocket harness server, `agy acp` process & profile manager, remote Google sign-in, localhost OpenAI bridge, permission queues, workspace file API, multi-shell ANSI terminal, and notes store |
+| `packages/web` | `@graviton/web` | React + Vite + Vanilla CSS studio interface, Markdown & file-chip renderer, 22-component `openui-lang` visual report engine, inline code editor, terminal drawer, and command palette |
+
+### Verification & Tests
 
 ```bash
-curl -fsSL https://antigravity.google/cli/install.sh | bash
-agy --version        # verify >= 1.5.1 (1.5.12+ recommended)
-# Then sign in from Settings → Connection in the web UI.
+# Typecheck all three workspaces
+npm run typecheck
+
+# Run server integration & unit tests (ACP, sign-in flow, profiles, OpenAI bridge, HTTP API)
+npm test
 ```
