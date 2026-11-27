@@ -312,12 +312,12 @@
   margin: 6px 0;
 }
 
-/* OpenChamber Signature Colored Inline Code */
+/* OpenChamber Signature Colored Inline Code — clean flat pill, no border */
 .md-inline-code {
-  padding: 0.08em 0.42em;
+  padding: 0.1em 0.42em;
   border-radius: 5px;
-  border: 1px solid color-mix(in srgb, var(--foreground) 7.5%, transparent);
-  background: color-mix(in srgb, var(--md-inline-code-bg) 72%, color-mix(in srgb, var(--foreground) 5.5%, transparent));
+  border: none;
+  background: color-mix(in srgb, var(--foreground) 7.5%, transparent);
   color: var(--md-inline-code);
   font-family: var(--font-mono);
   font-size: 0.865em;
@@ -326,24 +326,24 @@
   box-decoration-break: clone;
 }
 
-/* Clean Clickable File Reference Chip with File-Type Icon */
+/* Clean Clickable File Reference Chip with File-Type Icon — flat, borderless */
 .md-file-chip {
   display: inline-flex;
   align-items: center;
   gap: 4.5px;
   max-width: 100%;
-  padding: 0.04em 0.48em 0.06em 0.36em;
+  padding: 0.06em 0.48em 0.08em 0.38em;
   margin: 0 1px;
   border-radius: 5px;
-  border: 1px solid color-mix(in srgb, var(--md-link) 22%, var(--border-subtle));
-  background: color-mix(in srgb, var(--md-link) 7.5%, color-mix(in srgb, var(--foreground) 3%, transparent));
-  color: color-mix(in srgb, var(--md-link) 35%, var(--text-primary));
+  border: none;
+  background: color-mix(in srgb, var(--md-link) 11%, color-mix(in srgb, var(--foreground) 4%, transparent));
+  color: color-mix(in srgb, var(--md-link) 38%, var(--text-primary));
   font-family: var(--font-mono);
   font-size: 0.845em;
   line-height: 1.44;
   vertical-align: -0.06em;
   cursor: pointer;
-  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  transition: background var(--transition-fast), color var(--transition-fast);
 }
 
 .md-file-chip.is-static {
@@ -351,8 +351,7 @@
 }
 
 .md-file-chip:not(.is-static):hover {
-  background: color-mix(in srgb, var(--md-link) 15%, color-mix(in srgb, var(--foreground) 4%, transparent));
-  border-color: color-mix(in srgb, var(--md-link) 48%, transparent);
+  background: color-mix(in srgb, var(--md-link) 19%, color-mix(in srgb, var(--foreground) 5%, transparent));
   color: var(--md-link-hover, var(--md-link));
 }
 
@@ -371,18 +370,18 @@
   flex-shrink: 0;
   font-size: 0.88em;
   color: var(--text-muted);
-  padding-left: 4px;
-  border-left: 1px solid color-mix(in srgb, var(--foreground) 12%, transparent);
+  padding-left: 2px;
+  border-left: none;
 }
 
 .md-conv-chip {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 0.05em 0.46em;
+  padding: 0.06em 0.46em;
   border-radius: 5px;
-  border: 1px solid var(--border-subtle);
-  background: color-mix(in srgb, var(--foreground) 5%, transparent);
+  border: none;
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
   color: var(--text-secondary);
   font-size: 0.87em;
   vertical-align: -0.06em;
@@ -459,12 +458,12 @@
   border-top: 1px solid var(--border-subtle);
 }
 
-/* OpenChamber Code & Diff Blocks */
+/* OpenChamber Code & Diff Blocks — flat background, no distracting lines */
 .md-code-block,
 .md-diff-block {
-  border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--border-default) 82%, transparent);
-  background: var(--bg-code);
+  border-radius: 10px;
+  border: none;
+  background: color-mix(in srgb, var(--foreground) 4.5%, var(--bg-canvas));
   overflow: hidden;
 }
 
@@ -475,8 +474,8 @@
   gap: 8px;
   min-height: 34px;
   padding: 3px 8px 3px 12px;
-  background: color-mix(in srgb, var(--foreground) 3%, var(--bg-elevated));
-  border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 85%, transparent);
+  background: color-mix(in srgb, var(--foreground) 2.5%, transparent);
+  border-bottom: none;
 }
 
 .md-code-lang {
@@ -565,16 +564,16 @@
 .md-diff-ln {
   display: table-cell;
   width: 1%;
-  min-width: 36px;
+  min-width: 34px;
   padding: 0 10px 0 12px;
   text-align: right;
   color: var(--text-muted);
-  opacity: 0.48;
+  opacity: 0.45;
   user-select: none;
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
-  border-right: 1px solid color-mix(in srgb, var(--border-subtle) 70%, transparent);
+  border-right: none;
 }
 
 .md-code-text {
@@ -754,35 +753,34 @@
 
 :root[data-theme='light'] .md-inline-code {
   background: var(--md-inline-code-bg);
-  border-color: color-mix(in srgb, var(--foreground) 11%, transparent);
+  border: none;
 }
 
 :root[data-theme='light'] .md-file-chip {
-  background: color-mix(in srgb, var(--md-link) 7%, #ffffff);
-  border-color: color-mix(in srgb, var(--md-link) 30%, transparent);
+  background: color-mix(in srgb, var(--md-link) 10%, var(--bg-subtle));
+  border: none;
   color: color-mix(in srgb, var(--md-link) 62%, var(--text-primary));
 }
 
 :root[data-theme='light'] .md-file-chip:not(.is-static):hover {
-  background: color-mix(in srgb, var(--md-link) 14%, #ffffff);
-  border-color: color-mix(in srgb, var(--md-link) 52%, transparent);
+  background: color-mix(in srgb, var(--md-link) 18%, var(--bg-subtle));
   color: var(--md-link-hover, var(--md-link));
 }
 
 :root[data-theme='light'] .md-file-chip-line {
   color: var(--text-secondary);
-  border-left-color: color-mix(in srgb, var(--foreground) 18%, transparent);
+  border-left: none;
 }
 
 :root[data-theme='light'] .md-code-block,
 :root[data-theme='light'] .md-diff-block {
-  background: #ffffff;
-  border-color: var(--border-default);
+  background: var(--bg-subtle);
+  border: none;
 }
 
 :root[data-theme='light'] .md-code-header {
-  background: var(--bg-elevated);
-  border-bottom-color: var(--border-subtle);
+  background: color-mix(in srgb, var(--foreground) 3.5%, transparent);
+  border-bottom: none;
 }
 
 :root[data-theme='light'] .md-code-ln,
