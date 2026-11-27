@@ -1,8 +1,14 @@
 import crypto from 'node:crypto';
 import type { Dirent } from 'node:fs';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import type { FileTreeNode, WorkspaceProject } from '@graviton/shared';
+import type {
+  DirectoryBrowseEntry,
+  DirectoryBrowseResult,
+  FileTreeNode,
+  WorkspaceProject,
+} from '@graviton/shared';
 
 const IGNORED_DIRS: ReadonlySet<string> = new Set([
   '.git',
@@ -21,13 +27,15 @@ const MAX_SEARCH_RESULTS = 40;
 export class WorkspaceService {
   private readonly dataDir: string;
   private readonly defaultCwd: string;
+  private readonly userHome: string;
   private readonly storePath: string;
   private workspaces: WorkspaceProject[] = [];
   private initPromise: Promise<void> | null = null;
 
-  constructor(dataDir: string, defaultCwd: string) {
+  constructor(dataDir: string, defaultCwd: string, userHome?: string) {
     this.dataDir = path.resolve(dataDir);
     this.defaultCwd = path.resolve(defaultCwd);
+    this.userHome = path.resolve(userHome || os.homedir());
     this.storePath = path.join(this.dataDir, 'workspaces.json');
   }
 
@@ -137,6 +145,158 @@ export class WorkspaceService {
     this.workspaces.splice(idx, 1);
     await this.persist();
     return true;
+  }
+
+  private expandPath(rawPath: string): string {
+    const trimmed = rawPath.trim();
+    if (trimmed === '~') return this.userHome;
+    if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+      return path.join(this.userHome, trimmed.slice(2));
+    }
+    return trimmed;
+  }
+
+  async browseDirectories(rawPath?: string, showHidden = false): Promise<DirectoryBrowseResult> {
+    await this.ensureInitialized();
+
+    const fsRoot = path.parse(this.defaultCwd).root || '/';
+    let targetDir: string;
+    if (rawPath && rawPath.trim()) {
+      targetDir = path.resolve(this.expandPath(rawPath));
+    } else {
+      let fallback = fsRoot;
+      for (const candidate of [this.defaultCwd, this.userHome, fsRoot]) {
+        try {
+          const st = await fs.stat(candidate);
+          if (st.isDirectory()) {
+            fallback = path.resolve(candidate);
+            break;
+          }
+        } catch {
+          // try next candidate
+        }
+      }
+      targetDir = fallback;
+    }
+
+    let targetStat;
+    try {
+      targetStat = await fs.stat(targetDir);
+    } catch {
+      throw new Error(`Directory not found: ${targetDir}`);
+    }
+    if (!targetStat.isDirectory()) {
+      throw new Error(`Path is not a directory: ${targetDir}`);
+    }
+
+    let rawEntries: Dirent[];
+    try {
+      rawEntries = await fs.readdir(targetDir, { withFileTypes: true });
+    } catch {
+      throw new Error(`Cannot read directory: ${targetDir}`);
+    }
+
+    const registeredPaths = new Set(this.workspaces.map((w) => path.resolve(w.path)));
+    const entries: DirectoryBrowseEntry[] = [];
+
+    for (const entry of rawEntries) {
+      const hidden = entry.name.startsWith('.');
+      if (hidden && !showHidden) continue;
+
+      const fullPath = path.join(targetDir, entry.name);
+      let isDir = entry.isDirectory();
+      if (!isDir && entry.isSymbolicLink()) {
+        try {
+          const st = await fs.stat(fullPath);
+          isDir = st.isDirectory();
+        } catch {
+          isDir = false;
+        }
+      }
+      if (!isDir) continue;
+
+      entries.push({
+        name: entry.name,
+        path: fullPath,
+        hidden,
+        isWorkspace: registeredPaths.has(path.resolve(fullPath)),
+      });
+    }
+
+    entries.sort((a, b) => {
+      if (a.hidden !== b.hidden) return a.hidden ? 1 : -1;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    });
+
+    const parentDir = path.dirname(targetDir);
+    const parent = parentDir !== targetDir ? parentDir : null;
+
+    const rootCandidates: Array<{ label: string; path: string }> = [
+      { label: 'Workspace', path: this.defaultCwd },
+      { label: 'Home', path: this.userHome },
+      { label: fsRoot, path: fsRoot },
+    ];
+    const roots: Array<{ label: string; path: string }> = [];
+    const seenRoots = new Set<string>();
+    for (const rc of rootCandidates) {
+      const resolved = path.resolve(rc.path);
+      if (seenRoots.has(resolved)) continue;
+      try {
+        const st = await fs.stat(resolved);
+        if (st.isDirectory()) {
+          seenRoots.add(resolved);
+          roots.push({ label: rc.label, path: resolved });
+        }
+      } catch {
+        // skip unavailable root
+      }
+    }
+
+    return {
+      path: targetDir,
+      parent,
+      roots,
+      entries,
+      alreadyAdded: registeredPaths.has(path.resolve(targetDir)),
+    };
+  }
+
+  async createDirectory(parentPath: string, name: string): Promise<{ path: string; name: string }> {
+    const cleanName = name.trim();
+    if (
+      !cleanName ||
+      cleanName === '.' ||
+      cleanName === '..' ||
+      cleanName.includes('/') ||
+      cleanName.includes('\\') ||
+      cleanName.includes('\0')
+    ) {
+      throw new Error('Folder name must be a single valid directory name.');
+    }
+
+    const resolvedParent = path.resolve(this.expandPath(parentPath));
+    let parentStat;
+    try {
+      parentStat = await fs.stat(resolvedParent);
+    } catch {
+      throw new Error(`Parent directory not found: ${resolvedParent}`);
+    }
+    if (!parentStat.isDirectory()) {
+      throw new Error(`Parent path is not a directory: ${resolvedParent}`);
+    }
+
+    const nextPath = path.join(resolvedParent, cleanName);
+    try {
+      await fs.mkdir(nextPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') {
+        throw new Error(`Folder "${cleanName}" already exists.`);
+      }
+      throw new Error(err instanceof Error ? err.message : `Failed to create folder "${cleanName}"`);
+    }
+
+    return { path: nextPath, name: cleanName };
   }
 
   async getFileTree(cwd: string, maxDepth = 4): Promise<FileTreeNode[]> {

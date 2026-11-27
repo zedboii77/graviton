@@ -70,6 +70,9 @@ const ShortcutsModal = lazy(() =>
 const SettingsModal = lazy(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
 );
+const FolderPickerModal = lazy(() =>
+  import('./components/FolderPickerModal').then((m) => ({ default: m.FolderPickerModal })),
+);
 const CommandPalette = lazy(() =>
   import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
 );
@@ -361,6 +364,7 @@ export function App() {
   const [rightExpanded, setRightExpanded] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
@@ -483,7 +487,7 @@ export function App() {
   }, [isMobile]);
 
   // Escape closes the mobile drawer / sheet (unless a modal is on top of it).
-  const modalOpen = paletteOpen || settingsOpen || shortcutsOpen;
+  const modalOpen = paletteOpen || settingsOpen || folderPickerOpen || shortcutsOpen;
   useEffect(() => {
     if (!isMobile || modalOpen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -668,6 +672,7 @@ export function App() {
             pt.content === nt.content &&
             pt.thinking === nt.thinking &&
             (pt.thinkingBlocks?.length ?? 0) === (nt.thinkingBlocks?.length ?? 0) &&
+            pt.compaction === nt.compaction &&
             pt.error === nt.error &&
             pt.finishedAt === nt.finishedAt &&
             pt.plan === nt.plan &&
@@ -1104,6 +1109,9 @@ export function App() {
             evt.status === 'idle'
           ) {
             void refreshQuota(true);
+            if (evt.turn.compaction && evt.sessionId === activeSessionIdRef.current) {
+              pushToast('Conversation compacted into a context checkpoint.', 'success');
+            }
           }
           break;
         }
@@ -1989,6 +1997,17 @@ export function App() {
   }, []);
   const handleOpenSettings = useCallback(() => setSettingsOpen(true), []);
   const handleCloseSettings = useCallback(() => setSettingsOpen(false), []);
+  const handleOpenFolderPicker = useCallback(() => setFolderPickerOpen(true), []);
+  const handleCloseFolderPicker = useCallback(() => setFolderPickerOpen(false), []);
+  const handleAddWorkspace = useCallback(
+    async (dirPath: string, name?: string) => {
+      const added = await api.addWorkspace(dirPath, name);
+      setWorkspaces((prev) => (prev.some((w) => w.id === added.id) ? prev : [...prev, added]));
+      setActiveWorkspaceId(added.id);
+      pushToast(`Added project "${added.name}"`, 'success');
+    },
+    [pushToast],
+  );
   const handleOpenCommandPalette = useCallback(() => setPaletteOpen(true), []);
   const handleClosePalette = useCallback(() => setPaletteOpen(false), []);
   const handleOpenShortcuts = useCallback(() => setShortcutsOpen(true), []);
@@ -2210,6 +2229,7 @@ export function App() {
         onArchiveSession={handleArchiveSession}
         onForkSession={handleForkSession}
         onDeleteSession={handleDeleteSession}
+        onAddProject={handleOpenFolderPicker}
         onOpenSettings={handleOpenSettings}
         onOpenCommandPalette={handleOpenCommandPalette}
         runtime={runtime}
@@ -2648,17 +2668,26 @@ export function App() {
             onSaveCliSettings={async (settings) => {
               setCliSettings(await api.saveCliSettings(settings));
             }}
-            onAddWorkspace={async (dirPath, name) => {
-              const added = await api.addWorkspace(dirPath, name);
-              setWorkspaces((prev) => (prev.some((w) => w.id === added.id) ? prev : [...prev, added]));
-              setActiveWorkspaceId(added.id);
-            }}
+            onAddWorkspace={handleAddWorkspace}
+            onBrowseWorkspace={handleOpenFolderPicker}
             onRemoveWorkspace={async (id) => {
               await api.removeWorkspace(id);
               const list = await api.listWorkspaces();
               setWorkspaces(list);
               if (activeWorkspaceId === id && list[0]) setActiveWorkspaceId(list[0].id);
             }}
+          />
+        </Suspense>
+      )}
+
+      {/* Folder Picker Modal */}
+      {folderPickerOpen && (
+        <Suspense fallback={null}>
+          <FolderPickerModal
+            open={folderPickerOpen}
+            onClose={handleCloseFolderPicker}
+            initialPath={activeWorkspace?.path}
+            onSelectFolder={handleAddWorkspace}
           />
         </Suspense>
       )}

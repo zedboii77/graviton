@@ -619,4 +619,52 @@ rl.on('line', async (line) => {
       await rm(tmpData, { recursive: true, force: true });
     }
   });
+
+  it('SessionManager records compaction summary when /compact finishes without assistant text', async () => {
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'gc-sm-compact-'));
+    try {
+      const fakeDriver: CliDriver = {
+        async sendPrompt(_cfg, _prompt, _attachments, callbacks) {
+          callbacks.onContextUsage?.({ used: 18_400, size: 1_048_576 });
+          callbacks.onTurnComplete({
+            status: 'done',
+            durationSeconds: 12.3,
+            usage: {
+              inputTokens: 3_000,
+              outputTokens: 2_400,
+              thinkingTokens: 50,
+              cacheReadTokens: 180_000,
+              totalTokens: 185_450,
+            },
+          });
+        },
+        async cancelTurn() {},
+        async closeSession() {},
+        async dispose() {},
+      };
+
+      const sm = new SessionManager(tmpData, () => fakeDriver, () => {});
+      await sm.init();
+
+      const session = await sm.create({ workspaceId: 'ws-1', cwd: tmpData });
+      await sm.sendPrompt(session.id, '/compact');
+      await new Promise((r) => setTimeout(r, 40));
+
+      const updated = sm.get(session.id)!;
+      const assistant = updated.turns.find((t) => t.role === 'assistant')!;
+      assert.equal(assistant.status, 'done');
+      assert.equal(assistant.content, '');
+      assert.deepEqual(assistant.compaction, {
+        beforeTokens: 183_000,
+        afterTokens: 18_400,
+        contextSize: 1_048_576,
+        summaryTokens: 2_400,
+      });
+
+      const exported = sm.exportSessionMarkdown(session.id);
+      assert.match(exported, /Conversation compacted into a context checkpoint/);
+    } finally {
+      await rm(tmpData, { recursive: true, force: true });
+    }
+  });
 });

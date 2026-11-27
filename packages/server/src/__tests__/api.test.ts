@@ -140,6 +140,48 @@ describe('Graviton HTTP API', () => {
       const workspaces = (await wsRes.json()) as WorkspaceProject[];
       assert.equal(workspaces.length, 1);
 
+      // 2a. Workspace directory browser & mkdir
+      await mkdir(path.join(tmpWorkspace, 'alpha-app'));
+      await mkdir(path.join(tmpWorkspace, '.secret-dir'));
+      const browseDefaultRes = await fetch(`${base}/api/workspaces/browse`);
+      assert.equal(browseDefaultRes.status, 200);
+      const browseDefault = (await browseDefaultRes.json()) as {
+        path: string;
+        entries: Array<{ name: string; hidden: boolean; isWorkspace: boolean }>;
+        alreadyAdded: boolean;
+        roots: Array<{ label: string; path: string }>;
+      };
+      assert.equal(browseDefault.path, tmpWorkspace);
+      assert.equal(browseDefault.alreadyAdded, true);
+      assert.ok(browseDefault.entries.some((e) => e.name === 'alpha-app'));
+      assert.ok(!browseDefault.entries.some((e) => e.name === '.secret-dir'));
+
+      const browseHiddenRes = await fetch(
+        `${base}/api/workspaces/browse?path=${encodeURIComponent(tmpWorkspace)}&showHidden=1`,
+      );
+      assert.equal(browseHiddenRes.status, 200);
+      const browseHidden = (await browseHiddenRes.json()) as {
+        entries: Array<{ name: string; hidden: boolean }>;
+      };
+      assert.ok(browseHidden.entries.some((e) => e.name === '.secret-dir' && e.hidden));
+
+      const mkdirRes = await fetch(`${base}/api/workspaces/mkdir`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parentPath: tmpWorkspace, name: 'beta-service' }),
+      });
+      assert.equal(mkdirRes.status, 201);
+      const mkdirBody = (await mkdirRes.json()) as { path: string; name: string };
+      assert.equal(mkdirBody.name, 'beta-service');
+      assert.equal(mkdirBody.path, path.join(tmpWorkspace, 'beta-service'));
+
+      const badMkdirRes = await fetch(`${base}/api/workspaces/mkdir`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parentPath: tmpWorkspace, name: '../escape' }),
+      });
+      assert.equal(badMkdirRes.status, 400);
+
       const fileRes = await fetch(
         `${base}/api/files/read?cwd=${encodeURIComponent(tmpWorkspace)}&path=hello.ts`,
       );

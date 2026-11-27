@@ -74,6 +74,21 @@ export interface WorkspaceProject {
   addedAt: number;
 }
 
+export interface DirectoryBrowseEntry {
+  name: string;
+  path: string;
+  hidden: boolean;
+  isWorkspace: boolean;
+}
+
+export interface DirectoryBrowseResult {
+  path: string;
+  parent: string | null;
+  roots: Array<{ label: string; path: string }>;
+  entries: DirectoryBrowseEntry[];
+  alreadyAdded: boolean;
+}
+
 export type ToolCallStatus = 'running' | 'waiting_permission' | 'done' | 'error' | 'denied';
 
 export interface ToolCallItem {
@@ -157,6 +172,13 @@ export interface ThinkingBlock {
   finishedAt?: number;
 }
 
+export interface CompactionSummary {
+  beforeTokens?: number;
+  afterTokens?: number;
+  contextSize?: number;
+  summaryTokens?: number;
+}
+
 export interface MessageTurn {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -164,6 +186,8 @@ export interface MessageTurn {
   thinking?: string;
   /** Individual reasoning blocks emitted between tool/subagent steps, ordered by `startedAt`. */
   thinkingBlocks?: ThinkingBlock[];
+  /** Present when a `/compact` turn completed silently as a context checkpoint. */
+  compaction?: CompactionSummary;
   toolCalls: ToolCallItem[];
   subagents: SubagentActivity[];
   plan?: PlanStep[];

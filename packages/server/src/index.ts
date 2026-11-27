@@ -521,7 +521,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     }
   };
 
-  const workspaceService = new WorkspaceService(config.dataDir, config.defaultCwd);
+  const workspaceService = new WorkspaceService(config.dataDir, config.defaultCwd, config.userHome);
   const fileService = new FileService({
     maxUploadBytes: Number(process.env.GRAVITON_MAX_UPLOAD_BYTES) || undefined,
     maxZipBytes: Number(process.env.GRAVITON_MAX_ZIP_BYTES) || undefined,
@@ -946,14 +946,51 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           return;
         }
 
+        if (pathname === '/api/workspaces/browse' && method === 'GET') {
+          const dirPath = url.searchParams.get('path') || undefined;
+          const showHidden =
+            url.searchParams.get('showHidden') === '1' ||
+            url.searchParams.get('showHidden') === 'true';
+          try {
+            sendJson(res, 200, await workspaceService.browseDirectories(dirPath, showHidden));
+          } catch (err) {
+            sendJson(res, 400, {
+              error: err instanceof Error ? err.message : 'Unable to browse directory',
+            });
+          }
+          return;
+        }
+
+        if (pathname === '/api/workspaces/mkdir' && method === 'POST') {
+          const body = await readJsonBody<{ parentPath?: string; name?: string }>(req);
+          if (!body.parentPath || !body.name) {
+            sendJson(res, 400, { error: 'parentPath and name are required' });
+            return;
+          }
+          try {
+            sendJson(res, 201, await workspaceService.createDirectory(body.parentPath, body.name));
+          } catch (err) {
+            sendJson(res, 400, {
+              error: err instanceof Error ? err.message : 'Unable to create folder',
+            });
+          }
+          return;
+        }
+
         if (pathname === '/api/workspaces' && method === 'POST') {
           const body = await readJsonBody<{ path: string; name?: string }>(req);
           if (!body.path) {
             sendJson(res, 400, { error: 'path is required' });
             return;
           }
-          const created = await workspaceService.add(body.path, body.name);
-          sendJson(res, 201, created);
+          try {
+            const created = await workspaceService.add(body.path, body.name);
+            sendJson(res, 201, created);
+          } catch (err) {
+            sendJson(res, 400, {
+              error: err instanceof Error ? err.message : 'Failed to add workspace',
+            });
+          }
           return;
         }
 

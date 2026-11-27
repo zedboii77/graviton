@@ -620,6 +620,7 @@ export class SessionManager {
       ...(t.thinkingBlocks
         ? { thinkingBlocks: t.thinkingBlocks.map((b) => ({ ...b })) }
         : {}),
+      ...(t.compaction ? { compaction: { ...t.compaction } } : {}),
       toolCalls: t.toolCalls.map((tc) => ({ ...tc })),
       subagents: t.subagents.map((sa) => ({ ...sa })),
       ...(t.images ? { images: t.images.map((img) => ({ ...img })) } : {}),
@@ -864,6 +865,9 @@ export class SessionManager {
       if (turn.content) {
         lines.push(turn.content);
         lines.push('');
+      } else if (turn.compaction) {
+        lines.push('_Conversation compacted into a context checkpoint._');
+        lines.push('');
       }
 
       if (turn.toolCalls.length > 0) {
@@ -1041,6 +1045,9 @@ export class SessionManager {
   ): Promise<void> {
     let activeThinkingBlock: ThinkingBlock | null = null;
     let lastActivityTs = assistantTurn.createdAt;
+    const isCompactCommand = /^\/compact(?:\s|$)/i.test(prompt);
+    const prevContextUsed = session.contextUsage?.used;
+    let contextUsageUpdated = false;
     const nextActivityTs = (candidate?: number): number => {
       const base = candidate ?? Date.now();
       lastActivityTs = Math.max(lastActivityTs + 1, base);
@@ -1183,6 +1190,7 @@ export class SessionManager {
           }
         },
         onContextUsage: (contextUsage) => {
+          contextUsageUpdated = true;
           if (
             session.contextUsage?.used !== contextUsage.used ||
             session.contextUsage?.size !== contextUsage.size
@@ -1217,6 +1225,32 @@ export class SessionManager {
           }
           if (!assistantTurn.content && result.response) {
             assistantTurn.content = result.response;
+          }
+          if (isCompactCommand && result.status === 'done' && !assistantTurn.content.trim()) {
+            const usageBefore = result.usage
+              ? (result.usage.inputTokens || 0) + (result.usage.cacheReadTokens || 0)
+              : 0;
+            const beforeTokens =
+              prevContextUsed && prevContextUsed > 0
+                ? prevContextUsed
+                : usageBefore > 0
+                  ? usageBefore
+                  : undefined;
+            const afterTokens =
+              contextUsageUpdated && session.contextUsage?.used !== undefined
+                ? session.contextUsage.used
+                : undefined;
+            const contextSize = session.contextUsage?.size;
+            const summaryTokens =
+              result.usage?.outputTokens && result.usage.outputTokens > 0
+                ? result.usage.outputTokens
+                : undefined;
+            assistantTurn.compaction = {
+              ...(beforeTokens !== undefined ? { beforeTokens } : {}),
+              ...(afterTokens !== undefined ? { afterTokens } : {}),
+              ...(contextSize !== undefined ? { contextSize } : {}),
+              ...(summaryTokens !== undefined ? { summaryTokens } : {}),
+            };
           }
           assistantTurn.status = result.status;
           assistantTurn.error = result.error;

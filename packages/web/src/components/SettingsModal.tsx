@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Code2,
   Copy,
+  FolderOpen,
   FolderPlus,
   KeyRound,
   LogIn,
@@ -66,6 +67,7 @@ export interface SettingsModalProps {
   onSaveCliSettings: (settings: AntigravityCliSettings) => Promise<void>;
   onAddWorkspace: (path: string, name?: string) => Promise<void>;
   onRemoveWorkspace: (id: string) => Promise<void>;
+  onBrowseWorkspace?: () => void;
 }
 
 const AUTH_METHOD_OPTIONS: Array<{
@@ -255,6 +257,7 @@ export function SettingsModal({
   onSaveCliSettings,
   onAddWorkspace,
   onRemoveWorkspace,
+  onBrowseWorkspace,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('connection');
 
@@ -1766,18 +1769,42 @@ export function SettingsModal({
               <div className="settings-section">
                 <SettingsGroup
                   title="Add a workspace"
-                  desc="Register a project folder so you can start sessions in it."
+                  desc="Pick a project folder from the server or enter a path manually."
+                  action={
+                    onBrowseWorkspace ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={onBrowseWorkspace}
+                      >
+                        <FolderOpen size={14} />
+                        <span>Browse folders…</span>
+                      </button>
+                    ) : undefined
+                  }
                 >
                   <form className="workspace-add-form" onSubmit={handleAddWorkspace}>
-                    <input
-                      type="text"
-                      className="field-input"
-                      placeholder="/path/to/project"
-                      aria-label="Project folder path"
-                      value={newWsPath}
-                      onChange={(e) => setNewWsPath(e.target.value)}
-                      required
-                    />
+                    <div className="workspace-path-row">
+                      <input
+                        type="text"
+                        className="field-input"
+                        placeholder="/path/to/project"
+                        aria-label="Project folder path"
+                        value={newWsPath}
+                        onChange={(e) => setNewWsPath(e.target.value)}
+                        required
+                      />
+                      {onBrowseWorkspace && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          onClick={onBrowseWorkspace}
+                        >
+                          <FolderOpen size={14} />
+                          <span>Browse</span>
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="text"
                       className="field-input"

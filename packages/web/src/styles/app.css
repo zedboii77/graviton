@@ -1983,6 +1983,49 @@
   font-size: 13px;
 }
 
+/* Compaction checkpoint notice (flat, calm, unmistakable) */
+.turn-compaction {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-surface));
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.45;
+  max-width: 100%;
+}
+
+.turn-compaction-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.turn-compaction-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.turn-compaction-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.turn-compaction-detail {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
 /* Errors: calm, red-tinted, inline */
 .tool-error-box {
   padding: 8px 12px;

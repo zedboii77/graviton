@@ -4,6 +4,7 @@ import type {
   AntigravityAuthMethod,
   AntigravityCliSettings,
   ClientEvent,
+  DirectoryBrowseResult,
   ExecutionMode,
   FileTreeNode,
   GoogleSignInStatus,
@@ -183,6 +184,18 @@ export const api = {
     }),
 
   listWorkspaces: () => request<WorkspaceProject[]>('/api/workspaces'),
+  browseDirectories: (dirPath?: string, showHidden = false) => {
+    const params = new URLSearchParams();
+    if (dirPath) params.set('path', dirPath);
+    if (showHidden) params.set('showHidden', '1');
+    const qs = params.toString();
+    return request<DirectoryBrowseResult>(qs ? `/api/workspaces/browse?${qs}` : '/api/workspaces/browse');
+  },
+  createDirectory: (parentPath: string, name: string) =>
+    request<{ path: string; name: string }>('/api/workspaces/mkdir', {
+      method: 'POST',
+      body: JSON.stringify({ parentPath, name }),
+    }),
   addWorkspace: (path: string, name?: string) =>
     request<WorkspaceProject>('/api/workspaces', {
       method: 'POST',

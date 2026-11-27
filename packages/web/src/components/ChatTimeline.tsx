@@ -17,6 +17,7 @@ import {
   GitFork,
   Layers,
   Loader2,
+  Minimize2,
   RotateCcw,
   Search,
   ShieldAlert,
@@ -30,6 +31,7 @@ import {
 import { Logo } from './Logo';
 import {
   computeCacheHitRate,
+  type CompactionSummary,
   type ImageAttachment,
   type MessageTurn,
   type Session,
@@ -735,9 +737,31 @@ function TurnError({ message }: { message: string }) {
   );
 }
 
+function formatCompactionDetail(info: CompactionSummary): string {
+  const { beforeTokens, afterTokens, summaryTokens } = info;
+  if (
+    beforeTokens &&
+    beforeTokens > 0 &&
+    afterTokens !== undefined &&
+    afterTokens >= 0 &&
+    afterTokens < beforeTokens
+  ) {
+    const pct = Math.max(1, Math.round(((beforeTokens - afterTokens) / beforeTokens) * 100));
+    return `Context reduced from ${formatTokens(beforeTokens)} to ${formatTokens(afterTokens)} tokens (${pct}% freed)`;
+  }
+  if (beforeTokens && beforeTokens > 0 && summaryTokens && summaryTokens > 0) {
+    return `Summarized ${formatTokens(beforeTokens)} context into a ${formatTokens(summaryTokens)} checkpoint`;
+  }
+  if (summaryTokens && summaryTokens > 0) {
+    return `Created a ${formatTokens(summaryTokens)} context checkpoint`;
+  }
+  return 'Earlier conversation history was summarized into a checkpoint to free up context.';
+}
+
 const TurnView = React.memo(function TurnView({
   sessionId,
   turn,
+  isCompactCommand,
   userTurnRef,
   onFork,
   onRewind,
@@ -749,6 +773,7 @@ const TurnView = React.memo(function TurnView({
 }: {
   sessionId: string;
   turn: MessageTurn;
+  isCompactCommand?: boolean;
   userTurnRef?: React.RefObject<HTMLElement | null>;
   onFork: (turnId: string) => void;
   onRewind: (turnId: string) => void;
@@ -849,6 +874,21 @@ const TurnView = React.memo(function TurnView({
     ? Math.round(computeCacheHitRate(turn.usage.inputTokens, turn.usage.cacheReadTokens) * 100)
     : 0;
 
+  const effectiveCompaction: CompactionSummary | undefined = useMemo(() => {
+    if (turn.compaction) return turn.compaction;
+    if (isCompactCommand && turn.status === 'done' && !turn.content.trim() && !turn.error) {
+      const before = turn.usage
+        ? (turn.usage.inputTokens || 0) + (turn.usage.cacheReadTokens || 0)
+        : 0;
+      const summaryTokens = turn.usage?.outputTokens || 0;
+      return {
+        ...(before > 0 ? { beforeTokens: before } : {}),
+        ...(summaryTokens > 0 ? { summaryTokens } : {}),
+      };
+    }
+    return undefined;
+  }, [turn.compaction, isCompactCommand, turn.status, turn.content, turn.error, turn.usage]);
+
   return (
     <article className="turn turn-assistant">
       {hasActivity && (
@@ -873,10 +913,24 @@ const TurnView = React.memo(function TurnView({
         </div>
       )}
 
+      {effectiveCompaction && !turn.content && !turn.error && (
+        <div className="turn-compaction" role="status">
+          <span className="turn-compaction-icon" aria-hidden="true">
+            <Minimize2 size={14} />
+          </span>
+          <div className="turn-compaction-body">
+            <span className="turn-compaction-title">Conversation compacted</span>
+            <span className="turn-compaction-detail">
+              {formatCompactionDetail(effectiveCompaction)}
+            </span>
+          </div>
+        </div>
+      )}
+
       {turn.status === 'streaming' && !turn.content && !hasActivity && (
         <div className="streaming-placeholder">
           <Loader2 size={14} className="spin" />
-          <span>Thinking…</span>
+          <span>{isCompactCommand ? 'Compacting conversation…' : 'Thinking…'}</span>
         </div>
       )}
 
@@ -1238,21 +1292,30 @@ export const ChatTimeline = React.memo(function ChatTimeline({
               </button>
             </div>
           )}
-          {visibleTurns.map((turn) => (
-            <TurnView
-              key={turn.id}
-              sessionId={session.id}
-              turn={turn}
-              userTurnRef={turn.id === lastUserTurnId ? lastUserTurnRef : undefined}
-              onFork={onForkFromTurn}
-              onRewind={onRewindToTurn}
-              onSubmitUiAnswer={onSubmitUiAnswer}
-              onRunShellCommand={onRunShellCommand}
-              onOpenFile={onOpenFile}
-              onOpenImage={setLightboxImage}
-              onLoadToolDetails={onLoadToolDetails}
-            />
-          ))}
+          {visibleTurns.map((turn, idx) => {
+            const globalIdx = hiddenTurnCount + idx;
+            const prevTurn = globalIdx > 0 ? turns[globalIdx - 1] : undefined;
+            const isCompactCommand =
+              turn.role === 'assistant' &&
+              prevTurn?.role === 'user' &&
+              /^\/compact(?:\s|$)/i.test(prevTurn.content.trim());
+            return (
+              <TurnView
+                key={turn.id}
+                sessionId={session.id}
+                turn={turn}
+                isCompactCommand={isCompactCommand}
+                userTurnRef={turn.id === lastUserTurnId ? lastUserTurnRef : undefined}
+                onFork={onForkFromTurn}
+                onRewind={onRewindToTurn}
+                onSubmitUiAnswer={onSubmitUiAnswer}
+                onRunShellCommand={onRunShellCommand}
+                onOpenFile={onOpenFile}
+                onOpenImage={setLightboxImage}
+                onLoadToolDetails={onLoadToolDetails}
+              />
+            );
+          })}
         </div>
       </div>
 

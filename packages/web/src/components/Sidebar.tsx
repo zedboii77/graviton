@@ -52,6 +52,7 @@ export interface SidebarProps {
   onArchiveSession: (id: string) => void;
   onForkSession: (id: string) => void;
   onDeleteSession: (id: string) => void;
+  onAddProject: () => void;
   onOpenSettings: () => void;
   onOpenCommandPalette: () => void;
   runtime: RuntimeStatus | null;
@@ -83,6 +84,7 @@ export const Sidebar = memo(function Sidebar({
   onArchiveSession,
   onForkSession,
   onDeleteSession,
+  onAddProject,
   onOpenSettings,
   runtime,
   quota,
@@ -324,9 +326,12 @@ export const Sidebar = memo(function Sidebar({
             <button
               type="button"
               className="icon-btn xs"
-              title="Add or manage projects"
-              aria-label="Add or manage projects"
-              onClick={onOpenSettings}
+              title="Add project folder"
+              aria-label="Add project folder"
+              onClick={() => {
+                onAddProject();
+                onClose();
+              }}
             >
               <Plus size={14} />
             </button>
