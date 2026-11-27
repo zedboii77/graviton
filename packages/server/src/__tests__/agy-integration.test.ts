@@ -194,7 +194,8 @@ describe('spawn arguments, identity and environment', () => {
         title: 'Graviton',
         version: SERVER_VERSION,
       });
-      assert.notEqual(SERVER_VERSION, '0.2.0');
+      assert.match(SERVER_VERSION, /^\d+\.\d+\.\d+/);
+      assert.notEqual(SERVER_VERSION, '0.0.0');
       assert.deepEqual(init.params?.clientCapabilities, {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,

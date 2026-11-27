@@ -1262,8 +1262,15 @@ export function SettingsModal({
         <header className="modal-header settings-modal-header">
           <div className="modal-title-row">
             <h2>Settings</h2>
-            {runtime?.agyVersion && (
-              <span className="settings-header-meta">agy {runtime.agyVersion}</span>
+            {(updates?.graviton.currentVersion || runtime?.agyVersion) && (
+              <span className="settings-header-meta">
+                {[
+                  updates?.graviton.currentVersion ? `v${updates.graviton.currentVersion}` : '',
+                  runtime?.agyVersion ? `agy ${runtime.agyVersion}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
             )}
           </div>
           <button
@@ -2892,6 +2899,10 @@ export function SettingsModal({
                         </span>
                       ) : updates?.graviton.updateAvailable ? (
                         <span className="settings-update-avail">
+                          {updates.graviton.latestVersion &&
+                          updates.graviton.latestVersion !== updates.graviton.currentVersion
+                            ? `v${updates.graviton.currentVersion} → v${updates.graviton.latestVersion} · `
+                            : ''}
                           {updates.graviton.behindCount ?? 1} new commit
                           {(updates.graviton.behindCount ?? 1) === 1 ? '' : 's'}
                           {updates.graviton.latestCommit ? ` (${updates.graviton.latestCommit})` : ''}

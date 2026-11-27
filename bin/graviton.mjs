@@ -8,8 +8,19 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 
+function readVersion() {
+  try {
+    const raw = fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8');
+    const pkg = JSON.parse(raw);
+    if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+  } catch {
+    // Fall through
+  }
+  return '0.0.0';
+}
+
 function printHelp() {
-  console.log(`Graviton — Antigravity WebUI (agy)
+  console.log(`Graviton v${readVersion()} — Antigravity WebUI (agy)
 
 Usage:
   graviton [options]
@@ -22,6 +33,7 @@ Options:
   --agy-bin <path>            Path or name of agy executable (default: agy)
   --ui-password <secret>      Optional WebUI access password (prefer GRAVITON_PASSWORD or --ui-password-file)
   --ui-password-file <path>   Read WebUI access password from a file
+  -v, --version               Print Graviton version and exit
   -h, --help                  Show this help message
 `);
 }
@@ -34,6 +46,11 @@ function parseArgs(argv) {
 
     if (arg === '--help' || arg === '-h') {
       printHelp();
+      process.exit(0);
+    }
+
+    if (arg === '--version' || arg === '-v') {
+      console.log(`graviton v${readVersion()}`);
       process.exit(0);
     }
 

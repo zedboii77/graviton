@@ -1,6 +1,6 @@
 {
   "name": "graviton",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "private": true,
   "description": "Graviton — Antigravity WebUI harness for driving Google Antigravity CLI (agy)",
@@ -18,7 +18,8 @@
     "build": "npm run build --workspace=@graviton/shared && npm run build --workspace=@graviton/server && npm run build --workspace=@graviton/web",
     "start": "node ./bin/graviton.mjs",
     "test": "npm run test --workspace=@graviton/server",
-    "typecheck": "npm run typecheck --workspace=@graviton/shared && npm run typecheck --workspace=@graviton/server && npm run typecheck --workspace=@graviton/web"
+    "typecheck": "npm run typecheck --workspace=@graviton/shared && npm run typecheck --workspace=@graviton/server && npm run typecheck --workspace=@graviton/web",
+    "version:bump": "node ./scripts/bump-version.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

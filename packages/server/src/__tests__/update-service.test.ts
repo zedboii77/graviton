@@ -1,16 +1,23 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import type { UpdatesStatus } from '@graviton/shared';
 import {
   UpdateService,
   detectAgyManifestPlatform,
   type CommandRunner,
 } from '../services/update-service.js';
+import { SERVER_VERSION } from '../version.js';
 import { startServer } from '../index.js';
 import { writeFakeAgy } from './fake-agy.js';
+
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 
 describe('UpdateService (agy CLI & Graviton check + auto-update)', () => {
   it('detects release manifest platforms accurately', () => {
@@ -193,6 +200,103 @@ describe('UpdateService (agy CLI & Graviton check + auto-update)', () => {
       assert.equal(afterRestart.settings.autoUpdateGraviton, true);
     } finally {
       await srv.close();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps monorepo package manifests and CLI --version in lockstep with SERVER_VERSION', async () => {
+    const manifestPaths = [
+      'package.json',
+      'packages/shared/package.json',
+      'packages/server/package.json',
+      'packages/web/package.json',
+    ];
+    for (const rel of manifestPaths) {
+      const pkg = JSON.parse(await readFile(path.join(REPO_ROOT, rel), 'utf8')) as {
+        version?: string;
+      };
+      assert.equal(pkg.version, SERVER_VERSION, `${rel} version must match SERVER_VERSION`);
+    }
+
+    const { stdout } = await execFileAsync(process.execPath, [
+      path.join(REPO_ROOT, 'bin/graviton.mjs'),
+      '--version',
+    ]);
+    assert.equal(stdout.trim(), `graviton v${SERVER_VERSION}`);
+  });
+
+  it('bumps all workspace manifests and package-lock.json via scripts/bump-version.mjs', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'gc-bump-'));
+    try {
+      await mkdir(path.join(tmp, 'packages/shared'), { recursive: true });
+      await mkdir(path.join(tmp, 'packages/server'), { recursive: true });
+      await mkdir(path.join(tmp, 'packages/web'), { recursive: true });
+
+      await writeFile(
+        path.join(tmp, 'package.json'),
+        JSON.stringify({ name: 'graviton', version: '0.1.0' }, null, 2),
+      );
+      await writeFile(
+        path.join(tmp, 'packages/shared/package.json'),
+        JSON.stringify({ name: '@graviton/shared', version: '0.1.0' }, null, 2),
+      );
+      await writeFile(
+        path.join(tmp, 'packages/server/package.json'),
+        JSON.stringify({ name: '@graviton/server', version: '0.1.0' }, null, 2),
+      );
+      await writeFile(
+        path.join(tmp, 'packages/web/package.json'),
+        JSON.stringify({ name: '@graviton/web', version: '0.1.0' }, null, 2),
+      );
+      await writeFile(
+        path.join(tmp, 'package-lock.json'),
+        JSON.stringify(
+          {
+            name: 'graviton',
+            version: '0.1.0',
+            lockfileVersion: 3,
+            packages: {
+              '': { name: 'graviton', version: '0.1.0' },
+              'packages/shared': { name: '@graviton/shared', version: '0.1.0' },
+              'packages/server': { name: '@graviton/server', version: '0.1.0' },
+              'packages/web': { name: '@graviton/web', version: '0.1.0' },
+            },
+          },
+          null,
+          2,
+        ),
+      );
+
+      const script = path.join(REPO_ROOT, 'scripts/bump-version.mjs');
+
+      // Dry run does not mutate disk
+      await execFileAsync(process.execPath, [script, 'minor', '--dry-run', '--root', tmp]);
+      assert.equal(JSON.parse(await readFile(path.join(tmp, 'package.json'), 'utf8')).version, '0.1.0');
+
+      // Real minor bump updates all manifests + lockfile
+      await execFileAsync(process.execPath, [script, 'minor', '--root', tmp]);
+      for (const rel of [
+        'package.json',
+        'packages/shared/package.json',
+        'packages/server/package.json',
+        'packages/web/package.json',
+      ]) {
+        assert.equal(JSON.parse(await readFile(path.join(tmp, rel), 'utf8')).version, '0.2.0');
+      }
+      const lock = JSON.parse(await readFile(path.join(tmp, 'package-lock.json'), 'utf8')) as {
+        version: string;
+        packages: Record<string, { version: string }>;
+      };
+      assert.equal(lock.version, '0.2.0');
+      assert.equal(lock.packages[''].version, '0.2.0');
+      assert.equal(lock.packages['packages/shared'].version, '0.2.0');
+      assert.equal(lock.packages['packages/server'].version, '0.2.0');
+      assert.equal(lock.packages['packages/web'].version, '0.2.0');
+
+      // Patch bump increments to 0.2.1
+      await execFileAsync(process.execPath, [script, 'patch', '--root', tmp]);
+      assert.equal(JSON.parse(await readFile(path.join(tmp, 'package.json'), 'utf8')).version, '0.2.1');
+    } finally {
       await rm(tmp, { recursive: true, force: true });
     }
   });
