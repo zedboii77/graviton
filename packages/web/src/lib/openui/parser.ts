@@ -348,43 +348,71 @@ function tokenizeOpenUi(source: string): { tokens: Tok[]; errors: string[] } {
 // Recursive-descent AST & evaluator
 // ============================================================
 
+interface AstCallArg {
+  name?: string;
+  expr: AstExpr;
+}
+
 type AstExpr =
   | { kind: 'literal'; value: string | number | boolean | null }
   | { kind: 'ref'; name: string; line: number }
   | { kind: 'array'; items: AstExpr[] }
   | { kind: 'object'; entries: Array<[string, AstExpr]> }
-  | { kind: 'call'; name: string; args: AstExpr[]; line: number };
+  | { kind: 'call'; name: string; args: AstCallArg[]; line: number };
 
-const KNOWN_COMPONENTS = new Set([
-  'Stack',
-  'Row',
-  'Card',
-  'Tabs',
-  'Tab',
-  'Details',
-  'Text',
-  'Badge',
-  'Callout',
-  'KeyValue',
-  'Table',
-  'Stat',
-  'Progress',
-  'Steps',
-  'BarChart',
-  'LineChart',
-  'Series',
-  'Choice',
-  'Input',
-  'DateInput',
-  'Slider',
-  'Button',
-]);
+const COMPONENT_PARAMS: Record<string, readonly string[]> = {
+  Stack: ['children'],
+  Row: ['children'],
+  Card: ['title', 'children'],
+  Tabs: ['tabs'],
+  Tab: ['label', 'children'],
+  Details: ['title', 'children'],
+  Text: ['markdown'],
+  Badge: ['label', 'tone'],
+  Callout: ['markdown', 'tone', 'title'],
+  KeyValue: ['items'],
+  Table: ['columns', 'rows'],
+  Stat: ['label', 'value', 'delta', 'tone'],
+  Progress: ['label', 'value', 'max'],
+  Steps: ['items', 'direction'],
+  BarChart: ['labels', 'series', 'unit', 'whole'],
+  LineChart: ['labels', 'series', 'unit'],
+  Series: ['name', 'values'],
+  Choice: ['name', 'options', 'label', 'multiple'],
+  Input: ['name', 'label', 'placeholder', 'multiline'],
+  Slider: ['name', 'min', 'max', 'label', 'step', 'value', 'unit'],
+  DateInput: ['name', 'label', 'time', 'value'],
+  Button: ['label', 'variant', 'value'],
+};
+
+const COMPONENT_PARAM_ALIASES: Record<string, Record<string, number>> = {
+  Tabs: { children: 0 },
+  Tab: { title: 0 },
+  Details: { label: 0 },
+  Text: { text: 0, content: 0 },
+  Badge: { text: 0 },
+  Callout: { text: 0, content: 0 },
+  Stat: { title: 0 },
+  Progress: { title: 0 },
+  Series: { label: 0 },
+  Button: { text: 0 },
+};
+
+const KNOWN_COMPONENTS = new Set(Object.keys(COMPONENT_PARAMS));
+
+function lookupParamIndex(componentName: string, paramName: string): number {
+  const schema = COMPONENT_PARAMS[componentName];
+  if (!schema) return -1;
+  const direct = schema.indexOf(paramName);
+  if (direct >= 0) return direct;
+  const alias = COMPONENT_PARAM_ALIASES[componentName]?.[paramName];
+  return alias !== undefined ? alias : -1;
+}
 
 class OpenUiParser {
   private readonly tokens: Tok[];
   private pos = 0;
   readonly errors: string[] = [];
-  private readonly namedArgWarnings: string[] = [];
 
   constructor(tokens: Tok[], initialErrors: string[]) {
     this.tokens = tokens;
@@ -451,11 +479,6 @@ class OpenUiParser {
       }
     }
 
-    if (this.namedArgWarnings.length > 0) {
-      const unique = [...new Set(this.namedArgWarnings)];
-      this.errors.unshift(`Named arguments aren't supported: pass ${unique.join(', ')} by position`);
-    }
-
     return statements;
   }
 
@@ -497,14 +520,6 @@ class OpenUiParser {
         return this.parseCall(tok.value, tok.line);
       }
 
-      // Check for accidental named argument in call context: `label: "value"`
-      if (this.peek().kind === 'colon') {
-        this.namedArgWarnings.push(tok.value);
-        this.consume(); // ':'
-        this.skipNewlines();
-        return this.parseExpr();
-      }
-
       return { kind: 'ref', name: tok.value, line: tok.line };
     }
 
@@ -514,13 +529,23 @@ class OpenUiParser {
 
   private parseCall(name: string, line: number): AstExpr {
     this.consume(); // '('
-    const args: AstExpr[] = [];
+    const args: AstCallArg[] = [];
     this.skipNewlines();
 
     while (this.peek().kind !== 'rparen' && this.peek().kind !== 'eof') {
+      let argName: string | undefined;
+      if (
+        this.peek().kind === 'ident' &&
+        (this.peek(1).kind === 'colon' || this.peek(1).kind === 'equals')
+      ) {
+        argName = this.consume().value;
+        this.consume(); // ':' or '='
+        this.skipNewlines();
+      }
+
       const arg = this.parseExpr();
       if (arg) {
-        args.push(arg);
+        args.push(argName !== undefined ? { name: argName, expr: arg } : { expr: arg });
       } else {
         // Recover to comma or rparen
         while (
@@ -701,7 +726,22 @@ function resolveExpr(
     }
 
     case 'call': {
-      const args = expr.args.map((arg) => resolveExpr(arg, statements, visiting, usedNames, errors, dropped));
+      const args: UiValue[] = [];
+      let positionalIdx = 0;
+      for (const arg of expr.args) {
+        const val = resolveExpr(arg.expr, statements, visiting, usedNames, errors, dropped);
+        if (arg.name === undefined) {
+          while (args.length < positionalIdx) args.push(null);
+          args[positionalIdx] = val;
+          positionalIdx += 1;
+        } else {
+          const idx = lookupParamIndex(expr.name, arg.name);
+          if (idx >= 0) {
+            while (args.length <= idx) args.push(null);
+            args[idx] = val;
+          }
+        }
+      }
       if (!KNOWN_COMPONENTS.has(expr.name)) {
         dropped.push(`Unknown component "${expr.name}" at line ${expr.line}`);
       }

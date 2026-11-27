@@ -667,4 +667,84 @@ rl.on('line', async (line) => {
       await rm(tmpData, { recursive: true, force: true });
     }
   });
+
+  it('AcpCliDriver sends attached markdown/text quotes as separate ACP text blocks with safe fences', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'graviton-acp-quotes-'));
+    const logFile = path.join(tmpDir, 'rpc.log');
+    try {
+      const binPath = path.join(tmpDir, 'fake-agy.mjs');
+      const script = `#!/usr/bin/env node
+import readline from 'node:readline';
+import { appendFileSync } from 'node:fs';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }));
+  } else if (msg.method === 'authenticate') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-q-1' } }));
+  } else if (msg.method === 'session/prompt') {
+    appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(msg.params.prompt) + '\\n');
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
+  } else if (msg.id !== undefined) {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  }
+});
+`;
+      await writeFile(binPath, script, 'utf8');
+      await chmod(binPath, 0o755);
+
+      const driver = new AcpCliDriver(binPath, {
+        profileDir: path.join(tmpDir, 'profile'),
+        userHome: tmpDir,
+        getAuth: () => PERSONAL_AUTH,
+      });
+
+      const sm = new SessionManager(tmpDir, () => driver, () => {});
+      await sm.init();
+      const session = await sm.create({ workspaceId: 'ws-q', cwd: tmpDir });
+
+      await sm.sendPrompt(session.id, 'Summarize the attached notes', undefined, undefined, [
+        {
+          id: 'note-1',
+          source: 'notes.md',
+          kind: 'file',
+          mimeType: 'text/markdown',
+          text: '# Title\n\n```ts\nconst x = 1;\n```',
+        },
+      ]);
+
+      for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        if (sm.get(session.id)?.status === 'idle') break;
+      }
+
+      const updated = sm.get(session.id)!;
+      assert.equal(updated.turns[0].content, 'Summarize the attached notes');
+      assert.equal(updated.turns[0].quotes?.length, 1);
+      assert.equal(updated.turns[0].quotes?.[0].source, 'notes.md');
+
+      const exported = sm.exportSessionMarkdown(session.id);
+      assert.match(exported, /\*\*Attached files:\*\* `notes\.md`/);
+
+      const sentBlocks = JSON.parse((await readFile(logFile, 'utf8')).trim()) as Array<{
+        type: string;
+        text?: string;
+      }>;
+      assert.equal(sentBlocks.length, 2);
+      assert.equal(sentBlocks[0].type, 'text');
+      assert.equal(sentBlocks[0].text, 'Summarize the attached notes');
+      assert.equal(sentBlocks[1].type, 'text');
+      assert.match(sentBlocks[1].text ?? '', /Context from `notes\.md`:/);
+      assert.match(sentBlocks[1].text ?? '', /````\n# Title/);
+      assert.match(sentBlocks[1].text ?? '', /const x = 1;/);
+
+      await driver.dispose();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

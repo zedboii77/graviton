@@ -276,12 +276,25 @@ describe('Graviton HTTP API', () => {
               dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
             },
           ],
+          quotes: [
+            {
+              id: 'note-1',
+              source: 'Workspace Notes',
+              kind: 'note',
+              mimeType: 'text/markdown',
+              text: '# Project Notes\n\n- Keep attachments out of bubble text',
+            },
+          ],
         }),
       });
       assert.equal(promptRes.status, 200);
       const sentSession = (await promptRes.json()) as Session;
+      assert.equal(sentSession.turns[0].content, 'Inspect this workspace');
       assert.equal(sentSession.turns[0].images?.length, 1);
       assert.equal(sentSession.turns[0].images?.[0].name, 'screenshot.png');
+      assert.equal(sentSession.turns[0].quotes?.length, 1);
+      assert.equal(sentSession.turns[0].quotes?.[0].source, 'Workspace Notes');
+      assert.equal(sentSession.turns[0].quotes?.[0].kind, 'note');
 
       // 3b. Enqueue & delete queued prompt while session is running
       const queueRes = await fetch(`${base}/api/sessions/${session.id}/queue`, {

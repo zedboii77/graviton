@@ -35,6 +35,7 @@ import {
   type CompactionSummary,
   type ImageAttachment,
   type MessageTurn,
+  type QuoteContext,
   type Session,
   type SubagentActivity,
   type ThinkingBlock,
@@ -770,6 +771,7 @@ const TurnView = React.memo(function TurnView({
   onRunShellCommand,
   onOpenFile,
   onOpenImage,
+  onOpenQuote,
   onLoadToolDetails,
 }: {
   sessionId: string;
@@ -782,6 +784,7 @@ const TurnView = React.memo(function TurnView({
   onRunShellCommand: (cmd: string) => void;
   onOpenFile: (path: string, line?: number) => void;
   onOpenImage: (img: ImageAttachment) => void;
+  onOpenQuote: (quote: QuoteContext) => void;
   onLoadToolDetails?: (sessionId: string, turnId: string, toolId: string) => Promise<ToolCallDetails | null>;
 }) {
   const [copied, setCopied] = useState(false);
@@ -812,9 +815,14 @@ const TurnView = React.memo(function TurnView({
 
   if (turn.role === 'user') {
     const hasImages = Boolean(turn.images && turn.images.length > 0);
-    const hideDefaultImagePlaceholder =
-      hasImages && turn.content.trim() === 'Please inspect the attached image(s).';
-    const showCopy = !hideDefaultImagePlaceholder && Boolean(turn.content.trim());
+    const hasAttachments = Boolean(turn.attachments && turn.attachments.length > 0);
+    const hasQuotes = Boolean(turn.quotes && turn.quotes.length > 0);
+    const trimmedContent = turn.content.trim();
+    const hideDefaultPlaceholder =
+      (hasImages && trimmedContent === 'Please inspect the attached image(s).') ||
+      (hasQuotes && trimmedContent === 'Please review the attached file(s).') ||
+      ((hasImages || hasQuotes) && trimmedContent === 'Please inspect the attached file(s).');
+    const showCopy = !hideDefaultPlaceholder && Boolean(trimmedContent);
 
     return (
       <article ref={userTurnRef} className="turn turn-user">
@@ -839,12 +847,12 @@ const TurnView = React.memo(function TurnView({
               ))}
             </div>
           )}
-          {!hideDefaultImagePlaceholder && turn.content && (
+          {!hideDefaultPlaceholder && turn.content && (
             <div className="user-bubble-text">{turn.content}</div>
           )}
-          {turn.attachments && turn.attachments.length > 0 && (
+          {(hasAttachments || hasQuotes) && (
             <div className="attachment-chips">
-              {turn.attachments.map((att) => (
+              {turn.attachments?.map((att) => (
                 <button
                   key={att}
                   type="button"
@@ -853,9 +861,32 @@ const TurnView = React.memo(function TurnView({
                   onClick={() => onOpenFile(att)}
                 >
                   <FileTypeIcon path={att} size={12.5} />
-                  <span>{att.split('/').pop() || att}</span>
+                  <span className="attachment-label">{att.split('/').pop() || att}</span>
                 </button>
               ))}
+              {turn.quotes?.map((q) => {
+                const label = q.filePath
+                  ? `${q.filePath.split('/').pop() || q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`
+                  : q.source;
+                const fullTitle = q.filePath
+                  ? `${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`
+                  : q.source;
+                const iconPath =
+                  q.filePath ||
+                  (q.kind === 'note' || q.mimeType === 'text/markdown' ? 'notes.md' : q.source);
+                return (
+                  <button
+                    key={q.id}
+                    type="button"
+                    className="attachment-chip clickable"
+                    title={`View ${fullTitle}`}
+                    onClick={() => onOpenQuote(q)}
+                  >
+                    <FileTypeIcon path={iconPath} size={12.5} />
+                    <span className="attachment-label">{label}</span>
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -1076,6 +1107,9 @@ export const ChatTimeline = React.memo(function ChatTimeline({
 
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<ImageAttachment | null>(null);
+  const [previewQuote, setPreviewQuote] = useState<QuoteContext | null>(null);
+  const [previewQuoteRaw, setPreviewQuoteRaw] = useState(false);
+  const [quoteCopied, setQuoteCopied] = useState(false);
 
   const sessionId = session?.id ?? null;
   const [windowState, setWindowState] = useState<{ sessionId: string | null; count: number }>({
@@ -1236,13 +1270,22 @@ export const ChatTimeline = React.memo(function ChatTimeline({
   ]);
 
   useEffect(() => {
-    if (!lightboxImage) return;
+    if (!lightboxImage && !previewQuote) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLightboxImage(null);
+      if (e.key === 'Escape') {
+        setLightboxImage(null);
+        setPreviewQuote(null);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [lightboxImage]);
+  }, [lightboxImage, previewQuote]);
+
+  const handleOpenQuote = useCallback((quote: QuoteContext) => {
+    setPreviewQuote(quote);
+    setPreviewQuoteRaw(false);
+    setQuoteCopied(false);
+  }, []);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
@@ -1320,6 +1363,7 @@ export const ChatTimeline = React.memo(function ChatTimeline({
                   onRunShellCommand={onRunShellCommand}
                   onOpenFile={onOpenFile}
                   onOpenImage={setLightboxImage}
+                  onOpenQuote={handleOpenQuote}
                   onLoadToolDetails={onLoadToolDetails}
                 />
               </ErrorBoundary>
@@ -1369,6 +1413,106 @@ export const ChatTimeline = React.memo(function ChatTimeline({
           </div>
         </div>
       )}
+
+      {previewQuote && (() => {
+        const quoteTitle = previewQuote.filePath
+          ? `${previewQuote.filePath}${previewQuote.lineRange ? `:${previewQuote.lineRange}` : ''}`
+          : previewQuote.source;
+        const isMarkdown =
+          previewQuote.kind === 'note' ||
+          previewQuote.mimeType === 'text/markdown' ||
+          /\.(?:md|markdown|mdx)$/i.test(previewQuote.filePath || previewQuote.source);
+        const iconPath =
+          previewQuote.filePath || (isMarkdown ? 'notes.md' : previewQuote.source);
+        return (
+          <div
+            className="oc-lightbox-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={quoteTitle}
+            onClick={() => setPreviewQuote(null)}
+          >
+            <div
+              className="oc-lightbox-card oc-quote-lightbox-card"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="oc-lightbox-head">
+                <span className="oc-quote-lightbox-title">
+                  <FileTypeIcon path={iconPath} size={14} />
+                  <span className="oc-lightbox-name">{quoteTitle}</span>
+                </span>
+                <div className="oc-quote-lightbox-actions">
+                  {isMarkdown && (
+                    <div className="segmented segmented-sm" role="tablist" aria-label="Attachment view">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={!previewQuoteRaw}
+                        className={`segmented-item${!previewQuoteRaw ? ' active' : ''}`}
+                        onClick={() => setPreviewQuoteRaw(false)}
+                      >
+                        Preview
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={previewQuoteRaw}
+                        className={`segmented-item${previewQuoteRaw ? ' active' : ''}`}
+                        onClick={() => setPreviewQuoteRaw(true)}
+                      >
+                        Raw
+                      </button>
+                    </div>
+                  )}
+                  {previewQuote.filePath && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost xs"
+                      onClick={() => {
+                        const target = previewQuote.filePath!;
+                        setPreviewQuote(null);
+                        onOpenFile(target);
+                      }}
+                    >
+                      Open
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="icon-btn xs"
+                    title={quoteCopied ? 'Copied' : 'Copy content'}
+                    aria-label="Copy attached content"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(previewQuote.text).catch(() => {});
+                      setQuoteCopied(true);
+                      window.setTimeout(() => setQuoteCopied(false), 1500);
+                    }}
+                  >
+                    {quoteCopied ? <Check size={14} /> : <Copy size={14} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn xs"
+                    aria-label="Close attachment preview"
+                    onClick={() => setPreviewQuote(null)}
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+              </div>
+              <div className="oc-quote-lightbox-body">
+                {isMarkdown && !previewQuoteRaw ? (
+                  <MarkdownView content={previewQuote.text} onOpenFile={onOpenFile} />
+                ) : (
+                  <pre className="oc-quote-preview-pre">
+                    <code>{previewQuote.text}</code>
+                  </pre>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 });

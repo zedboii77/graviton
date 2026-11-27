@@ -1671,12 +1671,56 @@
   background: var(--bg-canvas);
 }
 
+.oc-quote-lightbox-card {
+  width: min(92vw, 760px);
+  max-height: 85vh;
+}
+
+.oc-quote-lightbox-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.oc-quote-lightbox-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.oc-quote-lightbox-body {
+  padding: 14px 16px;
+  overflow: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  background: var(--bg-canvas);
+}
+
+.oc-quote-preview-pre {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .attachment-chips,
 .composer-attachments {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
   margin-top: 8px;
+}
+
+.attachment-chips:first-child {
+  margin-top: 0;
 }
 
 .composer-attachments {

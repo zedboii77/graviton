@@ -8,6 +8,7 @@ import {
   Clock,
   Compass,
   FileCheck2,
+  FileText,
   MoreHorizontal,
   Paperclip,
   Quote,
@@ -41,6 +42,7 @@ import {
   type SkillDescriptor,
 } from '@graviton/shared';
 import { formatTokens } from '../lib/format';
+import { FileTypeIcon } from '../lib/file-icons';
 import { draftKeyForSession, getComposerDraft, setComposerDraft } from '../lib/composer-drafts';
 import { SecretRequestCard } from './SecretRequestCard';
 
@@ -56,6 +58,7 @@ export interface ComposerProps {
   onAddImage: (img: ImageAttachment) => void;
   onRemoveImage: (id: string) => void;
   quotes: QuoteContext[];
+  onAddQuote: (quote: QuoteContext) => void;
   onRemoveQuote: (id: string) => void;
   models: ModelDescriptor[];
   skills: SkillDescriptor[];
@@ -69,6 +72,7 @@ export interface ComposerProps {
     prompt: string,
     attachments?: string[],
     images?: ImageAttachment[],
+    quotes?: QuoteContext[],
   ) => void;
   onCancel: () => void;
   onResolvePermission: (permissionId: string, optionId: string) => void;
@@ -135,6 +139,59 @@ function ModeIcon({ mode, size = 14 }: { mode: ExecutionMode; size?: number }) {
   }
 }
 
+const MAX_TEXT_ATTACHMENT_BYTES = 2 * 1024 * 1024; // 2 MiB
+const TEXT_ATTACHMENT_EXTS = new Set([
+  'md', 'markdown', 'mdx', 'txt', 'log', 'csv', 'tsv',
+  'json', 'jsonc', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'env',
+  'xml', 'html', 'htm', 'css', 'scss', 'less',
+  'js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts',
+  'py', 'rb', 'go', 'rs', 'java', 'kt', 'swift', 'c', 'h', 'cpp', 'hpp', 'cs', 'php',
+  'sh', 'bash', 'zsh', 'sql', 'graphql', 'diff', 'patch',
+]);
+const TEXT_ATTACHMENT_MIMES = new Set([
+  'application/json',
+  'application/xml',
+  'application/yaml',
+  'application/x-yaml',
+  'application/javascript',
+  'application/x-javascript',
+  'application/typescript',
+  'application/sql',
+]);
+
+function isMarkdownFilename(name: string): boolean {
+  return /\.(?:md|markdown|mdx)$/i.test(name);
+}
+
+function isTextOrMarkdownFile(file: File): boolean {
+  if (file.type.startsWith('text/') || TEXT_ATTACHMENT_MIMES.has(file.type)) return true;
+  const dot = file.name.lastIndexOf('.');
+  if (dot > 0) {
+    const ext = file.name.slice(dot + 1).toLowerCase();
+    if (TEXT_ATTACHMENT_EXTS.has(ext)) return true;
+  }
+  return false;
+}
+
+async function readFileAsQuoteAttachment(file: File): Promise<QuoteContext | null> {
+  if (!isTextOrMarkdownFile(file)) return null;
+  if (file.size > MAX_TEXT_ATTACHMENT_BYTES) return null;
+  try {
+    const text = await file.text();
+    if (text.slice(0, 4096).includes('\u0000')) return null;
+    const name = file.name || 'attachment.txt';
+    return {
+      id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      source: name,
+      text,
+      kind: 'file',
+      mimeType: file.type || (isMarkdownFilename(name) ? 'text/markdown' : 'text/plain'),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function readFileAsImageAttachment(file: File): Promise<ImageAttachment | null> {
   if (!file.type.startsWith('image/')) return Promise.resolve(null);
   return new Promise((resolve) => {
@@ -171,6 +228,7 @@ export const Composer = memo(function Composer({
   onAddImage,
   onRemoveImage,
   quotes,
+  onAddQuote,
   onRemoveQuote,
   models,
   skills,
@@ -504,6 +562,9 @@ export const Composer = memo(function Composer({
       if (file.type.startsWith('image/')) {
         const img = await readFileAsImageAttachment(file);
         if (img) onAddImage(img);
+      } else if (isTextOrMarkdownFile(file)) {
+        const doc = await readFileAsQuoteAttachment(file);
+        if (doc) onAddQuote(doc);
       }
     }
   };
@@ -511,8 +572,10 @@ export const Composer = memo(function Composer({
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const items = e.clipboardData?.files;
     if (items && items.length > 0) {
-      const hasImage = Array.from(items).some((f) => f.type.startsWith('image/'));
-      if (hasImage) {
+      const hasSupported = Array.from(items).some(
+        (f) => f.type.startsWith('image/') || isTextOrMarkdownFile(f),
+      );
+      if (hasSupported) {
         e.preventDefault();
         void handleFilesAdded(items);
       }
@@ -648,7 +711,13 @@ export const Composer = memo(function Composer({
                       className="icon-btn xs"
                       title="Steer & send immediately"
                       onClick={() =>
-                        onSendQueuedNow(item.id, item.prompt, item.attachments, item.images)
+                        onSendQueuedNow(
+                          item.id,
+                          item.prompt,
+                          item.attachments,
+                          item.images,
+                          item.quotes,
+                        )
                       }
                     >
                       <Send size={11} />
@@ -1005,30 +1074,44 @@ export const Composer = memo(function Composer({
                   </button>
                 </span>
               ))}
-              {quotes.map((q) => (
-                <span key={q.id} className="attachment-chip quote-chip" title={q.text}>
-                  <Quote size={11} className="attachment-quote-ico" />
-                  <span className="attachment-label">
-                    {q.filePath ? `${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}` : q.source}
+              {quotes.map((q) => {
+                const label = q.filePath
+                  ? `${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`
+                  : q.source;
+                const isFileOrNote = q.kind === 'file' || q.kind === 'note' || !q.filePath;
+                const iconPath =
+                  q.kind === 'note' || q.mimeType === 'text/markdown'
+                    ? 'notes.md'
+                    : q.source;
+                return (
+                  <span key={q.id} className="attachment-chip quote-chip" title={label}>
+                    {q.filePath ? (
+                      <Quote size={11} className="attachment-quote-ico" />
+                    ) : isFileOrNote ? (
+                      <FileTypeIcon path={iconPath} size={12.5} className="attachment-quote-ico" />
+                    ) : (
+                      <FileText size={11} className="attachment-quote-ico" />
+                    )}
+                    <span className="attachment-label">{label}</span>
+                    <button
+                      type="button"
+                      className="attachment-remove"
+                      title={`Remove ${label}`}
+                      aria-label={`Remove ${label}`}
+                      onClick={() => onRemoveQuote(q.id)}
+                    >
+                      <X size={11} />
+                    </button>
                   </span>
-                  <button
-                    type="button"
-                    className="attachment-remove"
-                    title="Remove quote"
-                    aria-label="Remove quote"
-                    onClick={() => onRemoveQuote(q.id)}
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
-              ))}
+                );
+              })}
             </div>
           )}
 
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*"
+            accept="image/*,text/*,.md,.markdown,.mdx,.txt,.json,.yaml,.yml,.toml,.csv,.log,.xml,.sql,.sh,.py,.ts,.tsx,.js,.jsx,.css,.html"
             multiple
             style={{ display: 'none' }}
             onChange={(e) => {
@@ -1063,8 +1146,8 @@ export const Composer = memo(function Composer({
               <button
                 type="button"
                 className="composer-icon-btn"
-                title="Attach an image (or paste / drop)"
-                aria-label="Attach image"
+                title="Attach image or text/markdown file (or paste / drop)"
+                aria-label="Attach file"
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Paperclip size={16} strokeWidth={1.75} />

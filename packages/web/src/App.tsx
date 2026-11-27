@@ -1587,27 +1587,19 @@ export function App() {
 
   const handleSendComposer = useCallback(
     async (behavior: 'send' | 'queue' | 'steer' = 'send', text = '') => {
-      const parts: string[] = [];
-      if (text.trim()) parts.push(text.trim());
-      const currentQuotes = quotesRef.current;
-      if (currentQuotes.length > 0) {
-        parts.push(
-          currentQuotes
-            .map((q) => {
-              const loc = q.filePath
-                ? `${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`
-                : q.source;
-              return `Context from \`${loc}\`:\n\`\`\`\n${q.text}\n\`\`\``;
-            })
-            .join('\n\n'),
-        );
-      }
-      const fullPrompt = parts.join('\n\n');
+      const trimmedText = text.trim();
       const attached = [...attachmentsRef.current];
       const attachedImgs = [...imagesRef.current];
-      if (!fullPrompt && attachedImgs.length === 0) return;
+      const attachedQuotes = [...quotesRef.current];
+      if (!trimmedText && attachedImgs.length === 0 && attachedQuotes.length === 0) return;
 
-      const effectivePrompt = fullPrompt || 'Please inspect the attached image(s).';
+      const effectivePrompt =
+        trimmedText ||
+        (attachedImgs.length > 0 && attachedQuotes.length === 0
+          ? 'Please inspect the attached image(s).'
+          : attachedQuotes.length > 0 && attachedImgs.length === 0
+            ? 'Please review the attached file(s).'
+            : 'Please inspect the attached file(s).');
       const sentDraftKey = activeDraftKeyRef.current;
       clearComposerDraft(sentDraftKey);
       setAttachmentsByKey((prev) => {
@@ -1644,7 +1636,13 @@ export function App() {
 
       if (behavior === 'queue') {
         try {
-          const updated = await api.enqueuePrompt(targetId, effectivePrompt, attached, attachedImgs);
+          const updated = await api.enqueuePrompt(
+            targetId,
+            effectivePrompt,
+            attached,
+            attachedImgs,
+            attachedQuotes,
+          );
           pushToast('Message queued — will send automatically when the current turn finishes.', 'info');
           reconcileSessionFromServer(updated);
         } catch (err) {
@@ -1668,6 +1666,7 @@ export function App() {
         subagents: [],
         ...(attached.length > 0 ? { attachments: attached } : {}),
         ...(attachedImgs.length > 0 ? { images: attachedImgs } : {}),
+        ...(attachedQuotes.length > 0 ? { quotes: attachedQuotes } : {}),
         model: targetSession.model,
         effort: targetSession.effort,
         mode: targetSession.mode,
@@ -1734,8 +1733,8 @@ export function App() {
       try {
         const updated =
           behavior === 'steer'
-            ? await api.steerPrompt(targetId, effectivePrompt, attached, attachedImgs)
-            : await api.sendPrompt(targetId, effectivePrompt, attached, attachedImgs);
+            ? await api.steerPrompt(targetId, effectivePrompt, attached, attachedImgs, attachedQuotes)
+            : await api.sendPrompt(targetId, effectivePrompt, attached, attachedImgs, attachedQuotes);
 
         // If WS turn:added hasn't consumed this optimistic pair yet, consume it now for HTTP reconciliation
         const currentPending = pendingOptimisticRef.current[targetId];
@@ -2442,12 +2441,18 @@ export function App() {
   );
 
   const handleSendQueuedNow = useCallback(
-    (queueId: string, prompt: string, qAttachments?: string[], qImages?: ImageAttachment[]) => {
+    (
+      queueId: string,
+      prompt: string,
+      qAttachments?: string[],
+      qImages?: ImageAttachment[],
+      qQuotes?: QuoteContext[],
+    ) => {
       const id = activeSessionIdRef.current;
       if (!id) return;
       void api
         .removeQueuedPrompt(id, queueId)
-        .then(() => api.steerPrompt(id, prompt, qAttachments, qImages))
+        .then(() => api.steerPrompt(id, prompt, qAttachments, qImages, qQuotes))
         .then((s) => {
           reconcileSessionFromServer(s);
         })
@@ -2709,6 +2714,7 @@ export function App() {
                     onAddImage={handleAddImage}
                     onRemoveImage={handleRemoveImage}
                     quotes={quotes}
+                    onAddQuote={handleAddQuote}
                     onRemoveQuote={handleRemoveQuote}
                     models={models}
                     skills={skills}
@@ -2877,6 +2883,7 @@ export function App() {
                               filePath: q.filePath,
                               lineRange: q.lineRange,
                               text: q.text,
+                              kind: 'quote',
                             });
                             setRightExpanded(false);
                             pushToast(`Quoted ${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`, 'info');
@@ -2931,6 +2938,8 @@ export function App() {
                               id: `note-${Date.now()}`,
                               source: `${activeWorkspaceName} Notes`,
                               text,
+                              kind: 'note',
+                              mimeType: 'text/markdown',
                             });
                             setRightExpanded(false);
                             pushToast('Attached workspace notes to prompt', 'info');

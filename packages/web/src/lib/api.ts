@@ -14,6 +14,7 @@ import type {
   OpenAiModelConfig,
   OpenAiProviderPublicConfig,
   PendingSecretRequest,
+  QuoteContext,
   ReasoningEffort,
   RuntimeStatus,
   SecretAnswerPayload,
@@ -311,20 +312,22 @@ export const api = {
     prompt: string,
     attachments?: string[],
     images?: ImageAttachment[],
+    quotes?: QuoteContext[],
   ) =>
     request<Session>(`/api/sessions/${encodeURIComponent(id)}/prompt?compact=1`, {
       method: 'POST',
-      body: JSON.stringify({ prompt, attachments, images }),
+      body: JSON.stringify({ prompt, attachments, images, quotes }),
     }),
   enqueuePrompt: (
     id: string,
     prompt: string,
     attachments?: string[],
     images?: ImageAttachment[],
+    quotes?: QuoteContext[],
   ) =>
     request<Session>(`/api/sessions/${encodeURIComponent(id)}/queue?compact=1`, {
       method: 'POST',
-      body: JSON.stringify({ prompt, attachments, images }),
+      body: JSON.stringify({ prompt, attachments, images, quotes }),
     }),
   removeQueuedPrompt: (id: string, queueId: string) =>
     request<Session>(
@@ -336,10 +339,11 @@ export const api = {
     prompt: string,
     attachments?: string[],
     images?: ImageAttachment[],
+    quotes?: QuoteContext[],
   ) =>
     request<Session>(`/api/sessions/${encodeURIComponent(id)}/steer?compact=1`, {
       method: 'POST',
-      body: JSON.stringify({ prompt, attachments, images }),
+      body: JSON.stringify({ prompt, attachments, images, quotes }),
     }),
   cancelTurn: (id: string) =>
     request<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/cancel`, {

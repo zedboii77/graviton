@@ -288,6 +288,7 @@ export interface MessageTurn {
   plan?: PlanStep[];
   attachments?: string[];
   images?: ImageAttachment[];
+  quotes?: QuoteContext[];
   model?: string;
   effort?: ReasoningEffort;
   mode?: ExecutionMode;
@@ -576,6 +577,7 @@ export interface QueuedPrompt {
   prompt: string;
   attachments?: string[];
   images?: ImageAttachment[];
+  quotes?: QuoteContext[];
   createdAt: number;
 }
 
@@ -595,6 +597,10 @@ export interface QuoteContext {
   filePath?: string;
   lineRange?: string;
   text: string;
+  /** Visual attachment kind: workspace note, uploaded text/markdown file, or file selection quote. */
+  kind?: 'note' | 'file' | 'quote';
+  /** Optional MIME type for attached text/markdown files (e.g. text/markdown, text/plain). */
+  mimeType?: string;
 }
 
 export interface ImageAttachment {

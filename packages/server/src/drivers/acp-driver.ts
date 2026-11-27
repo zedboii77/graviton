@@ -1147,6 +1147,20 @@ export class AcpCliDriver implements CliDriver {
       slot.subagentMap.clear();
 
       const blocks: Array<Record<string, unknown>> = [{ type: 'text', text: prompt }];
+      if (config.quotes && config.quotes.length > 0) {
+        for (const q of config.quotes) {
+          const loc = q.filePath
+            ? `${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`
+            : q.source;
+          const backtickRuns = q.text.match(/`+/g);
+          const maxRun = backtickRuns ? Math.max(...backtickRuns.map((m) => m.length)) : 0;
+          const fence = '`'.repeat(Math.max(3, maxRun + 1));
+          blocks.push({
+            type: 'text',
+            text: `\n\nContext from \`${loc}\`:\n${fence}\n${q.text}\n${fence}`,
+          });
+        }
+      }
       if (attachments && attachments.length > 0) {
         for (const relPath of attachments) {
           blocks.push({

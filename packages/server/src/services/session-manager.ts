@@ -10,6 +10,7 @@ import {
   type MessageTurn,
   type PermissionOption,
   type QueuedPrompt,
+  type QuoteContext,
   type ReasoningEffort,
   type ServerEvent,
   type Session,
@@ -901,6 +902,17 @@ export class SessionManager {
         lines.push('');
       }
 
+      if (turn.quotes && turn.quotes.length > 0) {
+        const labels = turn.quotes.map((q) => {
+          const loc = q.filePath
+            ? `${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`
+            : q.source;
+          return `\`${loc}\``;
+        });
+        lines.push(`**Attached files:** ${labels.join(', ')}`);
+        lines.push('');
+      }
+
       if (turn.content) {
         lines.push(turn.content);
         lines.push('');
@@ -946,6 +958,7 @@ export class SessionManager {
     prompt: string,
     attachments?: string[],
     images?: ImageAttachment[],
+    quotes?: QuoteContext[],
   ): Promise<Session> {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error(`Session ${sessionId} not found`);
@@ -954,7 +967,7 @@ export class SessionManager {
     if (!trimmed) throw new Error('Prompt cannot be empty');
 
     if (session.status === 'idle' || session.status === 'error') {
-      return this.sendPrompt(sessionId, trimmed, attachments, images);
+      return this.sendPrompt(sessionId, trimmed, attachments, images, quotes);
     }
 
     const queued: QueuedPrompt = {
@@ -962,6 +975,7 @@ export class SessionManager {
       prompt: trimmed,
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
       ...(images && images.length > 0 ? { images } : {}),
+      ...(quotes && quotes.length > 0 ? { quotes } : {}),
       createdAt: Date.now(),
     };
     session.queuedPrompts = [...(session.queuedPrompts ?? []), queued];
@@ -986,6 +1000,7 @@ export class SessionManager {
     prompt: string,
     attachments?: string[],
     images?: ImageAttachment[],
+    quotes?: QuoteContext[],
   ): Promise<Session> {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error(`Session ${sessionId} not found`);
@@ -998,7 +1013,7 @@ export class SessionManager {
       await new Promise((resolve) => setTimeout(resolve, 120));
     }
 
-    return this.sendPrompt(sessionId, trimmed, attachments, images);
+    return this.sendPrompt(sessionId, trimmed, attachments, images, quotes);
   }
 
   async sendPrompt(
@@ -1006,6 +1021,7 @@ export class SessionManager {
     prompt: string,
     attachments?: string[],
     images?: ImageAttachment[],
+    quotes?: QuoteContext[],
   ): Promise<Session> {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error(`Session ${sessionId} not found`);
@@ -1028,6 +1044,7 @@ export class SessionManager {
       subagents: [],
       attachments: attachments && attachments.length > 0 ? attachments : undefined,
       images: images && images.length > 0 ? images : undefined,
+      quotes: quotes && quotes.length > 0 ? quotes : undefined,
       model: session.model,
       effort: session.effort,
       mode: session.mode,
@@ -1070,7 +1087,7 @@ export class SessionManager {
     // Prompts reach agy exactly as typed. Visual-report guidance travels separately, as an
     // Antigravity system-prompt extension at session setup, when the runtime advertises it.
     // Launch asynchronously so HTTP POST returns immediately with streaming state
-    void this.executeTurn(session, assistantTurn, trimmed, attachments, images, driver);
+    void this.executeTurn(session, assistantTurn, trimmed, attachments, images, quotes, driver);
     return session;
   }
 
@@ -1080,6 +1097,7 @@ export class SessionManager {
     prompt: string,
     attachments: string[] | undefined,
     images: ImageAttachment[] | undefined,
+    quotes: QuoteContext[] | undefined,
     driver: CliDriver,
   ): Promise<void> {
     let activeThinkingBlock: ThinkingBlock | null = null;
@@ -1110,6 +1128,7 @@ export class SessionManager {
         cliConversationId: session.cliConversationId,
         ...(session.injectUiGuidance !== false ? { systemPromptAppend: OPENUI_GUIDANCE } : {}),
         ...(images && images.length > 0 ? { images } : {}),
+        ...(quotes && quotes.length > 0 ? { quotes } : {}),
       },
       prompt,
       attachments,
@@ -1340,7 +1359,13 @@ export class SessionManager {
             if (next) {
               this.emitPatch(session, { queuedPrompts: session.queuedPrompts });
               setTimeout(() => {
-                void this.sendPrompt(session.id, next.prompt, next.attachments, next.images);
+                void this.sendPrompt(
+                  session.id,
+                  next.prompt,
+                  next.attachments,
+                  next.images,
+                  next.quotes,
+                );
               }, 150);
             }
           }

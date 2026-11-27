@@ -4,6 +4,7 @@ import type {
   ImageAttachment,
   PermissionRequest,
   PlanStep,
+  QuoteContext,
   ReasoningEffort,
   SubagentActivity,
   TokenUsage,
@@ -23,6 +24,7 @@ export interface DriverSessionConfig {
    */
   systemPromptAppend?: string;
   images?: ImageAttachment[];
+  quotes?: QuoteContext[];
 }
 
 export interface DriverCallbacks {

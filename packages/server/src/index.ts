@@ -15,6 +15,7 @@ import {
   type ImageAttachment,
   type ModelDescriptor,
   type OpenAiModelConfig,
+  type QuoteContext,
   type ReasoningEffort,
   type RuntimeStatus,
   type SecretAnswerPayload,
@@ -1573,12 +1574,14 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             prompt: string;
             attachments?: string[];
             images?: ImageAttachment[];
+            quotes?: QuoteContext[];
           }>(req);
           const updated = await sessionManager.enqueuePrompt(
             sessionId,
             body.prompt,
             body.attachments,
             body.images,
+            body.quotes,
           );
           await sendJson(res, 200, projectSession(updated));
           return;
@@ -1602,12 +1605,14 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             prompt: string;
             attachments?: string[];
             images?: ImageAttachment[];
+            quotes?: QuoteContext[];
           }>(req);
           const updated = await sessionManager.steerPrompt(
             sessionId,
             body.prompt,
             body.attachments,
             body.images,
+            body.quotes,
           );
           await sendJson(res, 200, projectSession(updated));
           return;
@@ -1621,12 +1626,14 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             prompt: string;
             attachments?: string[];
             images?: ImageAttachment[];
+            quotes?: QuoteContext[];
           }>(req);
           const updated = await sessionManager.sendPrompt(
             sessionId,
             body.prompt,
             body.attachments,
             body.images,
+            body.quotes,
           );
           await sendJson(res, 200, projectSession(updated));
           return;
