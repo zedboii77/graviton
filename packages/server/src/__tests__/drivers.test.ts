@@ -523,4 +523,100 @@ rl.on('line', async (line) => {
       await rm(tmpData, { recursive: true, force: true });
     }
   });
+
+  it('SessionManager splits reasoning into chronological thinkingBlocks interleaved with tool calls', async () => {
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'gc-sm-think-'));
+    try {
+      const events: Array<{ type: string; thinkingBlockId?: string; toolId?: string }> = [];
+      const fakeDriver: CliDriver = {
+        async sendPrompt(_cfg, _prompt, _attachments, callbacks) {
+          const base = Date.now();
+          callbacks.onThinkingDelta?.('Inspecting repo ');
+          callbacks.onThinkingDelta?.('layout first.');
+          callbacks.onToolUpdate({
+            id: 'tc-1',
+            name: 'run_command',
+            kind: 'command',
+            status: 'running',
+            title: 'ls -la',
+            startedAt: base,
+          });
+          callbacks.onToolUpdate({
+            id: 'tc-1',
+            name: 'run_command',
+            kind: 'command',
+            status: 'done',
+            title: 'ls -la',
+            startedAt: base + 5,
+            finishedAt: base + 10,
+            durationSeconds: 0.2,
+          });
+          callbacks.onThinkingDelta?.('\n\nNow reading the key files.');
+          callbacks.onToolUpdate({
+            id: 'tc-2',
+            name: 'read_file',
+            kind: 'read',
+            status: 'done',
+            title: 'README.md',
+            startedAt: base,
+          });
+          callbacks.onToolUpdate({
+            id: 'tc-3',
+            name: 'read_file',
+            kind: 'read',
+            status: 'done',
+            title: 'package.json',
+            startedAt: base,
+          });
+          callbacks.onThinkingDelta?.('Ready to summarize.');
+          callbacks.onTextDelta('All done!');
+          callbacks.onTurnComplete({ status: 'done', response: 'All done!' });
+        },
+        async cancelTurn() {},
+        async closeSession() {},
+        async dispose() {},
+      };
+
+      const sm = new SessionManager(tmpData, () => fakeDriver, (evt) => {
+        if (evt.type === 'turn:delta' && evt.thinkingDelta) {
+          events.push({ type: 'think', thinkingBlockId: evt.thinkingBlockId });
+        } else if (evt.type === 'tool:update') {
+          events.push({ type: 'tool', toolId: evt.toolCall.id });
+        }
+      });
+      await sm.init();
+
+      const session = await sm.create({ workspaceId: 'ws-1', cwd: tmpData });
+      await sm.sendPrompt(session.id, 'Inspect project');
+      await new Promise((r) => setTimeout(r, 60));
+
+      const updated = sm.get(session.id)!;
+      const assistant = updated.turns.find((t) => t.role === 'assistant')!;
+      const blocks = assistant.thinkingBlocks ?? [];
+      assert.equal(blocks.length, 3);
+      assert.equal(blocks[0].content, 'Inspecting repo layout first.');
+      assert.equal(blocks[1].content, 'Now reading the key files.');
+      assert.equal(blocks[2].content, 'Ready to summarize.');
+      assert.notEqual(blocks[0].id, blocks[1].id);
+      assert.notEqual(blocks[1].id, blocks[2].id);
+
+      // Strict chronological ordering: think[0] < tc-1 < think[1] < tc-2 < tc-3 < think[2]
+      const [tc1, tc2, tc3] = assistant.toolCalls;
+      assert.ok(blocks[0].startedAt < tc1.startedAt);
+      assert.ok(tc1.startedAt < blocks[1].startedAt);
+      assert.ok(blocks[1].startedAt < tc2.startedAt);
+      assert.ok(tc2.startedAt < tc3.startedAt);
+      assert.ok(tc3.startedAt < blocks[2].startedAt);
+
+      // Streaming WS events flushed think[0] before tc-1 and think[1] before tc-2
+      const firstThinkIdx = events.findIndex((e) => e.type === 'think' && e.thinkingBlockId === blocks[0].id);
+      const tc1Idx = events.findIndex((e) => e.type === 'tool' && e.toolId === 'tc-1');
+      const secondThinkIdx = events.findIndex((e) => e.type === 'think' && e.thinkingBlockId === blocks[1].id);
+      const tc2Idx = events.findIndex((e) => e.type === 'tool' && e.toolId === 'tc-2');
+      assert.ok(firstThinkIdx >= 0 && firstThinkIdx < tc1Idx);
+      assert.ok(tc1Idx < secondThinkIdx && secondThinkIdx < tc2Idx);
+    } finally {
+      await rm(tmpData, { recursive: true, force: true });
+    }
+  });
 });

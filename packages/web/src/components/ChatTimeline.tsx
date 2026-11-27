@@ -33,6 +33,8 @@ import {
   type ImageAttachment,
   type MessageTurn,
   type Session,
+  type SubagentActivity,
+  type ThinkingBlock,
   type ToolCallDetails,
   type ToolCallItem,
 } from '@graviton/shared';
@@ -124,6 +126,13 @@ function summarizeTurnActivity(turn: MessageTurn): ActivitySummary {
     }
   }
 
+  const thinkingCount =
+    turn.thinkingBlocks && turn.thinkingBlocks.length > 0
+      ? turn.thinkingBlocks.length
+      : turn.thinking?.trim()
+        ? 1
+        : 0;
+
   return {
     changedFiles: editedFiles.size,
     additions,
@@ -135,7 +144,7 @@ function summarizeTurnActivity(turn: MessageTurn): ActivitySummary {
     totalItems:
       turn.toolCalls.length +
       turn.subagents.length +
-      (turn.thinking ? 1 : 0) +
+      thinkingCount +
       (turn.plan?.length ? 1 : 0),
   };
 }
@@ -452,6 +461,58 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
   );
 });
 
+const ThinkingRow = React.memo(function ThinkingRow({
+  block,
+  isStreaming,
+}: {
+  block: ThinkingBlock;
+  isStreaming: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const trimmed = block.content.trim();
+  if (!trimmed) return null;
+
+  const preview = trimmed.replace(/\s+/g, ' ').slice(0, 140);
+  const durationSeconds =
+    block.finishedAt && block.startedAt && block.finishedAt > block.startedAt
+      ? (block.finishedAt - block.startedAt) / 1000
+      : undefined;
+
+  return (
+    <div className="oc-act-row oc-act-row-thinking">
+      <button
+        type="button"
+        className="oc-act-row-head"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <span className="oc-act-row-icon">
+          <span className="oc-act-icon-rest">
+            <Brain size={13} className="oc-tool-ico oc-tool-ico-think" />
+          </span>
+          <span className="oc-act-icon-hover">
+            {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          </span>
+        </span>
+        <span className="oc-act-label">Thinking</span>
+        <span className="oc-act-desc" title={preview}>
+          {preview}
+        </span>
+        <span className="oc-act-meta">
+          {durationSeconds !== undefined && durationSeconds >= 0.1 && formatDuration(durationSeconds)}
+          {isStreaming && <Loader2 size={12} className="spin" />}
+        </span>
+      </button>
+      {open && <pre className="oc-act-body oc-act-pre oc-act-thinking-pre">{trimmed}</pre>}
+    </div>
+  );
+});
+
+type ActivityTimelineItem =
+  | { kind: 'thinking'; id: string; startedAt: number; order: number; block: ThinkingBlock }
+  | { kind: 'tool'; id: string; startedAt: number; order: number; tool: ToolCallItem }
+  | { kind: 'subagent'; id: string; startedAt: number; order: number; subagent: SubagentActivity };
+
 const ActivityFold = React.memo(function ActivityFold({
   sessionId,
   turn,
@@ -466,11 +527,55 @@ const ActivityFold = React.memo(function ActivityFold({
   const summary = useMemo(() => summarizeTurnActivity(turn), [turn]);
   // Always collapsed by default — never auto-expand.
   const [expanded, setExpanded] = useState(false);
-  const [thinkingOpen, setThinkingOpen] = useState(false);
+
+  const thinkingBlocks = useMemo<ThinkingBlock[]>(() => {
+    if (turn.thinkingBlocks && turn.thinkingBlocks.length > 0) {
+      return turn.thinkingBlocks.filter((b) => b.content.trim().length > 0);
+    }
+    if (turn.thinking && turn.thinking.trim()) {
+      return [{ id: `${turn.id}-thinking`, content: turn.thinking.trim(), startedAt: turn.createdAt }];
+    }
+    return [];
+  }, [turn.id, turn.createdAt, turn.thinking, turn.thinkingBlocks]);
+
+  const timelineItems = useMemo<ActivityTimelineItem[]>(() => {
+    const items: ActivityTimelineItem[] = [];
+    let order = 0;
+    for (const block of thinkingBlocks) {
+      items.push({
+        kind: 'thinking',
+        id: `think:${block.id}`,
+        startedAt: block.startedAt,
+        order: order++,
+        block,
+      });
+    }
+    for (const tc of turn.toolCalls) {
+      items.push({
+        kind: 'tool',
+        id: `tool:${tc.id}`,
+        startedAt: tc.startedAt,
+        order: order++,
+        tool: tc,
+      });
+    }
+    for (const sa of turn.subagents) {
+      items.push({
+        kind: 'subagent',
+        id: `subagent:${sa.id}`,
+        startedAt: sa.startedAt,
+        order: order++,
+        subagent: sa,
+      });
+    }
+    items.sort((a, b) => a.startedAt - b.startedAt || a.order - b.order);
+    return items;
+  }, [thinkingBlocks, turn.toolCalls, turn.subagents]);
 
   if (summary.totalItems === 0) return null;
 
   const streaming = turn.status === 'streaming';
+  const hasThinking = thinkingBlocks.length > 0;
   const toolCount = turn.toolCalls.length;
   const toolSeconds = turn.toolCalls.reduce((sum, tc) => sum + (tc.durationSeconds ?? 0), 0);
 
@@ -496,9 +601,11 @@ const ActivityFold = React.memo(function ActivityFold({
     parts.push(`${summary.subagents} ${summary.subagents === 1 ? 'subagent' : 'subagents'}`);
   }
   if (parts.length === 0) {
-    parts.push(turn.thinking ? (streaming ? 'Thinking' : 'Thought') : 'Plan');
+    parts.push(hasThinking ? (streaming ? 'Thinking' : 'Thought') : 'Plan');
   }
   if (toolSeconds > 0 && !streaming) parts.push(formatDuration(toolSeconds));
+
+  const lastTimelineId = timelineItems[timelineItems.length - 1]?.id;
 
   return (
     <div className="oc-activity-fold">
@@ -515,7 +622,7 @@ const ActivityFold = React.memo(function ActivityFold({
             <FileEdit size={13} className="oc-tool-ico-edit" />
           ) : summary.commands > 0 ? (
             <Terminal size={13} className="oc-tool-ico-cmd" />
-          ) : turn.thinking && toolCount === 0 ? (
+          ) : hasThinking && toolCount === 0 ? (
             <Brain size={13} className="oc-tool-ico-think" />
           ) : (
             <Layers size={13} className="oc-tool-ico-read" />
@@ -535,31 +642,6 @@ const ActivityFold = React.memo(function ActivityFold({
 
       {expanded && (
         <div className="oc-activity-rail">
-          {turn.thinking && (
-            <div className="oc-act-row">
-              <button
-                type="button"
-                className="oc-act-row-head"
-                aria-expanded={thinkingOpen}
-                onClick={() => setThinkingOpen((o) => !o)}
-              >
-                <span className="oc-act-row-icon">
-                  <span className="oc-act-icon-rest">
-                    <Brain size={13} className="oc-tool-ico oc-tool-ico-think" />
-                  </span>
-                  <span className="oc-act-icon-hover">
-                    {thinkingOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                  </span>
-                </span>
-                <span className="oc-act-label">Thinking</span>
-                <span className="oc-act-desc">
-                  {turn.thinking.replace(/\s+/g, ' ').trim().slice(0, 140)}
-                </span>
-              </button>
-              {thinkingOpen && <pre className="oc-act-body oc-act-pre">{turn.thinking}</pre>}
-            </div>
-          )}
-
           {turn.plan && turn.plan.length > 0 && (
             <div className="oc-act-plan">
               {turn.plan.map((step) => (
@@ -577,36 +659,54 @@ const ActivityFold = React.memo(function ActivityFold({
             </div>
           )}
 
-          {turn.subagents.map((sa) => (
-            <div key={sa.id} className="oc-act-row">
-              <div className="oc-act-row-head static">
-                <span className="oc-act-row-icon">
-                  <Bot size={13} />
-                </span>
-                <span className="oc-act-label">{sa.role}</span>
-                {sa.model && <span className="oc-badge">{sa.model}</span>}
-                <span className="oc-act-desc">{sa.summary || sa.typeName}</span>
-                <span className="oc-act-meta">
-                  {sa.status === 'running' ? (
-                    <Loader2 size={12} className="spin" />
-                  ) : (
-                    <CheckCircle2 size={12} className="text-ok" />
-                  )}
-                </span>
-              </div>
-            </div>
-          ))}
-
-          {turn.toolCalls.map((tc) => (
-            <MinimalToolRow
-              key={tc.id}
-              sessionId={sessionId}
-              turnId={turn.id}
-              tool={tc}
-              onOpenFile={onOpenFile}
-              onLoadToolDetails={onLoadToolDetails}
-            />
-          ))}
+          {timelineItems.map((item) => {
+            if (item.kind === 'thinking') {
+              const isBlockStreaming =
+                streaming &&
+                !turn.content &&
+                item.id === lastTimelineId &&
+                item.block.finishedAt === undefined;
+              return (
+                <ThinkingRow
+                  key={item.id}
+                  block={item.block}
+                  isStreaming={isBlockStreaming}
+                />
+              );
+            }
+            if (item.kind === 'subagent') {
+              const sa = item.subagent;
+              return (
+                <div key={item.id} className="oc-act-row">
+                  <div className="oc-act-row-head static">
+                    <span className="oc-act-row-icon">
+                      <Bot size={13} className="oc-tool-ico oc-tool-ico-agent" />
+                    </span>
+                    <span className="oc-act-label">{sa.role}</span>
+                    {sa.model && <span className="oc-badge">{sa.model}</span>}
+                    <span className="oc-act-desc">{sa.summary || sa.typeName}</span>
+                    <span className="oc-act-meta">
+                      {sa.status === 'running' ? (
+                        <Loader2 size={12} className="spin" />
+                      ) : (
+                        <CheckCircle2 size={12} className="text-ok" />
+                      )}
+                    </span>
+                  </div>
+                </div>
+              );
+            }
+            return (
+              <MinimalToolRow
+                key={item.id}
+                sessionId={sessionId}
+                turnId={turn.id}
+                tool={item.tool}
+                onOpenFile={onOpenFile}
+                onLoadToolDetails={onLoadToolDetails}
+              />
+            );
+          })}
         </div>
       )}
     </div>
@@ -737,6 +837,7 @@ const TurnView = React.memo(function TurnView({
   const hasActivity =
     turn.toolCalls.length > 0 ||
     turn.subagents.length > 0 ||
+    Boolean(turn.thinkingBlocks?.length) ||
     Boolean(turn.thinking) ||
     Boolean(turn.plan?.length);
 

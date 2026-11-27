@@ -28,6 +28,7 @@ import {
   type SessionStatus,
   type SessionSummary,
   type SkillDescriptor,
+  type ThinkingBlock,
   type ToolCallDetails,
   type ToolCallItem,
   type WorkspaceProject,
@@ -94,11 +95,17 @@ interface PendingOptimisticSend {
   prompt: string;
 }
 
+interface BufferedThinkingChunk {
+  blockId?: string;
+  startedAt?: number;
+  delta: string;
+}
+
 interface BufferedTurnDelta {
   sessionId: string;
   turnId: string;
   textDelta: string;
-  thinkingDelta: string;
+  thinkingDeltas: BufferedThinkingChunk[];
 }
 
 const OPT_TURN_PREFIX = '__optimistic__';
@@ -641,6 +648,7 @@ export function App() {
             (pt.status !== 'streaming' && nt.status === 'streaming') ||
             pt.content.length > nt.content.length ||
             (pt.thinking?.length ?? 0) > (nt.thinking?.length ?? 0) ||
+            (pt.thinkingBlocks?.length ?? 0) > (nt.thinkingBlocks?.length ?? 0) ||
             pt.toolCalls.length > nt.toolCalls.length;
 
           const mergedToolCalls = mergeToolCallsPreservingDetails(
@@ -659,6 +667,7 @@ export function App() {
             pt.status === nt.status &&
             pt.content === nt.content &&
             pt.thinking === nt.thinking &&
+            (pt.thinkingBlocks?.length ?? 0) === (nt.thinkingBlocks?.length ?? 0) &&
             pt.error === nt.error &&
             pt.finishedAt === nt.finishedAt &&
             pt.plan === nt.plan &&
@@ -819,10 +828,46 @@ export function App() {
         const turns = s.turns.map((t) => {
           if (t.id !== entry.turnId) return t;
           turnChanged = true;
+          let nextThinking = t.thinking;
+          let nextThinkingBlocks = t.thinkingBlocks;
+          if (entry.thinkingDeltas.length > 0) {
+            const addedThinking = entry.thinkingDeltas.map((c) => c.delta).join('');
+            nextThinking = (t.thinking ?? '') + addedThinking;
+            const blocks: ThinkingBlock[] = t.thinkingBlocks ? [...t.thinkingBlocks] : [];
+            for (const chunk of entry.thinkingDeltas) {
+              if (!chunk.delta) continue;
+              if (chunk.blockId) {
+                const idx = blocks.findIndex((b) => b.id === chunk.blockId);
+                if (idx >= 0) {
+                  blocks[idx] = { ...blocks[idx], content: blocks[idx].content + chunk.delta };
+                } else {
+                  blocks.push({
+                    id: chunk.blockId,
+                    content: chunk.delta,
+                    startedAt: chunk.startedAt ?? Date.now(),
+                  });
+                }
+              } else if (blocks.length > 0) {
+                const lastIdx = blocks.length - 1;
+                blocks[lastIdx] = {
+                  ...blocks[lastIdx],
+                  content: blocks[lastIdx].content + chunk.delta,
+                };
+              } else {
+                blocks.push({
+                  id: `${t.id}-thinking-0`,
+                  content: chunk.delta,
+                  startedAt: chunk.startedAt ?? Date.now(),
+                });
+              }
+            }
+            nextThinkingBlocks = blocks;
+          }
           return {
             ...t,
             content: entry.textDelta ? t.content + entry.textDelta : t.content,
-            thinking: entry.thinkingDelta ? (t.thinking ?? '') + entry.thinkingDelta : t.thinking,
+            thinking: nextThinking,
+            ...(nextThinkingBlocks !== undefined ? { thinkingBlocks: nextThinkingBlocks } : {}),
           };
         });
         if (!turnChanged) continue;
@@ -1102,17 +1147,28 @@ export function App() {
         case 'turn:delta': {
           const key = `${evt.sessionId}\0${evt.turnId}`;
           const buf = deltaBufferRef.current;
-          const existing = buf.get(key);
-          if (existing) {
-            if (evt.textDelta) existing.textDelta += evt.textDelta;
-            if (evt.thinkingDelta) existing.thinkingDelta += evt.thinkingDelta;
-          } else {
-            buf.set(key, {
+          let existing = buf.get(key);
+          if (!existing) {
+            existing = {
               sessionId: evt.sessionId,
               turnId: evt.turnId,
-              textDelta: evt.textDelta ?? '',
-              thinkingDelta: evt.thinkingDelta ?? '',
-            });
+              textDelta: '',
+              thinkingDeltas: [],
+            };
+            buf.set(key, existing);
+          }
+          if (evt.textDelta) existing.textDelta += evt.textDelta;
+          if (evt.thinkingDelta) {
+            const last = existing.thinkingDeltas[existing.thinkingDeltas.length - 1];
+            if (last && last.blockId === evt.thinkingBlockId) {
+              last.delta += evt.thinkingDelta;
+            } else {
+              existing.thinkingDeltas.push({
+                blockId: evt.thinkingBlockId,
+                startedAt: evt.thinkingBlockStartedAt,
+                delta: evt.thinkingDelta,
+              });
+            }
           }
           if (deltaRafRef.current === null) {
             deltaRafRef.current = window.requestAnimationFrame(() => {
@@ -1122,6 +1178,7 @@ export function App() {
           break;
         }
         case 'tool:update': {
+          flushDeltaBuffer();
           setSessionsById((prev) => {
             const s = prev[evt.sessionId];
             if (!s) return prev;
@@ -1150,6 +1207,7 @@ export function App() {
           break;
         }
         case 'subagent:update': {
+          flushDeltaBuffer();
           setSessionsById((prev) => {
             const s = prev[evt.sessionId];
             if (!s) return prev;

@@ -150,11 +150,20 @@ export interface PlanStep {
   status: 'pending' | 'in_progress' | 'completed';
 }
 
+export interface ThinkingBlock {
+  id: string;
+  content: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
 export interface MessageTurn {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
   thinking?: string;
+  /** Individual reasoning blocks emitted between tool/subagent steps, ordered by `startedAt`. */
+  thinkingBlocks?: ThinkingBlock[];
   toolCalls: ToolCallItem[];
   subagents: SubagentActivity[];
   plan?: PlanStep[];
@@ -385,7 +394,15 @@ export type ServerEvent =
       updatedAt: number;
     }
   | { type: 'session:deleted'; sessionId: string }
-  | { type: 'turn:delta'; sessionId: string; turnId: string; textDelta?: string; thinkingDelta?: string }
+  | {
+      type: 'turn:delta';
+      sessionId: string;
+      turnId: string;
+      textDelta?: string;
+      thinkingDelta?: string;
+      thinkingBlockId?: string;
+      thinkingBlockStartedAt?: number;
+    }
   | { type: 'tool:update'; sessionId: string; turnId: string; toolCall: ToolCallItem }
   | { type: 'subagent:update'; sessionId: string; turnId: string; subagent: SubagentActivity }
   | { type: 'permission:requested'; sessionId: string; permission: PermissionRequest }

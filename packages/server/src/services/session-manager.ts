@@ -14,6 +14,7 @@ import {
   type ServerEvent,
   type Session,
   type SessionSummary,
+  type ThinkingBlock,
   type TokenUsage,
   type ToolCallDetails,
   type ToolCallItem,
@@ -31,6 +32,8 @@ interface DeltaBatch {
   turnId: string;
   textDelta: string;
   thinkingDelta: string;
+  thinkingBlockId?: string;
+  thinkingBlockStartedAt?: number;
   timer: NodeJS.Timeout;
 }
 
@@ -291,10 +294,26 @@ export class SessionManager {
     await this.persistNow();
   }
 
-  private queueDelta(sessionId: string, turnId: string, kind: 'text' | 'thinking', chunk: string): void {
+  private queueDelta(
+    sessionId: string,
+    turnId: string,
+    kind: 'text' | 'thinking',
+    chunk: string,
+    thinkingBlockId?: string,
+    thinkingBlockStartedAt?: number,
+  ): void {
     if (!chunk) return;
     const key = `${sessionId}\0${turnId}`;
     let batch = this.deltaBatches.get(key);
+    if (
+      batch &&
+      kind === 'thinking' &&
+      batch.thinkingDelta &&
+      batch.thinkingBlockId !== thinkingBlockId
+    ) {
+      this.flushDelta(sessionId, turnId);
+      batch = undefined;
+    }
     if (!batch) {
       batch = {
         sessionId,
@@ -307,8 +326,15 @@ export class SessionManager {
       };
       this.deltaBatches.set(key, batch);
     }
-    if (kind === 'text') batch.textDelta += chunk;
-    else batch.thinkingDelta += chunk;
+    if (kind === 'text') {
+      batch.textDelta += chunk;
+    } else {
+      batch.thinkingDelta += chunk;
+      if (thinkingBlockId) batch.thinkingBlockId = thinkingBlockId;
+      if (thinkingBlockStartedAt !== undefined && batch.thinkingBlockStartedAt === undefined) {
+        batch.thinkingBlockStartedAt = thinkingBlockStartedAt;
+      }
+    }
   }
 
   private flushDelta(sessionId: string, turnId: string): void {
@@ -324,6 +350,12 @@ export class SessionManager {
       turnId: batch.turnId,
       ...(batch.textDelta ? { textDelta: batch.textDelta } : {}),
       ...(batch.thinkingDelta ? { thinkingDelta: batch.thinkingDelta } : {}),
+      ...(batch.thinkingDelta && batch.thinkingBlockId
+        ? { thinkingBlockId: batch.thinkingBlockId }
+        : {}),
+      ...(batch.thinkingDelta && batch.thinkingBlockStartedAt !== undefined
+        ? { thinkingBlockStartedAt: batch.thinkingBlockStartedAt }
+        : {}),
     });
   }
 
@@ -585,6 +617,9 @@ export class SessionManager {
     cloned.turns = turnsToCopy.map((t) => ({
       ...t,
       id: randomUUID(),
+      ...(t.thinkingBlocks
+        ? { thinkingBlocks: t.thinkingBlocks.map((b) => ({ ...b })) }
+        : {}),
       toolCalls: t.toolCalls.map((tc) => ({ ...tc })),
       subagents: t.subagents.map((sa) => ({ ...sa })),
       ...(t.images ? { images: t.images.map((img) => ({ ...img })) } : {}),
@@ -1004,6 +1039,20 @@ export class SessionManager {
     images: ImageAttachment[] | undefined,
     driver: CliDriver,
   ): Promise<void> {
+    let activeThinkingBlock: ThinkingBlock | null = null;
+    let lastActivityTs = assistantTurn.createdAt;
+    const nextActivityTs = (candidate?: number): number => {
+      const base = candidate ?? Date.now();
+      lastActivityTs = Math.max(lastActivityTs + 1, base);
+      return lastActivityTs;
+    };
+    const closeThinkingBlock = (): void => {
+      if (activeThinkingBlock) {
+        activeThinkingBlock.finishedAt = Date.now();
+        activeThinkingBlock = null;
+      }
+    };
+
     await driver.sendPrompt(
       {
         sessionId: session.id,
@@ -1025,18 +1074,56 @@ export class SessionManager {
           }
         },
         onTextDelta: (delta) => {
+          closeThinkingBlock();
           assistantTurn.content += delta;
           this.queueDelta(session.id, assistantTurn.id, 'text', delta);
         },
         onThinkingDelta: (delta) => {
           assistantTurn.thinking = (assistantTurn.thinking ?? '') + delta;
-          this.queueDelta(session.id, assistantTurn.id, 'thinking', delta);
+          if (!activeThinkingBlock) {
+            const cleaned = delta.replace(/^\s+/, '');
+            if (!cleaned) return;
+            activeThinkingBlock = {
+              id: randomUUID(),
+              content: cleaned,
+              startedAt: nextActivityTs(),
+            };
+            if (!assistantTurn.thinkingBlocks) assistantTurn.thinkingBlocks = [];
+            assistantTurn.thinkingBlocks.push(activeThinkingBlock);
+            this.queueDelta(
+              session.id,
+              assistantTurn.id,
+              'thinking',
+              cleaned,
+              activeThinkingBlock.id,
+              activeThinkingBlock.startedAt,
+            );
+            return;
+          }
+          activeThinkingBlock.content += delta;
+          this.queueDelta(
+            session.id,
+            assistantTurn.id,
+            'thinking',
+            delta,
+            activeThinkingBlock.id,
+            activeThinkingBlock.startedAt,
+          );
         },
         onToolUpdate: (tool) => {
           const idx = assistantTurn.toolCalls.findIndex((t) => t.id === tool.id);
-          if (idx >= 0) assistantTurn.toolCalls[idx] = tool;
-          else assistantTurn.toolCalls.push(tool);
-          if (tool.status !== 'running' && tool.status !== 'waiting_permission') {
+          let normalizedTool = tool;
+          if (idx >= 0) {
+            normalizedTool = { ...tool, startedAt: assistantTurn.toolCalls[idx].startedAt };
+            assistantTurn.toolCalls[idx] = normalizedTool;
+          } else {
+            closeThinkingBlock();
+            this.flushDelta(session.id, assistantTurn.id);
+            normalizedTool = { ...tool, startedAt: nextActivityTs(tool.startedAt) };
+            assistantTurn.toolCalls.push(normalizedTool);
+          }
+          if (normalizedTool.status !== 'running' && normalizedTool.status !== 'waiting_permission') {
+            closeThinkingBlock();
             this.flushDelta(session.id, assistantTurn.id);
             this.scheduleSave(session.id);
           }
@@ -1044,18 +1131,27 @@ export class SessionManager {
             type: 'tool:update',
             sessionId: session.id,
             turnId: assistantTurn.id,
-            toolCall: toCompactToolCall(tool),
+            toolCall: toCompactToolCall(normalizedTool),
           });
         },
         onSubagentUpdate: (subagent) => {
           const idx = assistantTurn.subagents.findIndex((s) => s.id === subagent.id);
-          if (idx >= 0) assistantTurn.subagents[idx] = subagent;
-          else assistantTurn.subagents.push(subagent);
+          let normalizedSubagent = subagent;
+          if (idx >= 0) {
+            normalizedSubagent = { ...subagent, startedAt: assistantTurn.subagents[idx].startedAt };
+            assistantTurn.subagents[idx] = normalizedSubagent;
+          } else {
+            closeThinkingBlock();
+            this.flushDelta(session.id, assistantTurn.id);
+            normalizedSubagent = { ...subagent, startedAt: nextActivityTs(subagent.startedAt) };
+            assistantTurn.subagents.push(normalizedSubagent);
+          }
           if (
-            subagent.status === 'done' ||
-            subagent.status === 'error' ||
-            subagent.status === 'canceled'
+            normalizedSubagent.status === 'done' ||
+            normalizedSubagent.status === 'error' ||
+            normalizedSubagent.status === 'canceled'
           ) {
+            closeThinkingBlock();
             this.flushDelta(session.id, assistantTurn.id);
             this.scheduleSave(session.id);
           }
@@ -1063,7 +1159,7 @@ export class SessionManager {
             type: 'subagent:update',
             sessionId: session.id,
             turnId: assistantTurn.id,
-            subagent,
+            subagent: normalizedSubagent,
           });
         },
         onPlanUpdate: (plan) => {
@@ -1114,6 +1210,7 @@ export class SessionManager {
           });
         },
         onTurnComplete: (result) => {
+          closeThinkingBlock();
           const prevCliConvId = session.cliConversationId;
           if (result.cliConversationId) {
             session.cliConversationId = result.cliConversationId;
