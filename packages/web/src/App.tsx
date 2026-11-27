@@ -42,7 +42,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { api, HarnessSocket } from './lib/api';
+import { api, HarnessSocket, subscribeUnauthorized } from './lib/api';
 import { applyThemePalette } from './lib/theme';
 import {
   DEFAULT_UI_PREFS,
@@ -335,13 +335,20 @@ export function App() {
   const [uiPrefs, setUiPrefs] = useState<UiPreferences>(loadUiPreferences);
   const [renameTriggerNonce, setRenameTriggerNonce] = useState(0);
 
-  const [authState, setAuthState] = useState<{ checked: boolean; required: boolean; authed: boolean }>({
+  const [authState, setAuthState] = useState<{
+    checked: boolean;
+    required: boolean;
+    authed: boolean;
+    loadError: string;
+  }>({
     checked: false,
     required: false,
-    authed: true,
+    authed: false,
+    loadError: '',
   });
   const [passwordInput, setPasswordInput] = useState('');
   const [authError, setAuthError] = useState('');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
 
   const [wsConnected, setWsConnected] = useState(false);
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
@@ -783,12 +790,44 @@ export function App() {
     void refreshExtensions(initialCwd);
   }, [syncSummaryFromSession, refreshStats, refreshQuota, refreshExtensions]);
 
+  const checkAuthStatus = useCallback(async () => {
+    setAuthState((prev) => (prev.loadError ? { ...prev, loadError: '' } : prev));
+    try {
+      const st = await api.authStatus();
+      setAuthState({
+        checked: true,
+        required: st.required,
+        authed: st.authenticated,
+        loadError: '',
+      });
+      if (st.authenticated) {
+        try {
+          await bootstrapData();
+        } catch (err) {
+          pushToast(err instanceof Error ? err.message : 'Failed to load workspace data', 'error');
+        }
+      }
+    } catch (err) {
+      setAuthState({
+        checked: false,
+        required: false,
+        authed: false,
+        loadError: err instanceof Error ? err.message : 'Unable to reach Graviton server',
+      });
+    }
+  }, [bootstrapData, pushToast]);
+
   useEffect(() => {
-    void api.authStatus().then((st) => {
-      setAuthState({ checked: true, required: st.required, authed: st.authenticated });
-      if (st.authenticated) void bootstrapData();
+    void checkAuthStatus();
+  }, [checkAuthStatus]);
+
+  useEffect(() => {
+    return subscribeUnauthorized(() => {
+      setPasswordInput('');
+      setAuthError('Session expired. Please sign in again.');
+      setAuthState({ checked: true, required: true, authed: false, loadError: '' });
     });
-  }, [bootstrapData]);
+  }, []);
 
   // Cancel any pending debounced note save if the active workspace changes
   useEffect(() => {
@@ -1357,7 +1396,11 @@ export function App() {
       }
     };
 
-    const socket = new HarnessSocket(handleEvent, setWsConnected);
+    const socket = new HarnessSocket(handleEvent, setWsConnected, () => {
+      setPasswordInput('');
+      setAuthError('Session expired. Please sign in again.');
+      setAuthState({ checked: true, required: true, authed: false, loadError: '' });
+    });
     socketRef.current = socket;
     socket.connect();
     return () => {
@@ -2260,17 +2303,65 @@ export function App() {
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authSubmitting) return;
     setAuthError('');
+    setAuthSubmitting(true);
     try {
       await api.login(passwordInput);
-      setAuthState({ checked: true, required: true, authed: true });
-      await bootstrapData();
+      setPasswordInput('');
+      setAuthState({ checked: true, required: true, authed: true, loadError: '' });
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Login failed');
+      setAuthSubmitting(false);
+      return;
+    }
+    setAuthSubmitting(false);
+    try {
+      await bootstrapData();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to load workspace data', 'error');
     }
   };
 
-  if (authState.checked && authState.required && !authState.authed) {
+  const handleLogout = useCallback(async () => {
+    try {
+      await api.logout();
+    } catch {
+      // Clear local session state even if network call fails
+    }
+    setPasswordInput('');
+    setAuthError('');
+    setAuthState({ checked: true, required: true, authed: false, loadError: '' });
+  }, []);
+
+  if (!authState.checked) {
+    return (
+      <main className="auth-screen">
+        <div className="auth-card">
+          <div className="brand-mark">
+            <Logo size={24} className="brand-logo" />
+            <span className="brand-name">Graviton</span>
+          </div>
+          {authState.loadError ? (
+            <>
+              <div className="auth-error">{authState.loadError}</div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void checkAuthStatus()}
+              >
+                Retry
+              </button>
+            </>
+          ) : (
+            <p className="auth-desc">Connecting to workspace…</p>
+          )}
+        </div>
+      </main>
+    );
+  }
+
+  if (authState.required && !authState.authed) {
     return (
       <main className="auth-screen">
         <form className="auth-card" onSubmit={handleLogin}>
@@ -2281,15 +2372,18 @@ export function App() {
           <p className="auth-desc">Enter the configured UI password to unlock this workspace.</p>
           <input
             type="password"
+            name="password"
+            autoComplete="current-password"
             className="field-input"
             placeholder="Password"
             value={passwordInput}
             onChange={(e) => setPasswordInput(e.target.value)}
+            disabled={authSubmitting}
             autoFocus
           />
           {authError && <div className="auth-error">{authError}</div>}
-          <button type="submit" className="btn btn-primary">
-            Unlock
+          <button type="submit" className="btn btn-primary" disabled={authSubmitting}>
+            {authSubmitting ? 'Unlocking…' : 'Unlock'}
           </button>
         </form>
       </main>
@@ -2359,6 +2453,7 @@ export function App() {
         showQuota={uiPrefs.showSidebarQuota}
         showThemeButton={uiPrefs.showSidebarThemeButton}
         showTimestamps={uiPrefs.showSidebarTimestamps}
+        onLogout={authState.required ? () => void handleLogout() : undefined}
       />
 
       <div className="workspace-column">

@@ -1,9 +1,11 @@
 import { execFile, spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { promisify } from 'node:util';
+import type { WebUiAuthOptions } from './services/auth-service.js';
 import {
   DEFAULT_MODELS,
   type AcpSessionNewResult,
@@ -49,6 +51,8 @@ export interface ServerConfig {
   defaultCwd: string;
   agyBin: string;
   uiPassword?: string;
+  trustProxy?: boolean;
+  authOptions?: WebUiAuthOptions;
   dataDir: string;
   staticDir?: string;
   /** Home directory whose ~/.gemini skills and rules are linked into the profile (tests override it). */
@@ -72,6 +76,34 @@ function parsePort(raw: string | undefined, fallback: number): number {
   return parsed;
 }
 
+function parseBoolEnv(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const v = raw.trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'yes';
+}
+
+function loadUiPasswordFromEnv(): string | undefined {
+  const envPassword = process.env.GRAVITON_PASSWORD;
+  if (envPassword !== undefined && envPassword.length > 0) {
+    if (envPassword.trim().length === 0) {
+      console.warn('[Graviton] Warning: GRAVITON_PASSWORD contains only whitespace.');
+    }
+    return envPassword;
+  }
+
+  const passwordFile = process.env.GRAVITON_PASSWORD_FILE?.trim();
+  if (passwordFile) {
+    const raw = readFileSync(path.resolve(passwordFile), 'utf8').replace(/\r?\n$/, '');
+    if (raw.length > 0) {
+      if (raw.trim().length === 0) {
+        console.warn('[Graviton] Warning: GRAVITON_PASSWORD_FILE contains only whitespace.');
+      }
+      return raw;
+    }
+  }
+  return undefined;
+}
+
 /**
  * `overrides` may still carry a legacy `driver` value (old callers); it is ignored because
  * ACP is the only backend. The GRAVITON_DRIVER env var is likewise ignored.
@@ -81,16 +113,18 @@ export function loadServerConfig(overrides?: Partial<ServerConfig>): ServerConfi
   const envHost = process.env.GRAVITON_HOST;
   const envCwd = process.env.GRAVITON_CWD;
   const envAgyBin = process.env.GRAVITON_AGY_BIN;
-  const envPassword = process.env.GRAVITON_PASSWORD;
   const envDataDir = process.env.GRAVITON_DATA_DIR;
   const envStaticDir = process.env.GRAVITON_STATIC_DIR;
+  const envTrustProxy = parseBoolEnv(process.env.GRAVITON_TRUST_PROXY);
+  const envPassword = overrides?.uiPassword !== undefined ? undefined : loadUiPasswordFromEnv();
 
   const base: ServerConfig = {
     port: parsePort(envPort, 3456),
     host: envHost && envHost.trim() ? envHost.trim() : '127.0.0.1',
     defaultCwd: path.resolve(envCwd && envCwd.trim() ? envCwd.trim() : process.cwd()),
     agyBin: envAgyBin && envAgyBin.trim() ? envAgyBin.trim() : 'agy',
-    uiPassword: envPassword && envPassword.length > 0 ? envPassword : undefined,
+    uiPassword: envPassword,
+    trustProxy: envTrustProxy,
     dataDir: path.resolve(
       envDataDir && envDataDir.trim()
         ? envDataDir.trim()
@@ -109,7 +143,9 @@ export function loadServerConfig(overrides?: Partial<ServerConfig>): ServerConfi
     host: overrides.host ?? base.host,
     defaultCwd: overrides.defaultCwd ? path.resolve(overrides.defaultCwd) : base.defaultCwd,
     agyBin: overrides.agyBin ?? base.agyBin,
-    uiPassword: overrides.uiPassword !== undefined ? overrides.uiPassword : base.uiPassword,
+    uiPassword: overrides.uiPassword !== undefined ? (overrides.uiPassword || undefined) : base.uiPassword,
+    trustProxy: overrides.trustProxy !== undefined ? overrides.trustProxy : base.trustProxy,
+    authOptions: overrides.authOptions,
     dataDir: overrides.dataDir ? path.resolve(overrides.dataDir) : base.dataDir,
     staticDir:
       overrides.staticDir !== undefined
@@ -167,12 +203,18 @@ async function runProbeCommand(
   args: string[],
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): Promise<ExecResult> {
+  const safeEnv: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    const upper = key.toUpperCase();
+    if (upper === 'GRAVITON_PASSWORD' || upper === 'GRAVITON_PASSWORD_FILE') continue;
+    safeEnv[key] = value;
+  }
   try {
     const { stdout, stderr } = await execFileAsync(command, args, {
       timeout: PROBE_TIMEOUT_MS,
       maxBuffer: 1024 * 1024,
       env: {
-        ...baseEnv,
+        ...safeEnv,
         NO_COLOR: '1',
         FORCE_COLOR: '0',
       },

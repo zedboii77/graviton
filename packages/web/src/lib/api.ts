@@ -23,6 +23,25 @@ import type {
   WorkspaceStats,
 } from '@graviton/shared';
 
+const unauthorizedListeners = new Set<() => void>();
+
+export function subscribeUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+export function notifyUnauthorized(): void {
+  for (const listener of unauthorizedListeners) {
+    try {
+      listener();
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
@@ -33,6 +52,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!res.ok) {
+    if (res.status === 401 && !url.startsWith('/api/auth/login')) {
+      notifyUnauthorized();
+    }
     let msg = `HTTP ${res.status}`;
     try {
       const data = (await res.json()) as { error?: string };
@@ -51,6 +73,11 @@ export const api = {
     request<{ ok: boolean }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ password }),
+    }),
+  logout: () =>
+    request<{ ok: boolean }>('/api/auth/logout', {
+      method: 'POST',
+      body: '{}',
     }),
 
   getRuntime: () => request<RuntimeStatus>('/api/runtime'),
@@ -353,6 +380,7 @@ export class HarnessSocket {
   constructor(
     private readonly onEvent: (event: ServerEvent) => void,
     private readonly onConnectionChange: (connected: boolean) => void,
+    private readonly onUnauthorized?: () => void,
   ) {}
 
   connect(): void {
@@ -361,8 +389,15 @@ export class HarnessSocket {
     const url = `${proto}//${window.location.host}/ws`;
     const ws = new WebSocket(url);
     this.ws = ws;
+    let opened = false;
+
+    const scheduleReconnect = () => {
+      if (this.disposed) return;
+      this.reconnectTimer = window.setTimeout(() => this.connect(), 1800);
+    };
 
     ws.onopen = () => {
+      opened = true;
       this.onConnectionChange(true);
     };
 
@@ -375,11 +410,31 @@ export class HarnessSocket {
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       this.onConnectionChange(false);
-      if (!this.disposed) {
-        this.reconnectTimer = window.setTimeout(() => this.connect(), 1800);
+      if (this.disposed) return;
+      if (ev.code === 1008) {
+        this.onUnauthorized?.();
+        return;
       }
+      if (!opened) {
+        // Pre-handshake HTTP 401/403 closes with 1006; check auth status before reconnecting endlessly.
+        void api
+          .authStatus()
+          .then((st) => {
+            if (this.disposed) return;
+            if (!st.authenticated) {
+              this.onUnauthorized?.();
+            } else {
+              scheduleReconnect();
+            }
+          })
+          .catch(() => {
+            scheduleReconnect();
+          });
+        return;
+      }
+      scheduleReconnect();
     };
 
     ws.onerror = () => {

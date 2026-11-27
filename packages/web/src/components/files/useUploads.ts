@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { notifyUnauthorized } from '../../lib/api';
 import { FsError, fsApi } from '../../lib/files-api';
 
 export type UploadStatus =
@@ -74,6 +75,7 @@ export function useUploads(cwd: string, onFileDone: () => void) {
       xhr.onload = () => {
         xhrRef.current = null;
         if (xhr.status >= 200 && xhr.status < 300) return resolve();
+        if (xhr.status === 401) notifyUnauthorized();
         let msg = `HTTP ${xhr.status}`;
         try {
           msg = (JSON.parse(xhr.responseText) as { error?: string }).error ?? msg;

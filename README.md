@@ -94,12 +94,13 @@ Open `http://127.0.0.1:3456` in your browser and sign in under **Settings → Co
 ### Remote Server Example
 
 ```bash
-node ./bin/graviton.mjs \
+GRAVITON_PASSWORD="your-strong-password" node ./bin/graviton.mjs \
   --host 0.0.0.0 \
   --port 3456 \
-  --dir /path/to/workspace \
-  --ui-password "your-strong-password"
+  --dir /path/to/workspace
 ```
+
+*(Prefer `GRAVITON_PASSWORD` or `--ui-password-file <path>` over `--ui-password` so secrets never appear in `ps` or shell history. Set `GRAVITON_TRUST_PROXY=1` when running behind a reverse proxy.)*
 
 ### Development Mode
 
@@ -146,6 +147,8 @@ All options can be passed via CLI flags or environment variables:
 | `--data-dir <path>` | `GRAVITON_DATA_DIR` | `~/.graviton` | Sessions, notes, and isolated `agy` profiles |
 | `--agy-bin <path>` | `GRAVITON_AGY_BIN` | `agy` | Path or command name of the `agy` binary |
 | `--ui-password <secret>` | `GRAVITON_PASSWORD` | *(none)* | Optional password gate for remote WebUI access |
+| `--ui-password-file <path>` | `GRAVITON_PASSWORD_FILE` | *(none)* | Read the WebUI password from a file instead of env/CLI |
+| *(env only)* | `GRAVITON_TRUST_PROXY` | `false` | Set `1` behind a reverse proxy to trust `X-Forwarded-*` headers |
 
 ---
 

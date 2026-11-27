@@ -53,6 +53,12 @@ import { NotesService } from './services/notes-service.js';
 import { discoverMcpServers, discoverSkills } from './services/extensions-service.js';
 import { FileService } from './services/file-service.js';
 import { handleFileRoutes } from './file-routes.js';
+import {
+  WebUiAuthService,
+  isLoopbackHost,
+  isSameOriginRequest,
+  parseRequestUrl,
+} from './services/auth-service.js';
 
 const gzipAsync = promisify(gzip);
 const GZIP_MIN_BYTES = 2048;
@@ -78,14 +84,49 @@ function acceptsGzip(req: IncomingMessage): boolean {
   return /\bgzip\b/i.test(raw);
 }
 
-async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+const DEFAULT_MAX_JSON_BYTES = 10 * 1024 * 1024;
+const LOGIN_MAX_JSON_BYTES = 4 * 1024;
+
+class HttpError extends Error {
+  constructor(
+    readonly statusCode: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'HttpError';
+  }
+}
+
+async function readJsonBody<T>(
+  req: IncomingMessage,
+  options: { maxBytes?: number } = {},
+): Promise<T> {
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_JSON_BYTES;
+  const contentType = req.headers['content-type'];
+  if (contentType && !/^application\/json(?:\s*;|$)/i.test(contentType.trim())) {
+    throw new HttpError(415, 'Content-Type must be application/json');
+  }
+
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new HttpError(413, 'Request body too large');
+    }
+    chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {} as T;
-  return JSON.parse(raw) as T;
+  if (!contentType) {
+    throw new HttpError(415, 'Content-Type must be application/json');
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new HttpError(400, 'Invalid JSON body');
+  }
 }
 
 async function sendJsonResponse(
@@ -121,16 +162,6 @@ async function sendJsonResponse(
     res.writeHead(status, headers);
     res.end(body);
   }
-}
-
-function parseCookies(header?: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!header) return out;
-  for (const part of header.split(';')) {
-    const [k, ...rest] = part.trim().split('=');
-    if (k) out[k] = decodeURIComponent(rest.join('='));
-  }
-  return out;
 }
 
 export interface GravitonServer {
@@ -393,6 +424,18 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   }
 
   const sockets = new Set<WebSocket>();
+  const socketSessions = new Map<WebSocket, string | undefined>();
+  const closeSocketsForSession = (sessionHash: string): void => {
+    for (const [ws, hash] of socketSessions) {
+      if (hash === sessionHash) {
+        try {
+          ws.close(1008, 'Logged out');
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
   const broadcast = (event: ServerEvent): void => {
     const data = JSON.stringify(event);
     for (const ws of sockets) {
@@ -629,35 +672,40 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   });
   await sessionManager.init();
 
-  const isAuthorized = (req: IncomingMessage, url: URL): boolean => {
-    if (!config.uiPassword) return true;
-    const authHeader = req.headers.authorization;
-    if (authHeader === `Bearer ${config.uiPassword}`) return true;
-    const cookies = parseCookies(req.headers.cookie);
-    if (cookies.graviton_auth === config.uiPassword) return true;
-    if (url.searchParams.get('password') === config.uiPassword) return true;
-    return false;
-  };
+  const authService = new WebUiAuthService(config.uiPassword, {
+    trustProxy: config.trustProxy,
+    ...config.authOptions,
+  });
 
   // Resolve static UI build dir
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const staticDir = config.staticDir ?? path.resolve(__dirname, '../../web/dist');
 
+  const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
-    const pathname = url.pathname;
-    const method = req.method ?? 'GET';
     const sendJson = (targetRes: ServerResponse, status: number, payload: unknown): Promise<void> =>
       sendJsonResponse(req, targetRes, status, payload);
+
+    // Baseline browser security headers (no wildcard CORS)
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+
+    const url = parseRequestUrl(req);
+    if (!url) {
+      await sendJson(res, 400, { error: 'Malformed request URL' });
+      return;
+    }
+
+    const pathname = url.pathname;
+    const method = req.method ?? 'GET';
     const isCompact =
       url.searchParams.get('compact') === '1' || url.searchParams.get('compact') === 'true';
     const projectSession = (s: Session): Session =>
       isCompact ? (sessionManager.getCompact(s.id) ?? toCompactSession(s)) : s;
 
-    // CORS for dev mode
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     if (method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
@@ -665,32 +713,71 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     }
 
     try {
-      // Auth check endpoint (always accessible)
+      // Enforce same-origin checks on all mutating API requests (CSRF defense, including same-site ports/subdomains)
+      if (pathname.startsWith('/api/') && MUTATING_METHODS.has(method)) {
+        if (!isSameOriginRequest(req, config.trustProxy)) {
+          await sendJson(res, 403, { error: 'Cross-origin request rejected' });
+          return;
+        }
+      }
+
+      // Auth status endpoint (always accessible)
       if (pathname === '/api/auth/status' && method === 'GET') {
-        sendJson(res, 200, {
-          required: Boolean(config.uiPassword),
-          authenticated: isAuthorized(req, url),
+        const authRes = authService.authorize(req);
+        if (!authRes.authorized && authRes.rateLimited) {
+          if (authRes.retryAfterSeconds) {
+            res.setHeader('Retry-After', String(authRes.retryAfterSeconds));
+          }
+          await sendJson(res, 429, { error: 'Too many failed authentication attempts' });
+          return;
+        }
+        await sendJson(res, 200, {
+          required: authService.enabled,
+          authenticated: authRes.authorized,
         });
         return;
       }
 
       if (pathname === '/api/auth/login' && method === 'POST') {
-        const body = await readJsonBody<{ password?: string }>(req);
-        if (!config.uiPassword || body.password === config.uiPassword) {
-          res.setHeader(
-            'Set-Cookie',
-            `graviton_auth=${encodeURIComponent(body.password ?? '')}; Path=/; HttpOnly; SameSite=Lax`,
-          );
-          sendJson(res, 200, { ok: true });
+        const body = await readJsonBody<{ password?: unknown }>(req, {
+          maxBytes: LOGIN_MAX_JSON_BYTES,
+        });
+        const loginRes = authService.login(req, body.password);
+        if (loginRes.ok) {
+          if (loginRes.setCookie) {
+            res.setHeader('Set-Cookie', loginRes.setCookie);
+          }
+          await sendJson(res, 200, { ok: true });
         } else {
-          sendJson(res, 401, { error: 'Invalid UI password' });
+          if (loginRes.retryAfterSeconds) {
+            res.setHeader('Retry-After', String(loginRes.retryAfterSeconds));
+          }
+          await sendJson(res, loginRes.status, { error: loginRes.error });
         }
         return;
       }
 
+      if (pathname === '/api/auth/logout' && method === 'POST') {
+        const { revokedHash, clearCookie } = authService.logout(req);
+        if (revokedHash) {
+          closeSocketsForSession(revokedHash);
+        }
+        res.setHeader('Set-Cookie', clearCookie);
+        await sendJson(res, 200, { ok: true });
+        return;
+      }
+
       if (pathname.startsWith('/api/')) {
-        if (!isAuthorized(req, url)) {
-          sendJson(res, 401, { error: 'Authentication required' });
+        const authRes = authService.authorize(req);
+        if (!authRes.authorized) {
+          if (authRes.rateLimited) {
+            if (authRes.retryAfterSeconds) {
+              res.setHeader('Retry-After', String(authRes.retryAfterSeconds));
+            }
+            await sendJson(res, 429, { error: 'Too many failed authentication attempts' });
+          } else {
+            await sendJson(res, 401, { error: 'Authentication required' });
+          }
           return;
         }
 
@@ -1391,7 +1478,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         pathname.startsWith('/assets/') || (cleanRel !== 'index.html' && Boolean(path.extname(cleanRel)));
       let fileToServe: string | undefined;
 
-      if (candidate.startsWith(staticDir)) {
+      if (candidate === staticDir || candidate.startsWith(staticDir + path.sep)) {
         try {
           const st = await stat(candidate);
           if (st.isFile()) fileToServe = candidate;
@@ -1449,6 +1536,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         res.end('Graviton API server is running. Build packages/web or run Vite dev server.');
       }
     } catch (err) {
+      if (err instanceof HttpError) {
+        await sendJson(res, err.statusCode, { error: err.message });
+        return;
+      }
       if (err instanceof GoogleSignInError) {
         await sendJson(res, err.statusCode, { error: err.message, status: err.status });
         return;
@@ -1461,15 +1552,66 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     }
   });
 
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
 
-  wss.on('connection', (ws, req) => {
-    const url = new URL(req.url ?? '/ws', `http://${req.headers.host ?? '127.0.0.1'}`);
-    if (!isAuthorized(req, url)) {
-      ws.close(1008, 'Unauthorized');
-      return;
+  const rejectUpgrade = (
+    socket: import('node:stream').Duplex,
+    status: number,
+    reason: string,
+    extraHeaders?: Record<string, string>,
+  ): void => {
+    try {
+      const headerLines = [
+        `HTTP/1.1 ${status} ${reason}`,
+        'Connection: close',
+        'Content-Type: text/plain; charset=utf-8',
+        ...Object.entries(extraHeaders ?? {}).map(([k, v]) => `${k}: ${v}`),
+        '',
+        reason,
+      ];
+      socket.write(headerLines.join('\r\n'));
+    } catch {
+      // ignore write errors on closing sockets
     }
+    socket.destroy();
+  };
 
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const url = parseRequestUrl(req);
+      if (!url || url.pathname !== '/ws') {
+        rejectUpgrade(socket, 404, 'Not Found');
+        return;
+      }
+      if (!isSameOriginRequest(req, config.trustProxy)) {
+        rejectUpgrade(socket, 403, 'Forbidden');
+        return;
+      }
+      const authRes = authService.authorize(req);
+      if (!authRes.authorized) {
+        if (authRes.rateLimited) {
+          rejectUpgrade(
+            socket,
+            429,
+            'Too Many Requests',
+            authRes.retryAfterSeconds ? { 'Retry-After': String(authRes.retryAfterSeconds) } : undefined,
+          );
+        } else {
+          rejectUpgrade(socket, 401, 'Unauthorized');
+        }
+        return;
+      }
+
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        socketSessions.set(ws, authRes.sessionHash);
+        wss.emit('connection', ws, req);
+      });
+    } catch {
+      rejectUpgrade(socket, 400, 'Bad Request');
+    }
+  });
+
+  wss.on('connection', (ws) => {
     sockets.add(ws);
     ws.send(JSON.stringify({ type: 'connected', runtime } satisfies ServerEvent));
 
@@ -1515,6 +1657,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
 
     ws.on('close', () => {
       sockets.delete(ws);
+      socketSessions.delete(ws);
     });
   });
 
@@ -1527,6 +1670,12 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   runtime.serverPort = actualPort;
   actualPortRef.value = actualPort;
 
+  if (!isLoopbackHost(config.host) && !authService.enabled) {
+    console.warn(
+      `[Graviton] WARNING: Listening on non-loopback address ${config.host}:${actualPort} without GRAVITON_PASSWORD configured. Remote callers have full terminal and workspace access.`,
+    );
+  }
+
   console.log(
     `[Graviton] listening on http://${config.host}:${actualPort} (agy=${runtime.agyInstalled ? runtime.agyVersion ?? 'installed' : 'not found'})`,
   );
@@ -1537,6 +1686,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     port: actualPort,
     host: config.host,
     close: async () => {
+      authService.clearSessions();
       terminalService.dispose();
       await googleSignIn.dispose();
       await driver.dispose();

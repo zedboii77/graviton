@@ -47,6 +47,8 @@ const REMOVED_ENV_KEYS: ReadonlySet<string> = new Set([
   'PYTHONUNBUFFERED',
   'ELECTRON_RUN_AS_NODE',
   'CHROME_CRASHPAD_PIPE_NAME',
+  'GRAVITON_PASSWORD',
+  'GRAVITON_PASSWORD_FILE',
 ]);
 
 export interface AgyAuthConfig {

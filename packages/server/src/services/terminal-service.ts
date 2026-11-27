@@ -31,10 +31,17 @@ export class TerminalService {
     const effectiveCwd = this.cwdByTerminal.get(terminalId) ?? cwd;
     const wrappedCommand = `trap '__gc_rc=$?; printf "\\n__GC_CWD__%s\\n" "$PWD"; exit $__gc_rc' EXIT\n${command}`;
 
+    const scrubbedEnv: NodeJS.ProcessEnv = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      const upper = key.toUpperCase();
+      if (upper === 'GRAVITON_PASSWORD' || upper === 'GRAVITON_PASSWORD_FILE') continue;
+      scrubbedEnv[key] = value;
+    }
+
     const child = spawn('/bin/bash', ['-lc', wrappedCommand], {
       cwd: effectiveCwd,
       env: {
-        ...process.env,
+        ...scrubbedEnv,
         FORCE_COLOR: '1',
         CLICOLOR_FORCE: '1',
         TERM: 'xterm-256color',

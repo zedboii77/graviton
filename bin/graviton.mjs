@@ -19,9 +19,10 @@ Options:
   --host <address>        Bind host (default: 127.0.0.1)
   --dir <path>            Default workspace directory (default: cwd)
   --data-dir <path>       Data & session directory (default: ~/.graviton)
-  --agy-bin <path>        Path or name of agy executable (default: agy)
-  --ui-password <secret>  Optional WebUI access password
-  -h, --help              Show this help message
+  --agy-bin <path>            Path or name of agy executable (default: agy)
+  --ui-password <secret>      Optional WebUI access password (prefer GRAVITON_PASSWORD or --ui-password-file)
+  --ui-password-file <path>   Read WebUI access password from a file
+  -h, --help                  Show this help message
 `);
 }
 
@@ -72,7 +73,13 @@ function parseArgs(argv) {
         process.env.GRAVITON_AGY_BIN = readNextValue();
         break;
       case '--ui-password':
+        console.warn(
+          'Warning: --ui-password exposes the secret in process listings and shell history. Prefer GRAVITON_PASSWORD or --ui-password-file.',
+        );
         process.env.GRAVITON_PASSWORD = readNextValue();
+        break;
+      case '--ui-password-file':
+        process.env.GRAVITON_PASSWORD_FILE = path.resolve(readNextValue());
         break;
       default:
         console.error(`Unknown option: ${arg}`);

@@ -9,6 +9,7 @@ import {
   Folder,
   GitFork,
   Loader2,
+  LogOut,
   MoreHorizontal,
   Palette,
   Pencil,
@@ -72,6 +73,7 @@ export interface SidebarProps {
   showQuota?: boolean;
   showThemeButton?: boolean;
   showTimestamps?: boolean;
+  onLogout?: () => void;
 }
 
 export const Sidebar = memo(function Sidebar({
@@ -107,6 +109,7 @@ export const Sidebar = memo(function Sidebar({
   showQuota = true,
   showThemeButton = true,
   showTimestamps = true,
+  onLogout,
 }: SidebarProps) {
   const [query, setQuery] = useState('');
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
@@ -575,6 +578,21 @@ export const Sidebar = memo(function Sidebar({
               </>
             )}
           </div>
+        )}
+
+        {onLogout && (
+          <button
+            type="button"
+            className="icon-btn sidebar-foot-btn"
+            title="Lock / Sign out"
+            aria-label="Lock and sign out"
+            onClick={() => {
+              onClose();
+              onLogout();
+            }}
+          >
+            <LogOut size={16} strokeWidth={1.75} />
+          </button>
         )}
 
         <button

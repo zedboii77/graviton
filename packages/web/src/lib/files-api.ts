@@ -1,4 +1,5 @@
 /** Client for the file-manager API (/api/files/*). Paths are relative to the project folder. */
+import { notifyUnauthorized } from './api';
 
 export interface FsEntry {
   name: string;
@@ -42,6 +43,9 @@ async function call<T>(url: string, init?: RequestInit): Promise<T> {
     throw new FsError('Network error. Check your connection.', 0, 'network');
   }
   if (!res.ok) {
+    if (res.status === 401) {
+      notifyUnauthorized();
+    }
     let data: Record<string, unknown> = {};
     try {
       data = (await res.json()) as Record<string, unknown>;

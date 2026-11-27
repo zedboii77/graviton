@@ -23,6 +23,10 @@ function send(res: ServerResponse, status: number, payload: unknown): void {
 }
 
 async function readBody<T>(req: IncomingMessage): Promise<T> {
+  const ct = req.headers['content-type'];
+  if (ct && !/^application\/json(?:\s*;|$)/i.test(ct.trim())) {
+    throw new FileError(415, 'Content-Type must be application/json');
+  }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -33,6 +37,9 @@ async function readBody<T>(req: IncomingMessage): Promise<T> {
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {} as T;
+  if (!ct) {
+    throw new FileError(415, 'Content-Type must be application/json');
+  }
   try {
     return JSON.parse(raw) as T;
   } catch {
@@ -80,7 +87,8 @@ function streamFileResponse(
     'Cache-Control': 'no-store',
     'Last-Modified': new Date(target.mtimeMs).toUTCString(),
     'X-Content-Type-Options': 'nosniff',
-    'Content-Security-Policy': "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'",
+    'Content-Security-Policy':
+      "sandbox; default-src 'none'; frame-ancestors 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'",
   };
   let start = 0;
   let end = target.size - 1;
