@@ -71,6 +71,7 @@ if (args.includes('--login')) {
   const caps = JSON.parse(process.env.FAKE_AGY_CAPS || '{}');
   const forced = process.env.FAKE_AGY_ERROR ? JSON.parse(process.env.FAKE_AGY_ERROR) : undefined;
   const extraSession = process.env.FAKE_AGY_SESSION_NEW ? JSON.parse(process.env.FAKE_AGY_SESSION_NEW) : undefined;
+  const usageUpdate = process.env.FAKE_AGY_USAGE_UPDATE ? JSON.parse(process.env.FAKE_AGY_USAGE_UPDATE) : undefined;
   const send = (o) => console.log(JSON.stringify({ jsonrpc: '2.0', ...o }));
   const SESSION = 'fake-sess-1';
   readline.createInterface({ input: process.stdin }).on('line', (line) => {
@@ -94,6 +95,9 @@ if (args.includes('--login')) {
       case 'session/prompt': {
         const text = (msg.params.prompt || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
         send({ method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } });
+        if (usageUpdate && typeof usageUpdate.size === 'number') {
+          send({ method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'usage_update', used: usageUpdate.used ?? 1000, size: usageUpdate.size } } });
+        }
         send({ id: msg.id, result: { stopReason: 'end_turn' } });
         break;
       }

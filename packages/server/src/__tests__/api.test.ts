@@ -326,6 +326,23 @@ describe('Graviton HTTP API', () => {
       assert.match(exported.markdown, /# Inspect this workspace/);
       assert.match(exported.markdown, /## Token Totals/);
 
+      // 3d. Rename session (normalizes whitespace and ignores empty titles)
+      const renameRes = await fetch(`${base}/api/sessions/${session.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '  Custom   session\tname  ' }),
+      });
+      assert.equal(renameRes.status, 200);
+      assert.equal(((await renameRes.json()) as Session).title, 'Custom session name');
+
+      const blankRenameRes = await fetch(`${base}/api/sessions/${session.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '   ' }),
+      });
+      assert.equal(blankRenameRes.status, 200);
+      assert.equal(((await blankRenameRes.json()) as Session).title, 'Custom session name');
+
       // 4. Fork session
       const forkRes = await fetch(`${base}/api/sessions/${session.id}/fork`, {
         method: 'POST',

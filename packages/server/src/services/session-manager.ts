@@ -158,6 +158,7 @@ export interface SessionManagerOptions {
     prevMode: ExecutionMode,
     nextMode: ExecutionMode,
   ) => Promise<void> | void;
+  onModelContextWindow?: (modelId: string, contextWindow: number) => void;
 }
 
 export class SessionManager {
@@ -527,8 +528,11 @@ export class SessionManager {
     const prevMode = session.mode;
     const sessionPatch: Partial<Session> = {};
     if (patch.title !== undefined) {
-      session.title = patch.title.trim() || session.title;
-      sessionPatch.title = session.title;
+      const clean = patch.title.replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (clean) {
+        session.title = clean;
+        sessionPatch.title = session.title;
+      }
     }
     if (patch.pinned !== undefined) {
       session.pinned = patch.pinned;
@@ -1046,6 +1050,7 @@ export class SessionManager {
     let activeThinkingBlock: ThinkingBlock | null = null;
     let lastActivityTs = assistantTurn.createdAt;
     const isCompactCommand = /^\/compact(?:\s|$)/i.test(prompt);
+    const turnModel = session.model;
     const prevContextUsed = session.contextUsage?.used;
     let contextUsageUpdated = false;
     const nextActivityTs = (candidate?: number): number => {
@@ -1191,6 +1196,9 @@ export class SessionManager {
         },
         onContextUsage: (contextUsage) => {
           contextUsageUpdated = true;
+          if (turnModel && contextUsage.size > 0) {
+            this.options?.onModelContextWindow?.(turnModel, contextUsage.size);
+          }
           if (
             session.contextUsage?.used !== contextUsage.used ||
             session.contextUsage?.size !== contextUsage.size

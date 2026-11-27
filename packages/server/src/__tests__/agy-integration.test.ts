@@ -31,6 +31,8 @@ import {
 } from '../services/agy-profile.js';
 import { GoogleSignInError, GoogleSignInService } from '../services/google-signin.js';
 import {
+  applyObservedContextWindows,
+  canonicalModelContextKey,
   parseAcpModels,
   parseAgyModelsCliOutput,
   resolveAcpModelSelection,
@@ -1303,6 +1305,161 @@ describe('isolated fallback Google account profiles (ToS-friendly)', () => {
       await srv.close();
       if (prevLog === undefined) delete process.env.FAKE_AGY_LOG;
       else process.env.FAKE_AGY_LOG = prevLog;
+      await h.cleanup();
+    }
+  });
+
+  it('learns live ACP context windows per model, updates runtime, and persists them across restarts', async () => {
+    // Unit checks for canonical key and overlay behavior
+    assert.equal(canonicalModelContextKey('claude-opus-5-5-high'), 'claude-opus-5-5');
+    const overlaid = applyObservedContextWindows(
+      [
+        {
+          id: 'claude-opus-5-5',
+          label: 'Claude Opus 5.5',
+          family: 'Claude',
+          contextWindow: 200_000,
+          contextWindowSource: 'estimated',
+          efforts: ['medium', 'high'],
+          defaultEffort: 'medium',
+          description: 'Claude',
+        },
+        {
+          id: 'claude-sonnet-5-5',
+          label: 'Claude Sonnet 5.5',
+          family: 'Claude',
+          contextWindow: 200_000,
+          contextWindowSource: 'estimated',
+          efforts: ['medium'],
+          defaultEffort: 'medium',
+          description: 'Claude',
+        },
+      ],
+      { 'claude-opus-5-5': 1_000_000 },
+    );
+    assert.equal(overlaid[0].contextWindow, 1_000_000);
+    assert.equal(overlaid[0].contextWindowSource, 'observed');
+    assert.equal(overlaid[1].contextWindow, 200_000);
+    assert.equal(overlaid[1].contextWindowSource, 'estimated');
+
+    const h = await harness();
+    const workspace = path.join(h.dir, 'ws');
+    await mkdir(workspace);
+    const dataDir = path.join(h.dir, 'data');
+    const prevSessionNew = process.env.FAKE_AGY_SESSION_NEW;
+    const prevUsageUpdate = process.env.FAKE_AGY_USAGE_UPDATE;
+    process.env.FAKE_AGY_SESSION_NEW = JSON.stringify({
+      models: {
+        currentModelId: 'claude-opus-5-5-medium',
+        availableModels: [
+          { modelId: 'claude-opus-5-5-medium', name: 'Claude Opus 5.5 (Medium)' },
+          { modelId: 'claude-sonnet-5-5-medium', name: 'Claude Sonnet 5.5 (Medium)' },
+        ],
+      },
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          currentValue: 'claude-opus-5-5',
+          options: [
+            { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+            { value: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
+          ],
+        },
+      ],
+      _meta: { antigravity: { tier: { name: 'Google AI Pro' } } },
+    });
+    process.env.FAKE_AGY_USAGE_UPDATE = JSON.stringify({ used: 4200, size: 1_000_000 });
+
+    let srv = await startServer({
+      port: 0,
+      host: '127.0.0.1',
+      defaultCwd: workspace,
+      dataDir,
+      agyBin: h.bin,
+      userHome: h.userHome,
+    });
+    try {
+      let base = `http://127.0.0.1:${srv.port}`;
+      const before = (await (await fetch(`${base}/api/runtime`)).json()) as RuntimeStatus;
+      const opusBefore = before.availableModels.find((m) => m.id === 'claude-opus-5-5');
+      assert.equal(opusBefore?.contextWindow, 200_000);
+      assert.equal(opusBefore?.contextWindowSource, 'estimated');
+
+      // Run a turn on claude-opus-5-5 so fake-agy emits usage_update with size=1_000_000
+      const created = (await (
+        await fetch(`${base}/api/sessions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cwd: workspace, model: 'claude-opus-5-5' }),
+        })
+      ).json()) as { id: string };
+
+      const sendRes = await fetch(`${base}/api/sessions/${created.id}/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: 'ping' }),
+      });
+      assert.equal(sendRes.status, 200);
+
+      // Wait until the turn finishes and runtime updates with the observed context window
+      let opusAfter: RuntimeStatus['availableModels'][number] | undefined;
+      for (let i = 0; i < 40; i++) {
+        const rt = (await (await fetch(`${base}/api/runtime`)).json()) as RuntimeStatus;
+        opusAfter = rt.availableModels.find((m) => m.id === 'claude-opus-5-5');
+        if (opusAfter?.contextWindowSource === 'observed') break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(opusAfter?.contextWindow, 1_000_000);
+      assert.equal(opusAfter?.contextWindowSource, 'observed');
+
+      // Unvisited models remain estimated
+      const after = (await (await fetch(`${base}/api/runtime`)).json()) as RuntimeStatus;
+      const sonnetAfter = after.availableModels.find((m) => m.id === 'claude-sonnet-5-5');
+      assert.equal(sonnetAfter?.contextWindow, 200_000);
+      assert.equal(sonnetAfter?.contextWindowSource, 'estimated');
+
+      // Restart server and verify the observed context window persists from runtime.json
+      await srv.close();
+      srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        defaultCwd: workspace,
+        dataDir,
+        agyBin: h.bin,
+        userHome: h.userHome,
+      });
+      base = `http://127.0.0.1:${srv.port}`;
+      const afterRestart = (await (await fetch(`${base}/api/runtime`)).json()) as RuntimeStatus;
+      const opusRestart = afterRestart.availableModels.find((m) => m.id === 'claude-opus-5-5');
+      assert.equal(opusRestart?.contextWindow, 1_000_000);
+      assert.equal(opusRestart?.contextWindowSource, 'observed');
+
+      // Switching to a separate profile isolates observed context windows per profile
+      const createProf = await fetch(`${base}/api/agy/profiles`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Other Plan' }),
+      });
+      assert.equal(createProf.status, 201);
+      const otherProf = (await createProf.json()) as { profile: { id: string } };
+      const actRes = await fetch(`${base}/api/agy/profiles/${otherProf.profile.id}/activate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(actRes.status, 200);
+      const otherRt = (await (await fetch(`${base}/api/runtime`)).json()) as RuntimeStatus;
+      const opusOther = otherRt.availableModels.find((m) => m.id === 'claude-opus-5-5');
+      assert.equal(opusOther?.contextWindow, 200_000);
+      assert.equal(opusOther?.contextWindowSource, 'estimated');
+    } finally {
+      await srv.close();
+      if (prevSessionNew === undefined) delete process.env.FAKE_AGY_SESSION_NEW;
+      else process.env.FAKE_AGY_SESSION_NEW = prevSessionNew;
+      if (prevUsageUpdate === undefined) delete process.env.FAKE_AGY_USAGE_UPDATE;
+      else process.env.FAKE_AGY_USAGE_UPDATE = prevUsageUpdate;
       await h.cleanup();
     }
   });

@@ -126,6 +126,40 @@ function lookupMeta(id: string): KnownModelMeta | undefined {
   return KNOWN_MODEL_META[baseId];
 }
 
+/** Normalizes a model ID (stripping effort suffixes like `-high`) for observed context-window lookup. */
+export function canonicalModelContextKey(modelId: string): string {
+  const trimmed = modelId.trim();
+  if (!trimmed) return '';
+  return splitModelEffortSuffix(trimmed).baseId || trimmed;
+}
+
+/** Applies live ACP-observed context window sizes onto model descriptors, marking matches as `'observed'`. */
+export function applyObservedContextWindows(
+  models: ModelDescriptor[],
+  observed?: Record<string, number>,
+): ModelDescriptor[] {
+  return models.map((m) => {
+    const baseKey = canonicalModelContextKey(m.id);
+    const liveSize = observed?.[m.id] ?? (baseKey ? observed?.[baseKey] : undefined);
+    if (typeof liveSize === 'number' && Number.isFinite(liveSize) && liveSize > 0) {
+      const normalized = Math.round(liveSize);
+      if (m.contextWindow === normalized && m.contextWindowSource === 'observed') {
+        return m;
+      }
+      return {
+        ...m,
+        contextWindow: normalized,
+        contextWindowSource: 'observed',
+      };
+    }
+    if (m.contextWindowSource) return m;
+    return {
+      ...m,
+      contextWindowSource: 'estimated',
+    };
+  });
+}
+
 function stripEffortFromLabel(label: string): string {
   return label.replace(/\s*\((low|medium|high|xhigh|extra|max)\)\s*$/i, '').trim() || label;
 }
@@ -215,6 +249,7 @@ function groupVariantEntries(
       label: label || id,
       family,
       contextWindow: meta?.contextWindow ?? defaultContextWindowForFamily(family),
+      contextWindowSource: 'estimated',
       efforts,
       defaultEffort,
       description: first.description || meta?.description || 'Available on your Antigravity account',
@@ -343,6 +378,7 @@ export function parseAcpModels(
         label: opt.name || id,
         family,
         contextWindow: meta?.contextWindow ?? defaultContextWindowForFamily(family),
+        contextWindowSource: 'estimated',
         efforts,
         defaultEffort: pickDefaultEffort(efforts, preferred),
         description: opt.description || meta?.description || 'Available on your Antigravity account',

@@ -197,6 +197,46 @@ pre {
   width: 100%;
 }
 
+/* Text size scaling */
+:root[data-font-size='small'],
+:root[data-font-size='small'] body,
+:root[data-font-size='small'] #root {
+  font-size: 13px;
+}
+
+:root[data-font-size='large'],
+:root[data-font-size='large'] body,
+:root[data-font-size='large'] #root {
+  font-size: 15.5px;
+}
+
+:root[data-font-size='small'] .markdown-body,
+:root[data-font-size='small'] .user-bubble {
+  font-size: 13px;
+}
+
+:root[data-font-size='large'] .markdown-body,
+:root[data-font-size='large'] .user-bubble {
+  font-size: 15.5px;
+}
+
+/* Compact interface density */
+:root[data-density='compact'] {
+  --topbar-height: 40px;
+}
+
+:root[data-density='compact'] .oc-session-row {
+  min-height: 27px;
+}
+
+:root[data-density='compact'] .timeline-scroll {
+  padding: 12px 18px 22px;
+}
+
+:root[data-density='compact'] .timeline-inner {
+  gap: 16px;
+}
+
 /* Shared visual kit primitives */
 .oc-box {
   box-sizing: border-box;

@@ -10,6 +10,7 @@ import {
   MessageSquare,
   MessageSquareText,
   Palette,
+  Pencil,
   Plus,
   Search,
   Settings,
@@ -53,6 +54,7 @@ export interface CommandPaletteProps {
   onOpenFile: (path: string) => void;
   onSearchMessages?: (q: string) => Promise<MessageSearchHit[]>;
   onExportSession?: () => void;
+  onRenameSession?: () => void;
   onOpenShortcuts?: () => void;
   onOpenNotes?: () => void;
 }
@@ -115,6 +117,7 @@ export function CommandPalette({
   onOpenFile,
   onSearchMessages,
   onExportSession,
+  onRenameSession,
   onOpenShortcuts,
   onOpenNotes,
 }: CommandPaletteProps) {
@@ -239,6 +242,22 @@ export function CommandPalette({
           onClose();
         },
       },
+      ...(onRenameSession
+        ? [
+            {
+              id: 'cmd-rename-session',
+              group: 'Commands',
+              label: 'Rename current session',
+              subtitle: 'Edit the active conversation title',
+              keywords: 'rename title session',
+              icon: <Pencil size={16} strokeWidth={1.75} />,
+              onSelect: () => {
+                onRenameSession();
+                onClose();
+              },
+            },
+          ]
+        : []),
       ...(onOpenNotes
         ? [
             {
@@ -453,6 +472,7 @@ export function CommandPalette({
     onOpenNotes,
     onOpenSettings,
     onOpenShortcuts,
+    onRenameSession,
     onSelectModel,
     onSelectSession,
     onSelectTheme,

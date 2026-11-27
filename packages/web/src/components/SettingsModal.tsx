@@ -9,26 +9,31 @@ import {
   FolderPlus,
   KeyRound,
   LogIn,
+  Palette,
   Pencil,
   Plug,
   Plus,
   RefreshCw,
+  RotateCcw,
   SlidersHorizontal,
   Trash2,
   Unplug,
   UserPlus,
   X,
 } from 'lucide-react';
-import type {
-  AccountProfileSummary,
-  AntigravityAuthMethod,
-  AntigravityCliSettings,
-  OpenAiProviderPublicConfig,
-  RuntimeStatus,
-  ToolPermissionPreset,
-  WorkspaceProject,
+import {
+  THEME_PRESETS,
+  type AccountProfileSummary,
+  type AntigravityAuthMethod,
+  type AntigravityCliSettings,
+  type ChatWidth,
+  type OpenAiProviderPublicConfig,
+  type RuntimeStatus,
+  type ToolPermissionPreset,
+  type WorkspaceProject,
 } from '@graviton/shared';
 import { api } from '../lib/api';
+import type { FontSizeScale, UiDensity, UiPreferences } from '../lib/ui-prefs';
 import { GoogleSignIn } from './GoogleSignIn';
 
 export interface OpenAiProviderDraftPayload {
@@ -68,6 +73,13 @@ export interface SettingsModalProps {
   onAddWorkspace: (path: string, name?: string) => Promise<void>;
   onRemoveWorkspace: (id: string) => Promise<void>;
   onBrowseWorkspace?: () => void;
+  themeId: string;
+  onSelectTheme: (id: string) => void;
+  chatWidth: ChatWidth;
+  onChatWidthChange: (width: ChatWidth) => void;
+  uiPrefs: UiPreferences;
+  onChangeUiPrefs: (patch: Partial<UiPreferences>) => void;
+  onResetUiPrefs: () => void;
 }
 
 const AUTH_METHOD_OPTIONS: Array<{
@@ -119,10 +131,11 @@ const PERMISSION_LABELS: Record<ToolPermissionPreset, string> = {
   strict: 'Strict',
 };
 
-type SettingsTab = 'connection' | 'cli' | 'workspaces';
+type SettingsTab = 'connection' | 'customization' | 'cli' | 'workspaces';
 
 const SETTINGS_TABS: Array<{ id: SettingsTab; label: string; icon: React.ReactNode }> = [
   { id: 'connection', label: 'Connection', icon: <Plug size={16} strokeWidth={1.75} /> },
+  { id: 'customization', label: 'Customization', icon: <Palette size={16} strokeWidth={1.75} /> },
   { id: 'cli', label: 'Agent & tools', icon: <SlidersHorizontal size={16} strokeWidth={1.75} /> },
   { id: 'workspaces', label: 'Workspaces', icon: <FolderPlus size={16} strokeWidth={1.75} /> },
 ];
@@ -258,6 +271,13 @@ export function SettingsModal({
   onAddWorkspace,
   onRemoveWorkspace,
   onBrowseWorkspace,
+  themeId,
+  onSelectTheme,
+  chatWidth,
+  onChatWidthChange,
+  uiPrefs,
+  onChangeUiPrefs,
+  onResetUiPrefs,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('connection');
 
@@ -1763,6 +1783,266 @@ export function SettingsModal({
                   </button>
                 </div>
               </form>
+            )}
+
+            {activeTab === 'customization' && (
+              <div className="settings-section">
+                <SettingsGroup
+                  title="Theme"
+                  desc="Choose a color palette for the interface and code blocks."
+                >
+                  <div className="settings-theme-grid" role="radiogroup" aria-label="Color theme">
+                    {THEME_PRESETS.map((t) => {
+                      const active = t.id === themeId;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          className={`settings-theme-card${active ? ' active' : ''}`}
+                          onClick={() => onSelectTheme(t.id)}
+                        >
+                          <div
+                            className="settings-theme-preview"
+                            style={{ background: t.bgCanvas, borderColor: t.border }}
+                          >
+                            <span
+                              className="settings-theme-preview-sidebar"
+                              style={{ background: t.bgSidebar, borderColor: t.border }}
+                            />
+                            <span className="settings-theme-preview-main">
+                              <span
+                                className="settings-theme-preview-line"
+                                style={{ background: t.foreground }}
+                              />
+                              <span
+                                className="settings-theme-preview-pill"
+                                style={{ background: t.primary }}
+                              />
+                            </span>
+                          </div>
+                          <div className="settings-theme-meta">
+                            <span className="settings-theme-name">{t.name}</span>
+                            <span className="settings-theme-tag">
+                              {active ? <Check size={13} /> : t.variant}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </SettingsGroup>
+
+                <SettingsGroup
+                  title="Reading & density"
+                  desc="Adjust text scale, chat column width, and spacing."
+                >
+                  <SettingsRow
+                    label="Text size"
+                    help="Scales interface and conversation typography."
+                  >
+                    <div className="settings-segmented" role="group" aria-label="Text size">
+                      {(
+                        [
+                          ['small', 'Small'],
+                          ['default', 'Default'],
+                          ['large', 'Large'],
+                        ] as Array<[FontSizeScale, string]>
+                      ).map(([val, label]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={uiPrefs.fontSize === val ? 'active' : ''}
+                          aria-pressed={uiPrefs.fontSize === val}
+                          onClick={() => onChangeUiPrefs({ fontSize: val })}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </SettingsRow>
+
+                  <SettingsRow
+                    label="Chat width"
+                    help="How wide messages and the composer stretch on large screens."
+                  >
+                    <div className="settings-segmented" role="group" aria-label="Chat width">
+                      {(
+                        [
+                          ['standard', 'Standard'],
+                          ['wider', 'Wider'],
+                          ['full', 'Full'],
+                        ] as Array<[ChatWidth, string]>
+                      ).map(([val, label]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={chatWidth === val ? 'active' : ''}
+                          aria-pressed={chatWidth === val}
+                          onClick={() => onChatWidthChange(val)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </SettingsRow>
+
+                  <SettingsRow
+                    label="Interface density"
+                    help="Compact trims padding in the sidebar, top bar, and messages."
+                  >
+                    <div className="settings-segmented" role="group" aria-label="Interface density">
+                      {(
+                        [
+                          ['comfortable', 'Comfortable'],
+                          ['compact', 'Compact'],
+                        ] as Array<[UiDensity, string]>
+                      ).map(([val, label]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={uiPrefs.density === val ? 'active' : ''}
+                          aria-pressed={uiPrefs.density === val}
+                          onClick={() => onChangeUiPrefs({ density: val })}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </SettingsRow>
+                </SettingsGroup>
+
+                <SettingsGroup
+                  title="Top bar & layout"
+                  desc="Choose which chrome elements stay visible while you work."
+                >
+                  <label className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Session tabs</div>
+                      <div className="settings-row-help">
+                        Show open sessions as tabs in the top bar. When off, only the active session title is shown.
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        checked={uiPrefs.showSessionTabs}
+                        onChange={(e) => onChangeUiPrefs({ showSessionTabs: e.target.checked })}
+                      />
+                    </div>
+                  </label>
+
+                  <label className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Context usage ring</div>
+                      <div className="settings-row-help">
+                        Show the active context window fill percentage in the top bar.
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        checked={uiPrefs.showContextUsage}
+                        onChange={(e) => onChangeUiPrefs({ showContextUsage: e.target.checked })}
+                      />
+                    </div>
+                  </label>
+
+                  <label className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Right utility rail</div>
+                      <div className="settings-row-help">
+                        Show the vertical icon rail for Context, Files, Terminal, and Notes. You can still toggle the side panel from the top bar.
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        checked={uiPrefs.showSideRail}
+                        onChange={(e) => onChangeUiPrefs({ showSideRail: e.target.checked })}
+                      />
+                    </div>
+                  </label>
+                </SettingsGroup>
+
+                <SettingsGroup
+                  title="Sidebar"
+                  desc="Control extra details shown in the session list and footer."
+                >
+                  <label className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Plan quota &amp; account switcher</div>
+                      <div className="settings-row-help">
+                        Display your Antigravity usage meter above the sidebar footer.
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        checked={uiPrefs.showSidebarQuota}
+                        onChange={(e) => onChangeUiPrefs({ showSidebarQuota: e.target.checked })}
+                      />
+                    </div>
+                  </label>
+
+                  <label className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Session timestamps</div>
+                      <div className="settings-row-help">
+                        Show relative last-active times (such as 5m ago) on each session row.
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        checked={uiPrefs.showSidebarTimestamps}
+                        onChange={(e) =>
+                          onChangeUiPrefs({ showSidebarTimestamps: e.target.checked })
+                        }
+                      />
+                    </div>
+                  </label>
+
+                  <label className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Sidebar theme shortcut</div>
+                      <div className="settings-row-help">
+                        Show the quick palette picker button in the sidebar footer.
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        checked={uiPrefs.showSidebarThemeButton}
+                        onChange={(e) =>
+                          onChangeUiPrefs({ showSidebarThemeButton: e.target.checked })
+                        }
+                      />
+                    </div>
+                  </label>
+                </SettingsGroup>
+
+                <div className="settings-actions">
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => {
+                      onResetUiPrefs();
+                      setFeedback({ kind: 'ok', text: 'Layout and display settings restored to defaults.' });
+                    }}
+                  >
+                    <RotateCcw size={14} />
+                    <span>Reset layout defaults</span>
+                  </button>
+                </div>
+              </div>
             )}
 
             {activeTab === 'workspaces' && (

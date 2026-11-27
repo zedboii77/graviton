@@ -1,9 +1,11 @@
-import { memo, useEffect } from 'react';
+import { memo, useEffect, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   Loader2,
   Menu,
   PanelRight,
+  Pencil,
   Plus,
   Search,
   X,
@@ -27,6 +29,10 @@ export interface TopBarProps {
   onSelectSession: (id: string) => void;
   onCloseTab: (id: string) => void;
   onNewSession: () => void;
+  onRenameSession?: (id: string, title: string) => void;
+  renameTriggerNonce?: number;
+  showSessionTabs?: boolean;
+  showContextUsage?: boolean;
   models: ModelDescriptor[];
   rightPanelOpen: boolean;
   onToggleRightPanel: () => void;
@@ -67,12 +73,19 @@ export const TopBar = memo(function TopBar({
   onSelectSession,
   onCloseTab,
   onNewSession,
+  onRenameSession,
+  renameTriggerNonce = 0,
+  showSessionTabs = true,
+  showContextUsage = true,
   models,
   rightPanelOpen,
   onToggleRightPanel,
   onOpenSidebar,
   onOpenCommandPalette,
 }: TopBarProps) {
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
+
   const modelMeta = findModelDescriptor(models, activeSession?.model);
   const { used: usedTokens, size: ctxWindow } = estimateSessionContextUsage(
     activeSession,
@@ -82,14 +95,99 @@ export const TopBar = memo(function TopBar({
 
   const activeId = activeSession?.id;
   useEffect(() => {
+    setRenaming(false);
+  }, [activeId, activePage]);
+
+  useEffect(() => {
+    if (renameTriggerNonce > 0 && activeSession && activePage === 'chat' && onRenameSession) {
+      setRenameDraft(activeSession.title);
+      setRenaming(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [renameTriggerNonce]);
+
+  useEffect(() => {
+    if (!showSessionTabs) return;
     document
       .querySelector('.oc-session-tab.active')
       ?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
-  }, [activeId, openTabIds.length]);
+  }, [activeId, openTabIds.length, showSessionTabs]);
+
+  const startActiveRename = () => {
+    if (!activeSession || !onRenameSession) return;
+    setRenameDraft(activeSession.title);
+    setRenaming(true);
+  };
+
+  const commitActiveRename = () => {
+    if (!activeSession || !onRenameSession) {
+      setRenaming(false);
+      return;
+    }
+    const clean = renameDraft.replace(/\s+/g, ' ').trim();
+    setRenaming(false);
+    if (clean && clean !== activeSession.title) {
+      onRenameSession(activeSession.id, clean);
+    }
+  };
+
+  const cancelActiveRename = () => {
+    setRenaming(false);
+    setRenameDraft('');
+  };
 
   const openTabs = openTabIds
     .map((id) => sessions.find((s) => s.id === id))
     .filter((s): s is SessionSummary => Boolean(s));
+
+  const renderInlineRenameForm = (className: string) => (
+    <form
+      className={className}
+      onClick={(e) => e.stopPropagation()}
+      onSubmit={(e) => {
+        e.preventDefault();
+        commitActiveRename();
+      }}
+    >
+      <input
+        type="text"
+        className="topbar-rename-input"
+        aria-label="Rename session"
+        value={renameDraft}
+        maxLength={120}
+        autoFocus
+        onFocus={(e) => e.currentTarget.select()}
+        onChange={(e) => setRenameDraft(e.target.value)}
+        onBlur={commitActiveRename}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            cancelActiveRename();
+          }
+        }}
+      />
+      <button
+        type="submit"
+        className="icon-btn xs"
+        title="Save name"
+        aria-label="Save session name"
+        onMouseDown={(e) => e.preventDefault()}
+      >
+        <Check size={13} />
+      </button>
+      <button
+        type="button"
+        className="icon-btn xs"
+        title="Cancel rename"
+        aria-label="Cancel rename"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={cancelActiveRename}
+      >
+        <X size={13} />
+      </button>
+    </form>
+  );
 
   return (
     <header className="topbar">
@@ -110,19 +208,23 @@ export const TopBar = memo(function TopBar({
               <span>Chat</span>
             </button>
           </div>
-        ) : (
+        ) : showSessionTabs ? (
           <div className="oc-tabs-strip" role="tablist" aria-label="Open sessions">
             {openTabs.map((tab) => {
               const isActive = tab.id === activeSession?.id;
+              const isEditingThis = isActive && renaming;
               return (
                 <div
                   key={tab.id}
                   role="tab"
                   aria-selected={isActive}
-                  tabIndex={0}
-                  className={`oc-session-tab ${isActive ? 'active' : ''}`}
-                  onClick={() => onSelectSession(tab.id)}
+                  tabIndex={isEditingThis ? -1 : 0}
+                  className={`oc-session-tab ${isActive ? 'active' : ''} ${isEditingThis ? 'editing' : ''}`}
+                  onClick={() => {
+                    if (!isEditingThis) onSelectSession(tab.id);
+                  }}
                   onKeyDown={(e) => {
+                    if (isEditingThis || e.target !== e.currentTarget) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       onSelectSession(tab.id);
@@ -134,19 +236,35 @@ export const TopBar = memo(function TopBar({
                   ) : tab.status === 'waiting_permission' ? (
                     <span className="status-dot status-waiting_permission" aria-label="Needs approval" />
                   ) : null}
-                  <span className="oc-session-tab-title">{tab.title}</span>
-                  {openTabs.length > 1 && (
-                    <button
-                      type="button"
-                      className="oc-session-tab-close"
-                      aria-label={`Close ${tab.title}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onCloseTab(tab.id);
-                      }}
-                    >
-                      <X size={12} />
-                    </button>
+                  {isEditingThis ? (
+                    renderInlineRenameForm('topbar-tab-rename-form')
+                  ) : (
+                    <>
+                      <span
+                        className="oc-session-tab-title"
+                        title={isActive && onRenameSession ? `${tab.title} (double-click to rename)` : tab.title}
+                        onDoubleClick={(e) => {
+                          if (!isActive || !onRenameSession) return;
+                          e.stopPropagation();
+                          startActiveRename();
+                        }}
+                      >
+                        {tab.title}
+                      </span>
+                      {openTabs.length > 1 && (
+                        <button
+                          type="button"
+                          className="oc-session-tab-close"
+                          aria-label={`Close ${tab.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onCloseTab(tab.id);
+                          }}
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </>
                   )}
                 </div>
               );
@@ -161,11 +279,58 @@ export const TopBar = memo(function TopBar({
               <Plus size={16} strokeWidth={1.75} />
             </button>
           </div>
+        ) : (
+          <div className="topbar-session-header">
+            {activeSession ? (
+              <>
+                {activeSession.status === 'running' ? (
+                  <Loader2 size={13} className="spin tab-run-icon" aria-label="Running" />
+                ) : activeSession.status === 'waiting_permission' ? (
+                  <span className="status-dot status-waiting_permission" aria-label="Needs approval" />
+                ) : null}
+                {renaming ? (
+                  renderInlineRenameForm('topbar-header-rename-form')
+                ) : (
+                  <>
+                    <span
+                      className="topbar-session-title"
+                      title={onRenameSession ? `${activeSession.title} (double-click to rename)` : activeSession.title}
+                      onDoubleClick={startActiveRename}
+                    >
+                      {activeSession.title}
+                    </span>
+                    {onRenameSession && (
+                      <button
+                        type="button"
+                        className="icon-btn xs topbar-session-rename-btn"
+                        title="Rename session"
+                        aria-label="Rename session"
+                        onClick={startActiveRename}
+                      >
+                        <Pencil size={13} />
+                      </button>
+                    )}
+                  </>
+                )}
+              </>
+            ) : (
+              <span className="topbar-session-title">New session</span>
+            )}
+            <button
+              type="button"
+              className="icon-btn xs oc-tabs-add"
+              title="New session"
+              aria-label="New session"
+              onClick={onNewSession}
+            >
+              <Plus size={16} strokeWidth={1.75} />
+            </button>
+          </div>
         )}
       </div>
 
       <div className="topbar-right">
-        {activeSession && (
+        {activeSession && showContextUsage && (
           <button
             type="button"
             className="context-ring-pill"

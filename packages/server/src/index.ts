@@ -34,6 +34,10 @@ import {
 } from './services/agy-profile.js';
 import { GoogleSignInError, GoogleSignInService } from './services/google-signin.js';
 import {
+  applyObservedContextWindows,
+  canonicalModelContextKey,
+} from './services/model-catalog.js';
+import {
   OpenAiGeminiBridge,
   fetchOpenAiModels,
   normalizeOpenAiBaseUrl,
@@ -155,9 +159,35 @@ interface PersistedRuntimeSettings {
   gcpProject?: string;
   gcpLocation?: string;
   openaiProvider?: PersistedOpenAiSettings;
+  /** Live ACP-observed model context windows keyed by scope (`<authMethod>:<profileId>`) then canonical model ID. */
+  observedContextWindows?: Record<string, Record<string, number>>;
 }
 
 const SAFE_HEADER_NAME_RE = /^[A-Za-z0-9-]{1,64}$/;
+
+function sanitizeObservedContextWindows(
+  raw: unknown,
+): Record<string, Record<string, number>> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, Record<string, number>> = {};
+  for (const [scopeKey, modelsRaw] of Object.entries(raw as Record<string, unknown>)) {
+    const scope = scopeKey.trim();
+    if (!scope || scope.length > 128) continue;
+    if (!modelsRaw || typeof modelsRaw !== 'object' || Array.isArray(modelsRaw)) continue;
+    const perModel: Record<string, number> = {};
+    for (const [modelKey, sizeRaw] of Object.entries(modelsRaw as Record<string, unknown>)) {
+      const model = canonicalModelContextKey(modelKey);
+      if (!model || model.length > 200) continue;
+      if (typeof sizeRaw === 'number' && Number.isFinite(sizeRaw) && sizeRaw > 0 && sizeRaw <= 100_000_000) {
+        perModel[model] = Math.round(sizeRaw);
+      }
+    }
+    if (Object.keys(perModel).length > 0) {
+      out[scope] = perModel;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 function sanitizeExtraHeaders(raw: unknown): Record<string, string> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -232,6 +262,8 @@ async function loadRuntimeSettings(dataDir: string): Promise<PersistedRuntimeSet
       }
       if (Object.keys(oa).length > 0) out.openaiProvider = oa;
     }
+    const observed = sanitizeObservedContextWindows(parsed.observedContextWindows);
+    if (observed) out.observedContextWindows = observed;
     return out;
   } catch {
     return {};
@@ -264,6 +296,8 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   let openaiMaxTokens = persisted.openaiProvider?.maxTokens;
   let openaiSendReasoningEffort = Boolean(persisted.openaiProvider?.sendReasoningEffort);
   let openaiApiKey = '';
+  const observedContextWindows: Record<string, Record<string, number>> =
+    persisted.observedContextWindows ?? {};
 
   const getOpenAiConfig = (): OpenAiProviderConfig => ({
     baseUrl: openaiBaseUrl,
@@ -293,16 +327,23 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   const profileRegistry = new ProfileRegistry(config.dataDir);
   await profileRegistry.init();
   const activeProfileDir = () => profileRegistry.getActiveProfileDir();
+  const currentContextWindowScope = (): string =>
+    authMethod === 'openai-compatible'
+      ? 'openai-compatible'
+      : `${authMethod}:${profileRegistry.getActiveProfileId()}`;
   const attachProfileMeta = (rt: RuntimeStatus): RuntimeStatus => {
     const active = profileRegistry.getActive();
+    const observed = observedContextWindows[currentContextWindowScope()];
     return {
       ...rt,
+      availableModels: applyObservedContextWindows(rt.availableModels, observed),
       activeProfileId: active.id,
       activeProfileName: active.name,
       profiles: profileRegistry.list(),
     };
   };
-  const persistRuntimeSettings = () => {
+  let runtimePersistQueue: Promise<void> = Promise.resolve();
+  const persistRuntimeSettings = (): Promise<void> => {
     const openaiPersisted: PersistedOpenAiSettings = {
       ...(openaiBaseUrl ? { baseUrl: openaiBaseUrl } : {}),
       ...(openaiModel ? { model: openaiModel } : {}),
@@ -314,12 +355,23 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       ...(openaiMaxTokens !== undefined ? { maxTokens: openaiMaxTokens } : {}),
       ...(openaiSendReasoningEffort ? { sendReasoningEffort: true } : {}),
     };
-    return saveRuntimeSettings(config.dataDir, {
+    const hasObserved = Object.keys(observedContextWindows).length > 0;
+    const snapshot: PersistedRuntimeSettings = {
       authMethod,
       ...(gcpProject ? { gcpProject } : {}),
       ...(gcpLocation ? { gcpLocation } : {}),
       ...(Object.keys(openaiPersisted).length > 0 ? { openaiProvider: openaiPersisted } : {}),
-    });
+      ...(hasObserved
+        ? {
+            observedContextWindows: Object.fromEntries(
+              Object.entries(observedContextWindows).map(([scope, map]) => [scope, { ...map }]),
+            ),
+          }
+        : {}),
+    };
+    const next = runtimePersistQueue.then(() => saveRuntimeSettings(config.dataDir, snapshot));
+    runtimePersistQueue = next.catch(() => undefined);
+    return next;
   };
   /** Keep the active profile's settings.json (auth type, GCP block) in step with the chosen method. */
   const syncProfile = () =>
@@ -359,7 +411,13 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   }) => {
     if (discovery.models.length === 0) return;
     const prevKey = JSON.stringify({
-      models: runtime.availableModels.map((m) => [m.id, m.efforts, m.badge]),
+      models: runtime.availableModels.map((m) => [
+        m.id,
+        m.efforts,
+        m.badge,
+        m.contextWindow,
+        m.contextWindowSource,
+      ]),
       modelsSource: runtime.modelsSource,
       defaultModelId: runtime.defaultModelId,
       defaultEffort: runtime.defaultEffort,
@@ -381,13 +439,44 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       ...(discovery.accountTier ? { accountTier: discovery.accountTier } : {}),
     });
     const nextKey = JSON.stringify({
-      models: runtime.availableModels.map((m) => [m.id, m.efforts, m.badge]),
+      models: runtime.availableModels.map((m) => [
+        m.id,
+        m.efforts,
+        m.badge,
+        m.contextWindow,
+        m.contextWindowSource,
+      ]),
       modelsSource: runtime.modelsSource,
       defaultModelId: runtime.defaultModelId,
       defaultEffort: runtime.defaultEffort,
       accountTier: runtime.accountTier,
     });
     if (prevKey !== nextKey) {
+      broadcast({ type: 'connected', runtime });
+    }
+  };
+
+  const recordObservedContextWindow = (modelId: string, contextWindow: number): void => {
+    if (!Number.isFinite(contextWindow) || contextWindow <= 0 || contextWindow > 100_000_000) return;
+    const key = canonicalModelContextKey(modelId);
+    if (!key) return;
+    const normalized = Math.round(contextWindow);
+    const scope = currentContextWindowScope();
+    const scoped = observedContextWindows[scope] ?? (observedContextWindows[scope] = {});
+    const changedPersisted = scoped[key] !== normalized;
+    if (changedPersisted) {
+      scoped[key] = normalized;
+      void persistRuntimeSettings();
+    }
+    const prevKey = JSON.stringify(
+      runtime.availableModels.map((m) => [m.id, m.contextWindow, m.contextWindowSource]),
+    );
+    const nextRuntime = attachProfileMeta(runtime);
+    const nextKey = JSON.stringify(
+      nextRuntime.availableModels.map((m) => [m.id, m.contextWindow, m.contextWindowSource]),
+    );
+    if (prevKey !== nextKey) {
+      runtime = nextRuntime;
       broadcast({ type: 'connected', runtime });
     }
   };
@@ -536,6 +625,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       effort: runtime.defaultEffort ?? runtime.availableModels[0]?.defaultEffort,
     }),
     onModeChanged: syncTurboCliSettings,
+    onModelContextWindow: recordObservedContextWindow,
   });
   await sessionManager.init();
 
@@ -1439,6 +1529,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       await driver.dispose();
       await openaiBridge.close();
       await sessionManager.flush();
+      await runtimePersistQueue;
       wss.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },

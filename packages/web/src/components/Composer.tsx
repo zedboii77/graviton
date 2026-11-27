@@ -805,7 +805,17 @@ export const Composer = memo(function Composer({
                             {m.label}
                             {m.id === currentModel?.id && <Check size={12} className="text-accent" />}
                           </span>
-                          <span className="oc-model-row-ctx">{formatTokens(m.contextWindow)}</span>
+                          <span
+                            className="oc-model-row-ctx"
+                            title={
+                              m.contextWindowSource === 'observed'
+                                ? `${m.contextWindow.toLocaleString()} tokens (reported by Antigravity)`
+                                : `~${m.contextWindow.toLocaleString()} tokens (estimated until first turn)`
+                            }
+                          >
+                            {m.contextWindowSource === 'estimated' ? '~' : ''}
+                            {formatTokens(m.contextWindow)}
+                          </span>
                         </button>
                         <button
                           type="button"
@@ -840,7 +850,17 @@ export const Composer = memo(function Composer({
                             {m.label}
                             {m.id === currentModel?.id && <Check size={12} className="text-accent" />}
                           </span>
-                          <span className="oc-model-row-ctx">{formatTokens(m.contextWindow)}</span>
+                          <span
+                            className="oc-model-row-ctx"
+                            title={
+                              m.contextWindowSource === 'observed'
+                                ? `${m.contextWindow.toLocaleString()} tokens (reported by Antigravity)`
+                                : `~${m.contextWindow.toLocaleString()} tokens (estimated until first turn)`
+                            }
+                          >
+                            {m.contextWindowSource === 'estimated' ? '~' : ''}
+                            {formatTokens(m.contextWindow)}
+                          </span>
                         </button>
                         <button
                           type="button"

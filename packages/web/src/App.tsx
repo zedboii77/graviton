@@ -45,6 +45,13 @@ import {
 } from 'lucide-react';
 import { api, HarnessSocket } from './lib/api';
 import { applyThemePalette } from './lib/theme';
+import {
+  DEFAULT_UI_PREFS,
+  applyUiPreferencesToDom,
+  loadUiPreferences,
+  saveUiPreferences,
+  type UiPreferences,
+} from './lib/ui-prefs';
 import { Sidebar, type ActivePage } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { ContextPanelRail, type ContextSurfaceId } from './components/ContextPanelRail';
@@ -324,6 +331,8 @@ export function App() {
     const saved = Number(window.localStorage.getItem('graviton-right-width'));
     return Number.isFinite(saved) && saved >= 320 && saved <= 860 ? saved : 440;
   });
+  const [uiPrefs, setUiPrefs] = useState<UiPreferences>(loadUiPreferences);
+  const [renameTriggerNonce, setRenameTriggerNonce] = useState(0);
 
   const [authState, setAuthState] = useState<{ checked: boolean; required: boolean; authed: boolean }>({
     checked: false,
@@ -427,6 +436,20 @@ export function App() {
   useEffect(() => {
     window.localStorage.setItem('graviton-right-width', String(rightPanelWidth));
   }, [rightPanelWidth]);
+
+  useEffect(() => {
+    applyUiPreferencesToDom(uiPrefs);
+    saveUiPreferences(uiPrefs);
+  }, [uiPrefs]);
+
+  const handleChangeUiPrefs = useCallback((patch: Partial<UiPreferences>) => {
+    setUiPrefs((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleResetUiPrefs = useCallback(() => {
+    setUiPrefs({ ...DEFAULT_UI_PREFS });
+    setChatWidth('standard');
+  }, []);
 
   useEffect(() => {
     if (rightSurface) {
@@ -1962,6 +1985,46 @@ export function App() {
     },
     [handleSelectSession],
   );
+  const handleRenameSession = useCallback(
+    (id: string, title: string) => {
+      const clean = title.replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (!clean) return;
+      const prevTitle =
+        sessionsRef.current[id]?.title ??
+        sessionSummariesRef.current.find((s) => s.id === id)?.title;
+      if (prevTitle === clean) return;
+
+      setSessionsById((prev) =>
+        prev[id] ? { ...prev, [id]: { ...prev[id], title: clean } } : prev,
+      );
+      setSessionSummaries((prev) =>
+        prev.map((s) => (s.id === id ? { ...s, title: clean } : s)),
+      );
+
+      void api
+        .updateSession(id, { title: clean })
+        .then((s) => {
+          reconcileSessionFromServer(s);
+        })
+        .catch((err) => {
+          if (prevTitle !== undefined) {
+            setSessionsById((prev) =>
+              prev[id] ? { ...prev, [id]: { ...prev[id], title: prevTitle } } : prev,
+            );
+            setSessionSummaries((prev) =>
+              prev.map((s) => (s.id === id ? { ...s, title: prevTitle } : s)),
+            );
+          }
+          pushToast(err instanceof Error ? err.message : 'Failed to rename session', 'error');
+        });
+    },
+    [pushToast, reconcileSessionFromServer],
+  );
+  const handleTriggerRenameActiveSession = useCallback(() => {
+    if (!activeSessionIdRef.current) return;
+    setActivePage('chat');
+    setRenameTriggerNonce((n) => n + 1);
+  }, []);
   const handlePinSession = useCallback(
     (id: string, pinned: boolean) => {
       void api.updateSession(id, { pinned }).then((s) => {
@@ -2225,6 +2288,7 @@ export function App() {
         activeSessionId={activeSessionId}
         onSelectSession={handleSelectSession}
         onNewSession={handleNewSession}
+        onRenameSession={handleRenameSession}
         onPinSession={handlePinSession}
         onArchiveSession={handleArchiveSession}
         onForkSession={handleForkSession}
@@ -2259,6 +2323,9 @@ export function App() {
         themeId={themeId}
         onSelectTheme={setThemeId}
         archivedCount={archivedSessions.length}
+        showQuota={uiPrefs.showSidebarQuota}
+        showThemeButton={uiPrefs.showSidebarThemeButton}
+        showTimestamps={uiPrefs.showSidebarTimestamps}
       />
 
       <div className="workspace-column">
@@ -2271,6 +2338,10 @@ export function App() {
           onSelectSession={handleSelectSession}
           onCloseTab={handleCloseTab}
           onNewSession={handleNewSessionDefault}
+          onRenameSession={handleRenameSession}
+          renameTriggerNonce={renameTriggerNonce}
+          showSessionTabs={uiPrefs.showSessionTabs}
+          showContextUsage={uiPrefs.showContextUsage}
           models={models}
           rightPanelOpen={rightSurface !== null}
           onToggleRightPanel={handleToggleRightPanel}
@@ -2536,12 +2607,14 @@ export function App() {
           </div>
 
           {/* Slim rail: the quiet way to open the side panel */}
-          <ContextPanelRail
-            activeSurface={activePage === 'chat' ? rightSurface : null}
-            onToggleSurface={toggleSurface}
-            onOpenSettings={handleOpenSettings}
-            onOpenShortcuts={handleOpenShortcuts}
-          />
+          {uiPrefs.showSideRail && (
+            <ContextPanelRail
+              activeSurface={activePage === 'chat' ? rightSurface : null}
+              onToggleSurface={toggleSurface}
+              onOpenSettings={handleOpenSettings}
+              onOpenShortcuts={handleOpenShortcuts}
+            />
+          )}
         </div>
       </div>
 
@@ -2575,6 +2648,7 @@ export function App() {
             onOpenFile={handleOpenFileTarget}
             onSearchMessages={(q) => api.searchMessages(q)}
             onExportSession={() => void handleExportActiveSession()}
+            onRenameSession={activeSession ? handleTriggerRenameActiveSession : undefined}
             onOpenShortcuts={handleOpenShortcuts}
             onOpenNotes={() => {
               setActivePage('chat');
@@ -2676,6 +2750,13 @@ export function App() {
               setWorkspaces(list);
               if (activeWorkspaceId === id && list[0]) setActiveWorkspaceId(list[0].id);
             }}
+            themeId={themeId}
+            onSelectTheme={setThemeId}
+            chatWidth={chatWidth}
+            onChatWidthChange={setChatWidth}
+            uiPrefs={uiPrefs}
+            onChangeUiPrefs={handleChangeUiPrefs}
+            onResetUiPrefs={handleResetUiPrefs}
           />
         </Suspense>
       )}

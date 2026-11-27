@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   Archive,
   BarChart3,
+  Check,
   ChevronDown,
   ChevronRight,
   Folder,
@@ -10,6 +11,7 @@ import {
   Loader2,
   MoreHorizontal,
   Palette,
+  Pencil,
   Pin,
   PinOff,
   Plus,
@@ -48,6 +50,7 @@ export interface SidebarProps {
   activeSessionId: string | null;
   onSelectSession: (id: string) => void;
   onNewSession: (workspaceId?: string) => void;
+  onRenameSession: (id: string, title: string) => void;
   onPinSession: (id: string, pinned: boolean) => void;
   onArchiveSession: (id: string) => void;
   onForkSession: (id: string) => void;
@@ -66,6 +69,9 @@ export interface SidebarProps {
   themeId: string;
   onSelectTheme: (id: string) => void;
   archivedCount: number;
+  showQuota?: boolean;
+  showThemeButton?: boolean;
+  showTimestamps?: boolean;
 }
 
 export const Sidebar = memo(function Sidebar({
@@ -80,6 +86,7 @@ export const Sidebar = memo(function Sidebar({
   activeSessionId,
   onSelectSession,
   onNewSession,
+  onRenameSession,
   onPinSession,
   onArchiveSession,
   onForkSession,
@@ -97,11 +104,16 @@ export const Sidebar = memo(function Sidebar({
   themeId,
   onSelectTheme,
   archivedCount,
+  showQuota = true,
+  showThemeButton = true,
+  showTimestamps = true,
 }: SidebarProps) {
   const [query, setQuery] = useState('');
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState('');
 
   // Close the row menu on outside interaction, scroll or Escape.
   useEffect(() => {
@@ -156,26 +168,47 @@ export const Sidebar = memo(function Sidebar({
       return;
     }
     const r = e.currentTarget.getBoundingClientRect();
-    const menuH = 176;
+    const menuH = 216;
     const y = r.bottom + 4 + menuH > window.innerHeight ? Math.max(8, r.top - menuH - 4) : r.bottom + 4;
     setMenu({ id, x: Math.max(8, Math.min(r.right - 188, window.innerWidth - 196)), y });
   };
 
+  const startRename = (s: SessionSummary) => {
+    setMenu(null);
+    setEditingId(s.id);
+    setEditingTitle(s.title);
+  };
+
+  const commitRename = (s: SessionSummary) => {
+    const clean = editingTitle.replace(/\s+/g, ' ').trim();
+    setEditingId(null);
+    if (clean && clean !== s.title) {
+      onRenameSession(s.id, clean);
+    }
+  };
+
+  const cancelRename = () => {
+    setEditingId(null);
+    setEditingTitle('');
+  };
+
   const renderSessionRow = (s: SessionSummary) => {
     const active = activePage === 'chat' && s.id === activeSessionId;
+    const isEditing = editingId === s.id;
     const choose = () => {
+      if (isEditing) return;
       onSelectSession(s.id);
       onClose();
     };
     return (
       <div
         key={s.id}
-        className={`oc-session-row ${active ? 'active' : ''} ${menu?.id === s.id ? 'menu-open' : ''}`}
+        className={`oc-session-row ${active ? 'active' : ''} ${menu?.id === s.id ? 'menu-open' : ''} ${isEditing ? 'editing' : ''}`}
         role="button"
-        tabIndex={0}
+        tabIndex={isEditing ? -1 : 0}
         onClick={choose}
         onKeyDown={(e) => {
-          if (e.target !== e.currentTarget) return;
+          if (isEditing || e.target !== e.currentTarget) return;
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             choose();
@@ -191,58 +224,129 @@ export const Sidebar = memo(function Sidebar({
             aria-label="Waiting for your approval"
           />
         ) : null}
-        <span className="oc-session-row-title">{s.title}</span>
-        {s.pinned && <Pin size={11} className="session-pin-mark" aria-label="Pinned" />}
-        <span className="oc-session-row-time">{formatRelativeTime(s.updatedAt)}</span>
+        {isEditing ? (
+          <form
+            className="oc-session-rename-form"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              commitRename(s);
+            }}
+          >
+            <input
+              type="text"
+              className="oc-session-rename-input"
+              aria-label="Rename session"
+              value={editingTitle}
+              maxLength={120}
+              autoFocus
+              onFocus={(e) => e.currentTarget.select()}
+              onChange={(e) => setEditingTitle(e.target.value)}
+              onBlur={() => commitRename(s)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cancelRename();
+                }
+              }}
+            />
+            <button
+              type="submit"
+              className="icon-btn xs"
+              title="Save name"
+              aria-label="Save session name"
+              onMouseDown={(e) => e.preventDefault()}
+            >
+              <Check size={13} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn xs"
+              title="Cancel rename"
+              aria-label="Cancel rename"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={cancelRename}
+            >
+              <X size={13} />
+            </button>
+          </form>
+        ) : (
+          <>
+            <span
+              className="oc-session-row-title"
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                startRename(s);
+              }}
+              title={s.title}
+            >
+              {s.title}
+            </span>
+            {s.pinned && <Pin size={11} className="session-pin-mark" aria-label="Pinned" />}
+            {showTimestamps && (
+              <span className="oc-session-row-time">{formatRelativeTime(s.updatedAt)}</span>
+            )}
 
-        <div className="oc-session-row-actions" onClick={(e) => e.stopPropagation()}>
-          <button
-            type="button"
-            className="icon-btn xs"
-            title={s.pinned ? 'Unpin' : 'Pin'}
-            aria-label={s.pinned ? 'Unpin session' : 'Pin session'}
-            onClick={() => onPinSession(s.id, !s.pinned)}
-          >
-            {s.pinned ? <PinOff size={13} /> : <Pin size={13} />}
-          </button>
-          <button
-            type="button"
-            className="icon-btn xs"
-            title="Fork"
-            aria-label="Fork session"
-            onClick={() => onForkSession(s.id)}
-          >
-            <GitFork size={13} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn xs"
-            title="Archive"
-            aria-label="Archive session"
-            onClick={() => onArchiveSession(s.id)}
-          >
-            <Archive size={13} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn xs danger"
-            title="Delete"
-            aria-label="Delete session"
-            onClick={() => onDeleteSession(s.id)}
-          >
-            <Trash2 size={13} />
-          </button>
-        </div>
-        <button
-          type="button"
-          className="icon-btn xs oc-session-more"
-          aria-label="Session actions"
-          aria-haspopup="menu"
-          aria-expanded={menu?.id === s.id}
-          onClick={(e) => openRowMenu(e, s.id)}
-        >
-          <MoreHorizontal size={16} />
-        </button>
+            <div className="oc-session-row-actions" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="icon-btn xs"
+                title="Rename"
+                aria-label="Rename session"
+                onClick={() => startRename(s)}
+              >
+                <Pencil size={13} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn xs"
+                title={s.pinned ? 'Unpin' : 'Pin'}
+                aria-label={s.pinned ? 'Unpin session' : 'Pin session'}
+                onClick={() => onPinSession(s.id, !s.pinned)}
+              >
+                {s.pinned ? <PinOff size={13} /> : <Pin size={13} />}
+              </button>
+              <button
+                type="button"
+                className="icon-btn xs"
+                title="Fork"
+                aria-label="Fork session"
+                onClick={() => onForkSession(s.id)}
+              >
+                <GitFork size={13} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn xs"
+                title="Archive"
+                aria-label="Archive session"
+                onClick={() => onArchiveSession(s.id)}
+              >
+                <Archive size={13} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn xs danger"
+                title="Delete"
+                aria-label="Delete session"
+                onClick={() => onDeleteSession(s.id)}
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
+            <button
+              type="button"
+              className="icon-btn xs oc-session-more"
+              aria-label="Session actions"
+              aria-haspopup="menu"
+              aria-expanded={menu?.id === s.id}
+              onClick={(e) => openRowMenu(e, s.id)}
+            >
+              <MoreHorizontal size={16} />
+            </button>
+          </>
+        )}
       </div>
     );
   };
@@ -391,18 +495,20 @@ export const Sidebar = memo(function Sidebar({
         </div>
       </div>
 
-      <SidebarQuota
-        quota={quota}
-        loading={quotaLoading}
-        activeModelId={activeModelId}
-        profiles={runtime?.profiles}
-        activeProfileId={runtime?.activeProfileId}
-        showProfileSwitcher={runtime?.authMethod === 'oauth-personal'}
-        switchingProfile={switchingProfile}
-        onSwitchProfile={onSwitchProfile}
-        onRefresh={onRefreshQuota}
-        onOpenSettings={handleQuotaOpenSettings}
-      />
+      {showQuota && (
+        <SidebarQuota
+          quota={quota}
+          loading={quotaLoading}
+          activeModelId={activeModelId}
+          profiles={runtime?.profiles}
+          activeProfileId={runtime?.activeProfileId}
+          showProfileSwitcher={runtime?.authMethod === 'oauth-personal'}
+          switchingProfile={switchingProfile}
+          onSwitchProfile={onSwitchProfile}
+          onRefresh={onRefreshQuota}
+          onOpenSettings={handleQuotaOpenSettings}
+        />
+      )}
 
       <div className="sidebar-footer">
         {pageButton('archive', 'Archive', <Archive size={16} strokeWidth={1.75} />, archivedCount)}
@@ -422,49 +528,51 @@ export const Sidebar = memo(function Sidebar({
           <Settings size={16} strokeWidth={1.75} />
         </button>
 
-        <div className="theme-menu-anchor">
-          <button
-            type="button"
-            className={`icon-btn sidebar-foot-btn ${themeMenuOpen ? 'active' : ''}`}
-            title="Theme"
-            aria-label="Switch theme"
-            aria-haspopup="menu"
-            aria-expanded={themeMenuOpen}
-            onClick={() => setThemeMenuOpen((o) => !o)}
-          >
-            <Palette size={16} strokeWidth={1.75} />
-          </button>
-          {themeMenuOpen && (
-            <>
-              <div className="popover-scrim" onClick={() => setThemeMenuOpen(false)} />
-              <div className="oc-popover theme-popover" role="menu">
-                <div className="oc-popover-header">Theme</div>
-                {THEME_PRESETS.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={t.id === themeId}
-                    className={`oc-popover-item ${t.id === themeId ? 'selected' : ''}`}
-                    onClick={() => {
-                      onSelectTheme(t.id);
-                      setThemeMenuOpen(false);
-                    }}
-                  >
-                    <span
-                      className="theme-swatch"
-                      style={{ background: t.bgCanvas, borderColor: t.primary }}
+        {showThemeButton && (
+          <div className="theme-menu-anchor">
+            <button
+              type="button"
+              className={`icon-btn sidebar-foot-btn ${themeMenuOpen ? 'active' : ''}`}
+              title="Theme"
+              aria-label="Switch theme"
+              aria-haspopup="menu"
+              aria-expanded={themeMenuOpen}
+              onClick={() => setThemeMenuOpen((o) => !o)}
+            >
+              <Palette size={16} strokeWidth={1.75} />
+            </button>
+            {themeMenuOpen && (
+              <>
+                <div className="popover-scrim" onClick={() => setThemeMenuOpen(false)} />
+                <div className="oc-popover theme-popover" role="menu">
+                  <div className="oc-popover-header">Theme</div>
+                  {THEME_PRESETS.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={t.id === themeId}
+                      className={`oc-popover-item ${t.id === themeId ? 'selected' : ''}`}
+                      onClick={() => {
+                        onSelectTheme(t.id);
+                        setThemeMenuOpen(false);
+                      }}
                     >
-                      <span style={{ background: t.primary }} />
-                    </span>
-                    <span className="theme-item-name">{t.name}</span>
-                    <span className="theme-item-variant">{t.variant}</span>
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
-        </div>
+                      <span
+                        className="theme-swatch"
+                        style={{ background: t.bgCanvas, borderColor: t.primary }}
+                      >
+                        <span style={{ background: t.primary }} />
+                      </span>
+                      <span className="theme-item-name">{t.name}</span>
+                      <span className="theme-item-variant">{t.variant}</span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
 
         <button
           type="button"
@@ -492,6 +600,15 @@ export const Sidebar = memo(function Sidebar({
             style={{ '--mx': `${menu.x}px`, '--my': `${menu.y}px` } as React.CSSProperties}
           >
             <div className="row-menu-title">{menuSession.title}</div>
+            <button
+              type="button"
+              role="menuitem"
+              className="row-menu-item"
+              onClick={() => startRename(menuSession)}
+            >
+              <Pencil size={16} />
+              Rename
+            </button>
             <button
               type="button"
               role="menuitem"

@@ -53,6 +53,8 @@ export interface ModelDescriptor {
   label: string;
   family: 'Gemini 4' | 'Orchestrator' | 'Gemini 3' | 'Claude' | 'OpenAI' | 'Custom';
   contextWindow: number;
+  /** `'observed'` when populated from a live ACP `usage_update`, `'estimated'` when using a static fallback. */
+  contextWindowSource?: 'observed' | 'estimated';
   efforts: ReasoningEffort[];
   defaultEffort: ReasoningEffort;
   description: string;
