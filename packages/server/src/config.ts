@@ -1,0 +1,501 @@
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { promisify } from 'node:util';
+import {
+  DEFAULT_MODELS,
+  type AcpSessionNewResult,
+  type AntigravityCliSettings,
+  type ModelDescriptor,
+  type ReasoningEffort,
+  type RuntimeStatus,
+} from '@graviton/shared';
+import {
+  AUTH_STDOUT_PREFIX,
+  MANAGED_SETTINGS_KEYS,
+  MIN_AGY_VERSION,
+  RECOMMENDED_AGY_VERSION,
+  PERSONAL_AUTH,
+  agyAuthConfigIssue,
+  buildAcpArgs,
+  buildAgySpawnEnv,
+  readProfileSettingsFile,
+  resolveAgyProfile,
+  writeProfileSettings,
+  type AgyAuthConfig,
+  type AgyProfile,
+} from './services/agy-profile.js';
+import {
+  parseAcpModels,
+  parseAgyModelsCliOutput,
+  type AccountModelDiscovery,
+} from './services/model-catalog.js';
+import {
+  buildOpenAiModelDescriptors,
+  toPublicOpenAiConfig,
+} from './services/openai-bridge.js';
+import { SERVER_VERSION } from './version.js';
+
+const execFileAsync = promisify(execFile);
+
+const PROBE_TIMEOUT_MS = 3000;
+const ACP_PROBE_TIMEOUT_MS = 8000;
+
+export interface ServerConfig {
+  port: number;
+  host: string;
+  defaultCwd: string;
+  agyBin: string;
+  uiPassword?: string;
+  dataDir: string;
+  staticDir?: string;
+  /** Home directory whose ~/.gemini skills and rules are linked into the profile (tests override it). */
+  userHome?: string;
+}
+
+/** Graviton's own agy profile (GEMINI_HOME), kept beside its other data. */
+export function getProfileDir(
+  config: Pick<ServerConfig, 'dataDir'>,
+  profileDirOverride?: string,
+): string {
+  return profileDirOverride ? path.resolve(profileDirOverride) : path.join(config.dataDir, 'agy-profile');
+}
+
+function parsePort(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 65535) {
+    return fallback;
+  }
+  return parsed;
+}
+
+/**
+ * `overrides` may still carry a legacy `driver` value (old callers); it is ignored because
+ * ACP is the only backend. The GRAVITON_DRIVER env var is likewise ignored.
+ */
+export function loadServerConfig(overrides?: Partial<ServerConfig>): ServerConfig {
+  const envPort = process.env.GRAVITON_PORT ?? process.env.PORT;
+  const envHost = process.env.GRAVITON_HOST;
+  const envCwd = process.env.GRAVITON_CWD;
+  const envAgyBin = process.env.GRAVITON_AGY_BIN;
+  const envPassword = process.env.GRAVITON_PASSWORD;
+  const envDataDir = process.env.GRAVITON_DATA_DIR;
+  const envStaticDir = process.env.GRAVITON_STATIC_DIR;
+
+  const base: ServerConfig = {
+    port: parsePort(envPort, 3456),
+    host: envHost && envHost.trim() ? envHost.trim() : '127.0.0.1',
+    defaultCwd: path.resolve(envCwd && envCwd.trim() ? envCwd.trim() : process.cwd()),
+    agyBin: envAgyBin && envAgyBin.trim() ? envAgyBin.trim() : 'agy',
+    uiPassword: envPassword && envPassword.length > 0 ? envPassword : undefined,
+    dataDir: path.resolve(
+      envDataDir && envDataDir.trim()
+        ? envDataDir.trim()
+        : path.join(os.homedir(), '.graviton'),
+    ),
+    staticDir:
+      envStaticDir && envStaticDir.trim()
+        ? path.resolve(envStaticDir.trim())
+        : undefined,
+  };
+
+  if (!overrides) return base;
+
+  return {
+    port: overrides.port ?? base.port,
+    host: overrides.host ?? base.host,
+    defaultCwd: overrides.defaultCwd ? path.resolve(overrides.defaultCwd) : base.defaultCwd,
+    agyBin: overrides.agyBin ?? base.agyBin,
+    uiPassword: overrides.uiPassword !== undefined ? overrides.uiPassword : base.uiPassword,
+    dataDir: overrides.dataDir ? path.resolve(overrides.dataDir) : base.dataDir,
+    staticDir:
+      overrides.staticDir !== undefined
+        ? overrides.staticDir
+          ? path.resolve(overrides.staticDir)
+          : undefined
+        : base.staticDir,
+    userHome: overrides.userHome,
+  };
+}
+
+/** The settings.json agy reads from Graviton's active profile (`--gemini-dir`/`--app-data-dir`). */
+export function getAgySettingsPath(
+  config: Pick<ServerConfig, 'dataDir'>,
+  profileDirOverride?: string,
+): string {
+  return resolveAgyProfile(getProfileDir(config, profileDirOverride)).settingsPath;
+}
+
+/** User-editable settings; the `auth`/`gcp` keys are managed by Graviton and hidden. */
+export async function readAgySettings(
+  config: Pick<ServerConfig, 'dataDir'>,
+  profileDirOverride?: string,
+): Promise<AntigravityCliSettings> {
+  const raw = await readProfileSettingsFile(getAgySettingsPath(config, profileDirOverride));
+  const visible: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!(MANAGED_SETTINGS_KEYS as readonly string[]).includes(key)) visible[key] = value;
+  }
+  return visible as AntigravityCliSettings;
+}
+
+export async function writeAgySettings(
+  config: Pick<ServerConfig, 'dataDir'>,
+  settings: AntigravityCliSettings,
+  auth: AgyAuthConfig,
+  profileDirOverride?: string,
+): Promise<AntigravityCliSettings> {
+  await writeProfileSettings(
+    getAgySettingsPath(config, profileDirOverride),
+    auth,
+    settings as Record<string, unknown>,
+  );
+  return readAgySettings(config, profileDirOverride);
+}
+
+interface ExecResult {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+async function runProbeCommand(
+  command: string,
+  args: string[],
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): Promise<ExecResult> {
+  try {
+    const { stdout, stderr } = await execFileAsync(command, args, {
+      timeout: PROBE_TIMEOUT_MS,
+      maxBuffer: 1024 * 1024,
+      env: {
+        ...baseEnv,
+        NO_COLOR: '1',
+        FORCE_COLOR: '0',
+      },
+    });
+    return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '' };
+  } catch (err: unknown) {
+    const execErr = err as { stdout?: string; stderr?: string };
+    return {
+      ok: false,
+      stdout: typeof execErr?.stdout === 'string' ? execErr.stdout : '',
+      stderr: typeof execErr?.stderr === 'string' ? execErr.stderr : '',
+    };
+  }
+}
+
+function stripAnsi(text: string): string {
+  return text.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '');
+}
+
+interface AcpAccountProbeResult {
+  discovery?: AccountModelDiscovery;
+  authRequired?: boolean;
+}
+
+async function probeAcpAccount(
+  agyPath: string,
+  cwd: string,
+  profile: AgyProfile,
+  auth: AgyAuthConfig,
+  probeEnv: NodeJS.ProcessEnv,
+): Promise<AcpAccountProbeResult> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let authResult: Record<string, unknown> | undefined;
+    const proc = spawn(agyPath, buildAcpArgs(profile), {
+      cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
+      env: probeEnv,
+    });
+
+    const finish = (result: AcpAccountProbeResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        proc.stdin.end();
+        proc.kill('SIGTERM');
+      } catch {
+        // already exited
+      }
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => finish({}), ACP_PROBE_TIMEOUT_MS);
+    proc.stderr.resume();
+
+    const send = (id: number, method: string, params?: Record<string, unknown>) => {
+      if (settled) return;
+      try {
+        proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) })}\n`);
+      } catch {
+        finish({});
+      }
+    };
+
+    const rl = readline.createInterface({ input: proc.stdout });
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed || settled) return;
+      if (trimmed.startsWith(AUTH_STDOUT_PREFIX)) {
+        finish({ authRequired: true });
+        return;
+      }
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (!('id' in msg) || 'method' in msg) return;
+
+      if ('error' in msg && msg.error && typeof msg.error === 'object') {
+        const err = msg.error as { code?: number; message?: string };
+        const errMsg = String(err.message ?? '');
+        if (err.code === -32000 || errMsg.includes('No browser is available here')) {
+          finish({ authRequired: true });
+        } else {
+          finish({});
+        }
+        return;
+      }
+
+      if (msg.id === 1) {
+        send(2, 'authenticate', { methodId: auth.authMethod });
+      } else if (msg.id === 2) {
+        if (msg.result && typeof msg.result === 'object') {
+          authResult = msg.result as Record<string, unknown>;
+        }
+        send(3, 'session/new', { cwd, mcpServers: [] });
+      } else if (msg.id === 3) {
+        const sessionResult =
+          msg.result && typeof msg.result === 'object'
+            ? (msg.result as AcpSessionNewResult)
+            : undefined;
+        const discovery = parseAcpModels(sessionResult, authResult);
+        if (sessionResult?.sessionId) {
+          try {
+            proc.stdin.write(
+              `${JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/close',
+                params: { sessionId: sessionResult.sessionId },
+              })}\n`,
+            );
+          } catch {
+            // ignore
+          }
+        }
+        finish({ discovery });
+      }
+    });
+
+    proc.on('error', () => finish({}));
+    proc.on('exit', () => finish({}));
+
+    send(1, 'initialize', {
+      protocolVersion: 1,
+      clientInfo: { name: 'graviton', title: 'Graviton', version: SERVER_VERSION },
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      },
+    });
+  });
+}
+
+async function resolveAgyBinary(agyBin: string): Promise<string | undefined> {
+  const isPathLike = path.isAbsolute(agyBin) || agyBin.includes(path.sep) || agyBin.includes('/');
+  if (isPathLike) {
+    const resolved = path.resolve(agyBin);
+    try {
+      await fs.access(resolved, fs.constants.X_OK);
+      return resolved;
+    } catch {
+      return undefined;
+    }
+  }
+
+  const whichResult = await runProbeCommand('which', [agyBin]);
+  if (whichResult.ok) {
+    const found = whichResult.stdout.trim().split(/\r?\n/)[0]?.trim();
+    if (found) return found;
+  }
+  return undefined;
+}
+
+export type SemverTuple = [number, number, number];
+
+export function parseSemver(version?: string): SemverTuple | undefined {
+  if (!version) return undefined;
+  const match = version.match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return undefined;
+  const major = Number.parseInt(match[1], 10);
+  const minor = Number.parseInt(match[2], 10);
+  const patch = Number.parseInt(match[3], 10);
+  if (!Number.isFinite(major) || !Number.isFinite(minor) || !Number.isFinite(patch)) {
+    return undefined;
+  }
+  return [major, minor, patch];
+}
+
+export function compareSemver(a: SemverTuple, b: SemverTuple): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  return a[2] - b[2];
+}
+
+export async function probeAgyRuntime(
+  config: ServerConfig,
+  auth: AgyAuthConfig = PERSONAL_AUTH,
+  profileDirOverride?: string,
+): Promise<RuntimeStatus> {
+  const profile = resolveAgyProfile(getProfileDir(config, profileDirOverride));
+  const agyPath = await resolveAgyBinary(config.agyBin);
+  const agyInstalled = Boolean(agyPath);
+
+  let agyVersion: string | undefined;
+  let acpSupported = false;
+  let availableModels: ModelDescriptor[] = [...DEFAULT_MODELS];
+  let modelsSource: 'account' | 'fallback' = 'fallback';
+  let defaultModelId: string | undefined;
+  let defaultEffort: ReasoningEffort | undefined;
+  let availableModes: string[] | undefined;
+  let accountTier: string | undefined;
+  let authRequired = false;
+
+  const authConfigIssue = agyAuthConfigIssue(auth) ?? undefined;
+
+  if (agyInstalled && agyPath) {
+    // Probe with the same scrubbed environment and private profile as `agy acp`, so ambient
+    // Google credentials or the user's own ~/.gemini sign-in never leak into the checks.
+    const probeEnv = buildAgySpawnEnv(process.env, profile, auth);
+    const [versionRes, acpRes] = await Promise.all([
+      runProbeCommand(agyPath, ['--version'], probeEnv),
+      runProbeCommand(agyPath, ['acp', '--help'], probeEnv),
+    ]);
+
+    if (versionRes.ok) {
+      const verLine = stripAnsi(versionRes.stdout || versionRes.stderr)
+        .trim()
+        .split(/\r?\n/)[0]
+        ?.trim();
+      if (verLine) agyVersion = verLine;
+    }
+
+    acpSupported = acpRes.ok;
+
+    if (auth.authMethod === 'openai-compatible') {
+      const openaiModels = buildOpenAiModelDescriptors(auth.openai);
+      if (openaiModels.length > 0) {
+        availableModels = openaiModels;
+        modelsSource = 'account';
+        defaultModelId = openaiModels[0]?.id;
+        defaultEffort = 'medium';
+      }
+    } else if (acpSupported && !authConfigIssue) {
+      const acpProbe = await probeAcpAccount(agyPath, config.defaultCwd, profile, auth, probeEnv);
+      if (acpProbe.authRequired) {
+        authRequired = true;
+      }
+      if (acpProbe.discovery) {
+        if (acpProbe.discovery.availableModes?.length) {
+          availableModes = acpProbe.discovery.availableModes;
+        }
+        if (acpProbe.discovery.accountTier) {
+          accountTier = acpProbe.discovery.accountTier;
+        }
+        if (acpProbe.discovery.models.length > 0) {
+          availableModels = acpProbe.discovery.models;
+          modelsSource = 'account';
+          defaultModelId = acpProbe.discovery.defaultModelId;
+          defaultEffort = acpProbe.discovery.defaultEffort;
+        }
+      }
+    }
+
+    // Fallback to `agy models` only if ACP did not return account models and auth is not blocked
+    if (
+      auth.authMethod !== 'openai-compatible' &&
+      modelsSource !== 'account' &&
+      !authRequired &&
+      !authConfigIssue
+    ) {
+      const modelsRes = await runProbeCommand(agyPath, ['models'], probeEnv);
+      if (modelsRes.ok && modelsRes.stdout.trim()) {
+        const parsed = parseAgyModelsCliOutput(modelsRes.stdout);
+        if (parsed.length > 0) {
+          availableModels = parsed;
+          modelsSource = 'account';
+          defaultModelId = parsed[0]?.id;
+          defaultEffort = parsed[0]?.defaultEffort;
+        }
+      }
+    }
+  }
+
+  let agyVersionCompatible = true;
+  let agyVersionWarning: string | undefined;
+  if (agyInstalled) {
+    const parsedVersion = parseSemver(agyVersion);
+    const min = parseSemver(MIN_AGY_VERSION) as SemverTuple;
+    const recommended = parseSemver(RECOMMENDED_AGY_VERSION) as SemverTuple;
+    if (parsedVersion) {
+      if (compareSemver(parsedVersion, min) < 0) {
+        agyVersionCompatible = false;
+        agyVersionWarning = `Antigravity CLI ${MIN_AGY_VERSION} or newer is required (${RECOMMENDED_AGY_VERSION}+ recommended). Run 'agy update' to upgrade.`;
+      } else if (compareSemver(parsedVersion, recommended) < 0) {
+        agyVersionWarning = `Antigravity CLI ${RECOMMENDED_AGY_VERSION}+ is recommended. Run 'agy update' to upgrade.`;
+      }
+    }
+  }
+
+  let authHint: string | undefined;
+  if (!agyInstalled) {
+    authHint = `Antigravity CLI ('${config.agyBin}') was not found on PATH. Install agy (>= ${MIN_AGY_VERSION}) or pass --agy-bin <path> to its location.`;
+  } else if (authConfigIssue) {
+    authHint = authConfigIssue;
+  } else if (authRequired) {
+    authHint =
+      auth.authMethod === 'oauth-business'
+        ? 'Sign in to Gemini Enterprise from a terminal on this server (Settings → Connection → Setup commands).'
+        : 'Sign in with your Google account in Settings → Connection to load your available models.';
+  }
+
+  return {
+    agyInstalled,
+    agyPath,
+    agyVersion,
+    agyVersionCompatible,
+    agyVersionWarning,
+    acpSupported,
+    authMethod: auth.authMethod,
+    ...(auth.gcpProject ? { gcpProject: auth.gcpProject } : {}),
+    ...(auth.gcpLocation ? { gcpLocation: auth.gcpLocation } : {}),
+    ...(auth.openai && (auth.openai.baseUrl || auth.openai.model || auth.openai.apiKey || auth.authMethod === 'openai-compatible')
+      ? { openaiProvider: toPublicOpenAiConfig(auth.openai) }
+      : {}),
+    authConfigIssue,
+    profilePath: profile.geminiHome,
+    settingsPath: profile.settingsPath,
+    minAgyVersion: MIN_AGY_VERSION,
+    recommendedAgyVersion: RECOMMENDED_AGY_VERSION,
+    authRequired,
+    authHint,
+    availableModels,
+    modelsSource,
+    ...(defaultModelId ? { defaultModelId } : {}),
+    ...(defaultEffort ? { defaultEffort } : {}),
+    ...(availableModes ? { availableModes } : {}),
+    ...(accountTier ? { accountTier } : {}),
+    serverPort: config.port,
+    hostname: os.hostname(),
+    platform: `${os.platform()} ${os.arch()}`,
+  };
+}

@@ -1,0 +1,526 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  computeCacheHitRate,
+  estimateSessionContextUsage,
+  type ContextUsage,
+  type PermissionRequest,
+  type Session,
+  type SubagentActivity,
+  type ToolCallItem,
+} from '@graviton/shared';
+import { AcpCliDriver, mapAntigravitySessionMode } from '../drivers/acp-driver.js';
+import { PERSONAL_AUTH } from '../services/agy-profile.js';
+import { SessionManager } from '../services/session-manager.js';
+import type { CliDriver, DriverCallbacks, DriverSessionConfig } from '../drivers/types.js';
+
+async function createFakeAgyBinary(dir: string): Promise<string> {
+  const binPath = path.join(dir, 'fake-agy.mjs');
+  const script = `#!/usr/bin/env node
+import readline from 'node:readline';
+
+const args = process.argv.slice(2);
+
+if (args[0] === '--version') {
+  console.log('agy 1.5.14-test');
+  process.exit(0);
+}
+
+if (args[0] === 'acp') {
+  const rl = readline.createInterface({ input: process.stdin });
+  let pendingPermResolve = null;
+
+  rl.on('line', async (line) => {
+    const msg = JSON.parse(line);
+    if (msg.id && !msg.method && pendingPermResolve) {
+      pendingPermResolve(msg.result);
+      pendingPermResolve = null;
+      return;
+    }
+
+    if (msg.method === 'initialize') {
+      console.log(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentInfo: { name: 'Antigravity ACP Server', version: '1.5.14' },
+          agentCapabilities: { loadSession: true },
+        },
+      }));
+      return;
+    }
+
+    if (msg.method === 'authenticate') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+      return;
+    }
+
+    if (msg.method === 'session/new') {
+      console.log(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          sessionId: 'acp-sess-42',
+          configOptions: [{ id: 'model', name: 'Model', currentValue: 'gemini-4-neon-medium' }],
+        },
+      }));
+      return;
+    }
+
+    if (msg.method === 'session/set_config_option' || msg.method === 'session/set_mode') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+      return;
+    }
+
+    if (msg.method === 'session/prompt') {
+      // 1. Emit thought + tool call + subagent update
+      console.log(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-sess-42',
+          update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Planning edit...' } },
+        },
+      }));
+
+      console.log(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-sess-42',
+          update: {
+            sessionUpdate: 'subagent_update',
+            sessionId: 'child-hydro-1',
+            typeName: 'hydrogen-worker',
+            role: 'Hydrogen Verifier',
+            model: 'gemini-4-hydrogen-medium',
+            status: 'done',
+            summary: 'Checked 3 files',
+          },
+        },
+      }));
+
+      // 2. Request permission from client
+      console.log(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 77,
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'acp-sess-42',
+          toolCall: {
+            toolCallId: 'tc-1',
+            kind: 'run_command',
+            title: 'Run tests',
+            rawInput: { CommandLine: 'npm test' },
+          },
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+      }));
+
+      const permRes = await new Promise((resolve) => {
+        pendingPermResolve = resolve;
+      });
+
+      const decision = permRes?.outcome?.optionId ?? 'unknown';
+      console.log(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-sess-42',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-1',
+            kind: 'run_command',
+            title: 'Run tests',
+            status: 'completed',
+            content: [{ type: 'text', text: 'decision=' + decision }],
+          },
+        },
+      }));
+
+      console.log(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-sess-42',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'ACP response approved=' + decision },
+          },
+        },
+      }));
+
+      console.log(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'acp-sess-42',
+          update: { sessionUpdate: 'usage_update', used: 8785, size: 1048576 },
+        },
+      }));
+
+      console.log(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          stopReason: 'end_turn',
+          usage: { inputTokens: 120, outputTokens: 35, thoughtTokens: 12, cachedReadTokens: 80, totalTokens: 247 },
+        },
+      }));
+    }
+  });
+}
+`;
+  await writeFile(binPath, script, 'utf8');
+  await chmod(binPath, 0o755);
+  return binPath;
+}
+
+describe('Antigravity CLI Drivers', () => {
+  it('AcpCliDriver handles initialize, session/new, streaming chunks, subagents, and bidirectional permission approval', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'gc-acp-test-'));
+    try {
+      const fakeBin = await createFakeAgyBinary(tmpDir);
+      const driver = new AcpCliDriver(fakeBin, { profileDir: path.join(tmpDir, 'profile'), userHome: tmpDir });
+
+      let text = '';
+      let thinking = '';
+      const tools: ToolCallItem[] = [];
+      const subagents: SubagentActivity[] = [];
+      let seenPerm: PermissionRequest | undefined;
+      let seenContextUsage: ContextUsage | undefined;
+      let completedStatus = '';
+      let totalTokens = 0;
+      let thinkingTokens = 0;
+      let cacheReadTokens = 0;
+
+      await driver.sendPrompt(
+        {
+          sessionId: 's-acp-1',
+          cwd: tmpDir,
+          model: 'gemini-4-neon-medium',
+          effort: 'medium',
+          mode: 'default',
+        },
+        'Run test suite',
+        undefined,
+        {
+          onTextDelta: (d) => {
+            text += d;
+          },
+          onThinkingDelta: (d) => {
+            thinking += d;
+          },
+          onToolUpdate: (tc) => tools.push(tc),
+          onSubagentUpdate: (sa) => subagents.push(sa),
+          onContextUsage: (u) => {
+            seenContextUsage = u;
+          },
+          onPermissionRequest: async (req) => {
+            seenPerm = req;
+            return { optionId: 'allow_once', kind: 'allow_once' };
+          },
+          onTurnComplete: (res) => {
+            completedStatus = res.status;
+            totalTokens = res.usage?.totalTokens ?? 0;
+            thinkingTokens = res.usage?.thinkingTokens ?? 0;
+            cacheReadTokens = res.usage?.cacheReadTokens ?? 0;
+          },
+        },
+      );
+
+      assert.equal(completedStatus, 'done');
+      assert.equal(text, 'ACP response approved=allow_once');
+      assert.equal(thinking, 'Planning edit...');
+      assert.equal(seenPerm?.command, 'npm test');
+      assert.equal(tools.length, 1);
+      assert.equal(tools[0].status, 'done');
+      assert.equal(subagents.length, 1);
+      assert.equal(subagents[0].role, 'Hydrogen Verifier');
+      assert.equal(totalTokens, 247);
+      assert.equal(thinkingTokens, 12);
+      assert.equal(cacheReadTokens, 80);
+      assert.deepEqual(seenContextUsage, { used: 8785, size: 1048576 });
+
+      assert.equal(computeCacheHitRate(2000, 6000), 0.75);
+      const legacySession = {
+        turns: [{ role: 'user', content: 'hi', toolCalls: [], subagents: [] }],
+        cumulativeUsage: { inputTokens: 400_000, outputTokens: 100_000, thinkingTokens: 0, cacheReadTokens: 0, totalTokens: 14_000_000 },
+      } as unknown as Session;
+      assert.ok(estimateSessionContextUsage(legacySession, 1_000_000).used < 10_000);
+      assert.deepEqual(
+        estimateSessionContextUsage({ ...legacySession, contextUsage: { used: 12_345, size: 1_048_576 } }, 1_000_000),
+        { used: 12_345, size: 1_048_576 },
+      );
+
+      await driver.dispose();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('mapAntigravitySessionMode never emits yolo, auto_edit, or accept-edits and gates auto on advertised modes', () => {
+    const neverModes = ['yolo', 'auto_edit', 'accept-edits', 'turbo'];
+    const inputs = ['default', 'accept-edits', 'auto', 'plan', 'turbo', 'yolo', 'auto_edit'];
+
+    for (const input of inputs) {
+      const mappedEmpty = mapAntigravitySessionMode(input, []);
+      assert.ok(!neverModes.includes(mappedEmpty));
+      assert.equal(mappedEmpty, 'default');
+
+      const mappedFull = mapAntigravitySessionMode(input, ['default', 'auto', 'plan']);
+      assert.ok(!neverModes.includes(mappedFull));
+    }
+
+    assert.equal(mapAntigravitySessionMode('auto', ['default', 'auto']), 'auto');
+    assert.equal(mapAntigravitySessionMode('auto', ['default', 'plan']), 'default');
+    assert.equal(mapAntigravitySessionMode('plan', ['default', 'plan']), 'plan');
+    assert.equal(mapAntigravitySessionMode('accept-edits', ['default', 'auto', 'plan']), 'default');
+    assert.equal(mapAntigravitySessionMode('turbo', ['default', 'auto', 'plan']), 'default');
+  });
+
+  it('AcpCliDriver auto-approves tool permissions in turbo mode without auto-answering interaction_* prompts', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'gc-acp-turbo-'));
+    try {
+      const fakeBin = await createFakeAgyBinary(tmpDir);
+      const driver = new AcpCliDriver(fakeBin, { profileDir: path.join(tmpDir, 'profile'), userHome: tmpDir });
+
+      let text = '';
+      let permissionCallbackCalls = 0;
+      let completedStatus = '';
+
+      await driver.sendPrompt(
+        {
+          sessionId: 's-turbo-1',
+          cwd: tmpDir,
+          model: 'gemini-4-neon',
+          effort: 'medium',
+          mode: 'turbo',
+        },
+        'Run tests in turbo mode',
+        undefined,
+        {
+          onTextDelta: (d) => {
+            text += d;
+          },
+          onToolUpdate: () => {},
+          onPermissionRequest: async () => {
+            permissionCallbackCalls += 1;
+            return { optionId: 'reject_once', kind: 'reject_once' };
+          },
+          onTurnComplete: (res) => {
+            completedStatus = res.status;
+          },
+        },
+      );
+
+      assert.equal(completedStatus, 'done');
+      assert.equal(permissionCallbackCalls, 0);
+      assert.equal(text, 'ACP response approved=allow_once');
+
+      await driver.dispose();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('AcpCliDriver sends honest clientInfo, strips ambient GEMINI_API_KEY in oauth-personal mode, and surfaces interaction_* isUserInput and agy.security.warning', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'gc-acp-compliance-'));
+    const prevAmbientKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = 'ambient-leak-should-be-stripped';
+    try {
+      const binPath = path.join(tmpDir, 'fake-agy-compliance.mjs');
+      const script = `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const observe = (text) => fs.appendFileSync(process.argv[1] + '.observed', text + '\\n');
+const rl = readline.createInterface({ input: process.stdin });
+let pendingPermResolve = null;
+
+rl.on('line', async (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id && !msg.method && pendingPermResolve) {
+    pendingPermResolve(msg.result);
+    pendingPermResolve = null;
+    return;
+  }
+
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.14' },
+        authMethods: [{ id: 'oauth-personal', name: 'OAuth Personal' }],
+        agentCapabilities: {},
+      },
+    }));
+    // Record observed values to a side file for verification
+    observe('CLIENT_INFO:' + JSON.stringify(msg.params.clientInfo));
+    observe('ENV_GEMINI_API_KEY:' + String(process.env.GEMINI_API_KEY ?? ''));
+    return;
+  }
+
+  if (msg.method === 'authenticate') {
+    observe('AUTH_METHOD:' + String(msg.params?.methodId ?? ''));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+    return;
+  }
+
+  if (msg.method === 'session/new') {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 'acp-comp-1',
+        modes: { availableModes: [{ id: 'default', name: 'Default' }] },
+      },
+    }));
+    return;
+  }
+
+  if (msg.method === 'session/set_mode' || msg.method === 'session/set_config_option') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+    return;
+  }
+
+  if (msg.method === 'session/prompt') {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 88,
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'acp-comp-1',
+        toolCall: {
+          toolCallId: 'interaction_ask_1',
+          kind: 'ask_user',
+          title: 'Choose deployment target',
+        },
+        options: [
+          {
+            optionId: 'allow_once',
+            name: 'Staging',
+            kind: 'allow_once',
+            _meta: {
+              'agy.security.warning': {
+                title: 'Caution',
+                message: 'Deploys to shared staging cluster',
+              },
+            },
+          },
+        ],
+      },
+    }));
+
+    await new Promise((resolve) => {
+      pendingPermResolve = resolve;
+    });
+
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { stopReason: 'end_turn' },
+    }));
+  }
+});
+`;
+      await writeFile(binPath, script, 'utf8');
+      await chmod(binPath, 0o755);
+
+      const driver = new AcpCliDriver(binPath, {
+        profileDir: path.join(tmpDir, 'profile'),
+        userHome: tmpDir,
+        getAuth: () => ({ ...PERSONAL_AUTH, apiKey: 'extra-key-must-not-leak-in-oauth' }),
+      });
+
+      let seenPerm: PermissionRequest | undefined;
+
+      await driver.sendPrompt(
+        {
+          sessionId: 's-comp-1',
+          cwd: tmpDir,
+          model: 'gemini-4-neon-medium',
+          effort: 'medium',
+          mode: 'auto',
+        },
+        'Ask me something',
+        undefined,
+        {
+          onTextDelta: () => {},
+          onToolUpdate: () => {},
+          onPermissionRequest: async (req) => {
+            seenPerm = req;
+            return { optionId: 'allow_once', kind: 'allow_once' };
+          },
+          onTurnComplete: () => {},
+        },
+      );
+
+      const stderrPayload = await readFile(`${binPath}.observed`, 'utf8');
+
+      assert.match(stderrPayload, /"name":"graviton"/);
+      assert.match(stderrPayload, /ENV_GEMINI_API_KEY:\n|ENV_GEMINI_API_KEY:$/m);
+      assert.doesNotMatch(stderrPayload, /ambient-leak-should-be-stripped/);
+      assert.doesNotMatch(stderrPayload, /extra-key-must-not-leak-in-oauth/);
+      assert.match(stderrPayload, /AUTH_METHOD:oauth-personal/);
+
+      assert.equal(seenPerm?.isUserInput, true);
+      assert.equal(seenPerm?.options[0]?.warning, 'Deploys to shared staging cluster');
+
+      await driver.dispose();
+    } finally {
+      if (prevAmbientKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevAmbientKey;
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('SessionManager sends prompts exactly as typed and hands visual-report guidance to the driver separately', async () => {
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'gc-sm-oauth-'));
+    try {
+      const captured: Array<{ prompt: string; systemPromptAppend?: string }> = [];
+      const fakeAcpDriver: CliDriver = {
+        async sendPrompt(
+          config: DriverSessionConfig,
+          prompt: string,
+          _attachments: string[] | undefined,
+          callbacks: DriverCallbacks,
+        ) {
+          captured.push({ prompt, systemPromptAppend: config.systemPromptAppend });
+          callbacks.onTurnComplete({ status: 'done', response: 'ok' });
+        },
+        async cancelTurn() {},
+        async closeSession() {},
+        async dispose() {},
+      };
+
+      const sm = new SessionManager(tmpData, () => fakeAcpDriver, () => {});
+      await sm.init();
+
+      const on = await sm.create({ workspaceId: 'ws-1', cwd: tmpData });
+      assert.equal(on.injectUiGuidance, true);
+      await sm.sendPrompt(on.id, '   Build a clean REST API   ');
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(captured[0].prompt, 'Build a clean REST API');
+      assert.doesNotMatch(captured[0].prompt, /ui_reporting_guidance|UI blocks/);
+      assert.match(captured[0].systemPromptAppend ?? '', /openui-lang/);
+
+      const off = await sm.create({ workspaceId: 'ws-1', cwd: tmpData, injectUiGuidance: false });
+      await sm.sendPrompt(off.id, 'Second');
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(captured[1].prompt, 'Second');
+      assert.equal(captured[1].systemPromptAppend, undefined);
+    } finally {
+      await rm(tmpData, { recursive: true, force: true });
+    }
+  });
+});

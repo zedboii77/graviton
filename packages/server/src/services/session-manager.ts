@@ -1,0 +1,1233 @@
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import {
+  OPENUI_GUIDANCE,
+  computeCacheHitRate,
+  type ExecutionMode,
+  type ImageAttachment,
+  type MessageSearchHit,
+  type MessageTurn,
+  type PermissionOption,
+  type QueuedPrompt,
+  type ReasoningEffort,
+  type ServerEvent,
+  type Session,
+  type SessionSummary,
+  type TokenUsage,
+  type ToolCallDetails,
+  type ToolCallItem,
+  type WorkspaceStats,
+} from '@graviton/shared';
+import type { CliDriver } from '../drivers/types.js';
+
+interface PendingPermissionResolver {
+  resolve: (decision: { optionId: string; kind: PermissionOption['kind'] }) => void;
+  reject: (err: Error) => void;
+}
+
+interface DeltaBatch {
+  sessionId: string;
+  turnId: string;
+  textDelta: string;
+  thinkingDelta: string;
+  timer: NodeJS.Timeout;
+}
+
+const SAVE_DEBOUNCE_MS = 500;
+const DELTA_BATCH_MS = 24;
+const COMPACT_PARAM_PREVIEW_MAX_CHARS = 256;
+const COMPACT_PARAM_PREVIEW_KEYS = [
+  'CommandLine',
+  'command',
+  'cmd',
+  'Path',
+  'TargetFile',
+  'filePath',
+  'path',
+  'Query',
+  'query',
+  'pattern',
+] as const;
+
+const LEGACY_SESSION_FIELDS = [
+  'branch',
+  'worktreePath',
+  'multiRunId',
+  'driver',
+  'agent',
+  'sandbox',
+  'skipPermissions',
+  'goal',
+] as const;
+
+const EMPTY_USAGE: TokenUsage = {
+  inputTokens: 0,
+  outputTokens: 0,
+  thinkingTokens: 0,
+  cacheReadTokens: 0,
+  totalTokens: 0,
+};
+
+function computeDiffStats(diff?: string): { add: number; del: number } | undefined {
+  if (!diff) return undefined;
+  let add = 0;
+  let del = 0;
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++')) add += 1;
+    else if (line.startsWith('-') && !line.startsWith('---')) del += 1;
+  }
+  return { add, del };
+}
+
+/** Projects a ToolCallItem for wire/UI consumption without mutating the stored full record. */
+export function toCompactToolCall(tc: ToolCallItem): ToolCallItem {
+  const { output, diff, parameters, ...rest } = tc;
+  const hasOutput = output !== undefined ? output.length > 0 : Boolean(tc.hasOutput);
+  const hasDiff = diff !== undefined ? diff.length > 0 : Boolean(tc.hasDiff);
+  const hasParameters =
+    parameters !== undefined ? Object.keys(parameters).length > 0 : Boolean(tc.hasParameters);
+  const diffStats = diff !== undefined && diff.length > 0 ? computeDiffStats(diff) : tc.diffStats;
+
+  let compactParams: Record<string, unknown> | undefined;
+  if (parameters) {
+    for (const key of COMPACT_PARAM_PREVIEW_KEYS) {
+      const val = parameters[key];
+      if (typeof val === 'string' && val.length <= COMPACT_PARAM_PREVIEW_MAX_CHARS) {
+        if (!compactParams) compactParams = {};
+        compactParams[key] = val;
+      }
+    }
+  }
+
+  return {
+    ...rest,
+    ...(compactParams ? { parameters: compactParams } : {}),
+    ...(diffStats ? { diffStats } : {}),
+    hasOutput,
+    hasDiff,
+    hasParameters,
+  };
+}
+
+function toCompactTurn(turn: MessageTurn): MessageTurn {
+  return {
+    ...turn,
+    toolCalls: turn.toolCalls.map(toCompactToolCall),
+  };
+}
+
+/** Projects a full Session with compact tool calls while preserving turns, thinking, and user images. */
+export function toCompactSession(session: Session): Session {
+  return {
+    ...session,
+    turns: session.turns.map(toCompactTurn),
+  };
+}
+
+function normalizeLoadedSession(s: Session): Session {
+  // Recover cleanly if server restarted mid-turn
+  s.status = 'idle';
+  s.pendingPermissions = [];
+  // Fields from removed features (git / multi-run, driver choice, agy launch flags and the
+  // outer-harness goal loop) may exist in older stores; they are ignored and dropped.
+  const legacy = s as unknown as Record<string, unknown>;
+  for (const key of LEGACY_SESSION_FIELDS) {
+    delete legacy[key];
+  }
+  if (!Array.isArray(s.turns)) s.turns = [];
+  for (const t of s.turns) {
+    if (t.status === 'streaming') t.status = 'canceled';
+  }
+  return s;
+}
+
+function deriveTitle(prompt: string): string {
+  const clean = prompt.replace(/\s+/g, ' ').trim();
+  if (!clean) return 'New session';
+  return clean.length > 56 ? `${clean.slice(0, 55)}…` : clean;
+}
+
+export interface SessionManagerOptions {
+  getDefaultModel?: () => { model?: string; effort?: ReasoningEffort };
+  onModeChanged?: (
+    session: Session,
+    prevMode: ExecutionMode,
+    nextMode: ExecutionMode,
+  ) => Promise<void> | void;
+}
+
+export class SessionManager {
+  private readonly sessions = new Map<string, Session>();
+  private readonly pendingPermissions = new Map<string, PendingPermissionResolver>();
+  private readonly dirtySessionIds = new Set<string>();
+  private readonly deltaBatches = new Map<string, DeltaBatch>();
+  private readonly sessionsDir: string;
+  private indexDirty = false;
+  private saveTimer?: NodeJS.Timeout;
+  private persistQueue: Promise<void> = Promise.resolve();
+
+  constructor(
+    private readonly dataDir: string,
+    private readonly getDriver: () => CliDriver,
+    private readonly broadcast: (event: ServerEvent) => void,
+    private readonly options?: SessionManagerOptions,
+  ) {
+    this.sessionsDir = path.join(this.dataDir, 'sessions');
+  }
+
+  private sessionFilePath(sessionId: string): string | undefined {
+    if (!sessionId || sessionId.includes('/') || sessionId.includes('\\') || sessionId.includes('..')) {
+      return undefined;
+    }
+    const resolved = path.resolve(this.sessionsDir, `${sessionId}.json`);
+    if (!resolved.startsWith(`${path.resolve(this.sessionsDir)}${path.sep}`)) {
+      return undefined;
+    }
+    return resolved;
+  }
+
+  async init(): Promise<void> {
+    await mkdir(this.dataDir, { recursive: true });
+
+    // Load per-session files from <dataDir>/sessions/*.json if present
+    try {
+      const entries = await readdir(this.sessionsDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+        try {
+          const raw = await readFile(path.join(this.sessionsDir, entry.name), 'utf8');
+          const parsed = JSON.parse(raw) as Session;
+          if (parsed && typeof parsed.id === 'string') {
+            this.sessions.set(parsed.id, normalizeLoadedSession(parsed));
+          }
+        } catch {
+          // Skip unreadable individual session file
+        }
+      }
+    } catch {
+      // First run or no sessions/ directory yet
+    }
+
+    // Migrate/import legacy <dataDir>/sessions.json seamlessly if present
+    const legacyPath = path.join(this.dataDir, 'sessions.json');
+    try {
+      const raw = await readFile(legacyPath, 'utf8');
+      const parsed = JSON.parse(raw) as Session[];
+      if (Array.isArray(parsed)) {
+        let imported = 0;
+        for (const s of parsed) {
+          if (!s || typeof s.id !== 'string') continue;
+          if (!this.sessions.has(s.id)) {
+            this.sessions.set(s.id, normalizeLoadedSession(s));
+            this.dirtySessionIds.add(s.id);
+            imported += 1;
+          }
+        }
+        if (imported > 0 || this.sessions.size > 0) {
+          this.indexDirty = true;
+          await this.persistNow();
+        }
+        try {
+          await rename(legacyPath, path.join(this.dataDir, 'sessions.json.bak'));
+        } catch {
+          // Ignore rename failure
+        }
+      }
+    } catch {
+      // No legacy sessions.json or unreadable store
+    }
+  }
+
+  private scheduleSave(sessionId?: string): void {
+    if (sessionId) {
+      this.dirtySessionIds.add(sessionId);
+    }
+    this.indexDirty = true;
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = undefined;
+      void this.persistNow();
+    }, SAVE_DEBOUNCE_MS);
+  }
+
+  private persistNow(): Promise<void> {
+    const run = async () => {
+      if (this.dirtySessionIds.size === 0 && !this.indexDirty) return;
+      const dirtyIds = [...this.dirtySessionIds];
+      this.dirtySessionIds.clear();
+      const needIndex = this.indexDirty;
+      this.indexDirty = false;
+      try {
+        await mkdir(this.sessionsDir, { recursive: true });
+        for (const id of dirtyIds) {
+          const session = this.sessions.get(id);
+          if (!session) continue;
+          const filePath = this.sessionFilePath(id);
+          if (!filePath) continue;
+          await writeFile(filePath, JSON.stringify(session), 'utf8');
+        }
+        if (needIndex) {
+          await writeFile(
+            path.join(this.dataDir, 'sessions-index.json'),
+            JSON.stringify(this.listSummaries()),
+            'utf8',
+          );
+        }
+      } catch {
+        // Non-fatal persistence failure
+      }
+    };
+    this.persistQueue = this.persistQueue.then(run, run);
+    return this.persistQueue;
+  }
+
+  async flush(): Promise<void> {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = undefined;
+    }
+    this.flushAllDeltas();
+    await this.persistNow();
+  }
+
+  private queueDelta(sessionId: string, turnId: string, kind: 'text' | 'thinking', chunk: string): void {
+    if (!chunk) return;
+    const key = `${sessionId}\0${turnId}`;
+    let batch = this.deltaBatches.get(key);
+    if (!batch) {
+      batch = {
+        sessionId,
+        turnId,
+        textDelta: '',
+        thinkingDelta: '',
+        timer: setTimeout(() => {
+          this.flushDelta(sessionId, turnId);
+        }, DELTA_BATCH_MS),
+      };
+      this.deltaBatches.set(key, batch);
+    }
+    if (kind === 'text') batch.textDelta += chunk;
+    else batch.thinkingDelta += chunk;
+  }
+
+  private flushDelta(sessionId: string, turnId: string): void {
+    const key = `${sessionId}\0${turnId}`;
+    const batch = this.deltaBatches.get(key);
+    if (!batch) return;
+    this.deltaBatches.delete(key);
+    clearTimeout(batch.timer);
+    if (!batch.textDelta && !batch.thinkingDelta) return;
+    this.broadcast({
+      type: 'turn:delta',
+      sessionId: batch.sessionId,
+      turnId: batch.turnId,
+      ...(batch.textDelta ? { textDelta: batch.textDelta } : {}),
+      ...(batch.thinkingDelta ? { thinkingDelta: batch.thinkingDelta } : {}),
+    });
+  }
+
+  private flushSessionDeltas(sessionId: string): void {
+    for (const batch of [...this.deltaBatches.values()]) {
+      if (batch.sessionId === sessionId) {
+        this.flushDelta(batch.sessionId, batch.turnId);
+      }
+    }
+  }
+
+  private clearSessionDeltas(sessionId: string): void {
+    for (const [key, batch] of [...this.deltaBatches.entries()]) {
+      if (batch.sessionId === sessionId) {
+        clearTimeout(batch.timer);
+        this.deltaBatches.delete(key);
+      }
+    }
+  }
+
+  private flushAllDeltas(): void {
+    for (const batch of [...this.deltaBatches.values()]) {
+      this.flushDelta(batch.sessionId, batch.turnId);
+    }
+  }
+
+  private emitSession(session: Session): void {
+    session.updatedAt = Date.now();
+    this.scheduleSave(session.id);
+    this.broadcast({ type: 'session:updated', session: toCompactSession(session) });
+  }
+
+  private emitPatch(
+    session: Session,
+    patch: Partial<
+      Pick<
+        Session,
+        | 'title'
+        | 'pinned'
+        | 'archived'
+        | 'model'
+        | 'effort'
+        | 'mode'
+        | 'injectUiGuidance'
+        | 'status'
+        | 'cliConversationId'
+        | 'contextUsage'
+        | 'cumulativeUsage'
+        | 'numTurns'
+        | 'pendingPermissions'
+        | 'queuedPrompts'
+        | 'updatedAt'
+      >
+    >,
+  ): void {
+    session.updatedAt = Date.now();
+    this.scheduleSave(session.id);
+    this.broadcast({
+      type: 'session:patch',
+      sessionId: session.id,
+      patch: {
+        ...patch,
+        updatedAt: session.updatedAt,
+      },
+    });
+  }
+
+  listSummaries(workspaceId?: string): SessionSummary[] {
+    const items = [...this.sessions.values()]
+      .filter((s) => (!workspaceId || s.workspaceId === workspaceId))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+
+    return items.map((s) => ({
+      id: s.id,
+      workspaceId: s.workspaceId,
+      cwd: s.cwd,
+      title: s.title,
+      pinned: s.pinned,
+      archived: s.archived,
+      model: s.model,
+      effort: s.effort,
+      mode: s.mode,
+      status: s.status,
+      numTurns: s.numTurns,
+      pendingPermissionCount: s.pendingPermissions.filter((p) => !p.resolved).length,
+      totalTokens: s.cumulativeUsage.totalTokens,
+      createdAt: s.createdAt,
+      updatedAt: s.updatedAt,
+    }));
+  }
+
+  get(sessionId: string): Session | undefined {
+    return this.sessions.get(sessionId);
+  }
+
+  getCompact(sessionId: string): Session | undefined {
+    const session = this.sessions.get(sessionId);
+    return session ? toCompactSession(session) : undefined;
+  }
+
+  getToolDetails(sessionId: string, turnId: string, toolId: string): ToolCallDetails | undefined {
+    const session = this.sessions.get(sessionId);
+    if (!session) return undefined;
+    const turn = session.turns.find((t) => t.id === turnId);
+    if (!turn) return undefined;
+    const tc = turn.toolCalls.find((t) => t.id === toolId);
+    if (!tc) return undefined;
+    return {
+      id: tc.id,
+      ...(tc.output !== undefined ? { output: tc.output } : {}),
+      ...(tc.diff !== undefined ? { diff: tc.diff } : {}),
+      ...(tc.parameters !== undefined ? { parameters: tc.parameters } : {}),
+      ...(tc.error !== undefined ? { error: tc.error } : {}),
+    };
+  }
+
+  async create(opts: {
+    workspaceId: string;
+    cwd: string;
+    title?: string;
+    model?: string;
+    effort?: ReasoningEffort;
+    mode?: ExecutionMode;
+    injectUiGuidance?: boolean;
+    parentSessionId?: string;
+  }): Promise<Session> {
+    const now = Date.now();
+    const defaults = this.options?.getDefaultModel?.();
+    const session: Session = {
+      id: randomUUID(),
+      workspaceId: opts.workspaceId,
+      cwd: opts.cwd,
+      title: opts.title?.trim() || 'New session',
+      pinned: false,
+      archived: false,
+      model: opts.model ?? defaults?.model ?? 'gemini-4-neon-medium',
+      effort: opts.effort ?? defaults?.effort ?? 'medium',
+      mode: opts.mode ?? 'auto',
+      injectUiGuidance: opts.injectUiGuidance ?? true,
+      status: 'idle',
+      turns: [],
+      pendingPermissions: [],
+      cumulativeUsage: { ...EMPTY_USAGE },
+      numTurns: 0,
+      parentSessionId: opts.parentSessionId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.sessions.set(session.id, session);
+    this.emitSession(session);
+    return session;
+  }
+
+  async update(
+    sessionId: string,
+    patch: Partial<{
+      title: string;
+      pinned: boolean;
+      archived: boolean;
+      model: string;
+      effort: ReasoningEffort;
+      mode: ExecutionMode;
+      injectUiGuidance: boolean;
+    }>,
+  ): Promise<Session | undefined> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return undefined;
+
+    const prevMode = session.mode;
+    const sessionPatch: Partial<Session> = {};
+    if (patch.title !== undefined) {
+      session.title = patch.title.trim() || session.title;
+      sessionPatch.title = session.title;
+    }
+    if (patch.pinned !== undefined) {
+      session.pinned = patch.pinned;
+      sessionPatch.pinned = session.pinned;
+    }
+    if (patch.archived !== undefined) {
+      session.archived = patch.archived;
+      sessionPatch.archived = session.archived;
+    }
+    if (patch.model !== undefined) {
+      session.model = patch.model;
+      sessionPatch.model = session.model;
+    }
+    if (patch.effort !== undefined) {
+      session.effort = patch.effort;
+      sessionPatch.effort = session.effort;
+    }
+    if (patch.mode !== undefined) {
+      session.mode = patch.mode;
+      sessionPatch.mode = session.mode;
+    }
+    if (patch.injectUiGuidance !== undefined) {
+      session.injectUiGuidance = patch.injectUiGuidance;
+      sessionPatch.injectUiGuidance = session.injectUiGuidance;
+    }
+
+    // Switching into Turbo mode immediately approves any pending tool permission prompts (never user input).
+    if (patch.mode === 'turbo') {
+      for (const perm of session.pendingPermissions) {
+        if (perm.resolved || perm.isUserInput) continue;
+        const allowOpt =
+          perm.options.find((o) => o.kind === 'allow_once') ??
+          perm.options.find((o) => o.kind === 'allow_always') ??
+          perm.options[0];
+        if (allowOpt) {
+          this.resolvePermission(session.id, perm.id, allowOpt.optionId);
+        }
+      }
+    }
+
+    if (patch.mode !== undefined && patch.mode !== prevMode) {
+      if (patch.mode === 'turbo' || prevMode === 'turbo') {
+        await this.options?.onModeChanged?.(session, prevMode, patch.mode);
+      } else {
+        void Promise.resolve(this.options?.onModeChanged?.(session, prevMode, patch.mode)).catch(() => {});
+      }
+    }
+
+    this.emitPatch(session, sessionPatch);
+
+    const driver = this.getDriver();
+    if (driver.updateSessionConfig && (patch.model || patch.effort || patch.mode)) {
+      void Promise.resolve(
+        driver.updateSessionConfig(session.id, {
+          model: patch.model,
+          effort: patch.effort,
+          mode: patch.mode,
+        }),
+      ).catch(() => {});
+    }
+
+    return session;
+  }
+
+  async fork(sessionId: string, upToTurnId?: string): Promise<Session | undefined> {
+    const source = this.sessions.get(sessionId);
+    if (!source) return undefined;
+
+    const cloned = await this.create({
+      workspaceId: source.workspaceId,
+      cwd: source.cwd,
+      title: `${source.title} (Fork)`,
+      model: source.model,
+      effort: source.effort,
+      mode: source.mode,
+      injectUiGuidance: source.injectUiGuidance,
+      parentSessionId: source.id,
+    });
+
+    let turnsToCopy = source.turns;
+    if (upToTurnId) {
+      const idx = source.turns.findIndex((t) => t.id === upToTurnId);
+      if (idx >= 0) turnsToCopy = source.turns.slice(0, idx + 1);
+    }
+
+    cloned.turns = turnsToCopy.map((t) => ({
+      ...t,
+      id: randomUUID(),
+      toolCalls: t.toolCalls.map((tc) => ({ ...tc })),
+      subagents: t.subagents.map((sa) => ({ ...sa })),
+      ...(t.images ? { images: t.images.map((img) => ({ ...img })) } : {}),
+    }));
+    cloned.numTurns = cloned.turns.filter((t) => t.role === 'user').length;
+    this.emitSession(cloned);
+    return cloned;
+  }
+
+  async rewind(sessionId: string, upToTurnId: string): Promise<Session | undefined> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return undefined;
+
+    if (session.status === 'running' || session.status === 'waiting_permission') {
+      await this.cancelTurn(sessionId);
+    }
+
+    const idx = session.turns.findIndex((t) => t.id === upToTurnId);
+    if (idx >= 0) {
+      session.turns = session.turns.slice(0, idx + 1);
+    }
+    session.pendingPermissions = [];
+    session.numTurns = session.turns.filter((t) => t.role === 'user').length;
+    session.status = 'idle';
+    this.emitSession(session);
+    return session;
+  }
+
+  getStats(workspaceId?: string): WorkspaceStats {
+    const filtered = [...this.sessions.values()].filter(
+      (s) => !workspaceId || s.workspaceId === workspaceId,
+    );
+
+    const totalSessions = filtered.length;
+    let archivedSessions = 0;
+    let totalTurns = 0;
+    let totalTokens = 0;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let thinkingTokens = 0;
+    let cacheReadTokens = 0;
+    let totalToolCalls = 0;
+
+    const modelMap = new Map<
+      string,
+      { model: string; sessionIds: Set<string>; turns: number; tokens: number }
+    >();
+
+    const ensureModel = (model: string) => {
+      let entry = modelMap.get(model);
+      if (!entry) {
+        entry = { model, sessionIds: new Set<string>(), turns: 0, tokens: 0 };
+        modelMap.set(model, entry);
+      }
+      return entry;
+    };
+
+    const dayMap = new Map<string, { date: string; turns: number; tokens: number }>();
+    const today = new Date();
+    today.setUTCHours(0, 0, 0, 0);
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(today.getTime() - i * 86_400_000);
+      const iso = d.toISOString().slice(0, 10);
+      dayMap.set(iso, { date: iso, turns: 0, tokens: 0 });
+    }
+
+    for (const s of filtered) {
+      if (s.archived) archivedSessions += 1;
+
+      inputTokens += s.cumulativeUsage.inputTokens;
+      outputTokens += s.cumulativeUsage.outputTokens;
+      thinkingTokens += s.cumulativeUsage.thinkingTokens;
+      cacheReadTokens += s.cumulativeUsage.cacheReadTokens;
+      totalTokens += s.cumulativeUsage.totalTokens;
+
+      const sessionModelEntry = ensureModel(s.model);
+      sessionModelEntry.sessionIds.add(s.id);
+
+      let turnTokenSum = 0;
+      for (const t of s.turns) {
+        const turnModel = t.model || s.model;
+        const mEntry = ensureModel(turnModel);
+        mEntry.sessionIds.add(s.id);
+
+        const dateKey = new Date(t.createdAt).toISOString().slice(0, 10);
+        const dayEntry = dayMap.get(dateKey);
+
+        if (t.role === 'user') {
+          totalTurns += 1;
+          mEntry.turns += 1;
+          if (dayEntry) dayEntry.turns += 1;
+        } else if (t.role === 'assistant') {
+          totalToolCalls += t.toolCalls.length;
+          const tTokens = t.usage?.totalTokens ?? 0;
+          turnTokenSum += tTokens;
+          mEntry.tokens += tTokens;
+          if (dayEntry) dayEntry.tokens += tTokens;
+        }
+      }
+
+      if (turnTokenSum === 0 && s.cumulativeUsage.totalTokens > 0) {
+        sessionModelEntry.tokens += s.cumulativeUsage.totalTokens;
+      }
+    }
+
+    const activeSessions = totalSessions - archivedSessions;
+    const cacheHitRate = computeCacheHitRate(inputTokens, cacheReadTokens);
+
+    const byModel = [...modelMap.values()]
+      .map((entry) => ({
+        model: entry.model,
+        sessions: entry.sessionIds.size,
+        turns: entry.turns,
+        tokens: entry.tokens,
+      }))
+      .sort((a, b) => b.tokens - a.tokens);
+
+    const byDay = [...dayMap.values()];
+
+    return {
+      totalSessions,
+      activeSessions,
+      archivedSessions,
+      totalTurns,
+      totalTokens,
+      inputTokens,
+      outputTokens,
+      thinkingTokens,
+      cacheReadTokens,
+      cacheHitRate,
+      totalToolCalls,
+      byModel,
+      byDay,
+    };
+  }
+
+  async delete(sessionId: string): Promise<boolean> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    await this.getDriver().closeSession(sessionId);
+    this.clearSessionDeltas(sessionId);
+    this.sessions.delete(sessionId);
+    this.dirtySessionIds.delete(sessionId);
+    this.indexDirty = true;
+    await this.persistQueue;
+    const filePath = this.sessionFilePath(sessionId);
+    if (filePath) {
+      try {
+        await rm(filePath, { force: true });
+      } catch {
+        // Non-fatal delete failure
+      }
+    }
+    this.scheduleSave();
+    this.broadcast({ type: 'session:deleted', sessionId });
+    return true;
+  }
+
+  searchMessages(query: string): MessageSearchHit[] {
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return [];
+
+    const hits: MessageSearchHit[] = [];
+    const sortedSessions = [...this.sessions.values()].sort(
+      (a, b) => b.updatedAt - a.updatedAt,
+    );
+
+    for (const session of sortedSessions) {
+      for (const turn of session.turns) {
+        if (turn.role !== 'user' && turn.role !== 'assistant') continue;
+        const content = turn.content || '';
+        const idx = content.toLowerCase().indexOf(trimmed);
+        if (idx === -1) continue;
+
+        const targetLen = 140;
+        const halfContext = Math.max(20, Math.floor((targetLen - trimmed.length) / 2));
+        let start = Math.max(0, idx - halfContext);
+        let end = Math.min(content.length, start + targetLen);
+        if (end - start < targetLen && start > 0) {
+          start = Math.max(0, end - targetLen);
+        }
+
+        const rawSlice = content.slice(start, end).replace(/\s+/g, ' ').trim();
+        const snippet = `${start > 0 ? '…' : ''}${rawSlice}${end < content.length ? '…' : ''}`;
+
+        hits.push({
+          sessionId: session.id,
+          sessionTitle: session.title,
+          workspaceId: session.workspaceId,
+          turnId: turn.id,
+          role: turn.role,
+          snippet,
+          updatedAt: turn.finishedAt ?? turn.createdAt ?? session.updatedAt,
+        });
+
+        if (hits.length >= 30) {
+          return hits;
+        }
+      }
+    }
+
+    return hits;
+  }
+
+  exportSessionMarkdown(sessionId: string): string {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error(`Session ${sessionId} not found`);
+
+    const lines: string[] = [
+      `# ${session.title || 'Session Transcript'}`,
+      '',
+      `- **Session ID:** \`${session.id}\``,
+      `- **Workspace:** \`${session.cwd}\``,
+      `- **Model:** \`${session.model}\` (effort: \`${session.effort}\`, mode: \`${session.mode}\`)`,
+      `- **Created:** ${new Date(session.createdAt).toISOString()}`,
+      `- **Updated:** ${new Date(session.updatedAt).toISOString()}`,
+      '',
+      '---',
+      '',
+    ];
+
+    for (const turn of session.turns) {
+      const roleLabel =
+        turn.role === 'user'
+          ? 'User'
+          : turn.role === 'assistant'
+            ? 'Assistant'
+            : 'System';
+      lines.push(`## ${roleLabel} (${new Date(turn.createdAt).toISOString()})`);
+      lines.push('');
+
+      if (turn.attachments && turn.attachments.length > 0) {
+        lines.push(`**Attachments:** ${turn.attachments.map((a) => `\`${a}\``).join(', ')}`);
+        lines.push('');
+      }
+
+      if (turn.images && turn.images.length > 0) {
+        lines.push(`**Images:** ${turn.images.map((img) => `\`${img.name}\``).join(', ')}`);
+        lines.push('');
+      }
+
+      if (turn.content) {
+        lines.push(turn.content);
+        lines.push('');
+      }
+
+      if (turn.toolCalls.length > 0) {
+        lines.push('### Tool Calls');
+        for (const tc of turn.toolCalls) {
+          const duration =
+            tc.durationSeconds !== undefined ? ` (${tc.durationSeconds.toFixed(2)}s)` : '';
+          const target = tc.filePath ? ` — \`${tc.filePath}\`` : '';
+          lines.push(`- **${tc.title || tc.name}** [\`${tc.status}\`]${target}${duration}`);
+        }
+        lines.push('');
+      }
+
+      if (turn.error) {
+        lines.push(`> **Error:** ${turn.error}`);
+        lines.push('');
+      }
+    }
+
+    const u = session.cumulativeUsage;
+    lines.push('---');
+    lines.push('');
+    lines.push('## Token Totals');
+    lines.push('');
+    lines.push(`- **Input tokens:** ${u.inputTokens.toLocaleString('en-US')}`);
+    lines.push(`- **Output tokens:** ${u.outputTokens.toLocaleString('en-US')}`);
+    lines.push(`- **Thinking tokens:** ${u.thinkingTokens.toLocaleString('en-US')}`);
+    lines.push(`- **Cache read tokens:** ${u.cacheReadTokens.toLocaleString('en-US')}`);
+    lines.push(`- **Total tokens:** ${u.totalTokens.toLocaleString('en-US')}`);
+    lines.push('');
+
+    return lines.join('\n');
+  }
+
+  async enqueuePrompt(
+    sessionId: string,
+    prompt: string,
+    attachments?: string[],
+    images?: ImageAttachment[],
+  ): Promise<Session> {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error(`Session ${sessionId} not found`);
+
+    const trimmed = prompt.trim();
+    if (!trimmed) throw new Error('Prompt cannot be empty');
+
+    if (session.status === 'idle' || session.status === 'error') {
+      return this.sendPrompt(sessionId, trimmed, attachments, images);
+    }
+
+    const queued: QueuedPrompt = {
+      id: randomUUID(),
+      prompt: trimmed,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      ...(images && images.length > 0 ? { images } : {}),
+      createdAt: Date.now(),
+    };
+    session.queuedPrompts = [...(session.queuedPrompts ?? []), queued];
+    this.emitPatch(session, { queuedPrompts: session.queuedPrompts });
+    return session;
+  }
+
+  removeQueuedPrompt(sessionId: string, queueId: string): Session | undefined {
+    const session = this.sessions.get(sessionId);
+    if (!session) return undefined;
+    const prev = session.queuedPrompts ?? [];
+    const next = prev.filter((item) => item.id !== queueId);
+    if (next.length !== prev.length) {
+      session.queuedPrompts = next;
+      this.emitPatch(session, { queuedPrompts: session.queuedPrompts });
+    }
+    return session;
+  }
+
+  async steerPrompt(
+    sessionId: string,
+    prompt: string,
+    attachments?: string[],
+    images?: ImageAttachment[],
+  ): Promise<Session> {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error(`Session ${sessionId} not found`);
+
+    const trimmed = prompt.trim();
+    if (!trimmed) throw new Error('Prompt cannot be empty');
+
+    if (session.status === 'running' || session.status === 'waiting_permission') {
+      await this.cancelTurn(sessionId);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+
+    return this.sendPrompt(sessionId, trimmed, attachments, images);
+  }
+
+  async sendPrompt(
+    sessionId: string,
+    prompt: string,
+    attachments?: string[],
+    images?: ImageAttachment[],
+  ): Promise<Session> {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error(`Session ${sessionId} not found`);
+
+    const trimmed = prompt.trim();
+    if (!trimmed) throw new Error('Prompt cannot be empty');
+
+    // Auto-title on first prompt
+    let titleUpdated: string | undefined;
+    if (session.numTurns === 0 && (session.title === 'New session' || !session.title)) {
+      session.title = deriveTitle(trimmed);
+      titleUpdated = session.title;
+    }
+
+    const userTurn: MessageTurn = {
+      id: randomUUID(),
+      role: 'user',
+      content: trimmed,
+      toolCalls: [],
+      subagents: [],
+      attachments: attachments && attachments.length > 0 ? attachments : undefined,
+      images: images && images.length > 0 ? images : undefined,
+      model: session.model,
+      effort: session.effort,
+      mode: session.mode,
+      status: 'done',
+      createdAt: Date.now(),
+      finishedAt: Date.now(),
+    };
+
+    const assistantTurn: MessageTurn = {
+      id: randomUUID(),
+      role: 'assistant',
+      content: '',
+      thinking: '',
+      toolCalls: [],
+      subagents: [],
+      model: session.model,
+      effort: session.effort,
+      mode: session.mode,
+      status: 'streaming',
+      createdAt: Date.now(),
+    };
+
+    session.turns.push(userTurn, assistantTurn);
+    session.numTurns += 1;
+    session.status = 'running';
+    session.updatedAt = Date.now();
+    this.scheduleSave(session.id);
+    this.broadcast({
+      type: 'turn:added',
+      sessionId: session.id,
+      turns: [toCompactTurn(userTurn), toCompactTurn(assistantTurn)],
+      status: session.status,
+      numTurns: session.numTurns,
+      ...(titleUpdated ? { title: titleUpdated } : {}),
+      updatedAt: session.updatedAt,
+    });
+
+    const driver = this.getDriver();
+
+    // Prompts reach agy exactly as typed. Visual-report guidance travels separately, as an
+    // Antigravity system-prompt extension at session setup, when the runtime advertises it.
+    // Launch asynchronously so HTTP POST returns immediately with streaming state
+    void this.executeTurn(session, assistantTurn, trimmed, attachments, images, driver);
+    return session;
+  }
+
+  private async executeTurn(
+    session: Session,
+    assistantTurn: MessageTurn,
+    prompt: string,
+    attachments: string[] | undefined,
+    images: ImageAttachment[] | undefined,
+    driver: CliDriver,
+  ): Promise<void> {
+    await driver.sendPrompt(
+      {
+        sessionId: session.id,
+        cwd: session.cwd,
+        model: session.model,
+        effort: session.effort,
+        mode: session.mode,
+        cliConversationId: session.cliConversationId,
+        ...(session.injectUiGuidance !== false ? { systemPromptAppend: OPENUI_GUIDANCE } : {}),
+        ...(images && images.length > 0 ? { images } : {}),
+      },
+      prompt,
+      attachments,
+      {
+        onInit: (info) => {
+          if (info.cliConversationId && info.cliConversationId !== session.cliConversationId) {
+            session.cliConversationId = info.cliConversationId;
+            this.emitPatch(session, { cliConversationId: session.cliConversationId });
+          }
+        },
+        onTextDelta: (delta) => {
+          assistantTurn.content += delta;
+          this.queueDelta(session.id, assistantTurn.id, 'text', delta);
+        },
+        onThinkingDelta: (delta) => {
+          assistantTurn.thinking = (assistantTurn.thinking ?? '') + delta;
+          this.queueDelta(session.id, assistantTurn.id, 'thinking', delta);
+        },
+        onToolUpdate: (tool) => {
+          const idx = assistantTurn.toolCalls.findIndex((t) => t.id === tool.id);
+          if (idx >= 0) assistantTurn.toolCalls[idx] = tool;
+          else assistantTurn.toolCalls.push(tool);
+          if (tool.status !== 'running' && tool.status !== 'waiting_permission') {
+            this.flushDelta(session.id, assistantTurn.id);
+            this.scheduleSave(session.id);
+          }
+          this.broadcast({
+            type: 'tool:update',
+            sessionId: session.id,
+            turnId: assistantTurn.id,
+            toolCall: toCompactToolCall(tool),
+          });
+        },
+        onSubagentUpdate: (subagent) => {
+          const idx = assistantTurn.subagents.findIndex((s) => s.id === subagent.id);
+          if (idx >= 0) assistantTurn.subagents[idx] = subagent;
+          else assistantTurn.subagents.push(subagent);
+          if (
+            subagent.status === 'done' ||
+            subagent.status === 'error' ||
+            subagent.status === 'canceled'
+          ) {
+            this.flushDelta(session.id, assistantTurn.id);
+            this.scheduleSave(session.id);
+          }
+          this.broadcast({
+            type: 'subagent:update',
+            sessionId: session.id,
+            turnId: assistantTurn.id,
+            subagent,
+          });
+        },
+        onPlanUpdate: (plan) => {
+          assistantTurn.plan = plan;
+          this.flushDelta(session.id, assistantTurn.id);
+          session.updatedAt = Date.now();
+          this.scheduleSave(session.id);
+          this.broadcast({
+            type: 'turn:plan',
+            sessionId: session.id,
+            turnId: assistantTurn.id,
+            plan,
+            updatedAt: session.updatedAt,
+          });
+        },
+        onTitleUpdate: (title) => {
+          const clean = title.trim();
+          if (clean && clean !== session.title) {
+            session.title = clean;
+            this.emitPatch(session, { title: session.title });
+          }
+        },
+        onContextUsage: (contextUsage) => {
+          if (
+            session.contextUsage?.used !== contextUsage.used ||
+            session.contextUsage?.size !== contextUsage.size
+          ) {
+            session.contextUsage = contextUsage;
+            this.emitPatch(session, { contextUsage: session.contextUsage });
+          }
+        },
+        onPermissionRequest: (request) => {
+          this.flushDelta(session.id, assistantTurn.id);
+          session.status = 'waiting_permission';
+          session.pendingPermissions.push(request);
+          this.emitPatch(session, {
+            status: session.status,
+            pendingPermissions: session.pendingPermissions,
+          });
+          this.broadcast({
+            type: 'permission:requested',
+            sessionId: session.id,
+            permission: request,
+          });
+
+          return new Promise((resolve, reject) => {
+            this.pendingPermissions.set(request.id, { resolve, reject });
+          });
+        },
+        onTurnComplete: (result) => {
+          const prevCliConvId = session.cliConversationId;
+          if (result.cliConversationId) {
+            session.cliConversationId = result.cliConversationId;
+          }
+          if (!assistantTurn.content && result.response) {
+            assistantTurn.content = result.response;
+          }
+          assistantTurn.status = result.status;
+          assistantTurn.error = result.error;
+          assistantTurn.usage = result.usage;
+          assistantTurn.durationSeconds = result.durationSeconds;
+          assistantTurn.finishedAt = Date.now();
+
+          if (result.usage) {
+            session.cumulativeUsage = {
+              inputTokens: session.cumulativeUsage.inputTokens + result.usage.inputTokens,
+              outputTokens: session.cumulativeUsage.outputTokens + result.usage.outputTokens,
+              thinkingTokens: session.cumulativeUsage.thinkingTokens + result.usage.thinkingTokens,
+              cacheReadTokens: session.cumulativeUsage.cacheReadTokens + result.usage.cacheReadTokens,
+              totalTokens: session.cumulativeUsage.totalTokens + result.usage.totalTokens,
+            };
+          }
+
+          session.status = result.status === 'error' ? 'error' : 'idle';
+          this.flushDelta(session.id, assistantTurn.id);
+
+          if (session.cliConversationId && session.cliConversationId !== prevCliConvId) {
+            this.emitPatch(session, { cliConversationId: session.cliConversationId });
+          }
+
+          session.updatedAt = Date.now();
+          this.scheduleSave(session.id);
+          this.broadcast({
+            type: 'turn:finished',
+            sessionId: session.id,
+            turn: toCompactTurn(assistantTurn),
+            status: session.status,
+            cumulativeUsage: session.cumulativeUsage,
+            ...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
+            updatedAt: session.updatedAt,
+          });
+
+          // Auto-drain queued prompts when a turn completes cleanly
+          if (
+            result.status === 'done' &&
+            session.queuedPrompts &&
+            session.queuedPrompts.length > 0
+          ) {
+            const next = session.queuedPrompts.shift();
+            if (next) {
+              this.emitPatch(session, { queuedPrompts: session.queuedPrompts });
+              setTimeout(() => {
+                void this.sendPrompt(session.id, next.prompt, next.attachments, next.images);
+              }, 150);
+            }
+          }
+        },
+      },
+    );
+  }
+
+  resolvePermission(sessionId: string, permissionId: string, optionId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    const req = session.pendingPermissions.find((p) => p.id === permissionId);
+    if (!req) return false;
+
+    const opt = req.options.find((o) => o.optionId === optionId) ?? req.options[0];
+    if (!opt) return false;
+
+    req.resolved = {
+      optionId: opt.optionId,
+      kind: opt.kind,
+      resolvedAt: Date.now(),
+    };
+
+    const resolver = this.pendingPermissions.get(permissionId);
+    if (resolver) {
+      this.pendingPermissions.delete(permissionId);
+      resolver.resolve({ optionId: opt.optionId, kind: opt.kind });
+    }
+
+    const stillWaiting = session.pendingPermissions.some((p) => !p.resolved);
+    session.status = stillWaiting ? 'waiting_permission' : 'running';
+    this.broadcast({ type: 'permission:resolved', sessionId, permissionId, optionId: opt.optionId });
+    this.emitPatch(session, {
+      status: session.status,
+      pendingPermissions: session.pendingPermissions,
+    });
+    return true;
+  }
+
+  async cancelTurn(sessionId: string): Promise<boolean> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+
+    // Cancel any waiting permission promises so driver unblocks immediately
+    for (const perm of session.pendingPermissions) {
+      if (!perm.resolved) {
+        const resolver = this.pendingPermissions.get(perm.id);
+        if (resolver) {
+          this.pendingPermissions.delete(perm.id);
+          resolver.reject(new Error('Turn canceled'));
+        }
+      }
+    }
+
+    this.flushSessionDeltas(sessionId);
+    await this.getDriver().cancelTurn(sessionId);
+    session.status = 'idle';
+    this.emitPatch(session, {
+      status: session.status,
+      pendingPermissions: session.pendingPermissions,
+    });
+    return true;
+  }
+}

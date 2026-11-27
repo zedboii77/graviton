@@ -1,0 +1,1418 @@
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
+import { WebSocketServer, WebSocket } from 'ws';
+import type {
+  AntigravityAuthMethod,
+  AntigravityCliSettings,
+  ClientEvent,
+  ExecutionMode,
+  ImageAttachment,
+  ReasoningEffort,
+  RuntimeStatus,
+  ServerEvent,
+  Session,
+} from '@graviton/shared';
+import {
+  getAgySettingsPath,
+  loadServerConfig,
+  probeAgyRuntime,
+  readAgySettings,
+  writeAgySettings,
+  type ServerConfig,
+} from './config.js';
+import { AcpCliDriver } from './drivers/acp-driver.js';
+import type { CliDriver } from './drivers/types.js';
+import {
+  VALID_AUTH_METHODS,
+  prepareAgyProfile,
+  resolveAgyProfile,
+  type AgyAuthConfig,
+} from './services/agy-profile.js';
+import { GoogleSignInError, GoogleSignInService } from './services/google-signin.js';
+import {
+  OpenAiGeminiBridge,
+  fetchOpenAiModels,
+  normalizeOpenAiBaseUrl,
+  toPublicOpenAiConfig,
+  type OpenAiProviderConfig,
+} from './services/openai-bridge.js';
+import { ProfileRegistry, ProfileRegistryError } from './services/profile-registry.js';
+import { QuotaService } from './services/quota-service.js';
+import { WorkspaceService } from './services/workspace-service.js';
+import { TerminalService } from './services/terminal-service.js';
+import { SessionManager, toCompactSession } from './services/session-manager.js';
+import { NotesService } from './services/notes-service.js';
+import { discoverMcpServers, discoverSkills } from './services/extensions-service.js';
+import { FileService } from './services/file-service.js';
+import { handleFileRoutes } from './file-routes.js';
+
+const gzipAsync = promisify(gzip);
+const GZIP_MIN_BYTES = 2048;
+const GZIP_STATIC_EXTS = new Set(['.js', '.mjs', '.css', '.html', '.svg']);
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.webmanifest': 'application/manifest+json',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
+
+function acceptsGzip(req: IncomingMessage): boolean {
+  const enc = req.headers['accept-encoding'];
+  if (!enc) return false;
+  const raw = Array.isArray(enc) ? enc.join(',') : enc;
+  return /\bgzip\b/i.test(raw);
+}
+
+async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {} as T;
+  return JSON.parse(raw) as T;
+}
+
+async function sendJsonResponse(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+): Promise<void> {
+  const json = JSON.stringify(payload) ?? 'null';
+  const body = Buffer.from(json, 'utf8');
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  };
+  if (body.length > GZIP_MIN_BYTES) {
+    headers['Vary'] = 'Accept-Encoding';
+    if (acceptsGzip(req)) {
+      try {
+        const gz = await gzipAsync(body);
+        if (!res.writableEnded) {
+          headers['Content-Encoding'] = 'gzip';
+          headers['Content-Length'] = String(gz.length);
+          res.writeHead(status, headers);
+          res.end(gz);
+        }
+        return;
+      } catch {
+        // Fall back to uncompressed JSON
+      }
+    }
+  }
+  if (!res.writableEnded) {
+    res.writeHead(status, headers);
+    res.end(body);
+  }
+}
+
+function parseCookies(header?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const [k, ...rest] = part.trim().split('=');
+    if (k) out[k] = decodeURIComponent(rest.join('='));
+  }
+  return out;
+}
+
+export interface GravitonServer {
+  server: http.Server;
+  wss: WebSocketServer;
+  port: number;
+  host: string;
+  close: () => Promise<void>;
+}
+
+const GCP_PROJECT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
+const GCP_LOCATION_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+
+interface PersistedOpenAiSettings {
+  baseUrl?: string;
+  model?: string;
+  models?: string[];
+  fastModel?: string;
+  extraHeaders?: Record<string, string>;
+  maxTokens?: number;
+  sendReasoningEffort?: boolean;
+}
+
+interface PersistedRuntimeSettings {
+  authMethod?: AntigravityAuthMethod;
+  gcpProject?: string;
+  gcpLocation?: string;
+  openaiProvider?: PersistedOpenAiSettings;
+}
+
+const SAFE_HEADER_NAME_RE = /^[A-Za-z0-9-]{1,64}$/;
+
+function sanitizeExtraHeaders(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim();
+    if (!SAFE_HEADER_NAME_RE.test(key)) continue;
+    if (key.toLowerCase() === 'authorization' || key.toLowerCase() === 'x-goog-api-key') continue;
+    if (typeof v === 'string' && v.trim() && !/[\r\n]/.test(v)) {
+      out[key] = v.trim().slice(0, 512);
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizeModelList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (clean && clean.length <= 200 && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+async function loadRuntimeSettings(dataDir: string): Promise<PersistedRuntimeSettings> {
+  try {
+    const parsed = JSON.parse(await readFile(path.join(dataDir, 'runtime.json'), 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    const out: PersistedRuntimeSettings = {};
+    if (typeof parsed.authMethod === 'string' && VALID_AUTH_METHODS.has(parsed.authMethod as AntigravityAuthMethod)) {
+      out.authMethod = parsed.authMethod as AntigravityAuthMethod;
+    }
+    if (typeof parsed.gcpProject === 'string' && GCP_PROJECT_PATTERN.test(parsed.gcpProject)) {
+      out.gcpProject = parsed.gcpProject;
+    }
+    if (typeof parsed.gcpLocation === 'string' && GCP_LOCATION_PATTERN.test(parsed.gcpLocation)) {
+      out.gcpLocation = parsed.gcpLocation;
+    }
+    if (parsed.openaiProvider && typeof parsed.openaiProvider === 'object' && !Array.isArray(parsed.openaiProvider)) {
+      const o = parsed.openaiProvider as Record<string, unknown>;
+      const oa: PersistedOpenAiSettings = {};
+      if (typeof o.baseUrl === 'string' && o.baseUrl.trim()) {
+        try {
+          oa.baseUrl = normalizeOpenAiBaseUrl(o.baseUrl);
+        } catch {
+          // ignore invalid saved URL
+        }
+      }
+      if (typeof o.model === 'string' && o.model.trim()) {
+        oa.model = o.model.trim().slice(0, 200);
+      }
+      const models = sanitizeModelList(o.models);
+      if (models.length > 0) oa.models = models;
+      if (typeof o.fastModel === 'string' && o.fastModel.trim()) {
+        oa.fastModel = o.fastModel.trim().slice(0, 200);
+      }
+      const headers = sanitizeExtraHeaders(o.extraHeaders);
+      if (headers) oa.extraHeaders = headers;
+      if (typeof o.maxTokens === 'number' && Number.isInteger(o.maxTokens) && o.maxTokens > 0) {
+        oa.maxTokens = o.maxTokens;
+      }
+      if (o.sendReasoningEffort === true) {
+        oa.sendReasoningEffort = true;
+      }
+      if (Object.keys(oa).length > 0) out.openaiProvider = oa;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function saveRuntimeSettings(dataDir: string, settings: PersistedRuntimeSettings): Promise<void> {
+  try {
+    await mkdir(dataDir, { recursive: true });
+    // Non-secret only: the API key is held in memory and never written to disk.
+    await writeFile(path.join(dataDir, 'runtime.json'), `${JSON.stringify(settings, null, 2)}\n`, 'utf8');
+  } catch {
+    // Non-fatal persistence failure
+  }
+}
+
+export async function startServer(overrides?: Partial<ServerConfig>): Promise<GravitonServer> {
+  const config = loadServerConfig(overrides);
+  const persisted = await loadRuntimeSettings(config.dataDir);
+  let authMethod: AntigravityAuthMethod = persisted.authMethod ?? 'oauth-personal';
+  let gcpProject = persisted.gcpProject ?? '';
+  let gcpLocation = persisted.gcpLocation ?? '';
+  // API keys live in server memory only and are never written to disk.
+  let apiKey = '';
+  let openaiBaseUrl = persisted.openaiProvider?.baseUrl ?? '';
+  let openaiModel = persisted.openaiProvider?.model ?? '';
+  let openaiModels: string[] = persisted.openaiProvider?.models ?? [];
+  let openaiFastModel = persisted.openaiProvider?.fastModel ?? '';
+  let openaiExtraHeaders = persisted.openaiProvider?.extraHeaders;
+  let openaiMaxTokens = persisted.openaiProvider?.maxTokens;
+  let openaiSendReasoningEffort = Boolean(persisted.openaiProvider?.sendReasoningEffort);
+  let openaiApiKey = '';
+
+  const getOpenAiConfig = (): OpenAiProviderConfig => ({
+    baseUrl: openaiBaseUrl,
+    model: openaiModel,
+    models: openaiModels,
+    ...(openaiFastModel ? { fastModel: openaiFastModel } : {}),
+    apiKey: openaiApiKey,
+    ...(openaiExtraHeaders ? { extraHeaders: openaiExtraHeaders } : {}),
+    ...(openaiMaxTokens !== undefined ? { maxTokens: openaiMaxTokens } : {}),
+    ...(openaiSendReasoningEffort ? { sendReasoningEffort: true } : {}),
+  });
+
+  const openaiBridge = new OpenAiGeminiBridge(getOpenAiConfig);
+  await openaiBridge.start();
+
+  const getAuth = (): AgyAuthConfig => ({
+    authMethod,
+    apiKey,
+    gcpProject,
+    gcpLocation,
+    openai: getOpenAiConfig(),
+    bridge: {
+      baseUrl: openaiBridge.getBaseUrl(),
+      token: openaiBridge.token,
+    },
+  });
+  const profileRegistry = new ProfileRegistry(config.dataDir);
+  await profileRegistry.init();
+  const activeProfileDir = () => profileRegistry.getActiveProfileDir();
+  const attachProfileMeta = (rt: RuntimeStatus): RuntimeStatus => {
+    const active = profileRegistry.getActive();
+    return {
+      ...rt,
+      activeProfileId: active.id,
+      activeProfileName: active.name,
+      profiles: profileRegistry.list(),
+    };
+  };
+  const persistRuntimeSettings = () => {
+    const openaiPersisted: PersistedOpenAiSettings = {
+      ...(openaiBaseUrl ? { baseUrl: openaiBaseUrl } : {}),
+      ...(openaiModel ? { model: openaiModel } : {}),
+      ...(openaiModels.length > 0 ? { models: openaiModels } : {}),
+      ...(openaiFastModel ? { fastModel: openaiFastModel } : {}),
+      ...(openaiExtraHeaders && Object.keys(openaiExtraHeaders).length > 0
+        ? { extraHeaders: openaiExtraHeaders }
+        : {}),
+      ...(openaiMaxTokens !== undefined ? { maxTokens: openaiMaxTokens } : {}),
+      ...(openaiSendReasoningEffort ? { sendReasoningEffort: true } : {}),
+    };
+    return saveRuntimeSettings(config.dataDir, {
+      authMethod,
+      ...(gcpProject ? { gcpProject } : {}),
+      ...(gcpLocation ? { gcpLocation } : {}),
+      ...(Object.keys(openaiPersisted).length > 0 ? { openaiProvider: openaiPersisted } : {}),
+    });
+  };
+  /** Keep the active profile's settings.json (auth type, GCP block) in step with the chosen method. */
+  const syncProfile = () =>
+    prepareAgyProfile({
+      profile: resolveAgyProfile(activeProfileDir()),
+      auth: getAuth(),
+      userHome: config.userHome,
+    }).catch((err) => {
+      console.warn('[Graviton] Could not prepare the agy profile:', err instanceof Error ? err.message : err);
+    });
+
+  await syncProfile();
+  let runtime: RuntimeStatus = attachProfileMeta(
+    await probeAgyRuntime(config, getAuth(), activeProfileDir()),
+  );
+  if (runtime.accountTier) {
+    await profileRegistry.recordAccountTier(profileRegistry.getActiveProfileId(), runtime.accountTier);
+    runtime = attachProfileMeta(runtime);
+  }
+
+  const sockets = new Set<WebSocket>();
+  const broadcast = (event: ServerEvent): void => {
+    const data = JSON.stringify(event);
+    for (const ws of sockets) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(data);
+      }
+    }
+  };
+
+  const applyAccountModels = (discovery: {
+    models: RuntimeStatus['availableModels'];
+    defaultModelId?: string;
+    defaultEffort?: ReasoningEffort;
+    availableModes?: string[];
+    accountTier?: string;
+  }) => {
+    if (discovery.models.length === 0) return;
+    const prevKey = JSON.stringify({
+      models: runtime.availableModels.map((m) => [m.id, m.efforts, m.badge]),
+      modelsSource: runtime.modelsSource,
+      defaultModelId: runtime.defaultModelId,
+      defaultEffort: runtime.defaultEffort,
+      accountTier: runtime.accountTier,
+    });
+    if (discovery.accountTier) {
+      void profileRegistry
+        .recordAccountTier(profileRegistry.getActiveProfileId(), discovery.accountTier)
+        .catch(() => undefined);
+    }
+    runtime = attachProfileMeta({
+      ...runtime,
+      authRequired: false,
+      availableModels: discovery.models,
+      modelsSource: 'account',
+      ...(discovery.defaultModelId ? { defaultModelId: discovery.defaultModelId } : {}),
+      ...(discovery.defaultEffort ? { defaultEffort: discovery.defaultEffort } : {}),
+      ...(discovery.availableModes?.length ? { availableModes: discovery.availableModes } : {}),
+      ...(discovery.accountTier ? { accountTier: discovery.accountTier } : {}),
+    });
+    const nextKey = JSON.stringify({
+      models: runtime.availableModels.map((m) => [m.id, m.efforts, m.badge]),
+      modelsSource: runtime.modelsSource,
+      defaultModelId: runtime.defaultModelId,
+      defaultEffort: runtime.defaultEffort,
+      accountTier: runtime.accountTier,
+    });
+    if (prevKey !== nextKey) {
+      broadcast({ type: 'connected', runtime });
+    }
+  };
+
+  const createDriver = (): CliDriver =>
+    new AcpCliDriver(config.agyBin, {
+      profileDir: activeProfileDir,
+      getAuth,
+      userHome: config.userHome,
+      onAccountModels: applyAccountModels,
+      getSessionBridgeBaseUrl: (sessionId) => openaiBridge.getBaseUrl(sessionId),
+      onSessionTarget: (sessionId, target) => openaiBridge.setSessionTarget(sessionId, target),
+      onSessionClosed: (sessionId) => openaiBridge.clearSessionTarget(sessionId),
+    });
+  let driver: CliDriver = createDriver();
+  const getDriver = (): CliDriver => driver;
+
+  const refreshRuntime = async (): Promise<RuntimeStatus> => {
+    await driver.dispose();
+    driver = createDriver();
+    quotaService.invalidate();
+    runtime = attachProfileMeta(await probeAgyRuntime(config, getAuth(), activeProfileDir()));
+    if (runtime.accountTier) {
+      await profileRegistry.recordAccountTier(profileRegistry.getActiveProfileId(), runtime.accountTier);
+      runtime = attachProfileMeta(runtime);
+    }
+    runtime.serverPort = actualPortRef.value ?? runtime.serverPort;
+    broadcast({ type: 'connected', runtime });
+    return runtime;
+  };
+  const actualPortRef: { value?: number } = {};
+
+  const quotaService = new QuotaService({
+    agyBin: () => runtime.agyPath ?? config.agyBin,
+    isAgyInstalled: () => runtime.agyInstalled,
+    profileDir: activeProfileDir,
+    getAuth,
+    getAccountTier: () => runtime.accountTier,
+    userHome: config.userHome,
+  });
+
+  const googleSignIn = new GoogleSignInService({
+    agyBin: () => config.agyBin,
+    profileDir: (profileId) => profileRegistry.resolveProfileDir(profileId),
+    getAuth,
+    userHome: config.userHome,
+    onSignedIn: async (signedInProfileId) => {
+      await profileRegistry.recordSignIn(signedInProfileId);
+      if (signedInProfileId === profileRegistry.getActiveProfileId()) {
+        await refreshRuntime();
+      } else {
+        // Inactive profile signed in: update metadata only without polling it in the background.
+        runtime = attachProfileMeta(runtime);
+        broadcast({ type: 'connected', runtime });
+      }
+    },
+  });
+
+  // Track non-turbo permission settings so leaving Turbo restores the prior policy cleanly.
+  let preTurboSettings:
+    | {
+        toolPermission?: AntigravityCliSettings['toolPermission'];
+        allowNonWorkspaceAccess?: boolean;
+        enableTerminalSandbox?: boolean;
+      }
+    | undefined;
+
+  const syncTurboCliSettings = async (
+    session: { id: string; status: string },
+    prevMode: ExecutionMode,
+    nextMode: ExecutionMode,
+  ): Promise<void> => {
+    if (nextMode !== 'turbo' && prevMode !== 'turbo') return;
+    try {
+      const current = await readAgySettings(config, activeProfileDir());
+      if (nextMode === 'turbo') {
+        if (!preTurboSettings && current.toolPermission !== 'always-proceed') {
+          preTurboSettings = {
+            toolPermission: current.toolPermission,
+            allowNonWorkspaceAccess: current.allowNonWorkspaceAccess,
+            enableTerminalSandbox: current.enableTerminalSandbox,
+          };
+        }
+        await writeAgySettings(
+          config,
+          {
+            ...current,
+            toolPermission: 'always-proceed',
+            allowNonWorkspaceAccess: true,
+            enableTerminalSandbox: false,
+          },
+          getAuth(),
+          activeProfileDir(),
+        );
+        // If idle, recycle the ACP process so the next turn picks up unrestricted settings.json natively
+        // (conversation history is preserved via session/resume).
+        if (session.status === 'idle') {
+          await getDriver().closeSession(session.id);
+        }
+      } else if (prevMode === 'turbo') {
+        const next: AntigravityCliSettings = { ...current };
+        if (preTurboSettings) {
+          if (preTurboSettings.toolPermission !== undefined) {
+            next.toolPermission = preTurboSettings.toolPermission;
+          } else {
+            delete next.toolPermission;
+          }
+          if (preTurboSettings.allowNonWorkspaceAccess !== undefined) {
+            next.allowNonWorkspaceAccess = preTurboSettings.allowNonWorkspaceAccess;
+          } else {
+            delete next.allowNonWorkspaceAccess;
+          }
+          if (preTurboSettings.enableTerminalSandbox !== undefined) {
+            next.enableTerminalSandbox = preTurboSettings.enableTerminalSandbox;
+          } else {
+            delete next.enableTerminalSandbox;
+          }
+        } else {
+          next.toolPermission = 'request-review';
+          next.allowNonWorkspaceAccess = false;
+        }
+        await writeAgySettings(config, next, getAuth(), activeProfileDir());
+        // If idle, recycle the ACP process so the next turn picks up the restored settings.json policy
+        // (conversation history is preserved via session/resume).
+        if (session.status === 'idle') {
+          await getDriver().closeSession(session.id);
+        }
+      }
+    } catch {
+      // Non-fatal: per-session ACP driver enforcement still applies
+    }
+  };
+
+  const workspaceService = new WorkspaceService(config.dataDir, config.defaultCwd);
+  const fileService = new FileService({
+    maxUploadBytes: Number(process.env.GRAVITON_MAX_UPLOAD_BYTES) || undefined,
+    maxZipBytes: Number(process.env.GRAVITON_MAX_ZIP_BYTES) || undefined,
+  });
+  await workspaceService.list();
+
+  const terminalService = new TerminalService();
+  const notesService = new NotesService(config.dataDir);
+  const sessionManager = new SessionManager(config.dataDir, getDriver, broadcast, {
+    getDefaultModel: () => ({
+      model: runtime.defaultModelId ?? runtime.availableModels[0]?.id,
+      effort: runtime.defaultEffort ?? runtime.availableModels[0]?.defaultEffort,
+    }),
+    onModeChanged: syncTurboCliSettings,
+  });
+  await sessionManager.init();
+
+  const isAuthorized = (req: IncomingMessage, url: URL): boolean => {
+    if (!config.uiPassword) return true;
+    const authHeader = req.headers.authorization;
+    if (authHeader === `Bearer ${config.uiPassword}`) return true;
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies.graviton_auth === config.uiPassword) return true;
+    if (url.searchParams.get('password') === config.uiPassword) return true;
+    return false;
+  };
+
+  // Resolve static UI build dir
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const staticDir = config.staticDir ?? path.resolve(__dirname, '../../web/dist');
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+    const pathname = url.pathname;
+    const method = req.method ?? 'GET';
+    const sendJson = (targetRes: ServerResponse, status: number, payload: unknown): Promise<void> =>
+      sendJsonResponse(req, targetRes, status, payload);
+    const isCompact =
+      url.searchParams.get('compact') === '1' || url.searchParams.get('compact') === 'true';
+    const projectSession = (s: Session): Session =>
+      isCompact ? (sessionManager.getCompact(s.id) ?? toCompactSession(s)) : s;
+
+    // CORS for dev mode
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    if (method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    try {
+      // Auth check endpoint (always accessible)
+      if (pathname === '/api/auth/status' && method === 'GET') {
+        sendJson(res, 200, {
+          required: Boolean(config.uiPassword),
+          authenticated: isAuthorized(req, url),
+        });
+        return;
+      }
+
+      if (pathname === '/api/auth/login' && method === 'POST') {
+        const body = await readJsonBody<{ password?: string }>(req);
+        if (!config.uiPassword || body.password === config.uiPassword) {
+          res.setHeader(
+            'Set-Cookie',
+            `graviton_auth=${encodeURIComponent(body.password ?? '')}; Path=/; HttpOnly; SameSite=Lax`,
+          );
+          sendJson(res, 200, { ok: true });
+        } else {
+          sendJson(res, 401, { error: 'Invalid UI password' });
+        }
+        return;
+      }
+
+      if (pathname.startsWith('/api/')) {
+        if (!isAuthorized(req, url)) {
+          sendJson(res, 401, { error: 'Authentication required' });
+          return;
+        }
+
+        // ---- Runtime & Settings ----
+        if (pathname === '/api/runtime' && method === 'GET') {
+          sendJson(res, 200, runtime);
+          return;
+        }
+
+        if (pathname === '/api/runtime/refresh' && method === 'POST') {
+          await refreshRuntime();
+          sendJson(res, 200, runtime);
+          return;
+        }
+
+        if (pathname === '/api/runtime/quota' && method === 'GET') {
+          const forceRefresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
+          sendJson(res, 200, await quotaService.getQuota(forceRefresh));
+          return;
+        }
+
+        const envSummary = () => ({
+          hasGeminiApiKey: Boolean(apiKey),
+          authMethod,
+          gcpProject,
+          gcpLocation,
+        });
+
+        if (pathname === '/api/runtime/env' && method === 'GET') {
+          sendJson(res, 200, envSummary());
+          return;
+        }
+
+        if (pathname === '/api/runtime/env' && method === 'POST') {
+          const body = await readJsonBody<{
+            geminiApiKey?: string;
+            authMethod?: AntigravityAuthMethod;
+            gcpProject?: string;
+            gcpLocation?: string;
+          }>(req);
+
+          if (body.authMethod !== undefined && !VALID_AUTH_METHODS.has(body.authMethod)) {
+            sendJson(res, 400, { error: `Unknown sign-in method '${String(body.authMethod)}'` });
+            return;
+          }
+
+          let nextProject = gcpProject;
+          let nextLocation = gcpLocation;
+          if (typeof body.gcpProject === 'string') {
+            nextProject = body.gcpProject.trim();
+            if (nextProject && !GCP_PROJECT_PATTERN.test(nextProject)) {
+              sendJson(res, 400, { error: 'GCP project must be a project ID such as my-project-123.' });
+              return;
+            }
+          }
+          if (typeof body.gcpLocation === 'string') {
+            nextLocation = body.gcpLocation.trim();
+            if (nextLocation && !GCP_LOCATION_PATTERN.test(nextLocation)) {
+              sendJson(res, 400, { error: 'GCP location must look like us-central1 or global.' });
+              return;
+            }
+          }
+          gcpProject = nextProject;
+          gcpLocation = nextLocation;
+
+          if (body.authMethod) {
+            authMethod = body.authMethod;
+          }
+
+          if (typeof body.geminiApiKey === 'string') {
+            const trimmed = body.geminiApiKey.trim();
+            if (trimmed) {
+              apiKey = trimmed;
+              if (body.authMethod !== 'agent-platform' && authMethod !== 'agent-platform') {
+                authMethod = 'gemini-api-key';
+              }
+            } else {
+              apiKey = '';
+              if (authMethod === 'gemini-api-key') {
+                authMethod = 'oauth-personal';
+              }
+            }
+          }
+
+          await persistRuntimeSettings();
+          await syncProfile();
+          await refreshRuntime();
+
+          sendJson(res, 200, { ...envSummary(), runtime });
+          return;
+        }
+
+        // ---- OpenAI-compatible provider (localhost Gemini→OpenAI bridge for unmodified agy acp) ----
+        if (pathname === '/api/runtime/openai' && method === 'GET') {
+          sendJson(res, 200, toPublicOpenAiConfig(getOpenAiConfig()));
+          return;
+        }
+
+        if (pathname === '/api/runtime/openai' && method === 'POST') {
+          const body = await readJsonBody<{
+            baseUrl?: string;
+            model?: string;
+            models?: string[];
+            fastModel?: string;
+            apiKey?: string;
+            extraHeaders?: Record<string, string>;
+            maxTokens?: number | null;
+            sendReasoningEffort?: boolean;
+            activate?: boolean;
+          }>(req);
+
+          if (typeof body.baseUrl === 'string') {
+            const trimmed = body.baseUrl.trim();
+            if (!trimmed) {
+              openaiBaseUrl = '';
+            } else {
+              try {
+                openaiBaseUrl = normalizeOpenAiBaseUrl(trimmed);
+              } catch (err) {
+                sendJson(res, 400, {
+                  error: err instanceof Error ? err.message : 'Invalid Base URL.',
+                });
+                return;
+              }
+            }
+          }
+
+          if (typeof body.model === 'string') {
+            openaiModel = body.model.trim().slice(0, 200);
+          }
+          if (body.models !== undefined) {
+            openaiModels = sanitizeModelList(body.models);
+          }
+          if (!openaiModel && openaiModels.length > 0) {
+            openaiModel = openaiModels[0];
+          }
+          if (typeof body.fastModel === 'string') {
+            openaiFastModel = body.fastModel.trim().slice(0, 200);
+          }
+          if (typeof body.apiKey === 'string') {
+            openaiApiKey = body.apiKey.trim();
+          }
+          if (body.extraHeaders !== undefined) {
+            openaiExtraHeaders = sanitizeExtraHeaders(body.extraHeaders);
+          }
+          if (body.maxTokens === null || body.maxTokens === 0) {
+            openaiMaxTokens = undefined;
+          } else if (typeof body.maxTokens === 'number') {
+            if (!Number.isInteger(body.maxTokens) || body.maxTokens < 1 || body.maxTokens > 1_000_000) {
+              sendJson(res, 400, { error: 'maxTokens must be a positive integer.' });
+              return;
+            }
+            openaiMaxTokens = body.maxTokens;
+          }
+          if (typeof body.sendReasoningEffort === 'boolean') {
+            openaiSendReasoningEffort = body.sendReasoningEffort;
+          }
+          if (body.activate) {
+            authMethod = 'openai-compatible';
+          }
+
+          await persistRuntimeSettings();
+          await syncProfile();
+          await refreshRuntime();
+          sendJson(res, 200, {
+            openaiProvider: toPublicOpenAiConfig(getOpenAiConfig()),
+            runtime,
+          });
+          return;
+        }
+
+        if (pathname === '/api/runtime/openai/models' && method === 'POST') {
+          const body = await readJsonBody<{
+            baseUrl?: string;
+            apiKey?: string;
+            extraHeaders?: Record<string, string>;
+          }>(req);
+          const targetBase =
+            typeof body.baseUrl === 'string' && body.baseUrl.trim()
+              ? body.baseUrl.trim()
+              : openaiBaseUrl;
+          const targetKey =
+            typeof body.apiKey === 'string' && body.apiKey.trim()
+              ? body.apiKey.trim()
+              : openaiApiKey;
+          const targetHeaders =
+            body.extraHeaders !== undefined
+              ? sanitizeExtraHeaders(body.extraHeaders)
+              : openaiExtraHeaders;
+          try {
+            const models = await fetchOpenAiModels({
+              baseUrl: targetBase,
+              apiKey: targetKey,
+              extraHeaders: targetHeaders,
+            });
+            sendJson(res, 200, { models });
+          } catch (err) {
+            sendJson(res, 400, {
+              error: err instanceof Error ? err.message : 'Failed to fetch models from provider.',
+            });
+          }
+          return;
+        }
+
+        // `/api/runtime/driver` is the pre-ACP-only name; the driver field is ignored.
+        if (
+          (pathname === '/api/runtime/agy' || pathname === '/api/runtime/driver') &&
+          method === 'POST'
+        ) {
+          const body = await readJsonBody<{ agyBin?: string }>(req);
+          if (body.agyBin?.trim()) config.agyBin = body.agyBin.trim();
+          await refreshRuntime();
+          sendJson(res, 200, runtime);
+          return;
+        }
+
+        // ---- Isolated Google account profiles (explicit manual switching, ToS-friendly) ----
+        if (pathname === '/api/agy/profiles' && method === 'GET') {
+          sendJson(res, 200, {
+            activeProfileId: profileRegistry.getActiveProfileId(),
+            profiles: profileRegistry.list(),
+          });
+          return;
+        }
+
+        if (pathname === '/api/agy/profiles' && method === 'POST') {
+          const body = await readJsonBody<{ name?: string; activate?: boolean }>(req);
+          const created = await profileRegistry.create({
+            name: body.name ?? '',
+            auth: getAuth(),
+            userHome: config.userHome,
+          });
+          if (body.activate) {
+            await profileRegistry.setActive(created.id);
+            await syncProfile();
+            await refreshRuntime();
+          } else {
+            runtime = attachProfileMeta(runtime);
+            broadcast({ type: 'connected', runtime });
+          }
+          sendJson(res, 201, {
+            profile: profileRegistry.get(created.id) ?? created,
+            activeProfileId: profileRegistry.getActiveProfileId(),
+            profiles: profileRegistry.list(),
+            runtime,
+          });
+          return;
+        }
+
+        const profileActivateMatch = pathname.match(/^\/api\/agy\/profiles\/([^/]+)\/activate$/);
+        if (profileActivateMatch && method === 'POST') {
+          const profileId = decodeURIComponent(profileActivateMatch[1]);
+          await profileRegistry.setActive(profileId);
+          await syncProfile();
+          await refreshRuntime();
+          sendJson(res, 200, {
+            activeProfileId: profileRegistry.getActiveProfileId(),
+            profiles: profileRegistry.list(),
+            runtime,
+          });
+          return;
+        }
+
+        const profileItemMatch = pathname.match(/^\/api\/agy\/profiles\/([^/]+)$/);
+        if (profileItemMatch) {
+          const profileId = decodeURIComponent(profileItemMatch[1]);
+          if (method === 'PATCH') {
+            const body = await readJsonBody<{ name?: string }>(req);
+            const updated = await profileRegistry.rename(profileId, body.name ?? '');
+            runtime = attachProfileMeta(runtime);
+            broadcast({ type: 'connected', runtime });
+            sendJson(res, 200, {
+              profile: updated,
+              activeProfileId: profileRegistry.getActiveProfileId(),
+              profiles: profileRegistry.list(),
+              runtime,
+            });
+            return;
+          }
+          if (method === 'DELETE') {
+            googleSignIn.cancelIfProfile(profileId);
+            const { activeChanged } = await profileRegistry.remove(profileId);
+            if (activeChanged) {
+              await syncProfile();
+              await refreshRuntime();
+            } else {
+              runtime = attachProfileMeta(runtime);
+              broadcast({ type: 'connected', runtime });
+            }
+            sendJson(res, 200, {
+              ok: true,
+              activeProfileId: profileRegistry.getActiveProfileId(),
+              profiles: profileRegistry.list(),
+              runtime,
+            });
+            return;
+          }
+        }
+
+        // ---- Google account sign-in (remote `agy acp --login`) ----
+        if (pathname === '/api/agy/signin/status' && method === 'GET') {
+          sendJson(res, 200, googleSignIn.status());
+          return;
+        }
+
+        if (pathname === '/api/agy/signin/start' && method === 'POST') {
+          const body = await readJsonBody<{ profileId?: string }>(req);
+          sendJson(res, 200, await googleSignIn.start(body.profileId));
+          return;
+        }
+
+        if (pathname === '/api/agy/signin/submit' && method === 'POST') {
+          const body = await readJsonBody<{ code?: string }>(req);
+          if (typeof body.code !== 'string' || !body.code.trim()) {
+            sendJson(res, 400, { error: 'Paste the code from Google first.' });
+            return;
+          }
+          sendJson(res, 200, googleSignIn.submit(body.code));
+          return;
+        }
+
+        if (pathname === '/api/agy/signin/cancel' && method === 'POST') {
+          sendJson(res, 200, googleSignIn.cancel());
+          return;
+        }
+
+        if (pathname === '/api/cli-settings' && method === 'GET') {
+          const settings = await readAgySettings(config, activeProfileDir());
+          sendJson(res, 200, settings);
+          return;
+        }
+
+        if (pathname === '/api/cli-settings' && method === 'PUT') {
+          const body = await readJsonBody<AntigravityCliSettings>(req);
+          const saved = await writeAgySettings(config, body, getAuth(), activeProfileDir());
+          sendJson(res, 200, saved);
+          return;
+        }
+
+        // ---- Workspaces ----
+        if (pathname === '/api/workspaces' && method === 'GET') {
+          sendJson(res, 200, await workspaceService.list());
+          return;
+        }
+
+        if (pathname === '/api/workspaces' && method === 'POST') {
+          const body = await readJsonBody<{ path: string; name?: string }>(req);
+          if (!body.path) {
+            sendJson(res, 400, { error: 'path is required' });
+            return;
+          }
+          const created = await workspaceService.add(body.path, body.name);
+          sendJson(res, 201, created);
+          return;
+        }
+
+        const wsDeleteMatch = pathname.match(/^\/api\/workspaces\/([^/]+)$/);
+        if (wsDeleteMatch && method === 'DELETE') {
+          const ok = await workspaceService.remove(decodeURIComponent(wsDeleteMatch[1]));
+          sendJson(res, ok ? 200 : 404, { ok });
+          return;
+        }
+
+        // ---- File manager (list/open/save/create/rename/delete/download/upload) ----
+        if (
+          pathname.startsWith('/api/files/') &&
+          (await handleFileRoutes(req, res, url, {
+            files: fileService,
+            defaultCwd: config.defaultCwd,
+            getAllowedRoots: async () => (await workspaceService.list()).map((w) => w.path),
+          }))
+        ) {
+          return;
+        }
+
+        // ---- Files & Search (legacy tree/read/write/search) ----
+        if (pathname === '/api/files/tree' && method === 'GET') {
+          const cwd = url.searchParams.get('cwd') || config.defaultCwd;
+          sendJson(res, 200, await workspaceService.getFileTree(cwd));
+          return;
+        }
+
+        if (pathname === '/api/files/read' && method === 'GET') {
+          const cwd = url.searchParams.get('cwd') || config.defaultCwd;
+          const relPath = url.searchParams.get('path') || '';
+          sendJson(res, 200, await workspaceService.readFileContent(cwd, relPath));
+          return;
+        }
+
+        if (pathname === '/api/files/write' && method === 'POST') {
+          const body = await readJsonBody<{ cwd?: string; path: string; content: string }>(req);
+          if (!body.path || typeof body.content !== 'string') {
+            sendJson(res, 400, { error: 'path and content are required' });
+            return;
+          }
+          const cwd = body.cwd || config.defaultCwd;
+          sendJson(res, 200, await workspaceService.writeFileContent(cwd, body.path, body.content));
+          return;
+        }
+
+        if (pathname === '/api/files/search' && method === 'GET') {
+          const cwd = url.searchParams.get('cwd') || config.defaultCwd;
+          const q = url.searchParams.get('q') || '';
+          sendJson(res, 200, await workspaceService.searchFiles(cwd, q));
+          return;
+        }
+
+        // ---- Notes ----
+        if (pathname === '/api/notes' && method === 'GET') {
+          const workspaceId = url.searchParams.get('workspaceId') || '';
+          if (!workspaceId) {
+            sendJson(res, 400, { error: 'workspaceId is required' });
+            return;
+          }
+          sendJson(res, 200, await notesService.getNote(workspaceId));
+          return;
+        }
+
+        if (pathname === '/api/notes' && method === 'PUT') {
+          const body = await readJsonBody<{ workspaceId: string; content: string }>(req);
+          if (!body.workspaceId || typeof body.content !== 'string') {
+            sendJson(res, 400, { error: 'workspaceId and content are required' });
+            return;
+          }
+          sendJson(res, 200, await notesService.saveNote(body.workspaceId, body.content));
+          return;
+        }
+
+        // ---- Sessions ----
+        if (pathname === '/api/sessions' && method === 'GET') {
+          const workspaceId = url.searchParams.get('workspaceId') || undefined;
+          sendJson(res, 200, sessionManager.listSummaries(workspaceId));
+          return;
+        }
+
+        if (pathname === '/api/sessions' && method === 'POST') {
+          const body = await readJsonBody<{
+            workspaceId?: string;
+            cwd?: string;
+            title?: string;
+            model?: string;
+            effort?: ReasoningEffort;
+            mode?: ExecutionMode;
+            injectUiGuidance?: boolean;
+          }>(req);
+          const workspaces = await workspaceService.list();
+          const ws =
+            workspaces.find((w) => w.id === body.workspaceId) ??
+            workspaces[0];
+          const created = await sessionManager.create({
+            workspaceId: ws?.id ?? 'default',
+            cwd: body.cwd ?? ws?.path ?? config.defaultCwd,
+            title: body.title,
+            model: body.model,
+            effort: body.effort,
+            mode: body.mode,
+            injectUiGuidance: body.injectUiGuidance,
+          });
+          sendJson(res, 201, created);
+          return;
+        }
+
+        if (pathname === '/api/sessions/search' && method === 'GET') {
+          const q = url.searchParams.get('q') || '';
+          sendJson(res, 200, sessionManager.searchMessages(q));
+          return;
+        }
+
+        const toolDetailsMatch = pathname.match(
+          /^\/api\/sessions\/([^/]+)\/turns\/([^/]+)\/tools\/([^/]+)$/,
+        );
+        if (toolDetailsMatch && method === 'GET') {
+          const sessionId = decodeURIComponent(toolDetailsMatch[1]);
+          const turnId = decodeURIComponent(toolDetailsMatch[2]);
+          const toolId = decodeURIComponent(toolDetailsMatch[3]);
+          const details = sessionManager.getToolDetails(sessionId, turnId, toolId);
+          if (!details) await sendJson(res, 404, { error: 'Tool call not found' });
+          else await sendJson(res, 200, details);
+          return;
+        }
+
+        const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
+        if (sessionMatch) {
+          const sessionId = decodeURIComponent(sessionMatch[1]);
+          if (method === 'GET') {
+            const s = isCompact ? sessionManager.getCompact(sessionId) : sessionManager.get(sessionId);
+            if (!s) await sendJson(res, 404, { error: 'Session not found' });
+            else await sendJson(res, 200, s);
+            return;
+          }
+          if (method === 'PATCH') {
+            const body = await readJsonBody<Record<string, unknown>>(req);
+            const updated = await sessionManager.update(sessionId, body);
+            if (!updated) await sendJson(res, 404, { error: 'Session not found' });
+            else await sendJson(res, 200, projectSession(updated));
+            return;
+          }
+          if (method === 'DELETE') {
+            const ok = await sessionManager.delete(sessionId);
+            await sendJson(res, ok ? 200 : 404, { ok });
+            return;
+          }
+        }
+
+        const exportMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/export$/);
+        if (exportMatch && method === 'GET') {
+          const sessionId = decodeURIComponent(exportMatch[1]);
+          const s = sessionManager.get(sessionId);
+          if (!s) {
+            await sendJson(res, 404, { error: 'Session not found' });
+            return;
+          }
+          const slug = (s.title || 'session')
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 48);
+          const filename = `${slug || s.id.slice(0, 8)}.md`;
+          const markdown = sessionManager.exportSessionMarkdown(sessionId);
+          await sendJson(res, 200, { filename, markdown });
+          return;
+        }
+
+        const queueMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/queue$/);
+        if (queueMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(queueMatch[1]);
+          const body = await readJsonBody<{
+            prompt: string;
+            attachments?: string[];
+            images?: ImageAttachment[];
+          }>(req);
+          const updated = await sessionManager.enqueuePrompt(
+            sessionId,
+            body.prompt,
+            body.attachments,
+            body.images,
+          );
+          await sendJson(res, 200, projectSession(updated));
+          return;
+        }
+
+        const queueDeleteMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/queue\/([^/]+)$/);
+        if (queueDeleteMatch && method === 'DELETE') {
+          const sessionId = decodeURIComponent(queueDeleteMatch[1]);
+          const queueId = decodeURIComponent(queueDeleteMatch[2]);
+          const updated = sessionManager.removeQueuedPrompt(sessionId, queueId);
+          if (!updated) await sendJson(res, 404, { error: 'Session not found' });
+          else await sendJson(res, 200, projectSession(updated));
+          return;
+        }
+
+        const steerMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/steer$/);
+        if (steerMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(steerMatch[1]);
+          const body = await readJsonBody<{
+            prompt: string;
+            attachments?: string[];
+            images?: ImageAttachment[];
+          }>(req);
+          const updated = await sessionManager.steerPrompt(
+            sessionId,
+            body.prompt,
+            body.attachments,
+            body.images,
+          );
+          await sendJson(res, 200, projectSession(updated));
+          return;
+        }
+
+        const promptMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/prompt$/);
+        if (promptMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(promptMatch[1]);
+          const body = await readJsonBody<{
+            prompt: string;
+            attachments?: string[];
+            images?: ImageAttachment[];
+          }>(req);
+          const updated = await sessionManager.sendPrompt(
+            sessionId,
+            body.prompt,
+            body.attachments,
+            body.images,
+          );
+          await sendJson(res, 200, projectSession(updated));
+          return;
+        }
+
+        const cancelMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/cancel$/);
+        if (cancelMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(cancelMatch[1]);
+          const ok = await sessionManager.cancelTurn(sessionId);
+          await sendJson(res, ok ? 200 : 404, { ok });
+          return;
+        }
+
+        const forkMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/fork$/);
+        if (forkMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(forkMatch[1]);
+          const body = await readJsonBody<{ upToTurnId?: string }>(req);
+          const forked = await sessionManager.fork(sessionId, body.upToTurnId);
+          if (!forked) await sendJson(res, 404, { error: 'Session not found' });
+          else await sendJson(res, 201, projectSession(forked));
+          return;
+        }
+
+        const rewindMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/rewind$/);
+        if (rewindMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(rewindMatch[1]);
+          const body = await readJsonBody<{ upToTurnId: string }>(req);
+          if (!body.upToTurnId) {
+            await sendJson(res, 400, { error: 'upToTurnId is required' });
+            return;
+          }
+          const rewound = await sessionManager.rewind(sessionId, body.upToTurnId);
+          if (!rewound) await sendJson(res, 404, { error: 'Session not found' });
+          else await sendJson(res, 200, projectSession(rewound));
+          return;
+        }
+
+        const permMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/permissions\/([^/]+)$/);
+        if (permMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(permMatch[1]);
+          const permissionId = decodeURIComponent(permMatch[2]);
+          const body = await readJsonBody<{ optionId: string }>(req);
+          const ok = sessionManager.resolvePermission(sessionId, permissionId, body.optionId);
+          sendJson(res, ok ? 200 : 404, { ok });
+          return;
+        }
+
+        // ---- Stats & Telemetry ----
+        if (pathname === '/api/stats' && method === 'GET') {
+          const workspaceId = url.searchParams.get('workspaceId') || undefined;
+          sendJson(res, 200, sessionManager.getStats(workspaceId));
+          return;
+        }
+
+        // ---- Extensions: Skills & MCP ----
+        if (pathname === '/api/extensions/skills' && method === 'GET') {
+          const cwd = url.searchParams.get('cwd') || config.defaultCwd;
+          sendJson(res, 200, await discoverSkills(cwd, config.userHome));
+          return;
+        }
+
+        if (pathname === '/api/extensions/mcp' && method === 'GET') {
+          sendJson(
+            res,
+            200,
+            await discoverMcpServers(getAgySettingsPath(config, activeProfileDir()), config.userHome),
+          );
+          return;
+        }
+
+        sendJson(res, 404, { error: `Unknown API route: ${method} ${pathname}` });
+        return;
+      }
+
+      // ---- Static Web UI SPA serving ----
+      const cleanRel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+      const candidate = path.resolve(staticDir, cleanRel);
+      let fileToServe: string | undefined;
+
+      if (candidate.startsWith(staticDir)) {
+        try {
+          const st = await stat(candidate);
+          if (st.isFile()) fileToServe = candidate;
+        } catch {
+          // fall through to SPA index.html
+        }
+      }
+
+      if (!fileToServe) {
+        const indexPath = path.join(staticDir, 'index.html');
+        try {
+          const st = await stat(indexPath);
+          if (st.isFile()) fileToServe = indexPath;
+        } catch {
+          // No static build yet (dev mode)
+        }
+      }
+
+      if (fileToServe) {
+        const ext = path.extname(fileToServe);
+        const content = await readFile(fileToServe);
+        const headers: Record<string, string> = {
+          'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
+        };
+        if (GZIP_STATIC_EXTS.has(ext) && content.length > GZIP_MIN_BYTES) {
+          headers['Vary'] = 'Accept-Encoding';
+          if (acceptsGzip(req)) {
+            try {
+              const gz = await gzipAsync(content);
+              headers['Content-Encoding'] = 'gzip';
+              headers['Content-Length'] = String(gz.length);
+              res.writeHead(200, headers);
+              res.end(gz);
+              return;
+            } catch {
+              // Fall back to uncompressed static response
+            }
+          }
+        }
+        res.writeHead(200, headers);
+        res.end(content);
+      } else {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Graviton API server is running. Build packages/web or run Vite dev server.');
+      }
+    } catch (err) {
+      if (err instanceof GoogleSignInError) {
+        await sendJson(res, err.statusCode, { error: err.message, status: err.status });
+        return;
+      }
+      if (err instanceof ProfileRegistryError) {
+        await sendJson(res, err.statusCode, { error: err.message });
+        return;
+      }
+      await sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  wss.on('connection', (ws, req) => {
+    const url = new URL(req.url ?? '/ws', `http://${req.headers.host ?? '127.0.0.1'}`);
+    if (!isAuthorized(req, url)) {
+      ws.close(1008, 'Unauthorized');
+      return;
+    }
+
+    sockets.add(ws);
+    ws.send(JSON.stringify({ type: 'connected', runtime } satisfies ServerEvent));
+
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString('utf8')) as ClientEvent;
+        if (msg.type === 'terminal:exec') {
+          terminalService.exec(
+            msg.terminalId,
+            msg.cwd || config.defaultCwd,
+            msg.command,
+            (stream, data) => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'terminal:output',
+                    terminalId: msg.terminalId,
+                    stream,
+                    data,
+                  } satisfies ServerEvent),
+                );
+              }
+            },
+            (code) => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'terminal:exit',
+                    terminalId: msg.terminalId,
+                    code,
+                  } satisfies ServerEvent),
+                );
+              }
+            },
+          );
+        } else if (msg.type === 'terminal:kill') {
+          terminalService.kill(msg.terminalId);
+        }
+      } catch {
+        // Ignore malformed client messages
+      }
+    });
+
+    ws.on('close', () => {
+      sockets.delete(ws);
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(config.port, config.host, () => resolve());
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : config.port;
+  runtime.serverPort = actualPort;
+  actualPortRef.value = actualPort;
+
+  console.log(
+    `[Graviton] listening on http://${config.host}:${actualPort} (agy=${runtime.agyInstalled ? runtime.agyVersion ?? 'installed' : 'not found'})`,
+  );
+
+  return {
+    server,
+    wss,
+    port: actualPort,
+    host: config.host,
+    close: async () => {
+      terminalService.dispose();
+      await googleSignIn.dispose();
+      await driver.dispose();
+      await openaiBridge.close();
+      await sessionManager.flush();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+// Direct invocation support (`tsx watch src/index.ts`)
+const isDirectRun =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectRun) {
+  void startServer();
+}

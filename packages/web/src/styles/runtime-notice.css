@@ -1,0 +1,80 @@
+.runtime-notice-wrap {
+  flex-shrink: 0;
+  padding: 0 20px;
+}
+
+.runtime-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  margin-bottom: 8px;
+  padding: 2px 4px 2px 12px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--foreground) 4%, transparent);
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.runtime-notice-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  flex-shrink: 0;
+}
+
+.runtime-notice-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.runtime-notice-link {
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--foreground) 30%, transparent);
+  text-underline-offset: 3px;
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+.runtime-notice-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.runtime-notice-link:hover,
+.runtime-notice-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+@media (max-width: 860px) {
+  .runtime-notice-wrap {
+    padding: 0 max(10px, env(safe-area-inset-right)) 0 max(10px, env(safe-area-inset-left));
+  }
+  .runtime-notice-link,
+  .runtime-notice-close {
+    min-height: 36px;
+  }
+  .runtime-notice-close {
+    width: 36px;
+  }
+}

@@ -1,0 +1,1095 @@
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowUp,
+  AtSign,
+  Brain,
+  Check,
+  ChevronDown,
+  Clock,
+  Compass,
+  FileCheck2,
+  MoreHorizontal,
+  Paperclip,
+  Quote,
+  RefreshCw,
+  Search,
+  Send,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Slash,
+  Sparkles,
+  Square,
+  Star,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  ANTIGRAVITY_SLASH_COMMANDS,
+  findModelDescriptor,
+  type ChatWidth,
+  type ExecutionMode,
+  type ImageAttachment,
+  type ModelDescriptor,
+  type PermissionRequest,
+  type QuoteContext,
+  type ReasoningEffort,
+  type RuntimeStatus,
+  type Session,
+  type SkillDescriptor,
+} from '@graviton/shared';
+import { formatTokens } from '../lib/format';
+
+export interface ComposerProps {
+  session: Session | null;
+  runtime?: RuntimeStatus | null;
+  externalDraft?: { text: string; mode: 'replace' | 'append'; nonce: number } | null;
+  attachments: string[];
+  onAddAttachment: (path: string) => void;
+  onRemoveAttachment: (path: string) => void;
+  images: ImageAttachment[];
+  onAddImage: (img: ImageAttachment) => void;
+  onRemoveImage: (id: string) => void;
+  quotes: QuoteContext[];
+  onRemoveQuote: (id: string) => void;
+  models: ModelDescriptor[];
+  skills: SkillDescriptor[];
+  onRefreshModels?: () => Promise<void> | void;
+  onSearchFiles: (q: string) => Promise<string[]>;
+  onSend: (behavior: 'send' | 'queue' | 'steer', text: string) => void;
+  onRemoveQueuedPrompt: (queueId: string) => void;
+  onSendQueuedNow: (
+    queueId: string,
+    prompt: string,
+    attachments?: string[],
+    images?: ImageAttachment[],
+  ) => void;
+  onCancel: () => void;
+  onResolvePermission: (permissionId: string, optionId: string) => void;
+  chatWidth?: ChatWidth;
+  onChatWidthChange?: (width: ChatWidth) => void;
+  onUpdateSessionConfig: (patch: {
+    model?: string;
+    effort?: ReasoningEffort;
+    mode?: ExecutionMode;
+  }) => void;
+}
+
+const MODE_OPTIONS: Array<{
+  value: ExecutionMode;
+  label: string;
+  description: string;
+  badge?: string;
+  danger?: boolean;
+}> = [
+  {
+    value: 'auto',
+    label: 'Auto',
+    description: 'Approve workspace edits and safe commands automatically',
+  },
+  {
+    value: 'default',
+    label: 'Ask',
+    description: 'Ask before edits and terminal commands',
+  },
+  {
+    value: 'accept-edits',
+    label: 'Accept edits',
+    description: 'Approve workspace file edits; ask before commands',
+  },
+  {
+    value: 'plan',
+    label: 'Plan',
+    description: 'Research and outline a plan before making changes',
+  },
+  {
+    value: 'turbo',
+    label: 'Turbo',
+    description: 'Run all commands and file access without prompting',
+    badge: 'Unrestricted',
+    danger: true,
+  },
+];
+
+function ModeIcon({ mode, size = 14 }: { mode: ExecutionMode; size?: number }) {
+  switch (mode) {
+    case 'turbo':
+      return <Zap size={size} strokeWidth={2} />;
+    case 'auto':
+      return <ShieldCheck size={size} strokeWidth={1.75} />;
+    case 'accept-edits':
+      return <FileCheck2 size={size} strokeWidth={1.75} />;
+    case 'plan':
+      return <Compass size={size} strokeWidth={1.75} />;
+    default:
+      return <Shield size={size} strokeWidth={1.75} />;
+  }
+}
+
+function readFileAsImageAttachment(file: File): Promise<ImageAttachment | null> {
+  if (!file.type.startsWith('image/')) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result ?? '');
+      const commaIdx = dataUrl.indexOf(',');
+      const dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+      if (!dataBase64) {
+        resolve(null);
+        return;
+      }
+      resolve({
+        id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name || 'pasted-image.png',
+        mimeType: file.type,
+        dataBase64,
+      });
+    };
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(file);
+  });
+}
+
+export const Composer = memo(function Composer({
+  session,
+  runtime,
+  externalDraft,
+  attachments,
+  onAddAttachment,
+  onRemoveAttachment,
+  images,
+  onAddImage,
+  onRemoveImage,
+  quotes,
+  onRemoveQuote,
+  models,
+  skills,
+  onRefreshModels,
+  onSearchFiles,
+  onSend,
+  onRemoveQueuedPrompt,
+  onSendQueuedNow,
+  onCancel,
+  onResolvePermission,
+  chatWidth,
+  onChatWidthChange,
+  onUpdateSessionConfig,
+}: ComposerProps) {
+  const [draft, setDraft] = useState('');
+  const lastExternalNonceRef = useRef<number | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionMatches, setMentionMatches] = useState<string[]>([]);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const [modePickerOpen, setModePickerOpen] = useState(false);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [effortPickerOpen, setEffortPickerOpen] = useState(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [modelSearch, setModelSearch] = useState('');
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [followUpMode, setFollowUpMode] = useState<'queue' | 'steer'>('queue');
+  const [historyIdx, setHistoryIdx] = useState(-1);
+  const [promptHistory, setPromptHistory] = useState<string[]>(() => {
+    try {
+      const saved = window.localStorage.getItem('gc-prompt-history');
+      return saved ? (JSON.parse(saved) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [favorites, setFavorites] = useState<string[]>(() => {
+    try {
+      const saved = window.localStorage.getItem('gc-fav-models');
+      return saved
+        ? (JSON.parse(saved) as string[])
+        : ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-pro-orchestrator-neon'];
+    } catch {
+      return ['gemini-4-neon', 'gemini-4-hydrogen'];
+    }
+  });
+
+  const isRunning = session?.status === 'running' || session?.status === 'waiting_permission';
+  const activePermissions: PermissionRequest[] =
+    session?.pendingPermissions.filter((p) => !p.resolved) ?? [];
+  const queuedPrompts = session?.queuedPrompts ?? [];
+  const hasPayload = Boolean(
+    draft.trim() || quotes.length > 0 || images.length > 0,
+  );
+
+  const currentMode: ExecutionMode = session?.mode ?? 'auto';
+  const currentModeMeta =
+    MODE_OPTIONS.find((m) => m.value === currentMode) ?? MODE_OPTIONS[0];
+  const isTurbo = currentMode === 'turbo';
+
+  const currentModel = findModelDescriptor(models, session?.model) ?? models[0];
+  const efforts: ReasoningEffort[] = currentModel?.efforts ?? [];
+  const activeEffort: ReasoningEffort =
+    session?.effort && efforts.includes(session.effort)
+      ? session.effort
+      : (currentModel?.defaultEffort ?? efforts[0] ?? 'medium');
+
+  useEffect(() => {
+    if (!externalDraft) return;
+    if (lastExternalNonceRef.current === externalDraft.nonce) return;
+    lastExternalNonceRef.current = externalDraft.nonce;
+    setDraft((prev) =>
+      externalDraft.mode === 'replace'
+        ? externalDraft.text
+        : `${prev ? `${prev}${/\s$/.test(prev) ? '' : ' '}` : ''}${externalDraft.text}`,
+    );
+    setHistoryIdx(-1);
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    });
+  }, [externalDraft]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const max = Math.round(window.innerHeight * (window.innerWidth <= 860 ? 0.3 : 0.36));
+    el.style.height = `${Math.min(el.scrollHeight, Math.max(96, max))}px`;
+  }, [draft]);
+
+  // Close popovers on outside click or Escape.
+  useEffect(() => {
+    if (!modePickerOpen && !modelPickerOpen && !effortPickerOpen && !optionsOpen) return;
+    const onDown = (e: MouseEvent | TouchEvent) => {
+      if (shellRef.current && !shellRef.current.contains(e.target as Node)) {
+        setModePickerOpen(false);
+        setModelPickerOpen(false);
+        setEffortPickerOpen(false);
+        setOptionsOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setModePickerOpen(false);
+        setModelPickerOpen(false);
+        setEffortPickerOpen(false);
+        setOptionsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('touchstart', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('touchstart', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [modePickerOpen, modelPickerOpen, effortPickerOpen, optionsOpen]);
+
+  const toggleFavorite = (id: string) => {
+    setFavorites((prev) => {
+      const next = prev.includes(id) ? prev.filter((f) => f !== id) : [...prev, id];
+      window.localStorage.setItem('gc-fav-models', JSON.stringify(next));
+      return next;
+    });
+  };
+
+  const recordPromptHistory = (text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    setPromptHistory((prev) => {
+      const next = [clean, ...prev.filter((p) => p !== clean)].slice(0, 60);
+      window.localStorage.setItem('gc-prompt-history', JSON.stringify(next));
+      return next;
+    });
+    setHistoryIdx(-1);
+  };
+
+  const dispatchSubmit = () => {
+    if (!hasPayload) return;
+    const text = draft;
+    recordPromptHistory(text);
+    setDraft('');
+    setMentionQuery(null);
+    setMentionMatches([]);
+    if (isRunning) {
+      onSend(followUpMode, text);
+    } else {
+      onSend('send', text);
+    }
+  };
+
+  // `/` slash commands
+  const slashMatches = useMemo(() => {
+    if (!draft.startsWith('/') || draft.includes(' ')) return [];
+    const q = draft.toLowerCase();
+    return ANTIGRAVITY_SLASH_COMMANDS.filter((c) => c.command.startsWith(q)).slice(0, 8);
+  }, [draft]);
+
+  // `$` skills trigger
+  const skillMatches = useMemo(() => {
+    const m = draft.match(/(?:^|\s)\$([^\s$]*)$/);
+    if (!m) return [];
+    const q = (m[1] ?? '').toLowerCase();
+    return skills
+      .filter((s) => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
+      .slice(0, 8);
+  }, [draft, skills]);
+
+  // `@` file mentions (debounced ~120ms so fast typing doesn't spam HTTP)
+  useEffect(() => {
+    const match = draft.match(/(?:^|\s)@([^\s@]*)$/);
+    if (!match) {
+      setMentionQuery(null);
+      setMentionMatches([]);
+      return;
+    }
+    const q = match[1] ?? '';
+    setMentionQuery(q);
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void onSearchFiles(q)
+        .then((files) => {
+          if (!cancelled) setMentionMatches(files.slice(0, 8));
+        })
+        .catch(() => {
+          if (!cancelled) setMentionMatches([]);
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [draft, onSearchFiles]);
+
+  const filteredModels = useMemo(() => {
+    const q = modelSearch.trim().toLowerCase();
+    if (!q) return models;
+    return models.filter(
+      (m) =>
+        m.label.toLowerCase().includes(q) ||
+        m.id.toLowerCase().includes(q) ||
+        m.family.toLowerCase().includes(q),
+    );
+  }, [models, modelSearch]);
+
+  const favoriteModels = filteredModels.filter((m) => favorites.includes(m.id));
+  const otherModels = filteredModels.filter((m) => !favorites.includes(m.id));
+
+  const applySlash = (cmd: string) => {
+    setDraft(`${cmd} `);
+    textareaRef.current?.focus();
+  };
+
+  const applySkill = (skillName: string) => {
+    setDraft((prev) =>
+      prev.replace(/(?:^|\s)\$[^\s$]*$/, (m) =>
+        m.startsWith(' ') ? ` $${skillName} ` : `$${skillName} `,
+      ),
+    );
+    textareaRef.current?.focus();
+  };
+
+  const applyMention = (filePath: string) => {
+    setDraft((prev) =>
+      prev.replace(/(?:^|\s)@[^\s@]*$/, (m) => (m.startsWith(' ') ? ' ' : '')).trimStart(),
+    );
+    onAddAttachment(filePath);
+    setMentionQuery(null);
+    textareaRef.current?.focus();
+  };
+
+  const handleFilesAdded = async (files: FileList | File[]) => {
+    for (const file of Array.from(files)) {
+      if (file.type.startsWith('image/')) {
+        const img = await readFileAsImageAttachment(file);
+        if (img) onAddImage(img);
+      }
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.files;
+    if (items && items.length > 0) {
+      const hasImage = Array.from(items).some((f) => f.type.startsWith('image/'));
+      if (hasImage) {
+        e.preventDefault();
+        void handleFilesAdded(items);
+      }
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Tab' && e.shiftKey) {
+      e.preventDefault();
+      const idx = MODE_OPTIONS.findIndex((m) => m.value === currentMode);
+      const next = MODE_OPTIONS[(idx + 1) % MODE_OPTIONS.length];
+      if (next) onUpdateSessionConfig({ mode: next.value });
+      return;
+    }
+
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      dispatchSubmit();
+      return;
+    }
+
+    // Prompt history navigation when on single line / empty
+    if (e.key === 'ArrowUp' && (!draft || historyIdx >= 0) && !draft.includes('\n')) {
+      if (promptHistory.length > 0) {
+        e.preventDefault();
+        const nextIdx = Math.min(promptHistory.length - 1, historyIdx + 1);
+        setHistoryIdx(nextIdx);
+        setDraft(promptHistory[nextIdx] ?? '');
+      }
+      return;
+    }
+
+    if (e.key === 'ArrowDown' && historyIdx >= 0) {
+      e.preventDefault();
+      const nextIdx = historyIdx - 1;
+      setHistoryIdx(nextIdx);
+      setDraft(nextIdx >= 0 ? (promptHistory[nextIdx] ?? '') : '');
+    }
+  };
+
+  return (
+    <div className="composer-dock">
+      <div className="chat-input-column">
+        {/* Permission requests */}
+        {activePermissions.length > 0 && (
+          <div className="oc-permission-dock" role="alert">
+            {activePermissions.map((perm) => (
+              <div key={perm.id} className="permission-card">
+                <div className="permission-card-head">
+                  <ShieldAlert size={16} className="text-warn" />
+                  <div className="permission-card-meta">
+                    <div className="permission-card-title">
+                      Permission required <span className="oc-badge">{perm.toolName}</span>
+                    </div>
+                    <div className="permission-card-desc">{perm.description}</div>
+                  </div>
+                </div>
+                {perm.command && (
+                  <pre className="permission-command">
+                    <code>$ {perm.command}</code>
+                  </pre>
+                )}
+                {perm.diffPreview && (
+                  <pre className="permission-command">
+                    <code>{perm.diffPreview}</code>
+                  </pre>
+                )}
+                <div className="permission-actions">
+                  {perm.options.map((opt) => {
+                    const isReject = opt.kind === 'reject_once' || opt.kind === 'reject_always';
+                    const isPrimary = opt.kind === 'allow_once';
+                    return (
+                      <button
+                        key={opt.optionId}
+                        type="button"
+                        className={`btn ${isPrimary ? 'btn-primary' : isReject ? 'btn-danger' : 'btn-ghost'}`}
+                        onClick={() => onResolvePermission(perm.id, opt.optionId)}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Composer surface (supports drag & drop images) */}
+        <div
+          ref={shellRef}
+          className={`composer-shell oc-composer-surface ${dragOver ? 'drag-over' : ''} ${isTurbo ? 'turbo-active' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOver(false);
+            if (e.dataTransfer?.files?.length) {
+              void handleFilesAdded(e.dataTransfer.files);
+            }
+          }}
+        >
+          {/* Queued Messages Strip */}
+          {queuedPrompts.length > 0 && (
+            <div className="oc-queue-strip">
+              <div className="oc-queue-head">
+                <Clock size={14} />
+                <span>Queued ({queuedPrompts.length}) · sends when the current turn finishes</span>
+              </div>
+              {queuedPrompts.map((item) => (
+                <div key={item.id} className="oc-queue-item">
+                  <span className="oc-queue-text">{item.prompt}</span>
+                  <div className="oc-queue-actions">
+                    <button
+                      type="button"
+                      className="icon-btn xs"
+                      title="Steer & send immediately"
+                      onClick={() =>
+                        onSendQueuedNow(item.id, item.prompt, item.attachments, item.images)
+                      }
+                    >
+                      <Send size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn xs danger"
+                      title="Remove from queue"
+                      onClick={() => onRemoveQueuedPrompt(item.id)}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Autocomplete Popovers */}
+          {slashMatches.length > 0 && (
+            <div className="composer-popover" role="listbox" aria-label="Antigravity slash commands">
+              <div className="composer-popover-title">
+                <Slash size={14} /> Commands
+              </div>
+              {slashMatches.map((cmd) => (
+                <button
+                  key={cmd.command}
+                  type="button"
+                  className="composer-popover-item"
+                  onClick={() => applySlash(cmd.command)}
+                >
+                  <span className="popover-cmd">{cmd.command}</span>
+                  {cmd.argsHint && <span className="popover-args">{cmd.argsHint}</span>}
+                  <span className="popover-desc">{cmd.description}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {skillMatches.length > 0 && (
+            <div className="composer-popover" role="listbox" aria-label="Antigravity skills">
+              <div className="composer-popover-title">
+                <Sparkles size={14} /> Skills
+              </div>
+              {skillMatches.map((sk) => (
+                <button
+                  key={sk.id}
+                  type="button"
+                  className="composer-popover-item"
+                  onClick={() => applySkill(sk.name)}
+                >
+                  <span className="popover-cmd">${sk.name}</span>
+                  <span className="oc-badge">{sk.source}</span>
+                  <span className="popover-desc">{sk.description}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {mentionQuery !== null && mentionMatches.length > 0 && (
+            <div className="composer-popover" role="listbox" aria-label="Workspace file mentions">
+              <div className="composer-popover-title">
+                <AtSign size={14} /> Files
+              </div>
+              {mentionMatches.map((filePath) => (
+                <button
+                  key={filePath}
+                  type="button"
+                  className="composer-popover-item"
+                  onClick={() => applyMention(filePath)}
+                >
+                  <span className="popover-cmd">{filePath}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Mode / Permissions Picker Popover (Antigravity-style, incl. Turbo) */}
+          {modePickerOpen && (
+            <div
+              className="composer-popover oc-mode-popover"
+              role="dialog"
+              aria-label="Execution mode and permissions"
+            >
+              <div className="composer-popover-title oc-mode-popover-head">
+                <span>Execution mode</span>
+                <span className="oc-mode-kbd">Shift+Tab</span>
+              </div>
+              <div className="oc-mode-list" role="radiogroup" aria-label="Execution mode">
+                {MODE_OPTIONS.map((opt) => {
+                  const selected = opt.value === currentMode;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`oc-mode-row ${selected ? 'selected' : ''} ${opt.danger ? 'danger' : ''}`}
+                      onClick={() => {
+                        onUpdateSessionConfig({ mode: opt.value });
+                        setModePickerOpen(false);
+                      }}
+                    >
+                      <span className={`oc-mode-row-icon ${opt.danger ? 'turbo' : ''}`}>
+                        <ModeIcon mode={opt.value} size={15} />
+                      </span>
+                      <span className="oc-mode-row-body">
+                        <span className="oc-mode-row-top">
+                          <span className="oc-mode-row-label">{opt.label}</span>
+                          {opt.badge && (
+                            <span className={`oc-mode-badge ${opt.danger ? 'warn' : ''}`}>
+                              {opt.badge}
+                            </span>
+                          )}
+                        </span>
+                        <span className="oc-mode-row-desc">{opt.description}</span>
+                      </span>
+                      <span className="oc-mode-row-check">
+                        {selected && <Check size={14} className={opt.danger ? 'text-warn' : 'text-accent'} />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="oc-mode-footnote">
+                Turbo disables sandbox restrictions and auto-approves tool calls. Agent questions still pause for your input.
+              </div>
+            </div>
+          )}
+
+          {/* Reasoning Effort Picker Popover */}
+          {effortPickerOpen && efforts.length > 1 && (
+            <div
+              className="composer-popover oc-effort-popover"
+              role="dialog"
+              aria-label="Reasoning effort"
+            >
+              <div className="composer-popover-title">Reasoning effort</div>
+              <div className="oc-effort-list" role="radiogroup" aria-label="Reasoning effort">
+                {efforts.map((eff) => {
+                  const selected = eff === activeEffort;
+                  const label =
+                    eff === 'xhigh' ? 'Extra' : eff.charAt(0).toUpperCase() + eff.slice(1);
+                  return (
+                    <button
+                      key={eff}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`oc-effort-row ${selected ? 'selected' : ''}`}
+                      onClick={() => {
+                        onUpdateSessionConfig({ effort: eff });
+                        setEffortPickerOpen(false);
+                      }}
+                    >
+                      <span>{label}</span>
+                      {selected && <Check size={13} className="text-accent" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Options popover (reasoning effort, chat width) */}
+          {optionsOpen && (
+            <div className="composer-popover composer-options" role="dialog" aria-label="Session options">
+              <div className="composer-popover-title">Options</div>
+              {efforts.length > 1 && (
+                <label className="option-row option-field option-effort">
+                  <span className="option-name">Reasoning effort</span>
+                  <select
+                    aria-label="Reasoning effort"
+                    className="option-select"
+                    value={activeEffort}
+                    onChange={(e) =>
+                      onUpdateSessionConfig({ effort: e.target.value as ReasoningEffort })
+                    }
+                  >
+                    {efforts.map((eff) => (
+                      <option key={eff} value={eff}>
+                        {eff === 'xhigh' ? 'Extra' : eff.charAt(0).toUpperCase() + eff.slice(1)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {chatWidth && onChatWidthChange && (
+                <div className="option-row option-field option-width">
+                  <span className="option-name">Chat width</span>
+                  <div className="segmented" role="group" aria-label="Chat width">
+                    {(['standard', 'wider', 'full'] as const).map((w) => (
+                      <button
+                        key={w}
+                        type="button"
+                        className={chatWidth === w ? 'active' : ''}
+                        aria-pressed={chatWidth === w}
+                        onClick={() => onChatWidthChange(w)}
+                      >
+                        {w === 'standard' ? 'Normal' : w === 'wider' ? 'Wide' : 'Full'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Searchable Model Picker Popover */}
+          {modelPickerOpen && (
+            <div className="composer-popover oc-model-popover" role="dialog" aria-label="Choose model">
+              <div className="oc-model-popover-meta">
+                <span className="oc-model-popover-source">
+                  {runtime?.modelsSource === 'account'
+                    ? runtime.accountTier
+                      ? `Account models · ${runtime.accountTier}`
+                      : 'Account models'
+                    : 'Default list · Sign in for account models'}
+                </span>
+                {onRefreshModels && (
+                  <button
+                    type="button"
+                    className="icon-btn xs"
+                    title="Refresh available models for this account"
+                    aria-label="Refresh available models"
+                    disabled={refreshingModels}
+                    onClick={() => {
+                      setRefreshingModels(true);
+                      void Promise.resolve(onRefreshModels()).finally(() =>
+                        setRefreshingModels(false),
+                      );
+                    }}
+                  >
+                    <RefreshCw size={12} className={refreshingModels ? 'spin' : ''} />
+                  </button>
+                )}
+              </div>
+              <div className="oc-model-popover-search">
+                <Search size={14} />
+                <input
+                  type="text"
+                  className="field-input"
+                  placeholder="Search models"
+                  value={modelSearch}
+                  autoFocus
+                  onChange={(e) => setModelSearch(e.target.value)}
+                />
+              </div>
+
+              <div className="oc-model-popover-list">
+                {favoriteModels.length > 0 && (
+                  <>
+                    <div className="composer-popover-title">Favorites</div>
+                    {favoriteModels.map((m) => (
+                      <div
+                        key={m.id}
+                        className={`oc-model-row ${m.id === currentModel?.id ? 'selected' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          className="oc-model-row-btn"
+                          onClick={() => {
+                            onUpdateSessionConfig({ model: m.id, effort: m.defaultEffort });
+                            setModelPickerOpen(false);
+                          }}
+                        >
+                          <span className="oc-model-row-name">
+                            {m.label}
+                            {m.id === currentModel?.id && <Check size={12} className="text-accent" />}
+                          </span>
+                          <span className="oc-model-row-ctx">{formatTokens(m.contextWindow)}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn xs"
+                          title="Remove from favorites"
+                          onClick={() => toggleFavorite(m.id)}
+                        >
+                          <Star size={12} className="star-filled" />
+                        </button>
+                      </div>
+                    ))}
+                  </>
+                )}
+
+                {otherModels.length > 0 && (
+                  <>
+                    <div className="composer-popover-title">All models</div>
+                    {otherModels.map((m) => (
+                      <div
+                        key={m.id}
+                        className={`oc-model-row ${m.id === currentModel?.id ? 'selected' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          className="oc-model-row-btn"
+                          onClick={() => {
+                            onUpdateSessionConfig({ model: m.id, effort: m.defaultEffort });
+                            setModelPickerOpen(false);
+                          }}
+                        >
+                          <span className="oc-model-row-name">
+                            {m.label}
+                            {m.id === currentModel?.id && <Check size={12} className="text-accent" />}
+                          </span>
+                          <span className="oc-model-row-ctx">{formatTokens(m.contextWindow)}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn xs"
+                          title="Star model"
+                          onClick={() => toggleFavorite(m.id)}
+                        >
+                          <Star size={12} />
+                        </button>
+                      </div>
+                    ))}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Inline Context Rows (Files, Images, Quoted Snippets) */}
+          {(attachments.length > 0 || images.length > 0 || quotes.length > 0) && (
+            <div className="composer-attachments">
+              {attachments.map((filePath) => (
+                <span key={filePath} className="attachment-chip">
+                  @{filePath}
+                  <button
+                    type="button"
+                    className="attachment-remove"
+                    aria-label={`Remove ${filePath}`}
+                    onClick={() => onRemoveAttachment(filePath)}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+              {images.map((img) => (
+                <span key={img.id} className="attachment-chip image-chip">
+                  <img
+                    src={`data:${img.mimeType};base64,${img.dataBase64}`}
+                    alt={img.name}
+                    className="attachment-thumb"
+                  />
+                  {img.name}
+                  <button
+                    type="button"
+                    className="attachment-remove"
+                    aria-label={`Remove ${img.name}`}
+                    onClick={() => onRemoveImage(img.id)}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+              {quotes.map((q) => (
+                <span key={q.id} className="attachment-chip quote-chip" title={q.text}>
+                  <Quote size={11} />
+                  {q.filePath ? `${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}` : q.source}
+                  <button
+                    type="button"
+                    className="attachment-remove"
+                    aria-label="Remove quote"
+                    onClick={() => onRemoveQuote(q.id)}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              if (e.target.files?.length) void handleFilesAdded(e.target.files);
+              e.target.value = '';
+            }}
+          />
+
+          <textarea
+            ref={textareaRef}
+            id="prompt-composer"
+            className="composer-textarea"
+            rows={1}
+            placeholder={
+              isRunning
+                ? followUpMode === 'steer'
+                  ? 'Steer the current turn…'
+                  : 'Queue a follow-up…'
+                : 'Ask anything…  @ files  / commands'
+            }
+            value={draft}
+            onChange={(e) => {
+              setHistoryIdx(-1);
+              setDraft(e.target.value);
+            }}
+            onPaste={handlePaste}
+            onKeyDown={handleKeyDown}
+          />
+
+          <div className="composer-controls">
+            <div className="composer-left-controls">
+              <button
+                type="button"
+                className="composer-icon-btn"
+                title="Attach an image (or paste / drop)"
+                aria-label="Attach image"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Paperclip size={16} strokeWidth={1.75} />
+              </button>
+
+              <button
+                type="button"
+                className={`composer-icon-btn mode-trigger ${isTurbo ? 'turbo' : ''} ${modePickerOpen ? 'active' : ''}`}
+                title={
+                  isTurbo
+                    ? 'Turbo mode active: all commands and file access run without prompting (Shift+Tab to cycle)'
+                    : `${currentModeMeta.label}: ${currentModeMeta.description} (Shift+Tab to cycle)`
+                }
+                aria-label={`Execution mode: ${currentModeMeta.label}`}
+                aria-haspopup="dialog"
+                aria-expanded={modePickerOpen}
+                onClick={() => {
+                  setModePickerOpen((o) => !o);
+                  setModelPickerOpen(false);
+                  setEffortPickerOpen(false);
+                  setOptionsOpen(false);
+                }}
+              >
+                <ModeIcon mode={currentMode} size={16} />
+              </button>
+
+              <button
+                type="button"
+                className={`composer-icon-btn ${optionsOpen ? 'active' : ''}`}
+                title="More options"
+                aria-label="More options"
+                aria-haspopup="dialog"
+                aria-expanded={optionsOpen}
+                onClick={() => {
+                  setOptionsOpen((o) => !o);
+                  setModelPickerOpen(false);
+                  setEffortPickerOpen(false);
+                  setModePickerOpen(false);
+                }}
+              >
+                <MoreHorizontal size={16} strokeWidth={1.75} />
+              </button>
+            </div>
+
+            <div className="composer-right-controls">
+              {isRunning && (
+                <button
+                  type="button"
+                  className={`composer-icon-btn ${followUpMode === 'steer' ? 'active' : ''}`}
+                  title={
+                    followUpMode === 'steer'
+                      ? 'Follow-ups steer the current turn. Click to queue instead.'
+                      : 'Follow-ups are queued. Click to steer instead.'
+                  }
+                  aria-label={followUpMode === 'steer' ? 'Steering follow-ups' : 'Queueing follow-ups'}
+                  onClick={() => setFollowUpMode((m) => (m === 'queue' ? 'steer' : 'queue'))}
+                >
+                  {followUpMode === 'steer' ? (
+                    <Zap size={16} strokeWidth={1.75} />
+                  ) : (
+                    <Clock size={16} strokeWidth={1.75} />
+                  )}
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="composer-select model-trigger"
+                onClick={() => {
+                  setModelPickerOpen((o) => !o);
+                  setEffortPickerOpen(false);
+                  setOptionsOpen(false);
+                  setModePickerOpen(false);
+                }}
+                title="Choose model"
+                aria-haspopup="dialog"
+                aria-expanded={modelPickerOpen}
+              >
+                <span className="model-trigger-label">{currentModel?.label ?? 'Model'}</span>
+                <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+
+              {efforts.length > 1 && (
+                <button
+                  type="button"
+                  className={`composer-icon-btn effort-trigger ${effortPickerOpen ? 'active' : ''}`}
+                  title={`Reasoning effort: ${
+                    activeEffort === 'xhigh'
+                      ? 'Extra'
+                      : activeEffort.charAt(0).toUpperCase() + activeEffort.slice(1)
+                  }`}
+                  aria-label={`Reasoning effort: ${activeEffort}`}
+                  aria-haspopup="dialog"
+                  aria-expanded={effortPickerOpen}
+                  onClick={() => {
+                    setEffortPickerOpen((o) => !o);
+                    setModelPickerOpen(false);
+                    setModePickerOpen(false);
+                    setOptionsOpen(false);
+                  }}
+                >
+                  <Brain size={16} strokeWidth={1.75} />
+                </button>
+              )}
+
+              {isRunning && (
+                <button
+                  type="button"
+                  id="stop-turn-btn"
+                  className="oc-action-disc stop"
+                  onClick={onCancel}
+                  title="Stop"
+                  aria-label="Stop current turn"
+                >
+                  <Square size={12} fill="currentColor" />
+                </button>
+              )}
+
+              {(!isRunning || hasPayload) && (
+                <button
+                  type="button"
+                  id="send-prompt-btn"
+                  className="oc-action-disc"
+                  disabled={!hasPayload}
+                  onClick={dispatchSubmit}
+                  title={
+                    isRunning
+                      ? followUpMode === 'steer'
+                        ? 'Steer now (Enter)'
+                        : 'Queue (Enter)'
+                      : 'Send (Enter)'
+                  }
+                  aria-label="Send prompt"
+                >
+                  <ArrowUp size={16} strokeWidth={2} />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});

@@ -1,0 +1,388 @@
+import type {
+  AccountProfileSummary,
+  AccountQuotaSnapshot,
+  AntigravityAuthMethod,
+  AntigravityCliSettings,
+  ClientEvent,
+  ExecutionMode,
+  FileTreeNode,
+  GoogleSignInStatus,
+  ImageAttachment,
+  McpServerDescriptor,
+  MessageSearchHit,
+  OpenAiProviderPublicConfig,
+  ReasoningEffort,
+  RuntimeStatus,
+  ServerEvent,
+  Session,
+  SessionSummary,
+  SkillDescriptor,
+  ToolCallDetails,
+  WorkspaceProject,
+  WorkspaceStats,
+} from '@graviton/shared';
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) msg = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  authStatus: () => request<{ required: boolean; authenticated: boolean }>('/api/auth/status'),
+  login: (password: string) =>
+    request<{ ok: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+
+  getRuntime: () => request<RuntimeStatus>('/api/runtime'),
+  getQuota: (refresh = false) =>
+    request<AccountQuotaSnapshot>(
+      refresh ? '/api/runtime/quota?refresh=1' : '/api/runtime/quota',
+    ),
+  refreshRuntime: () =>
+    request<RuntimeStatus>('/api/runtime/refresh', {
+      method: 'POST',
+      body: '{}',
+    }),
+  saveAgyBin: (agyBin?: string) =>
+    request<RuntimeStatus>('/api/runtime/agy', {
+      method: 'POST',
+      body: JSON.stringify({ agyBin }),
+    }),
+  getRuntimeEnv: () =>
+    request<{
+      hasGeminiApiKey: boolean;
+      authMethod?: AntigravityAuthMethod;
+      gcpProject?: string;
+      gcpLocation?: string;
+    }>('/api/runtime/env'),
+  saveRuntimeEnv: (payload: {
+    geminiApiKey?: string;
+    authMethod?: AntigravityAuthMethod;
+    gcpProject?: string;
+    gcpLocation?: string;
+  }) =>
+    request<{
+      hasGeminiApiKey: boolean;
+      authMethod?: AntigravityAuthMethod;
+      gcpProject?: string;
+      gcpLocation?: string;
+      runtime?: RuntimeStatus;
+    }>('/api/runtime/env', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getOpenAiProvider: () => request<OpenAiProviderPublicConfig>('/api/runtime/openai'),
+  saveOpenAiProvider: (payload: {
+    baseUrl?: string;
+    model?: string;
+    models?: string[];
+    fastModel?: string;
+    apiKey?: string;
+    extraHeaders?: Record<string, string>;
+    maxTokens?: number | null;
+    sendReasoningEffort?: boolean;
+    activate?: boolean;
+  }) =>
+    request<{
+      openaiProvider: OpenAiProviderPublicConfig;
+      runtime: RuntimeStatus;
+    }>('/api/runtime/openai', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  fetchOpenAiModels: (payload?: {
+    baseUrl?: string;
+    apiKey?: string;
+    extraHeaders?: Record<string, string>;
+  }) =>
+    request<{ models: string[] }>('/api/runtime/openai/models', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  listProfiles: () =>
+    request<{ activeProfileId: string; profiles: AccountProfileSummary[] }>('/api/agy/profiles'),
+  createProfile: (name: string, activate = false) =>
+    request<{
+      profile: AccountProfileSummary;
+      activeProfileId: string;
+      profiles: AccountProfileSummary[];
+      runtime: RuntimeStatus;
+    }>('/api/agy/profiles', {
+      method: 'POST',
+      body: JSON.stringify({ name, activate }),
+    }),
+  renameProfile: (id: string, name: string) =>
+    request<{
+      profile: AccountProfileSummary;
+      activeProfileId: string;
+      profiles: AccountProfileSummary[];
+      runtime: RuntimeStatus;
+    }>(`/api/agy/profiles/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  activateProfile: (id: string) =>
+    request<{
+      activeProfileId: string;
+      profiles: AccountProfileSummary[];
+      runtime: RuntimeStatus;
+    }>(`/api/agy/profiles/${encodeURIComponent(id)}/activate`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  deleteProfile: (id: string) =>
+    request<{
+      ok: boolean;
+      activeProfileId: string;
+      profiles: AccountProfileSummary[];
+      runtime: RuntimeStatus;
+    }>(`/api/agy/profiles/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  googleSignInStatus: () => request<GoogleSignInStatus>('/api/agy/signin/status'),
+  googleSignInStart: (profileId?: string) =>
+    request<GoogleSignInStatus>('/api/agy/signin/start', {
+      method: 'POST',
+      body: JSON.stringify(profileId ? { profileId } : {}),
+    }),
+  googleSignInSubmit: (code: string) =>
+    request<GoogleSignInStatus>('/api/agy/signin/submit', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  googleSignInCancel: () =>
+    request<GoogleSignInStatus>('/api/agy/signin/cancel', { method: 'POST', body: '{}' }),
+
+  getCliSettings: () => request<AntigravityCliSettings>('/api/cli-settings'),
+  saveCliSettings: (settings: AntigravityCliSettings) =>
+    request<AntigravityCliSettings>('/api/cli-settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+
+  listWorkspaces: () => request<WorkspaceProject[]>('/api/workspaces'),
+  addWorkspace: (path: string, name?: string) =>
+    request<WorkspaceProject>('/api/workspaces', {
+      method: 'POST',
+      body: JSON.stringify({ path, name }),
+    }),
+  removeWorkspace: (id: string) =>
+    request<{ ok: boolean }>(`/api/workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  listSessions: (workspaceId?: string) =>
+    request<SessionSummary[]>(
+      workspaceId ? `/api/sessions?workspaceId=${encodeURIComponent(workspaceId)}` : '/api/sessions',
+    ),
+  searchMessages: (q: string) =>
+    request<MessageSearchHit[]>(`/api/sessions/search?q=${encodeURIComponent(q)}`),
+  getSession: (id: string) => request<Session>(`/api/sessions/${encodeURIComponent(id)}?compact=1`),
+  getToolDetails: (sessionId: string, turnId: string, toolId: string) =>
+    request<ToolCallDetails>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/tools/${encodeURIComponent(toolId)}`,
+    ),
+  exportSession: (id: string) =>
+    request<{ filename: string; markdown: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/export`,
+    ),
+  createSession: (payload: {
+    workspaceId?: string;
+    cwd?: string;
+    title?: string;
+    model?: string;
+    effort?: ReasoningEffort;
+    mode?: ExecutionMode;
+    injectUiGuidance?: boolean;
+  }) =>
+    request<Session>('/api/sessions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateSession: (
+    id: string,
+    patch: Partial<{
+      title: string;
+      pinned: boolean;
+      archived: boolean;
+      model: string;
+      effort: ReasoningEffort;
+      mode: ExecutionMode;
+      injectUiGuidance: boolean;
+    }>,
+  ) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}?compact=1`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteSession: (id: string) =>
+    request<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  forkSession: (id: string, upToTurnId?: string) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/fork`, {
+      method: 'POST',
+      body: JSON.stringify({ upToTurnId }),
+    }),
+  rewindSession: (id: string, upToTurnId: string) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/rewind`, {
+      method: 'POST',
+      body: JSON.stringify({ upToTurnId }),
+    }),
+  sendPrompt: (
+    id: string,
+    prompt: string,
+    attachments?: string[],
+    images?: ImageAttachment[],
+  ) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/prompt?compact=1`, {
+      method: 'POST',
+      body: JSON.stringify({ prompt, attachments, images }),
+    }),
+  enqueuePrompt: (
+    id: string,
+    prompt: string,
+    attachments?: string[],
+    images?: ImageAttachment[],
+  ) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/queue?compact=1`, {
+      method: 'POST',
+      body: JSON.stringify({ prompt, attachments, images }),
+    }),
+  removeQueuedPrompt: (id: string, queueId: string) =>
+    request<Session>(
+      `/api/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(queueId)}?compact=1`,
+      { method: 'DELETE' },
+    ),
+  steerPrompt: (
+    id: string,
+    prompt: string,
+    attachments?: string[],
+    images?: ImageAttachment[],
+  ) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/steer?compact=1`, {
+      method: 'POST',
+      body: JSON.stringify({ prompt, attachments, images }),
+    }),
+  cancelTurn: (id: string) =>
+    request<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  resolvePermission: (sessionId: string, permissionId: string, optionId: string) =>
+    request<{ ok: boolean }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(permissionId)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ optionId }),
+      },
+    ),
+
+  // Stats, Skills, MCP & Notes
+  getStats: (workspaceId?: string) =>
+    request<WorkspaceStats>(
+      workspaceId ? `/api/stats?workspaceId=${encodeURIComponent(workspaceId)}` : '/api/stats',
+    ),
+  listSkills: (cwd?: string) =>
+    request<SkillDescriptor[]>(
+      cwd ? `/api/extensions/skills?cwd=${encodeURIComponent(cwd)}` : '/api/extensions/skills',
+    ),
+  listMcpServers: () => request<McpServerDescriptor[]>('/api/extensions/mcp'),
+  getNote: (workspaceId: string) =>
+    request<{ workspaceId: string; content: string; updatedAt: number | null }>(
+      `/api/notes?workspaceId=${encodeURIComponent(workspaceId)}`,
+    ),
+  saveNote: (workspaceId: string, content: string) =>
+    request<{ workspaceId: string; content: string; updatedAt: number }>('/api/notes', {
+      method: 'PUT',
+      body: JSON.stringify({ workspaceId, content }),
+    }),
+
+  // Files
+  getFileTree: (cwd: string) =>
+    request<FileTreeNode[]>(`/api/files/tree?cwd=${encodeURIComponent(cwd)}`),
+  readFile: (cwd: string, path: string) =>
+    request<{ path: string; content: string; size: number; truncated: boolean }>(
+      `/api/files/read?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
+    ),
+  writeFile: (cwd: string, path: string, content: string) =>
+    request<{ path: string; size: number }>('/api/files/write', {
+      method: 'POST',
+      body: JSON.stringify({ cwd, path, content }),
+    }),
+  searchFiles: (cwd: string, q: string) =>
+    request<string[]>(`/api/files/search?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(q)}`),
+};
+
+export class HarnessSocket {
+  private ws?: WebSocket;
+  private reconnectTimer?: number;
+  private disposed = false;
+
+  constructor(
+    private readonly onEvent: (event: ServerEvent) => void,
+    private readonly onConnectionChange: (connected: boolean) => void,
+  ) {}
+
+  connect(): void {
+    if (this.disposed) return;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${window.location.host}/ws`;
+    const ws = new WebSocket(url);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      this.onConnectionChange(true);
+    };
+
+    ws.onmessage = (ev) => {
+      try {
+        const parsed = JSON.parse(String(ev.data)) as ServerEvent;
+        this.onEvent(parsed);
+      } catch {
+        // ignore
+      }
+    };
+
+    ws.onclose = () => {
+      this.onConnectionChange(false);
+      if (!this.disposed) {
+        this.reconnectTimer = window.setTimeout(() => this.connect(), 1800);
+      }
+    };
+
+    ws.onerror = () => {
+      ws.close();
+    };
+  }
+
+  send(event: ClientEvent): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(event));
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
+    this.ws?.close();
+  }
+}

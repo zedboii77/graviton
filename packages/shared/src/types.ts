@@ -1,0 +1,487 @@
+export type AntigravityAuthMethod =
+  | 'oauth-personal'
+  | 'oauth-business'
+  | 'gemini-api-key'
+  | 'agent-platform'
+  | 'openai-compatible';
+
+/** Non-secret configuration for Graviton's localhost Gemini→OpenAI bridge (`openai-compatible`). */
+export interface OpenAiProviderPublicConfig {
+  /** Base URL of the OpenAI-compatible API (e.g. https://openrouter.ai/api/v1). */
+  baseUrl: string;
+  /** Default model ID used for new sessions. */
+  model: string;
+  /** Models offered in the Composer model picker. */
+  models: string[];
+  /** Optional lightweight model used for auxiliary non-tool calls (such as title generation). */
+  fastModel?: string;
+  /** True when an upstream API key is held in server memory (never written to disk). */
+  hasApiKey: boolean;
+  /** Optional non-secret custom headers forwarded to the upstream provider. */
+  extraHeaders?: Record<string, string>;
+  /** Optional max_tokens limit; omitted by default so the upstream model uses its default. */
+  maxTokens?: number;
+  /** Forward reasoning effort as OpenAI `reasoning_effort` (auto-retries without if unsupported). */
+  sendReasoningEffort?: boolean;
+}
+
+export type ExecutionMode = 'default' | 'accept-edits' | 'auto' | 'plan' | 'turbo';
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type ToolPermissionPreset =
+  | 'request-review'
+  | 'proceed-in-sandbox'
+  | 'always-proceed'
+  | 'strict';
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
+}
+
+export interface ContextUsage {
+  /** Tokens currently occupying the active model context window (from ACP `usage_update`). */
+  used: number;
+  /** Active model context window capacity in tokens. */
+  size: number;
+}
+
+export interface ModelDescriptor {
+  id: string;
+  label: string;
+  family: 'Gemini 4' | 'Orchestrator' | 'Gemini 3' | 'Claude' | 'OpenAI' | 'Custom';
+  contextWindow: number;
+  efforts: ReasoningEffort[];
+  defaultEffort: ReasoningEffort;
+  description: string;
+  badge?: string;
+}
+
+export interface SlashCommandDescriptor {
+  command: string;
+  category: 'Planning' | 'Reasoning' | 'Conversations' | 'Tools & Tasks' | 'Utilities' | 'Configurations';
+  description: string;
+  standaloneOnly?: boolean;
+  argsHint?: string;
+}
+
+export interface WorkspaceProject {
+  id: string;
+  name: string;
+  path: string;
+  addedAt: number;
+}
+
+export type ToolCallStatus = 'running' | 'waiting_permission' | 'done' | 'error' | 'denied';
+
+export interface ToolCallItem {
+  id: string;
+  name: string;
+  kind: 'read' | 'edit' | 'command' | 'search' | 'subagent' | 'mcp' | 'other';
+  status: ToolCallStatus;
+  title: string;
+  parameters?: Record<string, unknown>;
+  output?: string;
+  diff?: string;
+  diffStats?: { add: number; del: number };
+  hasOutput?: boolean;
+  hasDiff?: boolean;
+  hasParameters?: boolean;
+  filePath?: string;
+  error?: { type: string; message: string };
+  startedAt: number;
+  finishedAt?: number;
+  durationSeconds?: number;
+}
+
+export interface ToolCallDetails {
+  id: string;
+  output?: string;
+  diff?: string;
+  parameters?: Record<string, unknown>;
+  error?: { type: string; message: string };
+}
+
+export interface SubagentActivity {
+  id: string;
+  typeName: string;
+  role: string;
+  model?: string;
+  conversationId?: string;
+  status: 'running' | 'waiting' | 'done' | 'error' | 'canceled';
+  summary?: string;
+  logUri?: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+export interface PermissionOption {
+  optionId: string;
+  label: string;
+  kind: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always';
+  warning?: string;
+}
+
+export interface PermissionRequest {
+  id: string;
+  sessionId: string;
+  toolCallId?: string;
+  toolName: string;
+  title: string;
+  description: string;
+  command?: string;
+  filePath?: string;
+  diffPreview?: string;
+  isUserInput?: boolean;
+  options: PermissionOption[];
+  createdAt: number;
+  resolved?: {
+    optionId: string;
+    kind: PermissionOption['kind'];
+    resolvedAt: number;
+  };
+}
+
+export interface PlanStep {
+  id: string;
+  title: string;
+  status: 'pending' | 'in_progress' | 'completed';
+}
+
+export interface MessageTurn {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  thinking?: string;
+  toolCalls: ToolCallItem[];
+  subagents: SubagentActivity[];
+  plan?: PlanStep[];
+  attachments?: string[];
+  images?: ImageAttachment[];
+  model?: string;
+  effort?: ReasoningEffort;
+  mode?: ExecutionMode;
+  status: 'streaming' | 'done' | 'error' | 'canceled';
+  error?: string;
+  usage?: TokenUsage;
+  durationSeconds?: number;
+  createdAt: number;
+  finishedAt?: number;
+}
+
+export type SessionStatus = 'idle' | 'running' | 'waiting_permission' | 'error';
+
+export interface Session {
+  id: string;
+  cliConversationId?: string;
+  workspaceId: string;
+  cwd: string;
+  title: string;
+  pinned: boolean;
+  archived: boolean;
+  model: string;
+  effort: ReasoningEffort;
+  mode: ExecutionMode;
+  /** Ask agy to render visual reports (sent as a system-prompt extension, never in the prompt). */
+  injectUiGuidance?: boolean;
+  status: SessionStatus;
+  turns: MessageTurn[];
+  pendingPermissions: PermissionRequest[];
+  queuedPrompts?: QueuedPrompt[];
+  /** Live context-window occupancy reported by ACP `usage_update`. */
+  contextUsage?: ContextUsage;
+  cumulativeUsage: TokenUsage;
+  numTurns: number;
+  parentSessionId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SessionSummary {
+  id: string;
+  workspaceId: string;
+  cwd: string;
+  title: string;
+  pinned: boolean;
+  archived: boolean;
+  model: string;
+  effort: ReasoningEffort;
+  mode: ExecutionMode;
+  status: SessionStatus;
+  numTurns: number;
+  pendingPermissionCount: number;
+  totalTokens: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface FileTreeNode {
+  name: string;
+  path: string;
+  type: 'file' | 'directory';
+  size?: number;
+  children?: FileTreeNode[];
+}
+
+export interface AntigravityCliSettings {
+  toolPermission?: ToolPermissionPreset;
+  allowNonWorkspaceAccess?: boolean;
+  enableTerminalSandbox?: boolean;
+  /** Official Antigravity setting: draw from purchased AI credits after plan quota runs out. */
+  useG1Credits?: boolean;
+  model?: string;
+  modelProvider?: string;
+  verbosity?: 'low' | 'medium' | 'high';
+  notifications?: boolean;
+  permissions?: {
+    allow?: string[];
+    ask?: string[];
+    deny?: string[];
+  };
+  [key: string]: unknown;
+}
+
+export interface AccountProfileSummary {
+  id: string;
+  name: string;
+  /** True for the built-in primary profile (`<dataDir>/agy-profile`). */
+  isPrimary: boolean;
+  /** True when this profile is currently active for `agy acp`. */
+  active: boolean;
+  /** Isolated `--gemini-dir` path owned by this profile. */
+  profilePath: string;
+  /** Plan tier last observed while this profile was active, if known. */
+  accountTier?: string;
+  /** Timestamp of the last completed remote Google sign-in for this profile, if any. */
+  lastSignedInAt?: number;
+  createdAt: number;
+}
+
+export interface RuntimeStatus {
+  agyInstalled: boolean;
+  agyPath?: string;
+  agyVersion?: string;
+  agyVersionCompatible?: boolean;
+  agyVersionWarning?: string;
+  acpSupported: boolean;
+  authMethod?: AntigravityAuthMethod;
+  /** Non-secret GCP settings used by Gemini Enterprise and Agent Platform. */
+  gcpProject?: string;
+  gcpLocation?: string;
+  /** Non-secret OpenAI-compatible provider settings when using the localhost Gemini→OpenAI bridge. */
+  openaiProvider?: OpenAiProviderPublicConfig;
+  /** Why the configured sign-in method cannot start yet (missing key, project, ...). */
+  authConfigIssue?: string;
+  /** Isolated agy profile directory owned by Graviton for the active profile. */
+  profilePath: string;
+  /** The settings.json agy reads from the active profile. */
+  settingsPath: string;
+  /** Active account profile ID (defaults to `default`). */
+  activeProfileId?: string;
+  /** Display name of the active account profile. */
+  activeProfileName?: string;
+  /** Configured isolated account profiles (manual switching only; inactive profiles are never polled). */
+  profiles?: AccountProfileSummary[];
+  minAgyVersion: string;
+  recommendedAgyVersion: string;
+  authRequired: boolean;
+  authHint?: string;
+  availableModels: ModelDescriptor[];
+  /** Whether `availableModels` was discovered live from the active account or fell back to defaults. */
+  modelsSource?: 'account' | 'fallback';
+  /** Account default model ID reported by ACP, when available. */
+  defaultModelId?: string;
+  /** Account default reasoning effort reported by ACP, when available. */
+  defaultEffort?: ReasoningEffort;
+  /** Execution modes advertised by the current agy runtime (e.g. default, accept-edits, auto, plan). */
+  availableModes?: string[];
+  /** Plan / subscription tier name reported by agy (e.g. "Google AI Pro"), when available. */
+  accountTier?: string;
+  serverPort: number;
+  hostname: string;
+  platform: string;
+}
+
+export type QuotaWindow = '5h' | 'weekly' | 'other';
+
+export interface QuotaBucket {
+  id: string;
+  name: string;
+  window: QuotaWindow;
+  /** Fraction remaining in [0, 1] (e.g. 0.85 means 85% remaining). */
+  remainingFraction: number;
+  /** ISO-8601 UTC timestamp when this window resets; omitted if untouched/full. */
+  resetTime?: string;
+  description?: string;
+}
+
+export interface QuotaGroup {
+  name: string;
+  description?: string;
+  buckets: QuotaBucket[];
+}
+
+export interface AccountQuotaSnapshot {
+  available: boolean;
+  accountTier?: string;
+  description?: string;
+  groups: QuotaGroup[];
+  fetchedAt: number;
+  error?: string;
+}
+
+export type ServerEvent =
+  | { type: 'connected'; runtime: RuntimeStatus }
+  | { type: 'session:updated'; session: Session }
+  | {
+      type: 'session:patch';
+      sessionId: string;
+      patch: Partial<
+        Pick<
+          Session,
+          | 'title'
+          | 'pinned'
+          | 'archived'
+          | 'model'
+          | 'effort'
+          | 'mode'
+          | 'injectUiGuidance'
+          | 'status'
+          | 'cliConversationId'
+          | 'contextUsage'
+          | 'cumulativeUsage'
+          | 'numTurns'
+          | 'pendingPermissions'
+          | 'queuedPrompts'
+          | 'updatedAt'
+        >
+      >;
+    }
+  | {
+      type: 'turn:added';
+      sessionId: string;
+      turns: MessageTurn[];
+      status: SessionStatus;
+      numTurns: number;
+      title?: string;
+      updatedAt: number;
+    }
+  | {
+      type: 'turn:finished';
+      sessionId: string;
+      turn: MessageTurn;
+      status: SessionStatus;
+      cumulativeUsage: TokenUsage;
+      contextUsage?: ContextUsage;
+      updatedAt: number;
+    }
+  | {
+      type: 'turn:plan';
+      sessionId: string;
+      turnId: string;
+      plan: PlanStep[];
+      updatedAt: number;
+    }
+  | { type: 'session:deleted'; sessionId: string }
+  | { type: 'turn:delta'; sessionId: string; turnId: string; textDelta?: string; thinkingDelta?: string }
+  | { type: 'tool:update'; sessionId: string; turnId: string; toolCall: ToolCallItem }
+  | { type: 'subagent:update'; sessionId: string; turnId: string; subagent: SubagentActivity }
+  | { type: 'permission:requested'; sessionId: string; permission: PermissionRequest }
+  | { type: 'permission:resolved'; sessionId: string; permissionId: string; optionId: string }
+  | { type: 'terminal:output'; terminalId: string; data: string; stream: 'stdout' | 'stderr' | 'system' }
+  | { type: 'terminal:exit'; terminalId: string; code: number | null };
+
+export type ClientEvent =
+  | { type: 'subscribe'; sessionId?: string }
+  | { type: 'terminal:exec'; terminalId: string; cwd: string; command: string }
+  | { type: 'terminal:kill'; terminalId: string };
+
+export type ChatWidth = 'standard' | 'wider' | 'full';
+
+export interface SkillDescriptor {
+  id: string;
+  name: string;
+  description: string;
+  source: 'global' | 'workspace' | 'builtin';
+  filePath?: string;
+}
+
+export interface McpServerDescriptor {
+  name: string;
+  transport: 'stdio' | 'http';
+  commandOrUrl: string;
+  enabled: boolean;
+}
+
+export interface WorkspaceStats {
+  totalSessions: number;
+  activeSessions: number;
+  archivedSessions: number;
+  totalTurns: number;
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  cacheReadTokens: number;
+  cacheHitRate: number;
+  totalToolCalls: number;
+  byModel: Array<{ model: string; sessions: number; turns: number; tokens: number }>;
+  byDay: Array<{ date: string; turns: number; tokens: number }>;
+}
+
+export interface QueuedPrompt {
+  id: string;
+  prompt: string;
+  attachments?: string[];
+  images?: ImageAttachment[];
+  createdAt: number;
+}
+
+export interface MessageSearchHit {
+  sessionId: string;
+  sessionTitle: string;
+  workspaceId: string;
+  turnId: string;
+  role: 'user' | 'assistant';
+  snippet: string;
+  updatedAt: number;
+}
+
+export interface QuoteContext {
+  id: string;
+  source: string;
+  filePath?: string;
+  lineRange?: string;
+  text: string;
+}
+
+export interface ImageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
+export type GoogleSignInPhase =
+  | 'idle'
+  | 'starting'
+  | 'awaiting-code'
+  | 'verifying'
+  | 'success'
+  | 'error'
+  | 'canceled';
+
+/** State of the remote `agy acp --login` flow (Google account sign-in without a local browser). */
+export interface GoogleSignInStatus {
+  phase: GoogleSignInPhase;
+  /** Account profile ID targeted by this sign-in flow (defaults to `default`). */
+  profileId?: string;
+  /** Google authorization link to open in a browser (awaiting-code and later). */
+  authorizationUrl?: string;
+  error?: string;
+  startedAt?: number;
+  /** Milliseconds until the flow times out, when active. */
+  expiresInMs?: number;
+}

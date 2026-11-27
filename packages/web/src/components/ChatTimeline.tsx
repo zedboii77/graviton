@@ -1,0 +1,1201 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowDown,
+  BarChart2,
+  Bot,
+  Brain,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Circle,
+  Clock,
+  Copy,
+  FileEdit,
+  FileText,
+  GitFork,
+  Layers,
+  Loader2,
+  RotateCcw,
+  Search,
+  ShieldAlert,
+  Sparkles,
+  Terminal,
+  Wrench,
+  X,
+  XCircle,
+  Zap,
+} from 'lucide-react';
+import { Logo } from './Logo';
+import {
+  computeCacheHitRate,
+  type ImageAttachment,
+  type MessageTurn,
+  type Session,
+  type ToolCallDetails,
+  type ToolCallItem,
+} from '@graviton/shared';
+import { MarkdownView } from '../lib/markdown';
+import { FileTypeIcon } from '../lib/file-icons';
+import { formatDuration, formatTokens } from '../lib/format';
+
+export interface ChatTimelineProps {
+  session: Session | null;
+  workspaceName: string;
+  onForkFromTurn: (turnId: string) => void;
+  onRewindToTurn: (turnId: string) => void;
+  onSubmitUiAnswer: (summary: string, data: Record<string, unknown>) => void;
+  onRunShellCommand: (cmd: string) => void;
+  onOpenFile: (path: string, line?: number) => void;
+  onPickStarter?: (prompt: string) => void;
+  onLoadToolDetails?: (sessionId: string, turnId: string, toolId: string) => Promise<ToolCallDetails | null>;
+}
+
+const INITIAL_VISIBLE_TURNS = 24;
+const VISIBLE_TURNS_STEP = 24;
+
+const STARTERS = [
+  {
+    title: 'Explain this codebase',
+    hint: 'Architecture, entry points and how to run it',
+    prompt: 'Explain this codebase: the architecture, key entry points, and how to run the tests.',
+  },
+  {
+    title: 'Find and fix a bug',
+    hint: 'Trace a failing behaviour to its root cause',
+    prompt: 'Help me find and fix a bug. Reproduce the problem, trace the root cause, and make a minimal fix. The problem: ',
+  },
+  {
+    title: 'Write tests for…',
+    hint: 'Cover a file or feature with tests',
+    prompt: 'Write tests for ',
+  },
+  {
+    title: 'Plan a new feature',
+    hint: 'A step-by-step plan before any code changes',
+    prompt: '/plan Outline a step-by-step implementation plan, with the files to change, for: ',
+  },
+];
+
+interface ActivitySummary {
+  changedFiles: number;
+  additions: number;
+  deletions: number;
+  exploredCount: number;
+  commands: number;
+  subagents: number;
+  runningTool?: ToolCallItem;
+  totalItems: number;
+}
+
+function countDiffStats(diff?: string): { add: number; del: number } {
+  if (!diff) return { add: 0, del: 0 };
+  let add = 0;
+  let del = 0;
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++')) add++;
+    else if (line.startsWith('-') && !line.startsWith('---')) del++;
+  }
+  return { add, del };
+}
+
+function summarizeTurnActivity(turn: MessageTurn): ActivitySummary {
+  const editedFiles = new Set<string>();
+  let additions = 0;
+  let deletions = 0;
+  let exploredCount = 0;
+  let commands = 0;
+  let runningTool: ToolCallItem | undefined;
+
+  for (const tc of turn.toolCalls) {
+    if (tc.status === 'running' || tc.status === 'waiting_permission') {
+      runningTool = tc;
+    }
+    if (tc.kind === 'edit') {
+      editedFiles.add(tc.filePath || tc.title || tc.id);
+      const st = tc.diffStats ?? countDiffStats(tc.diff);
+      additions += st.add;
+      deletions += st.del;
+    } else if (tc.kind === 'read' || tc.kind === 'search') {
+      exploredCount++;
+    } else if (tc.kind === 'command') {
+      commands++;
+    }
+  }
+
+  return {
+    changedFiles: editedFiles.size,
+    additions,
+    deletions,
+    exploredCount,
+    commands,
+    subagents: turn.subagents.length,
+    runningTool,
+    totalItems:
+      turn.toolCalls.length +
+      turn.subagents.length +
+      (turn.thinking ? 1 : 0) +
+      (turn.plan?.length ? 1 : 0),
+  };
+}
+
+function ToolRowIcon({ kind }: { kind: ToolCallItem['kind'] }) {
+  switch (kind) {
+    case 'read':
+      return <FileText size={13} className="oc-tool-ico oc-tool-ico-read" />;
+    case 'edit':
+      return <FileEdit size={13} className="oc-tool-ico oc-tool-ico-edit" />;
+    case 'command':
+      return <Terminal size={13} className="oc-tool-ico oc-tool-ico-cmd" />;
+    case 'search':
+      return <Search size={13} className="oc-tool-ico oc-tool-ico-search" />;
+    case 'subagent':
+      return <Bot size={13} className="oc-tool-ico oc-tool-ico-agent" />;
+    default:
+      return <Wrench size={13} className="oc-tool-ico oc-tool-ico-other" />;
+  }
+}
+
+function toolDisplayLabel(tool: ToolCallItem): string {
+  switch (tool.kind) {
+    case 'read':
+      return 'Read';
+    case 'edit':
+      return 'Edit';
+    case 'command':
+      return 'Bash';
+    case 'search':
+      return 'Search';
+    case 'subagent':
+      return 'Subagent';
+    case 'mcp':
+      return 'MCP';
+    default:
+      return tool.name;
+  }
+}
+
+function extractCommandStringFromParams(parameters?: Record<string, unknown>): string | undefined {
+  if (!parameters) return undefined;
+  for (const key of ['CommandLine', 'command', 'cmd']) {
+    if (typeof parameters[key] === 'string' && (parameters[key] as string).trim()) {
+      return (parameters[key] as string).trim();
+    }
+  }
+  return undefined;
+}
+
+function extractCommandString(tool: ToolCallItem): string | undefined {
+  return extractCommandStringFromParams(tool.parameters);
+}
+
+function toolTargetPreview(tool: ToolCallItem): string {
+  if (tool.kind === 'command') {
+    const cmd = extractCommandString(tool);
+    if (cmd) return cmd;
+  }
+  if (tool.filePath) return tool.filePath;
+  const p = tool.parameters;
+  if (p) {
+    for (const key of ['Path', 'TargetFile', 'filePath', 'path', 'Query', 'query', 'pattern']) {
+      if (typeof p[key] === 'string' && (p[key] as string).trim()) {
+        return (p[key] as string).trim();
+      }
+    }
+  }
+  return tool.title;
+}
+
+const MinimalToolRow = React.memo(function MinimalToolRow({
+  sessionId,
+  turnId,
+  tool,
+  onOpenFile,
+  onLoadToolDetails,
+}: {
+  sessionId: string;
+  turnId: string;
+  tool: ToolCallItem;
+  onOpenFile: (path: string, line?: number) => void;
+  onLoadToolDetails?: (sessionId: string, turnId: string, toolId: string) => Promise<ToolCallDetails | null>;
+}) {
+  // OpenChamber 1:1: never auto-expand tool rows (even for diffs or errors).
+  const [expanded, setExpanded] = useState(false);
+  const [paramsOpen, setParamsOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [loadingDetails, setLoadingDetails] = useState(false);
+  const [loadedDetails, setLoadedDetails] = useState<ToolCallDetails | null>(null);
+  const detailsRequestedRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const effectiveOutput = tool.output ?? loadedDetails?.output;
+  const effectiveDiff = tool.diff ?? loadedDetails?.diff;
+  const effectiveParameters = loadedDetails?.parameters ?? tool.parameters;
+  const effectiveError = tool.error ?? loadedDetails?.error;
+
+  const stats = useMemo(
+    () => tool.diffStats ?? countDiffStats(effectiveDiff),
+    [tool.diffStats, effectiveDiff],
+  );
+  const commandStr = useMemo(
+    () => extractCommandStringFromParams(effectiveParameters),
+    [effectiveParameters],
+  );
+  const targetPreview = useMemo(() => toolTargetPreview(tool), [tool]);
+  const hasParams = Boolean(effectiveParameters && Object.keys(effectiveParameters).length > 0);
+  const needsDetails = Boolean(
+    (tool.hasOutput && !effectiveOutput) ||
+    (tool.hasDiff && !effectiveDiff) ||
+    (tool.hasParameters && !hasParams)
+  );
+  const hasBody = Boolean(
+    effectiveDiff ||
+    effectiveOutput ||
+    effectiveError ||
+    tool.hasOutput ||
+    tool.hasDiff ||
+    tool.hasParameters ||
+    commandStr ||
+    hasParams
+  );
+  const copyableText =
+    effectiveDiff ||
+    effectiveOutput ||
+    (effectiveError ? `${effectiveError.type}: ${effectiveError.message}` : '');
+
+  const requestDetailsOnce = useCallback(() => {
+    if (!onLoadToolDetails || detailsRequestedRef.current) return;
+    detailsRequestedRef.current = true;
+    setLoadingDetails(true);
+    onLoadToolDetails(sessionId, turnId, tool.id)
+      .then((details) => {
+        if (mountedRef.current && details) {
+          setLoadedDetails(details);
+        }
+      })
+      .catch(() => {
+        // Keep row interactive even if detail fetch fails
+      })
+      .finally(() => {
+        if (mountedRef.current) {
+          setLoadingDetails(false);
+        }
+      });
+  }, [onLoadToolDetails, sessionId, turnId, tool.id]);
+
+  const handleToggleExpand = () => {
+    if (!hasBody) return;
+    const nextExpanded = !expanded;
+    setExpanded(nextExpanded);
+    if (nextExpanded && needsDetails) {
+      requestDetailsOnce();
+    }
+  };
+
+  const handleToggleParams = () => {
+    const nextOpen = !paramsOpen;
+    setParamsOpen(nextOpen);
+    if (nextOpen && tool.hasParameters && !loadedDetails) {
+      requestDetailsOnce();
+    }
+  };
+
+  const handleCopyBody = () => {
+    if (!copyableText) return;
+    void navigator.clipboard.writeText(copyableText);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1400);
+  };
+
+  return (
+    <div className={`oc-act-row oc-act-status-${tool.status}`}>
+      <button
+        type="button"
+        className="oc-act-row-head"
+        disabled={!hasBody}
+        aria-expanded={hasBody ? expanded : undefined}
+        onClick={handleToggleExpand}
+      >
+        <span className="oc-act-row-icon">
+          {hasBody ? (
+            <>
+              <span className="oc-act-icon-rest">
+                <ToolRowIcon kind={tool.kind} />
+              </span>
+              <span className="oc-act-icon-hover">
+                {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              </span>
+            </>
+          ) : (
+            <ToolRowIcon kind={tool.kind} />
+          )}
+        </span>
+        <span className="oc-act-label">{toolDisplayLabel(tool)}</span>
+        <span className="oc-act-desc" title={targetPreview}>
+          {targetPreview}
+        </span>
+        {(stats.add > 0 || stats.del > 0) && (
+          <span className="oc-act-diffcount">
+            <span className="stat-add">+{stats.add}</span>{' '}
+            <span className="stat-del">−{stats.del}</span>
+          </span>
+        )}
+        <span className="oc-act-meta">
+          {tool.durationSeconds !== undefined && formatDuration(tool.durationSeconds)}
+          {tool.status === 'running' && <Loader2 size={12} className="spin" />}
+          {tool.status === 'done' && <Check size={12} className="oc-act-done-icon" />}
+          {tool.status === 'waiting_permission' && <ShieldAlert size={12} className="text-warn" />}
+          {tool.status === 'error' && <XCircle size={12} className="text-danger" />}
+          {tool.status === 'denied' && <XCircle size={12} className="text-warn" />}
+        </span>
+      </button>
+
+      {expanded && hasBody && (
+        <div className="oc-act-body">
+          {(tool.filePath || copyableText) && (
+            <div className="oc-act-body-bar">
+              {tool.filePath ? (
+                <button
+                  type="button"
+                  className="oc-link-btn"
+                  onClick={() => onOpenFile(tool.filePath!)}
+                >
+                  <FileTypeIcon path={tool.filePath} size={12.5} />
+                  <span>{tool.filePath}</span>
+                </button>
+              ) : (
+                <span />
+              )}
+              {copyableText && (
+                <button
+                  type="button"
+                  className="icon-btn xs"
+                  title="Copy tool output"
+                  aria-label="Copy tool output"
+                  onClick={handleCopyBody}
+                >
+                  {copied ? <Check size={12} /> : <Copy size={12} />}
+                </button>
+              )}
+            </div>
+          )}
+
+          {loadingDetails && (
+            <div className="oc-act-loading">
+              <Loader2 size={12} className="spin" />
+              <span>Loading…</span>
+            </div>
+          )}
+
+          {commandStr && (
+            <pre className="oc-act-cmd">
+              <code>$ {commandStr}</code>
+            </pre>
+          )}
+
+          {effectiveDiff && (
+            <pre className="oc-act-diff">
+              {effectiveDiff.split('\n').map((line, idx) => (
+                <div
+                  key={idx}
+                  className={
+                    line.startsWith('+') && !line.startsWith('+++')
+                      ? 'diff-inline-add'
+                      : line.startsWith('-') && !line.startsWith('---')
+                        ? 'diff-inline-del'
+                        : line.startsWith('@@')
+                          ? 'diff-inline-hunk'
+                          : ''
+                  }
+                >
+                  {line}
+                </div>
+              ))}
+            </pre>
+          )}
+
+          {effectiveOutput && !effectiveDiff && <pre className="oc-act-pre">{effectiveOutput}</pre>}
+
+          {effectiveError && (
+            <div className="tool-error-box">
+              <strong>{effectiveError.type}:</strong> {effectiveError.message}
+            </div>
+          )}
+
+          {hasParams && (
+            <div className="oc-act-params">
+              <button
+                type="button"
+                className="oc-act-params-toggle"
+                aria-expanded={paramsOpen}
+                onClick={handleToggleParams}
+              >
+                {paramsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                <span>Input</span>
+              </button>
+              {paramsOpen && (
+                <pre className="oc-act-pre">{JSON.stringify(effectiveParameters, null, 2)}</pre>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const ActivityFold = React.memo(function ActivityFold({
+  sessionId,
+  turn,
+  onOpenFile,
+  onLoadToolDetails,
+}: {
+  sessionId: string;
+  turn: MessageTurn;
+  onOpenFile: (path: string, line?: number) => void;
+  onLoadToolDetails?: (sessionId: string, turnId: string, toolId: string) => Promise<ToolCallDetails | null>;
+}) {
+  const summary = useMemo(() => summarizeTurnActivity(turn), [turn]);
+  // Always collapsed by default — never auto-expand.
+  const [expanded, setExpanded] = useState(false);
+  const [thinkingOpen, setThinkingOpen] = useState(false);
+
+  if (summary.totalItems === 0) return null;
+
+  const streaming = turn.status === 'streaming';
+  const toolCount = turn.toolCalls.length;
+  const toolSeconds = turn.toolCalls.reduce((sum, tc) => sum + (tc.durationSeconds ?? 0), 0);
+
+  const parts: string[] = [];
+  if (streaming && summary.runningTool) {
+    parts.push(`Running ${toolDisplayLabel(summary.runningTool)}`);
+    if (toolCount > 1) parts.push(`${toolCount} tools`);
+  } else {
+    if (summary.exploredCount > 0) {
+      parts.push(`Explored ${summary.exploredCount}`);
+    }
+    if (summary.commands > 0) {
+      parts.push(`Ran ${summary.commands} ${summary.commands === 1 ? 'command' : 'commands'}`);
+    }
+    if (summary.changedFiles > 0) {
+      parts.push(`Edited ${summary.changedFiles} ${summary.changedFiles === 1 ? 'file' : 'files'}`);
+    }
+    if (parts.length === 0 && toolCount > 0) {
+      parts.push(`${streaming ? 'Running' : 'Ran'} ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}`);
+    }
+  }
+  if (summary.subagents > 0) {
+    parts.push(`${summary.subagents} ${summary.subagents === 1 ? 'subagent' : 'subagents'}`);
+  }
+  if (parts.length === 0) {
+    parts.push(turn.thinking ? (streaming ? 'Thinking' : 'Thought') : 'Plan');
+  }
+  if (toolSeconds > 0 && !streaming) parts.push(formatDuration(toolSeconds));
+
+  return (
+    <div className="oc-activity-fold">
+      <button
+        type="button"
+        className={`oc-activity-trigger${streaming ? ' is-streaming' : ''}`}
+        aria-expanded={expanded}
+        onClick={() => setExpanded((e) => !e)}
+      >
+        <span className="oc-activity-lead-ico">
+          {streaming ? (
+            <Loader2 size={13} className="spin" />
+          ) : summary.changedFiles > 0 ? (
+            <FileEdit size={13} className="oc-tool-ico-edit" />
+          ) : summary.commands > 0 ? (
+            <Terminal size={13} className="oc-tool-ico-cmd" />
+          ) : turn.thinking && toolCount === 0 ? (
+            <Brain size={13} className="oc-tool-ico-think" />
+          ) : (
+            <Layers size={13} className="oc-tool-ico-read" />
+          )}
+        </span>
+        <span className="oc-activity-summary">{parts.join(' \u00b7 ')}</span>
+        {(summary.additions > 0 || summary.deletions > 0) && (
+          <span className="oc-activity-changes">
+            <span className="stat-add">+{summary.additions}</span>{' '}
+            <span className="stat-del">{'\u2212'}{summary.deletions}</span>
+          </span>
+        )}
+        <span className="oc-activity-chev">
+          {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </span>
+      </button>
+
+      {expanded && (
+        <div className="oc-activity-rail">
+          {turn.thinking && (
+            <div className="oc-act-row">
+              <button
+                type="button"
+                className="oc-act-row-head"
+                aria-expanded={thinkingOpen}
+                onClick={() => setThinkingOpen((o) => !o)}
+              >
+                <span className="oc-act-row-icon">
+                  <span className="oc-act-icon-rest">
+                    <Brain size={13} className="oc-tool-ico oc-tool-ico-think" />
+                  </span>
+                  <span className="oc-act-icon-hover">
+                    {thinkingOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  </span>
+                </span>
+                <span className="oc-act-label">Thinking</span>
+                <span className="oc-act-desc">
+                  {turn.thinking.replace(/\s+/g, ' ').trim().slice(0, 140)}
+                </span>
+              </button>
+              {thinkingOpen && <pre className="oc-act-body oc-act-pre">{turn.thinking}</pre>}
+            </div>
+          )}
+
+          {turn.plan && turn.plan.length > 0 && (
+            <div className="oc-act-plan">
+              {turn.plan.map((step) => (
+                <div key={step.id} className={`plan-step plan-${step.status}`}>
+                  {step.status === 'completed' ? (
+                    <CheckCircle2 size={12} className="text-ok" />
+                  ) : step.status === 'in_progress' ? (
+                    <Loader2 size={12} className="spin" />
+                  ) : (
+                    <Circle size={12} />
+                  )}
+                  <span>{step.title}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {turn.subagents.map((sa) => (
+            <div key={sa.id} className="oc-act-row">
+              <div className="oc-act-row-head static">
+                <span className="oc-act-row-icon">
+                  <Bot size={13} />
+                </span>
+                <span className="oc-act-label">{sa.role}</span>
+                {sa.model && <span className="oc-badge">{sa.model}</span>}
+                <span className="oc-act-desc">{sa.summary || sa.typeName}</span>
+                <span className="oc-act-meta">
+                  {sa.status === 'running' ? (
+                    <Loader2 size={12} className="spin" />
+                  ) : (
+                    <CheckCircle2 size={12} className="text-ok" />
+                  )}
+                </span>
+              </div>
+            </div>
+          ))}
+
+          {turn.toolCalls.map((tc) => (
+            <MinimalToolRow
+              key={tc.id}
+              sessionId={sessionId}
+              turnId={turn.id}
+              tool={tc}
+              onOpenFile={onOpenFile}
+              onLoadToolDetails={onLoadToolDetails}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
+function TurnError({ message }: { message: string }) {
+  const missingCli = /ENOENT/.test(message) && /agy/i.test(message);
+  const summary = missingCli
+    ? 'Could not start the Antigravity CLI. Check that agy is installed.'
+    : message.split('\n')[0].slice(0, 200);
+  const hasDetails = missingCli || message.length > summary.length;
+  return (
+    <div className="turn-error" role="alert">
+      <AlertCircle size={16} className="turn-error-icon" />
+      <div className="turn-error-body">
+        <span>{summary}</span>
+        {hasDetails && (
+          <details className="turn-error-details">
+            <summary>Details</summary>
+            <pre>{message}</pre>
+          </details>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const TurnView = React.memo(function TurnView({
+  sessionId,
+  turn,
+  userTurnRef,
+  onFork,
+  onRewind,
+  onSubmitUiAnswer,
+  onRunShellCommand,
+  onOpenFile,
+  onOpenImage,
+  onLoadToolDetails,
+}: {
+  sessionId: string;
+  turn: MessageTurn;
+  userTurnRef?: React.RefObject<HTMLElement | null>;
+  onFork: (turnId: string) => void;
+  onRewind: (turnId: string) => void;
+  onSubmitUiAnswer: (summary: string, data: Record<string, unknown>) => void;
+  onRunShellCommand: (cmd: string) => void;
+  onOpenFile: (path: string, line?: number) => void;
+  onOpenImage: (img: ImageAttachment) => void;
+  onLoadToolDetails?: (sessionId: string, turnId: string, toolId: string) => Promise<ToolCallDetails | null>;
+}) {
+  const [copied, setCopied] = useState(false);
+  const [statsOpen, setStatsOpen] = useState(false);
+
+  const handleCopy = () => {
+    if (!turn.content) return;
+    void navigator.clipboard.writeText(turn.content).catch(() => {});
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
+  };
+
+  if (turn.role === 'user') {
+    const hasImages = Boolean(turn.images && turn.images.length > 0);
+    const hideDefaultImagePlaceholder =
+      hasImages && turn.content.trim() === 'Please inspect the attached image(s).';
+    const showCopy = !hideDefaultImagePlaceholder && Boolean(turn.content.trim());
+
+    return (
+      <article ref={userTurnRef} className="turn turn-user">
+        <div className="user-bubble">
+          {hasImages && (
+            <div className="user-bubble-images">
+              {turn.images!.map((img) => (
+                <button
+                  key={img.id}
+                  type="button"
+                  className="user-image-btn"
+                  title={img.name}
+                  aria-label={`View attached image ${img.name}`}
+                  onClick={() => onOpenImage(img)}
+                >
+                  <img
+                    src={`data:${img.mimeType};base64,${img.dataBase64}`}
+                    alt={img.name}
+                    className="user-image-thumb"
+                  />
+                </button>
+              ))}
+            </div>
+          )}
+          {!hideDefaultImagePlaceholder && turn.content && (
+            <div className="user-bubble-text">{turn.content}</div>
+          )}
+          {turn.attachments && turn.attachments.length > 0 && (
+            <div className="attachment-chips">
+              {turn.attachments.map((att) => (
+                <button
+                  key={att}
+                  type="button"
+                  className="attachment-chip clickable"
+                  title={`Open ${att}`}
+                  onClick={() => onOpenFile(att)}
+                >
+                  <FileTypeIcon path={att} size={12.5} />
+                  <span>{att.split('/').pop() || att}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        {showCopy && (
+          <div className={`user-turn-actions${copied ? ' is-copied' : ''}`}>
+            <button
+              type="button"
+              className={`turn-action-btn${copied ? ' is-copied' : ''}`}
+              title={copied ? 'Copied' : 'Copy message'}
+              aria-label="Copy message"
+              onClick={handleCopy}
+            >
+              {copied ? <Check size={13.5} /> : <Copy size={13.5} />}
+            </button>
+          </div>
+        )}
+      </article>
+    );
+  }
+
+  const hasActivity =
+    turn.toolCalls.length > 0 ||
+    turn.subagents.length > 0 ||
+    Boolean(turn.thinking) ||
+    Boolean(turn.plan?.length);
+
+  const tokPerSec =
+    turn.usage && turn.durationSeconds && turn.durationSeconds > 0.1
+      ? Math.round((turn.usage.outputTokens + turn.usage.thinkingTokens) / turn.durationSeconds)
+      : undefined;
+  const cacheHit = turn.usage
+    ? Math.round(computeCacheHitRate(turn.usage.inputTokens, turn.usage.cacheReadTokens) * 100)
+    : 0;
+
+  return (
+    <article className="turn turn-assistant">
+      {hasActivity && (
+        <ActivityFold
+          sessionId={sessionId}
+          turn={turn}
+          onOpenFile={onOpenFile}
+          onLoadToolDetails={onLoadToolDetails}
+        />
+      )}
+      {hasActivity && turn.content && <div className="oc-turn-divider" />}
+
+      {turn.content && (
+        <div className="assistant-content">
+          <MarkdownView
+            content={turn.content}
+            interactive={turn.status === 'done'}
+            onSubmitUiAnswer={onSubmitUiAnswer}
+            onRunCommand={onRunShellCommand}
+            onOpenFile={onOpenFile}
+          />
+        </div>
+      )}
+
+      {turn.status === 'streaming' && !turn.content && !hasActivity && (
+        <div className="streaming-placeholder">
+          <Loader2 size={14} className="spin" />
+          <span>Thinking…</span>
+        </div>
+      )}
+
+      {turn.error && <TurnError message={turn.error} />}
+
+      {turn.status !== 'streaming' && (
+        <footer className="turn-footer">
+          <div className="turn-footer-meta">
+            {turn.model && (
+              <span className="turn-meta-item turn-meta-model">
+                <Sparkles size={11.5} className="turn-meta-ico" aria-hidden="true" />
+                <span>{turn.model}</span>
+              </span>
+            )}
+            {turn.mode && <span className="turn-meta-item">{turn.mode}</span>}
+            {turn.durationSeconds !== undefined && (
+              <span className="turn-meta-item">
+                <Clock size={11} className="turn-meta-ico" aria-hidden="true" />
+                <span>{formatDuration(turn.durationSeconds)}</span>
+              </span>
+            )}
+            {tokPerSec !== undefined && (
+              <span className="turn-meta-item">
+                <Zap size={11} className="turn-meta-ico" aria-hidden="true" />
+                <span>{tokPerSec} tok/s</span>
+              </span>
+            )}
+            {turn.createdAt && (
+              <span className="turn-meta-item">
+                {new Date(turn.createdAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+              </span>
+            )}
+            {turn.status === 'canceled' && <span className="turn-stopped">Stopped</span>}
+          </div>
+
+          <div className="turn-footer-actions">
+            {turn.content && (
+              <button
+                type="button"
+                className={`turn-action-btn${copied ? ' is-copied' : ''}`}
+                title="Copy response"
+                aria-label="Copy response"
+                onClick={handleCopy}
+              >
+                {copied ? <Check size={14} /> : <Copy size={14} />}
+              </button>
+            )}
+            <button
+              type="button"
+              className="turn-action-btn"
+              title="Fork from here"
+              aria-label="Fork session from this turn"
+              onClick={() => onFork(turn.id)}
+            >
+              <GitFork size={14} />
+            </button>
+            <button
+              type="button"
+              className="turn-action-btn"
+              title="Rewind to here"
+              aria-label="Rewind session to this turn"
+              onClick={() => onRewind(turn.id)}
+            >
+              <RotateCcw size={14} />
+            </button>
+            {turn.usage && (
+              <button
+                type="button"
+                className={`turn-action-btn ${statsOpen ? 'active' : ''}`}
+                title="Token stats"
+                aria-label="Token stats"
+                aria-pressed={statsOpen}
+                onClick={() => setStatsOpen((o) => !o)}
+              >
+                <BarChart2 size={14} />
+              </button>
+            )}
+          </div>
+        </footer>
+      )}
+
+      {statsOpen && turn.usage && (
+        <div className="oc-box oc-turn-stats-drawer">
+          <div>
+            <span>Input</span>
+            <strong>{formatTokens(turn.usage.inputTokens + turn.usage.cacheReadTokens)}</strong>
+          </div>
+          <div>
+            <span>Output</span>
+            <strong>{formatTokens(turn.usage.outputTokens)}</strong>
+          </div>
+          <div>
+            <span>Reasoning</span>
+            <strong>{formatTokens(turn.usage.thinkingTokens)}</strong>
+          </div>
+          <div>
+            <span>Cache read</span>
+            <strong className={cacheHit >= 50 ? 'text-ok' : ''}>
+              {formatTokens(turn.usage.cacheReadTokens)} ({cacheHit}%)
+            </strong>
+          </div>
+          <div>
+            <span>Steps</span>
+            <strong>{turn.toolCalls.length + 1}</strong>
+          </div>
+          {tokPerSec !== undefined && (
+            <div>
+              <span>Speed</span>
+              <strong>~{tokPerSec} tok/s</strong>
+            </div>
+          )}
+        </div>
+      )}
+    </article>
+  );
+});
+
+export const ChatTimeline = React.memo(function ChatTimeline({
+  session,
+  workspaceName,
+  onForkFromTurn,
+  onRewindToTurn,
+  onSubmitUiAnswer,
+  onRunShellCommand,
+  onOpenFile,
+  onPickStarter,
+  onLoadToolDetails,
+}: ChatTimelineProps) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const topSentinelRef = useRef<HTMLDivElement>(null);
+  const lastUserTurnRef = useRef<HTMLElement>(null);
+  const savedScrollRef = useRef<Map<string, number>>(new Map());
+  const prevSessionIdRef = useRef<string | null>(null);
+  const prevUserTurnCountRef = useRef<number>(0);
+  const readySessionIdRef = useRef<string | null>(null);
+  const pendingPrependRef = useRef<{
+    sessionId: string | null;
+    prevScrollHeight: number;
+    prevScrollTop: number;
+  } | null>(null);
+
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<ImageAttachment | null>(null);
+
+  const sessionId = session?.id ?? null;
+  const [windowState, setWindowState] = useState<{ sessionId: string | null; count: number }>({
+    sessionId,
+    count: INITIAL_VISIBLE_TURNS,
+  });
+  const visibleCount =
+    windowState.sessionId === sessionId ? windowState.count : INITIAL_VISIBLE_TURNS;
+
+  const turns = session?.turns ?? [];
+  const totalTurns = turns.length;
+  const hiddenTurnCount = Math.max(0, totalTurns - visibleCount);
+  const visibleTurns = useMemo(
+    () => (hiddenTurnCount > 0 ? turns.slice(hiddenTurnCount) : turns),
+    [turns, hiddenTurnCount],
+  );
+
+  const userTurnCount = useMemo(
+    () => turns.reduce((acc, t) => (t.role === 'user' ? acc + 1 : acc), 0),
+    [turns],
+  );
+  const lastUserTurnId = useMemo(() => {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (turns[i].role === 'user') return turns[i].id;
+    }
+    return null;
+  }, [turns]);
+  const isStreaming = session?.status === 'running' || session?.status === 'waiting_permission';
+
+  const updateScrollIndicator = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) {
+      setShowScrollBottom(false);
+      return;
+    }
+    if (sessionId) {
+      savedScrollRef.current.set(sessionId, el.scrollTop);
+    }
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowScrollBottom(distanceFromBottom > 120);
+  }, [sessionId]);
+
+  const loadEarlier = useCallback(() => {
+    if (hiddenTurnCount <= 0) return;
+    const el = scrollRef.current;
+    if (el && !pendingPrependRef.current) {
+      pendingPrependRef.current = {
+        sessionId,
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop,
+      };
+    }
+    setWindowState((prev) => {
+      const base = prev.sessionId === sessionId ? prev.count : INITIAL_VISIBLE_TURNS;
+      return { sessionId, count: base + VISIBLE_TURNS_STEP };
+    });
+  }, [hiddenTurnCount, sessionId]);
+
+  useLayoutEffect(() => {
+    const pending = pendingPrependRef.current;
+    const el = scrollRef.current;
+    if (!pending || !el) {
+      pendingPrependRef.current = null;
+      return;
+    }
+    pendingPrependRef.current = null;
+    if (pending.sessionId !== sessionId) return;
+    const delta = el.scrollHeight - pending.prevScrollHeight;
+    if (delta > 0) {
+      el.scrollTop = pending.prevScrollTop + delta;
+    }
+    updateScrollIndicator();
+  }, [visibleTurns.length, sessionId, updateScrollIndicator]);
+
+  useEffect(() => {
+    const root = scrollRef.current;
+    const sentinel = topSentinelRef.current;
+    if (!root || !sentinel || hiddenTurnCount <= 0) return;
+    if (typeof IntersectionObserver === 'undefined') return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (
+          entry?.isIntersecting &&
+          readySessionIdRef.current === sessionId &&
+          !pendingPrependRef.current &&
+          root.scrollHeight > root.clientHeight &&
+          root.scrollTop <= 160
+        ) {
+          loadEarlier();
+        }
+      },
+      { root, rootMargin: '120px 0px 0px 0px', threshold: 0 },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hiddenTurnCount, sessionId, loadEarlier]);
+
+  // OpenChamber 1:1 scroll handling:
+  // - Restore saved scroll position on session switch (or land at bottom once on first open).
+  // - Scroll to the new user prompt ONCE when the user sends a message.
+  // - NEVER auto-scroll when the agent starts streaming, appends text, or runs tool calls.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!sessionId || !el) {
+      prevSessionIdRef.current = sessionId;
+      prevUserTurnCountRef.current = userTurnCount;
+      readySessionIdRef.current = null;
+      setShowScrollBottom(false);
+      return;
+    }
+
+    if (prevSessionIdRef.current !== sessionId) {
+      prevSessionIdRef.current = sessionId;
+      prevUserTurnCountRef.current = userTurnCount;
+      readySessionIdRef.current = null;
+      pendingPrependRef.current = null;
+      setWindowState((prev) =>
+        prev.sessionId === sessionId ? prev : { sessionId, count: INITIAL_VISIBLE_TURNS },
+      );
+      const saved = savedScrollRef.current.get(sessionId);
+      window.requestAnimationFrame(() => {
+        if (!scrollRef.current) return;
+        if (saved !== undefined) {
+          scrollRef.current.scrollTop = saved;
+        } else {
+          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
+        readySessionIdRef.current = sessionId;
+        updateScrollIndicator();
+      });
+      return;
+    }
+
+    readySessionIdRef.current = sessionId;
+
+    if (userTurnCount > prevUserTurnCountRef.current) {
+      prevUserTurnCountRef.current = userTurnCount;
+      window.requestAnimationFrame(() => {
+        lastUserTurnRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+      return;
+    }
+
+    prevUserTurnCountRef.current = userTurnCount;
+  }, [sessionId, userTurnCount, updateScrollIndicator]);
+
+  // Keep the jump-to-bottom button accurate when content grows below the fold (without scrolling!).
+  useEffect(() => {
+    updateScrollIndicator();
+  }, [
+    turns.length,
+    turns.at(-1)?.content.length,
+    turns.at(-1)?.toolCalls.length,
+    updateScrollIndicator,
+  ]);
+
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxImage(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightboxImage]);
+
+  const scrollToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  }, []);
+
+  if (!session || session.turns.length === 0) {
+    return (
+      <div className="timeline-wrap">
+        <div className="timeline-scroll">
+          <div className="oc-draft-hero">
+            <Logo size={56} className="oc-draft-logo" />
+            <h2 className="oc-draft-title">What are we working on?</h2>
+            <p className="oc-draft-sub">{workspaceName}</p>
+            {onPickStarter && (
+              <div className="oc-starter-grid">
+                {STARTERS.map((st) => (
+                  <button
+                    key={st.title}
+                    type="button"
+                    className="oc-starter-card"
+                    onClick={() => onPickStarter(st.prompt)}
+                  >
+                    <span className="oc-starter-title">{st.title}</span>
+                    <span className="oc-starter-hint">{st.hint}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="timeline-wrap">
+      <div ref={scrollRef} className="timeline-scroll" onScroll={updateScrollIndicator}>
+        <div className="chat-message-column timeline-inner">
+          {hiddenTurnCount > 0 && (
+            <div className="oc-load-earlier-wrap">
+              <div ref={topSentinelRef} className="oc-top-sentinel" aria-hidden="true" />
+              <button
+                type="button"
+                className="oc-load-earlier-btn"
+                onClick={loadEarlier}
+              >
+                Show earlier messages ({hiddenTurnCount} remaining)
+              </button>
+            </div>
+          )}
+          {visibleTurns.map((turn) => (
+            <TurnView
+              key={turn.id}
+              sessionId={session.id}
+              turn={turn}
+              userTurnRef={turn.id === lastUserTurnId ? lastUserTurnRef : undefined}
+              onFork={onForkFromTurn}
+              onRewind={onRewindToTurn}
+              onSubmitUiAnswer={onSubmitUiAnswer}
+              onRunShellCommand={onRunShellCommand}
+              onOpenFile={onOpenFile}
+              onOpenImage={setLightboxImage}
+              onLoadToolDetails={onLoadToolDetails}
+            />
+          ))}
+        </div>
+      </div>
+
+      {showScrollBottom && (
+        <button
+          type="button"
+          className={`oc-scroll-bottom-btn ${isStreaming ? 'streaming' : ''}`}
+          onClick={scrollToBottom}
+          title="Jump to latest"
+          aria-label="Jump to latest messages"
+        >
+          <ArrowDown size={15} strokeWidth={2} />
+          {isStreaming && <span className="oc-scroll-bottom-dot" aria-hidden="true" />}
+        </button>
+      )}
+
+      {lightboxImage && (
+        <div
+          className="oc-lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightboxImage.name}
+          onClick={() => setLightboxImage(null)}
+        >
+          <div className="oc-lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <div className="oc-lightbox-head">
+              <span className="oc-lightbox-name">{lightboxImage.name}</span>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Close image preview"
+                onClick={() => setLightboxImage(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <img
+              src={`data:${lightboxImage.mimeType};base64,${lightboxImage.dataBase64}`}
+              alt={lightboxImage.name}
+              className="oc-lightbox-img"
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});

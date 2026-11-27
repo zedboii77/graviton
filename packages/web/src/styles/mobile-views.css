@@ -1,0 +1,215 @@
+/* =========================================================
+   Mobile / touch refinements for secondary pages, right-panel
+   surfaces and modals. Loaded after app.css + openui.css.
+   ========================================================= */
+
+/* ---------- Touch: hover-only affordances get a visible alternative ---------- */
+
+@media (max-width: 860px) {
+  /* ---------- Form controls: >=16px avoids iOS focus-zoom; >=40px tap targets ---------- */
+  .modal-card .field-input,
+.modal-card .field-select,
+.workspace-page .field-input,
+.workspace-page .field-select,
+.oc-context-panel .field-input,
+.oc-context-panel .field-select,
+.oc-context-panel textarea,
+.palette-input,
+.terminal-command-input,
+.notes-textarea,
+.notes-panel-textarea,
+.file-editor-textarea,
+.cli-raw-textarea {
+    font-size: 16px;
+  }
+
+  .modal-card .field-input,
+.modal-card .field-select,
+.workspace-page .field-input,
+.workspace-page .field-select,
+.oc-context-panel input.field-input,
+.oc-context-panel .field-select {
+    min-height: 40px;
+  }
+
+  .modal-card .btn,
+.workspace-page .btn,
+.oc-context-panel .btn:not(.xs) {
+    min-height: 40px;
+  }
+  .oc-context-panel .btn.xs,
+.workspace-page .btn.xs { min-height: 34px; padding-inline: 10px; }
+  .oc-context-panel .icon-btn,
+  .modal-card .icon-btn { min-width: 40px; min-height: 40px; }
+  .oc-context-panel .icon-btn.xs { min-width: 36px; min-height: 36px; }
+
+  /* ---------- Modals -> full-screen sheets ---------- */
+  .modal-backdrop {
+    padding: 0;
+    align-items: stretch;
+    justify-content: stretch;
+  }
+  .modal-backdrop.palette-backdrop {
+    align-items: stretch;
+  }
+  .modal-card,
+  .palette-card,
+  .shortcuts-modal {
+    max-width: none;
+    width: 100%;
+    height: 100%;
+    max-height: none;
+    border-radius: 0;
+    border: none;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+  .modal-header {
+    padding: 8px 8px 8px 14px;
+    flex-shrink: 0;
+  }
+  .modal-title-row { min-width: 0; }
+  .modal-title-row h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .modal-header > .btn,
+  .modal-header > .icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+    flex-shrink: 0;
+  }
+  .modal-body { -webkit-overflow-scrolling: touch; overscroll-behavior: contain; min-height: 0; }
+
+  /* Settings */
+  .settings-tabs {
+    padding: 6px 10px 0;
+    gap: 4px;
+    overflow-x: auto;
+    flex-shrink: 0;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .settings-tabs::-webkit-scrollbar { display: none; }
+  .settings-tab {
+    flex: 0 0 auto;
+    min-height: 42px;
+    white-space: nowrap;
+  }
+  .settings-body { padding: 14px; gap: 14px; }
+  .settings-actions { flex-wrap: wrap; }
+  .settings-actions .btn { flex: 1 1 auto; }
+  .settings-auth-key-row,
+  .settings-auth-row,
+  .cli-rule-input-row,
+  .cli-mcp-add-row { flex-wrap: wrap; }
+  .settings-auth-key-row .field-input,
+  .cli-rule-input-row .field-input,
+  .cli-mcp-add-row .field-input { flex: 1 1 160px; min-width: 0; }
+  .cli-settings-topbar { flex-wrap: wrap; }
+  .cli-settings-path,
+  .workspace-row-path { overflow-wrap: anywhere; word-break: break-word; }
+  .runtime-status-row { flex-wrap: wrap; gap: 4px 10px; }
+
+  /* Command palette */
+  .palette-search-row { padding: 6px 10px 6px 14px; min-height: 52px; }
+  .palette-input { min-width: 0; text-overflow: ellipsis; }
+  .palette-results { padding: 6px; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+  .palette-item { min-height: 48px; }
+  .palette-footer { flex-wrap: wrap; gap: 6px 12px; padding-bottom: 10px; }
+  .palette-footer-hints { flex-wrap: wrap; gap: 6px 12px; }
+
+  /* Shortcuts: stack label above/beside keys without overlap */
+  .shortcuts-body { padding: 14px; }
+  .oc-ui-kv.shortcuts-list { display: flex; flex-direction: column; grid-template-columns: none; max-width: none; width: 100%; gap: 4px; }
+  .shortcuts-row { min-height: 36px; }
+  .oc-ui-kv.shortcuts-list .shortcuts-row { display: flex; flex-wrap: nowrap; align-items: center; gap: 10px; min-width: 0; }
+  .shortcuts-row .oc-ui-kv-term { min-width: 0; flex: 1 1 auto; }
+  .shortcuts-row .oc-ui-kv-text { flex-shrink: 1; min-width: 0; padding-left: 0; text-align: left; overflow-wrap: anywhere; color: inherit; font-weight: inherit; }
+  .shortcuts-row .oc-ui-kv-leader { min-width: 8px; }
+  .shortcuts-keys { flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+
+  /* ---------- Workspace pages ---------- */
+  .workspace-page { padding: 14px 14px calc(28px + env(safe-area-inset-bottom, 0px)); gap: 14px; }
+  .workspace-page-header { align-items: flex-start; }
+  .workspace-page-title-group { min-width: 0; }
+  .workspace-page-title-group h2 { font-size: 17px; flex-wrap: wrap; }
+  .workspace-page-actions { flex-wrap: wrap; width: 100%; }
+  .oc-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stats-lower-grid { grid-template-columns: minmax(0, 1fr); }
+  .stats-bar-chart { overflow-x: auto; }
+  .model-usage-top { flex-wrap: wrap; align-items: flex-start; }
+  .model-usage-name { min-width: 0; overflow-wrap: anywhere; }
+  .model-usage-meta { white-space: normal; }
+  .skills-source-pills .btn,
+  .skills-source-pills button { min-height: 36px; }
+  .pill-toggle { min-height: 40px; padding-inline: 14px; }
+  .workspace-row { flex-wrap: wrap; }
+  .workspace-row-info { flex: 1 1 180px; }
+  .workspace-row-title { flex-wrap: wrap; }
+  .archive-search-wrap { min-width: 0; width: 100%; }
+  .archive-row { flex-wrap: wrap; gap: 8px; }
+  .archive-row-main { min-width: 0; flex: 1 1 200px; }
+  .archive-row-actions { flex-wrap: wrap; }
+  .archive-row-title { overflow-wrap: anywhere; }
+  .skills-toolbar,
+  .mcp-toolbar { flex-direction: column; align-items: stretch; gap: 8px; }
+  .skills-toolbar > *,
+  .mcp-toolbar > * { min-width: 0; }
+  .skills-source-pills { overflow-x: auto; scrollbar-width: none; flex-wrap: nowrap; }
+  .skills-source-pills::-webkit-scrollbar { display: none; }
+  .skills-source-pills > * { flex: 0 0 auto; }
+  .skills-grid { grid-template-columns: minmax(0, 1fr); }
+  .skill-card-head { flex-wrap: wrap; }
+  .skill-card-title-wrap { min-width: 0; flex-wrap: wrap; }
+  .skill-card-name,
+  .mcp-card-name { overflow-wrap: anywhere; }
+  .mcp-command-box,
+  .skill-card-path { overflow-wrap: anywhere; }
+  .workspace-page table,
+  .workspace-page .oc-table-wrap { max-width: 100%; }
+
+  /* ---------- Right panel: shared ---------- */
+  .oc-context-panel-body { min-width: 0; }
+  .panel-split { overflow-y: auto; overflow-x: hidden; }
+  .panel-empty { padding: 28px 16px; }
+
+  .diff-ln { width: 36px; padding-inline: 4px; }
+
+  /* File explorer: tree above editor */
+  .file-search-input { font-size: 16px; padding-block: 8px; }
+  .file-search-icon { top: 12px; }
+  .file-viewer { flex: 1 0 auto; min-height: 55vh; }
+  .file-viewer-header { padding: 8px 10px; }
+  .file-breadcrumb { overflow-wrap: anywhere; min-width: 0; }
+  .file-viewer-actions { width: 100%; }
+  .file-viewer-body { overflow: auto; -webkit-overflow-scrolling: touch; }
+  .file-editor-textarea { min-height: 50vh; }
+  .code-viewer-table { width: max-content; min-width: 100%; }
+
+  /* Terminal */
+  .terminal-shell-tabs { overflow-x: auto; scrollbar-width: none; }
+  .terminal-quick-bar { padding: 6px 10px; }
+  .terminal-quick-btn { min-height: 34px; padding-inline: 10px; }
+  .terminal-cwd-badge { max-width: 100%; }
+  .terminal-output { overflow-x: auto; overflow-wrap: anywhere; -webkit-overflow-scrolling: touch; }
+  .terminal-input-bar {
+    padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+    flex-wrap: nowrap;
+  }
+  .terminal-command-input { flex: 1 1 auto; min-width: 0; min-height: 42px; }
+  .terminal-input-bar .btn { flex: 0 0 auto; min-height: 42px; }
+
+  /* Notes */
+  .notes-panel-header,
+  .notes-panel-head { flex-wrap: wrap; gap: 8px; padding: 8px 10px; }
+  .notes-panel-actions { flex-wrap: wrap; width: 100%; }
+  .notes-panel-body { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  .notes-textarea,
+  .notes-panel-textarea { min-height: 40vh; }
+  .notes-preview-scroll { overflow-wrap: anywhere; }
+}
+
+@media (max-width: 400px) {
+  .oc-stat-grid { gap: 8px; }
+  .stat-kpi-value { font-size: 20px; }
+}

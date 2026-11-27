@@ -1,0 +1,2628 @@
+import {
+  Suspense,
+  lazy,
+  startTransition,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  DEFAULT_MODELS,
+  findModelDescriptor,
+  type AccountQuotaSnapshot,
+  type AntigravityAuthMethod,
+  type AntigravityCliSettings,
+  type ChatWidth,
+  type ExecutionMode,
+  type FileTreeNode,
+  type ImageAttachment,
+  type McpServerDescriptor,
+  type MessageTurn,
+  type QuoteContext,
+  type ReasoningEffort,
+  type RuntimeStatus,
+  type ServerEvent,
+  type Session,
+  type SessionStatus,
+  type SessionSummary,
+  type SkillDescriptor,
+  type ToolCallDetails,
+  type ToolCallItem,
+  type WorkspaceProject,
+  type WorkspaceStats,
+} from '@graviton/shared';
+import {
+  FileCode2,
+  Maximize2,
+  Minimize2,
+  NotebookPen,
+  PieChart,
+  Terminal,
+  X,
+} from 'lucide-react';
+import { api, HarnessSocket } from './lib/api';
+import { applyThemePalette } from './lib/theme';
+import { Sidebar, type ActivePage } from './components/Sidebar';
+import { TopBar } from './components/TopBar';
+import { ContextPanelRail, type ContextSurfaceId } from './components/ContextPanelRail';
+import { ChatTimeline } from './components/ChatTimeline';
+import { Composer } from './components/Composer';
+import { ContextInspector } from './components/ContextInspector';
+import { RuntimeNotice } from './components/RuntimeNotice';
+import { Logo } from './components/Logo';
+import type { TerminalShellEntry } from './components/TerminalPanel';
+
+const FileExplorer = lazy(() =>
+  import('./components/FileExplorer').then((m) => ({ default: m.FileExplorer })),
+);
+const TerminalPanel = lazy(() =>
+  import('./components/TerminalPanel').then((m) => ({ default: m.TerminalPanel })),
+);
+const NotesPanel = lazy(() =>
+  import('./components/NotesPanel').then((m) => ({ default: m.NotesPanel })),
+);
+const ShortcutsModal = lazy(() =>
+  import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })),
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
+);
+const StatsView = lazy(() =>
+  import('./components/StatsView').then((m) => ({ default: m.StatsView })),
+);
+const ArchiveView = lazy(() =>
+  import('./components/ArchiveView').then((m) => ({ default: m.ArchiveView })),
+);
+const SkillsMcpView = lazy(() =>
+  import('./components/SkillsMcpView').then((m) => ({ default: m.SkillsMcpView })),
+);
+
+interface ToastItem {
+  id: string;
+  kind: 'info' | 'success' | 'warning' | 'error';
+  text: string;
+}
+
+interface PendingOptimisticSend {
+  optUserId: string;
+  optAssistantId: string;
+  prompt: string;
+}
+
+interface BufferedTurnDelta {
+  sessionId: string;
+  turnId: string;
+  textDelta: string;
+  thinkingDelta: string;
+}
+
+const OPT_TURN_PREFIX = '__optimistic__';
+const MOBILE_QUERY = '(max-width: 860px)';
+
+function useIsMobile(): boolean {
+  const [isMobile, setIsMobile] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia(MOBILE_QUERY).matches,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia(MOBILE_QUERY);
+    const onChange = () => setIsMobile(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+  return isMobile;
+}
+
+const SURFACE_TABS: Array<{ id: ContextSurfaceId; icon: typeof PieChart }> = [
+  { id: 'context', icon: PieChart },
+  { id: 'files', icon: FileCode2 },
+  { id: 'terminal', icon: Terminal },
+  { id: 'notes', icon: NotebookPen },
+];
+
+const SURFACE_LABELS: Record<ContextSurfaceId, string> = {
+  context: 'Context',
+  files: 'Files',
+  terminal: 'Terminal',
+  notes: 'Notes',
+};
+
+const PANEL_OPEN_KEY = 'graviton-panel-open';
+const PANEL_SURFACE_KEY = 'graviton-panel-surface';
+const SURFACE_IDS: ContextSurfaceId[] = ['context', 'files', 'terminal', 'notes'];
+
+function readStored(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStored(key: string, value: string) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    /* storage unavailable (private mode); the choice just will not persist */
+  }
+}
+
+function readLastSurface(): ContextSurfaceId {
+  const saved = readStored(PANEL_SURFACE_KEY);
+  return SURFACE_IDS.includes(saved as ContextSurfaceId) ? (saved as ContextSurfaceId) : 'context';
+}
+
+function parseFileTarget(raw: string, explicitLine?: number): { path: string; line?: number } {
+  let clean = raw.trim();
+  if (/^file:\/\//i.test(clean)) {
+    try {
+      const u = new URL(clean);
+      const hash = u.hash || '';
+      let p = decodeURIComponent(u.pathname);
+      if (/^\/[A-Za-z]:\//.test(p)) p = p.slice(1);
+      clean = p + hash;
+    } catch {
+      clean = clean.replace(/^file:\/\//i, '');
+    }
+  }
+  let line = explicitLine;
+  const hashMatch = clean.match(/^(.*?)#L(\d+)(?:-L?\d+)?$/i);
+  if (hashMatch) {
+    clean = hashMatch[1];
+    if (line === undefined) line = Number.parseInt(hashMatch[2], 10);
+  }
+  const colonMatch = clean.match(/^(.*?):(\d+)(?:-\d+)?$/);
+  if (colonMatch) {
+    clean = colonMatch[1];
+    if (line === undefined) line = Number.parseInt(colonMatch[2], 10);
+  }
+  clean = clean.replace(/^\.\//, '');
+  return { path: clean, line };
+}
+
+function deriveOptimisticTitle(prompt: string): string {
+  const clean = prompt.replace(/\s+/g, ' ').trim();
+  if (!clean) return 'New session';
+  return clean.length > 56 ? `${clean.slice(0, 55)}…` : clean;
+}
+
+function sessionToSummary(s: Session): SessionSummary {
+  return {
+    id: s.id,
+    workspaceId: s.workspaceId,
+    cwd: s.cwd,
+    title: s.title,
+    pinned: s.pinned,
+    archived: s.archived,
+    model: s.model,
+    effort: s.effort,
+    mode: s.mode,
+    status: s.status,
+    numTurns: s.numTurns,
+    pendingPermissionCount: s.pendingPermissions.filter((p) => !p.resolved).length,
+    totalTokens: s.cumulativeUsage.totalTokens,
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+  };
+}
+
+function applySummaryPatch(summary: SessionSummary, patch: Partial<Session>): SessionSummary {
+  return {
+    ...summary,
+    ...(patch.title !== undefined ? { title: patch.title } : {}),
+    ...(patch.pinned !== undefined ? { pinned: patch.pinned } : {}),
+    ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
+    ...(patch.model !== undefined ? { model: patch.model } : {}),
+    ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+    ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
+    ...(patch.status !== undefined ? { status: patch.status } : {}),
+    ...(patch.numTurns !== undefined ? { numTurns: patch.numTurns } : {}),
+    ...(patch.pendingPermissions !== undefined
+      ? { pendingPermissionCount: patch.pendingPermissions.filter((p) => !p.resolved).length }
+      : {}),
+    ...(patch.cumulativeUsage !== undefined
+      ? { totalTokens: patch.cumulativeUsage.totalTokens }
+      : {}),
+    ...(patch.updatedAt !== undefined ? { updatedAt: patch.updatedAt } : {}),
+  };
+}
+
+function mergeSingleToolCall(
+  sessionId: string,
+  turnId: string,
+  existing: ToolCallItem,
+  incoming: ToolCallItem,
+  loadedKeys: Set<string>,
+): ToolCallItem {
+  const isLoaded = loadedKeys.has(`${sessionId}\0${turnId}\0${incoming.id}`);
+  const keepOutput = incoming.output === undefined && existing.output !== undefined;
+  const keepDiff = incoming.diff === undefined && existing.diff !== undefined;
+  const keepError = incoming.error === undefined && existing.error !== undefined;
+  const keepParams =
+    existing.parameters !== undefined && (incoming.parameters === undefined || isLoaded);
+
+  const output = keepOutput ? existing.output : incoming.output;
+  const diff = keepDiff ? existing.diff : incoming.diff;
+  const parameters = keepParams ? existing.parameters : incoming.parameters;
+  const error = keepError ? existing.error : incoming.error;
+
+  if (
+    existing.status === incoming.status &&
+    existing.title === incoming.title &&
+    existing.finishedAt === incoming.finishedAt &&
+    existing.durationSeconds === incoming.durationSeconds &&
+    existing.hasOutput === incoming.hasOutput &&
+    existing.hasDiff === incoming.hasDiff &&
+    existing.hasParameters === incoming.hasParameters &&
+    existing.output === output &&
+    existing.diff === diff &&
+    existing.error === error &&
+    existing.parameters === parameters
+  ) {
+    return existing;
+  }
+
+  return {
+    ...existing,
+    ...incoming,
+    output,
+    diff,
+    parameters,
+    error,
+  };
+}
+
+function mergeToolCallsPreservingDetails(
+  sessionId: string,
+  turnId: string,
+  prevTcs: ToolCallItem[],
+  nextTcs: ToolCallItem[],
+  loadedKeys: Set<string>,
+): ToolCallItem[] {
+  if (nextTcs.length === 0 && prevTcs.length === 0) return prevTcs;
+  const prevById = new Map(prevTcs.map((tc) => [tc.id, tc]));
+  let anyChanged = prevTcs.length !== nextTcs.length;
+
+  const merged = nextTcs.map((ntc, idx) => {
+    const ptc = prevById.get(ntc.id);
+    if (!ptc) {
+      anyChanged = true;
+      return ntc;
+    }
+    const mergedTc = mergeSingleToolCall(sessionId, turnId, ptc, ntc, loadedKeys);
+    if (prevTcs[idx] !== mergedTc) anyChanged = true;
+    return mergedTc;
+  });
+
+  return anyChanged ? merged : prevTcs;
+}
+
+export function App() {
+  const [themeId, setThemeId] = useState<string>(() => {
+    return window.localStorage.getItem('graviton-theme-id') || 'openchamber-dark';
+  });
+  const [chatWidth, setChatWidth] = useState<ChatWidth>(() => {
+    const saved = window.localStorage.getItem('graviton-chat-width');
+    return saved === 'wider' || saved === 'full' ? saved : 'standard';
+  });
+  const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
+    const saved = Number(window.localStorage.getItem('graviton-right-width'));
+    return Number.isFinite(saved) && saved >= 320 && saved <= 860 ? saved : 440;
+  });
+
+  const [authState, setAuthState] = useState<{ checked: boolean; required: boolean; authed: boolean }>({
+    checked: false,
+    required: false,
+    authed: true,
+  });
+  const [passwordInput, setPasswordInput] = useState('');
+  const [authError, setAuthError] = useState('');
+
+  const [wsConnected, setWsConnected] = useState(false);
+  const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
+  const [quota, setQuota] = useState<AccountQuotaSnapshot | null>(null);
+  const [quotaLoading, setQuotaLoading] = useState(false);
+  const [switchingProfile, setSwitchingProfile] = useState(false);
+  const [hasGeminiApiKey, setHasGeminiApiKey] = useState(false);
+  const [authMethod, setAuthMethod] = useState<AntigravityAuthMethod>('oauth-personal');
+  const [gcp, setGcp] = useState<{ project: string; location: string }>({ project: '', location: '' });
+  const [cliSettings, setCliSettings] = useState<AntigravityCliSettings>({});
+  const [workspaces, setWorkspaces] = useState<WorkspaceProject[]>([]);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('');
+  const [sessionSummaries, setSessionSummaries] = useState<SessionSummary[]>([]);
+  const [sessionsById, setSessionsById] = useState<Record<string, Session>>({});
+  const [openTabIds, setOpenTabIds] = useState<string[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+
+  // OpenChamber parity pages & surfaces
+  const [activePage, setActivePage] = useState<ActivePage>('chat');
+  const isMobile = useIsMobile();
+  // The side panel starts closed; the open/closed choice and last surface are remembered (desktop).
+  const [lastSurface, setLastSurface] = useState<ContextSurfaceId>(readLastSurface);
+  const [rightSurface, setRightSurface] = useState<ContextSurfaceId | null>(() =>
+    typeof window !== 'undefined' &&
+    !window.matchMedia(MOBILE_QUERY).matches &&
+    readStored(PANEL_OPEN_KEY) === '1'
+      ? readLastSurface()
+      : null,
+  );
+  const [rightExpanded, setRightExpanded] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  const [stats, setStats] = useState<WorkspaceStats | null>(null);
+  const [statsLoading, setStatsLoading] = useState(false);
+  const [skills, setSkills] = useState<SkillDescriptor[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerDescriptor[]>([]);
+
+  const [externalDraft, setExternalDraft] = useState<{
+    text: string;
+    mode: 'replace' | 'append';
+    nonce: number;
+  } | null>(null);
+  const externalDraftNonceRef = useRef(1);
+  const [attachments, setAttachments] = useState<string[]>([]);
+  const [images, setImages] = useState<ImageAttachment[]>([]);
+  const [quotes, setQuotes] = useState<QuoteContext[]>([]);
+
+  const [fileTree, setFileTree] = useState<FileTreeNode[]>([]);
+  const [targetFile, setTargetFile] = useState<{ path: string; line?: number; nonce: number } | null>(null);
+
+  // Multi-shell terminal state
+  const [shells, setShells] = useState<TerminalShellEntry[]>([
+    { id: 'shell-1', name: 'Shell 1', lines: [], running: false },
+  ]);
+  const [activeShellId, setActiveShellId] = useState<string>('shell-1');
+  const nextShellNumRef = useRef(2);
+  const socketRef = useRef<HarnessSocket | null>(null);
+
+  // Per-workspace Notes scratchpad
+  const [noteContent, setNoteContent] = useState('');
+  const [noteUpdatedAt, setNoteUpdatedAt] = useState<number | null>(null);
+  const [noteSaving, setNoteSaving] = useState(false);
+  const noteSaveTimerRef = useRef<number | null>(null);
+
+  // Non-blocking toast notifications
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const pushToast = useCallback(
+    (text: string, kind: ToastItem['kind'] = 'info') => {
+      const id = `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, 3600);
+    },
+    [],
+  );
+
+  // Apply OpenChamber theme palette & chat width
+  useEffect(() => {
+    applyThemePalette(themeId);
+    window.localStorage.setItem('graviton-theme-id', themeId);
+  }, [themeId]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-chat-width', chatWidth);
+    window.localStorage.setItem('graviton-chat-width', chatWidth);
+  }, [chatWidth]);
+
+  useEffect(() => {
+    window.localStorage.setItem('graviton-right-width', String(rightPanelWidth));
+  }, [rightPanelWidth]);
+
+  useEffect(() => {
+    if (rightSurface) {
+      setLastSurface(rightSurface);
+      writeStored(PANEL_SURFACE_KEY, rightSurface);
+    }
+  }, [rightSurface]);
+
+  useEffect(() => {
+    // Only remember the desktop choice; on phones the panel is a transient sheet.
+    if (!isMobile) writeStored(PANEL_OPEN_KEY, rightSurface ? '1' : '0');
+  }, [rightSurface, isMobile]);
+
+  // Global shortcuts: ⌘K (palette), ⌘B (sidebar), ⌘\ (right panel), ? (shortcuts)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        Boolean(target?.isContentEditable);
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setSidebarOpen((prev) => !prev);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
+        e.preventDefault();
+        setRightSurface((prev) => (prev ? null : lastSurface));
+        return;
+      }
+      if (!inEditable && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lastSurface]);
+
+  // Mobile: the sidebar drawer and the context sheet are mutually exclusive.
+  useEffect(() => {
+    if (isMobile && rightSurface) setSidebarOpen(false);
+  }, [isMobile, rightSurface]);
+
+  const openSidebar = useCallback(() => {
+    if (isMobile) {
+      setRightSurface(null);
+      setRightExpanded(false);
+    }
+    setSidebarOpen(true);
+  }, [isMobile]);
+
+  // Escape closes the mobile drawer / sheet (unless a modal is on top of it).
+  const modalOpen = paletteOpen || settingsOpen || shortcutsOpen;
+  useEffect(() => {
+    if (!isMobile || modalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (sidebarOpen) {
+        setSidebarOpen(false);
+      } else if (rightSurface) {
+        setRightSurface(null);
+        setRightExpanded(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isMobile, modalOpen, sidebarOpen, rightSurface]);
+
+  // Keep the layout height in sync with the visual viewport (iOS keyboard).
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const root = document.documentElement;
+    const sync = () => {
+      if (window.matchMedia(MOBILE_QUERY).matches) {
+        root.style.setProperty('--app-height', `${Math.round(vv.height)}px`);
+        if (vv.offsetTop > 0) window.scrollTo(0, 0);
+      } else {
+        root.style.removeProperty('--app-height');
+      }
+    };
+    sync();
+    vv.addEventListener('resize', sync);
+    window.addEventListener('resize', sync);
+    return () => {
+      vv.removeEventListener('resize', sync);
+      window.removeEventListener('resize', sync);
+      root.style.removeProperty('--app-height');
+    };
+  }, []);
+
+  const activeWorkspace = useMemo(
+    () => workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0],
+    [workspaces, activeWorkspaceId],
+  );
+  const activeSession = activeSessionId ? sessionsById[activeSessionId] ?? null : null;
+  const activeCwd = activeSession?.cwd ?? activeWorkspace?.path ?? '';
+  const activeShell = shells.find((s) => s.id === activeShellId) ?? shells[0];
+
+  // Live refs for stable callbacks & optimistic/WS reconciliation
+  const sessionsRef = useRef(sessionsById);
+  sessionsRef.current = sessionsById;
+  const sessionSummariesRef = useRef(sessionSummaries);
+  sessionSummariesRef.current = sessionSummaries;
+  const activeSessionIdRef = useRef(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+  const activeWorkspaceRef = useRef<WorkspaceProject | undefined>(activeWorkspace);
+  activeWorkspaceRef.current = activeWorkspace;
+  const activeCwdRef = useRef(activeCwd);
+  activeCwdRef.current = activeCwd;
+  const shellsRef = useRef(shells);
+  shellsRef.current = shells;
+  const activeShellRef = useRef(activeShell);
+  activeShellRef.current = activeShell;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
+  const quotesRef = useRef(quotes);
+  quotesRef.current = quotes;
+  const noteContentRef = useRef(noteContent);
+  noteContentRef.current = noteContent;
+
+  const pendingOptimisticRef = useRef<Record<string, PendingOptimisticSend[]>>({});
+  const optimisticSeqRef = useRef(1);
+  const lastServerUpdatedAtRef = useRef<Record<string, number>>({});
+  const configReqSeqRef = useRef<Record<string, number>>({});
+  const loadedToolDetailsRef = useRef<Set<string>>(new Set());
+  const inFlightToolDetailsRef = useRef<Map<string, Promise<ToolCallDetails | null>>>(new Map());
+  const deltaBufferRef = useRef<Map<string, BufferedTurnDelta>>(new Map());
+  const deltaRafRef = useRef<number | null>(null);
+
+  const refreshFiles = useCallback(async (cwd: string) => {
+    if (!cwd) return;
+    try {
+      setFileTree(await api.getFileTree(cwd));
+    } catch {
+      setFileTree([]);
+    }
+  }, []);
+
+  const refreshStats = useCallback(async () => {
+    setStatsLoading(true);
+    try {
+      setStats(await api.getStats());
+    } catch {
+      // ignore
+    } finally {
+      setStatsLoading(false);
+    }
+  }, []);
+
+  const refreshQuota = useCallback(async (force = false) => {
+    setQuotaLoading(true);
+    try {
+      setQuota(await api.getQuota(force));
+    } catch {
+      // keep last known quota snapshot on transient errors
+    } finally {
+      setQuotaLoading(false);
+    }
+  }, []);
+
+  const refreshExtensions = useCallback(async (cwd?: string) => {
+    try {
+      const [sk, mcp] = await Promise.all([api.listSkills(cwd), api.listMcpServers()]);
+      setSkills(sk);
+      setMcpServers(mcp);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const syncSummaryFromSession = useCallback((s: Session) => {
+    const summary = sessionToSummary(s);
+    setSessionSummaries((prev) => {
+      const rest = prev.filter((item) => item.id !== s.id);
+      return [summary, ...rest].sort((a, b) => b.updatedAt - a.updatedAt);
+    });
+  }, []);
+
+  const openSessionTab = useCallback((id: string) => {
+    setOpenTabIds((prev) => (prev.includes(id) ? prev : [...prev.slice(-7), id]));
+  }, []);
+
+  const reconcileSessionFromServer = useCallback(
+    (next: Session, consumedOptIds?: Set<string>) => {
+      const lastTs = lastServerUpdatedAtRef.current[next.id] ?? 0;
+      if (next.updatedAt < lastTs) {
+        return;
+      }
+      lastServerUpdatedAtRef.current[next.id] = next.updatedAt;
+
+      setSessionsById((prev) => {
+        const existing = prev[next.id];
+        if (!existing) {
+          return { ...prev, [next.id]: next };
+        }
+
+        const existingRealTurns = existing.turns.filter((t) => !t.id.startsWith(OPT_TURN_PREFIX));
+        if (next.updatedAt === lastTs && next.turns.length < existingRealTurns.length) {
+          return prev;
+        }
+
+        const existingTurnById = new Map<string, MessageTurn>();
+        for (const t of existingRealTurns) {
+          existingTurnById.set(t.id, t);
+        }
+
+        const mergedTurns: MessageTurn[] = next.turns.map((nt) => {
+          const pt = existingTurnById.get(nt.id);
+          if (!pt) return nt;
+
+          const ptAhead =
+            (pt.status !== 'streaming' && nt.status === 'streaming') ||
+            pt.content.length > nt.content.length ||
+            (pt.thinking?.length ?? 0) > (nt.thinking?.length ?? 0) ||
+            pt.toolCalls.length > nt.toolCalls.length;
+
+          const mergedToolCalls = mergeToolCallsPreservingDetails(
+            next.id,
+            nt.id,
+            pt.toolCalls,
+            nt.toolCalls,
+            loadedToolDetailsRef.current,
+          );
+
+          if (ptAhead) {
+            return mergedToolCalls === pt.toolCalls ? pt : { ...pt, toolCalls: mergedToolCalls };
+          }
+
+          if (
+            pt.status === nt.status &&
+            pt.content === nt.content &&
+            pt.thinking === nt.thinking &&
+            pt.error === nt.error &&
+            pt.finishedAt === nt.finishedAt &&
+            pt.plan === nt.plan &&
+            pt.subagents.length === nt.subagents.length &&
+            mergedToolCalls === pt.toolCalls
+          ) {
+            return pt;
+          }
+
+          return {
+            ...nt,
+            toolCalls: mergedToolCalls,
+          };
+        });
+
+        const remainingOptTurns = existing.turns.filter(
+          (t) => t.id.startsWith(OPT_TURN_PREFIX) && !consumedOptIds?.has(t.id),
+        );
+        const finalTurns =
+          remainingOptTurns.length > 0 ? [...mergedTurns, ...remainingOptTurns] : mergedTurns;
+
+        return {
+          ...prev,
+          [next.id]: {
+            ...next,
+            turns: finalTurns,
+            status: remainingOptTurns.length > 0 ? 'running' : next.status,
+            numTurns: Math.max(next.numTurns, finalTurns.filter((t) => t.role === 'user').length),
+          },
+        };
+      });
+
+      syncSummaryFromSession(next);
+    },
+    [syncSummaryFromSession],
+  );
+
+  const bootstrapData = useCallback(async () => {
+    const [rt, rtEnv, wsList, settings] = await Promise.all([
+      api.getRuntime(),
+      api.getRuntimeEnv().catch(() => ({ hasGeminiApiKey: false, authMethod: undefined, gcpProject: '', gcpLocation: '' })),
+      api.listWorkspaces(),
+      api.getCliSettings(),
+    ]);
+    setRuntime(rt);
+    setHasGeminiApiKey(rtEnv.hasGeminiApiKey);
+    if (rtEnv.authMethod) setAuthMethod(rtEnv.authMethod);
+    else if (rt.authMethod) setAuthMethod(rt.authMethod);
+    setGcp({ project: rtEnv.gcpProject ?? '', location: rtEnv.gcpLocation ?? '' });
+    setWorkspaces(wsList);
+    setCliSettings(settings);
+
+    const firstWs = wsList[0];
+    if (firstWs) {
+      setActiveWorkspaceId((prev) => (prev && wsList.some((w) => w.id === prev) ? prev : firstWs.id));
+    }
+
+    const summaries = await api.listSessions();
+    setSessionSummaries(summaries);
+
+    const activeOnes = summaries.filter((s) => !s.archived);
+    if (activeOnes.length > 0) {
+      const first = await api.getSession(activeOnes[0].id);
+      lastServerUpdatedAtRef.current[first.id] = first.updatedAt;
+      setSessionsById((prev) => ({ ...prev, [first.id]: first }));
+      setActiveSessionId(first.id);
+      setOpenTabIds(activeOnes.slice(0, 4).map((s) => s.id));
+    } else if (firstWs) {
+      const created = await api.createSession({ workspaceId: firstWs.id, cwd: firstWs.path });
+      lastServerUpdatedAtRef.current[created.id] = created.updatedAt;
+      setSessionsById((prev) => ({ ...prev, [created.id]: created }));
+      syncSummaryFromSession(created);
+      setActiveSessionId(created.id);
+      setOpenTabIds([created.id]);
+    }
+
+    void refreshStats();
+    void refreshQuota(false);
+    void refreshExtensions(firstWs?.path);
+  }, [syncSummaryFromSession, refreshStats, refreshQuota, refreshExtensions]);
+
+  useEffect(() => {
+    void api.authStatus().then((st) => {
+      setAuthState({ checked: true, required: st.required, authed: st.authenticated });
+      if (st.authenticated) void bootstrapData();
+    });
+  }, [bootstrapData]);
+
+  // Load workspace notes whenever activeWorkspaceId changes
+  useEffect(() => {
+    if (!activeWorkspaceId || !authState.authed) return;
+    let cancelled = false;
+    void api
+      .getNote(activeWorkspaceId)
+      .then((res) => {
+        if (cancelled) return;
+        setNoteContent(res.content);
+        setNoteUpdatedAt(res.updatedAt);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setNoteContent('');
+        setNoteUpdatedAt(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspaceId, authState.authed]);
+
+  const saveNoteNow = useCallback(
+    async (contentOverride?: string) => {
+      if (!activeWorkspaceId) return;
+      if (noteSaveTimerRef.current) {
+        window.clearTimeout(noteSaveTimerRef.current);
+        noteSaveTimerRef.current = null;
+      }
+      setNoteSaving(true);
+      try {
+        const res = await api.saveNote(activeWorkspaceId, contentOverride ?? noteContentRef.current);
+        setNoteUpdatedAt(res.updatedAt);
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : 'Failed to save notes', 'error');
+      } finally {
+        setNoteSaving(false);
+      }
+    },
+    [activeWorkspaceId, pushToast],
+  );
+
+  const handleNoteChange = useCallback(
+    (next: string) => {
+      setNoteContent(next);
+      if (noteSaveTimerRef.current) window.clearTimeout(noteSaveTimerRef.current);
+      noteSaveTimerRef.current = window.setTimeout(() => {
+        void saveNoteNow(next);
+      }, 650);
+    },
+    [saveNoteNow],
+  );
+
+  const flushDeltaBuffer = useCallback(() => {
+    if (deltaRafRef.current !== null) {
+      window.cancelAnimationFrame(deltaRafRef.current);
+      deltaRafRef.current = null;
+    }
+    const buf = deltaBufferRef.current;
+    if (buf.size === 0) return;
+    const entries = Array.from(buf.values());
+    buf.clear();
+
+    setSessionsById((prev) => {
+      let next: Record<string, Session> | null = null;
+      for (const entry of entries) {
+        const currentMap = next ?? prev;
+        const s = currentMap[entry.sessionId];
+        if (!s) continue;
+        let turnChanged = false;
+        const turns = s.turns.map((t) => {
+          if (t.id !== entry.turnId) return t;
+          turnChanged = true;
+          return {
+            ...t,
+            content: entry.textDelta ? t.content + entry.textDelta : t.content,
+            thinking: entry.thinkingDelta ? (t.thinking ?? '') + entry.thinkingDelta : t.thinking,
+          };
+        });
+        if (!turnChanged) continue;
+        if (!next) next = { ...prev };
+        next[s.id] = { ...s, turns };
+      }
+      return next ?? prev;
+    });
+  }, []);
+
+  // WebSocket live event stream
+  useEffect(() => {
+    if (!authState.checked || !authState.authed) return;
+
+    const handleEvent = (evt: ServerEvent) => {
+      switch (evt.type) {
+        case 'connected':
+          setRuntime(evt.runtime);
+          if (evt.runtime.authMethod) setAuthMethod(evt.runtime.authMethod);
+          break;
+        case 'session:updated': {
+          flushDeltaBuffer();
+          const prevStatus = sessionsRef.current[evt.session.id]?.status;
+          reconcileSessionFromServer(evt.session);
+          if (
+            (prevStatus === 'running' || prevStatus === 'waiting_permission') &&
+            evt.session.status === 'idle'
+          ) {
+            void refreshQuota(true);
+          }
+          break;
+        }
+        case 'session:patch': {
+          const prevStatus = sessionsRef.current[evt.sessionId]?.status;
+          if (evt.patch.updatedAt !== undefined) {
+            lastServerUpdatedAtRef.current[evt.sessionId] = Math.max(
+              lastServerUpdatedAtRef.current[evt.sessionId] ?? 0,
+              evt.patch.updatedAt,
+            );
+          }
+          const hasPendingOpt = Boolean(pendingOptimisticRef.current[evt.sessionId]?.length);
+          setSessionsById((prev) => {
+            const s = prev[evt.sessionId];
+            if (!s) return prev;
+            const patchedStatus =
+              hasPendingOpt && evt.patch.status === 'idle' ? s.status : evt.patch.status;
+            return {
+              ...prev,
+              [s.id]: {
+                ...s,
+                ...evt.patch,
+                ...(patchedStatus !== undefined ? { status: patchedStatus } : {}),
+              },
+            };
+          });
+          setSessionSummaries((prev) => {
+            let changed = false;
+            const mapped = prev.map((sum) => {
+              if (sum.id !== evt.sessionId) return sum;
+              changed = true;
+              return applySummaryPatch(sum, evt.patch);
+            });
+            if (!changed) return prev;
+            return evt.patch.updatedAt !== undefined
+              ? mapped.sort((a, b) => b.updatedAt - a.updatedAt)
+              : mapped;
+          });
+          if (
+            (prevStatus === 'running' || prevStatus === 'waiting_permission') &&
+            evt.patch.status === 'idle'
+          ) {
+            void refreshQuota(true);
+          }
+          break;
+        }
+        case 'turn:added': {
+          lastServerUpdatedAtRef.current[evt.sessionId] = Math.max(
+            lastServerUpdatedAtRef.current[evt.sessionId] ?? 0,
+            evt.updatedAt,
+          );
+
+          // Pop matching optimistic placeholder outside setSessionsById so updater stays pure under StrictMode
+          let matchedPending: PendingOptimisticSend | undefined;
+          const pendingList = pendingOptimisticRef.current[evt.sessionId];
+          if (pendingList && pendingList.length > 0) {
+            const addedUser = evt.turns.find((t) => t.role === 'user');
+            const idx = addedUser
+              ? pendingList.findIndex((p) => p.prompt === addedUser.content)
+              : 0;
+            if (idx >= 0) {
+              matchedPending = pendingList[idx];
+              const remaining = pendingList.filter((_, i) => i !== idx);
+              if (remaining.length > 0) {
+                pendingOptimisticRef.current[evt.sessionId] = remaining;
+              } else {
+                delete pendingOptimisticRef.current[evt.sessionId];
+              }
+            }
+          }
+
+          setSessionsById((prev) => {
+            const s = prev[evt.sessionId];
+            if (!s) return prev;
+            const existingIds = new Set(s.turns.map((t) => t.id));
+            const brandNewTurns = evt.turns.filter((t) => !existingIds.has(t.id));
+
+            let nextTurns = s.turns;
+            if (brandNewTurns.length > 0) {
+              if (matchedPending) {
+                const rebuilt: MessageTurn[] = [];
+                let inserted = false;
+                for (const t of s.turns) {
+                  if (t.id === matchedPending.optUserId) {
+                    rebuilt.push(...brandNewTurns);
+                    inserted = true;
+                  } else if (t.id === matchedPending.optAssistantId) {
+                    // drop optimistic streaming placeholder
+                  } else {
+                    rebuilt.push(t);
+                  }
+                }
+                if (!inserted) {
+                  rebuilt.push(...brandNewTurns);
+                }
+                nextTurns = rebuilt;
+              } else {
+                const firstOptIdx = s.turns.findIndex((t) => t.id.startsWith(OPT_TURN_PREFIX));
+                if (firstOptIdx >= 0) {
+                  nextTurns = [
+                    ...s.turns.slice(0, firstOptIdx),
+                    ...brandNewTurns,
+                    ...s.turns.slice(firstOptIdx),
+                  ];
+                } else {
+                  nextTurns = [...s.turns, ...brandNewTurns];
+                }
+              }
+            } else if (matchedPending) {
+              nextTurns = s.turns.filter(
+                (t) => t.id !== matchedPending.optUserId && t.id !== matchedPending.optAssistantId,
+              );
+            }
+
+            return {
+              ...prev,
+              [s.id]: {
+                ...s,
+                turns: nextTurns,
+                status: evt.status,
+                numTurns: Math.max(evt.numTurns, s.numTurns),
+                ...(evt.title ? { title: evt.title } : {}),
+                updatedAt: evt.updatedAt,
+              },
+            };
+          });
+
+          setSessionSummaries((prev) => {
+            let changed = false;
+            const mapped = prev.map((sum) => {
+              if (sum.id !== evt.sessionId) return sum;
+              changed = true;
+              return {
+                ...sum,
+                status: evt.status,
+                numTurns: Math.max(evt.numTurns, sum.numTurns),
+                ...(evt.title ? { title: evt.title } : {}),
+                updatedAt: evt.updatedAt,
+              };
+            });
+            return changed ? mapped.sort((a, b) => b.updatedAt - a.updatedAt) : prev;
+          });
+          break;
+        }
+        case 'turn:finished': {
+          flushDeltaBuffer();
+          const prevStatus = sessionsRef.current[evt.sessionId]?.status;
+          lastServerUpdatedAtRef.current[evt.sessionId] = Math.max(
+            lastServerUpdatedAtRef.current[evt.sessionId] ?? 0,
+            evt.updatedAt,
+          );
+          const hasPendingOpt = Boolean(pendingOptimisticRef.current[evt.sessionId]?.length);
+
+          setSessionsById((prev) => {
+            const s = prev[evt.sessionId];
+            if (!s) return prev;
+            let found = false;
+            const turns = s.turns.map((t) => {
+              if (t.id !== evt.turn.id) return t;
+              found = true;
+              const mergedToolCalls = mergeToolCallsPreservingDetails(
+                s.id,
+                t.id,
+                t.toolCalls,
+                evt.turn.toolCalls,
+                loadedToolDetailsRef.current,
+              );
+              return mergedToolCalls === evt.turn.toolCalls
+                ? evt.turn
+                : { ...evt.turn, toolCalls: mergedToolCalls };
+            });
+            if (!found) {
+              turns.push(evt.turn);
+            }
+            return {
+              ...prev,
+              [s.id]: {
+                ...s,
+                turns,
+                status: hasPendingOpt && evt.status === 'idle' ? s.status : evt.status,
+                cumulativeUsage: evt.cumulativeUsage,
+                ...(evt.contextUsage !== undefined ? { contextUsage: evt.contextUsage } : {}),
+                updatedAt: evt.updatedAt,
+              },
+            };
+          });
+
+          setSessionSummaries((prev) => {
+            let changed = false;
+            const mapped = prev.map((sum) => {
+              if (sum.id !== evt.sessionId) return sum;
+              changed = true;
+              return {
+                ...sum,
+                status: evt.status,
+                totalTokens: evt.cumulativeUsage.totalTokens,
+                updatedAt: evt.updatedAt,
+              };
+            });
+            return changed ? mapped.sort((a, b) => b.updatedAt - a.updatedAt) : prev;
+          });
+
+          if (
+            (prevStatus === 'running' || prevStatus === 'waiting_permission') &&
+            evt.status === 'idle'
+          ) {
+            void refreshQuota(true);
+          }
+          break;
+        }
+        case 'turn:plan': {
+          lastServerUpdatedAtRef.current[evt.sessionId] = Math.max(
+            lastServerUpdatedAtRef.current[evt.sessionId] ?? 0,
+            evt.updatedAt,
+          );
+          setSessionsById((prev) => {
+            const s = prev[evt.sessionId];
+            if (!s) return prev;
+            let changed = false;
+            const turns = s.turns.map((t) => {
+              if (t.id !== evt.turnId) return t;
+              changed = true;
+              return { ...t, plan: evt.plan };
+            });
+            return changed ? { ...prev, [s.id]: { ...s, turns, updatedAt: evt.updatedAt } } : prev;
+          });
+          break;
+        }
+        case 'session:deleted': {
+          delete pendingOptimisticRef.current[evt.sessionId];
+          delete lastServerUpdatedAtRef.current[evt.sessionId];
+          for (const key of deltaBufferRef.current.keys()) {
+            if (key.startsWith(`${evt.sessionId}\0`)) {
+              deltaBufferRef.current.delete(key);
+            }
+          }
+          setSessionSummaries((prev) => prev.filter((s) => s.id !== evt.sessionId));
+          setOpenTabIds((prev) => prev.filter((id) => id !== evt.sessionId));
+          setSessionsById((prev) => {
+            if (!(evt.sessionId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[evt.sessionId];
+            return copy;
+          });
+          setActiveSessionId((prev) => (prev === evt.sessionId ? null : prev));
+          break;
+        }
+        case 'turn:delta': {
+          const key = `${evt.sessionId}\0${evt.turnId}`;
+          const buf = deltaBufferRef.current;
+          const existing = buf.get(key);
+          if (existing) {
+            if (evt.textDelta) existing.textDelta += evt.textDelta;
+            if (evt.thinkingDelta) existing.thinkingDelta += evt.thinkingDelta;
+          } else {
+            buf.set(key, {
+              sessionId: evt.sessionId,
+              turnId: evt.turnId,
+              textDelta: evt.textDelta ?? '',
+              thinkingDelta: evt.thinkingDelta ?? '',
+            });
+          }
+          if (deltaRafRef.current === null) {
+            deltaRafRef.current = window.requestAnimationFrame(() => {
+              flushDeltaBuffer();
+            });
+          }
+          break;
+        }
+        case 'tool:update': {
+          setSessionsById((prev) => {
+            const s = prev[evt.sessionId];
+            if (!s) return prev;
+            let changed = false;
+            const turns = s.turns.map((t) => {
+              if (t.id !== evt.turnId) return t;
+              changed = true;
+              const exists = t.toolCalls.some((tc) => tc.id === evt.toolCall.id);
+              const toolCalls = exists
+                ? t.toolCalls.map((tc) =>
+                    tc.id === evt.toolCall.id
+                      ? mergeSingleToolCall(
+                          s.id,
+                          t.id,
+                          tc,
+                          evt.toolCall,
+                          loadedToolDetailsRef.current,
+                        )
+                      : tc,
+                  )
+                : [...t.toolCalls, evt.toolCall];
+              return { ...t, toolCalls };
+            });
+            return changed ? { ...prev, [s.id]: { ...s, turns } } : prev;
+          });
+          break;
+        }
+        case 'subagent:update': {
+          setSessionsById((prev) => {
+            const s = prev[evt.sessionId];
+            if (!s) return prev;
+            let changed = false;
+            const turns = s.turns.map((t) => {
+              if (t.id !== evt.turnId) return t;
+              changed = true;
+              const exists = t.subagents.some((sa) => sa.id === evt.subagent.id);
+              const subagents = exists
+                ? t.subagents.map((sa) => (sa.id === evt.subagent.id ? evt.subagent : sa))
+                : [...t.subagents, evt.subagent];
+              return { ...t, subagents };
+            });
+            return changed ? { ...prev, [s.id]: { ...s, turns } } : prev;
+          });
+          break;
+        }
+        case 'permission:requested': {
+          setSessionsById((prev) => {
+            const s = prev[evt.sessionId];
+            if (!s || s.pendingPermissions.some((p) => p.id === evt.permission.id)) return prev;
+            return {
+              ...prev,
+              [s.id]: {
+                ...s,
+                status: 'waiting_permission',
+                pendingPermissions: [...s.pendingPermissions, evt.permission],
+              },
+            };
+          });
+          break;
+        }
+        case 'permission:resolved': {
+          setSessionsById((prev) => {
+            const s = prev[evt.sessionId];
+            if (!s) return prev;
+            const idx = s.pendingPermissions.findIndex((p) => p.id === evt.permissionId);
+            if (idx < 0 || s.pendingPermissions[idx].resolved) return prev;
+            const opt = s.pendingPermissions[idx].options.find((o) => o.optionId === evt.optionId);
+            const pendingPermissions = s.pendingPermissions.map((p) =>
+              p.id === evt.permissionId
+                ? {
+                    ...p,
+                    resolved: {
+                      optionId: evt.optionId,
+                      kind: opt?.kind ?? 'allow_once',
+                      resolvedAt: Date.now(),
+                    },
+                  }
+                : p,
+            );
+            const stillWaiting = pendingPermissions.some((p) => !p.resolved);
+            return {
+              ...prev,
+              [s.id]: {
+                ...s,
+                pendingPermissions,
+                status: stillWaiting ? 'waiting_permission' : 'running',
+              },
+            };
+          });
+          break;
+        }
+        case 'terminal:output':
+          setShells((prev) =>
+            prev.map((sh) =>
+              sh.id === evt.terminalId
+                ? {
+                    ...sh,
+                    lines: [
+                      ...sh.lines.slice(-400),
+                      { id: `${Date.now()}-${Math.random()}`, stream: evt.stream, data: evt.data },
+                    ],
+                  }
+                : sh,
+            ),
+          );
+          break;
+        case 'terminal:exit':
+          setShells((prev) =>
+            prev.map((sh) =>
+              sh.id === evt.terminalId
+                ? {
+                    ...sh,
+                    running: false,
+                    lines: [
+                      ...sh.lines,
+                      {
+                        id: `${Date.now()}-exit`,
+                        stream: 'system',
+                        data: `[process exited with code ${evt.code ?? 0}]\n`,
+                      },
+                    ],
+                  }
+                : sh,
+            ),
+          );
+          break;
+      }
+    };
+
+    const socket = new HarnessSocket(handleEvent, setWsConnected);
+    socketRef.current = socket;
+    socket.connect();
+    return () => {
+      if (deltaRafRef.current !== null) {
+        window.cancelAnimationFrame(deltaRafRef.current);
+        deltaRafRef.current = null;
+      }
+      deltaBufferRef.current.clear();
+      socket.dispose();
+    };
+  }, [
+    authState.checked,
+    authState.authed,
+    flushDeltaBuffer,
+    reconcileSessionFromServer,
+    refreshQuota,
+  ]);
+
+  useEffect(() => {
+    if (!activeCwd) return;
+    void refreshFiles(activeCwd);
+    void refreshExtensions(activeCwd);
+  }, [activeCwd, refreshFiles, refreshExtensions]);
+
+  // Refresh page data when navigating
+  useEffect(() => {
+    if (activePage === 'stats') void refreshStats();
+    if (activePage === 'skills') void refreshExtensions(activeCwd);
+  }, [activePage, activeCwd, refreshStats, refreshExtensions]);
+
+  const handleSelectSession = useCallback(
+    async (id: string) => {
+      const cached = sessionsRef.current[id];
+      const summary = sessionSummariesRef.current.find((s) => s.id === id);
+
+      startTransition(() => {
+        setActiveSessionId(id);
+        setActivePage('chat');
+        const wsId = cached?.workspaceId ?? summary?.workspaceId;
+        if (wsId) setActiveWorkspaceId(wsId);
+      });
+      openSessionTab(id);
+
+      if (!cached || (summary && summary.updatedAt > cached.updatedAt)) {
+        try {
+          const full = await api.getSession(id);
+          reconcileSessionFromServer(full);
+          if (activeSessionIdRef.current === id) {
+            setActiveWorkspaceId(full.workspaceId);
+          }
+        } catch (err) {
+          if (!cached) {
+            pushToast(err instanceof Error ? err.message : 'Failed to load session', 'error');
+          }
+        }
+      }
+    },
+    [openSessionTab, pushToast, reconcileSessionFromServer],
+  );
+
+  const handleNewSession = useCallback(
+    async (workspaceIdOverride?: string) => {
+      const curSession = activeSessionIdRef.current
+        ? sessionsRef.current[activeSessionIdRef.current]
+        : undefined;
+      const ws =
+        workspaces.find((w) => w.id === workspaceIdOverride) ??
+        activeWorkspaceRef.current ??
+        workspaces[0];
+      const created = await api.createSession({
+        workspaceId: ws?.id,
+        cwd: ws?.path,
+        model: curSession?.model,
+        effort: curSession?.effort,
+        mode: curSession?.mode,
+      });
+      lastServerUpdatedAtRef.current[created.id] = created.updatedAt;
+      setSessionsById((prev) => ({ ...prev, [created.id]: created }));
+      syncSummaryFromSession(created);
+      setActiveSessionId(created.id);
+      openSessionTab(created.id);
+      setActivePage('chat');
+      setSidebarOpen(false);
+    },
+    [workspaces, openSessionTab, syncSummaryFromSession],
+  );
+
+  const handleCloseTab = useCallback((id: string) => {
+    setOpenTabIds((prev) => {
+      const next = prev.filter((t) => t !== id);
+      if (activeSessionIdRef.current === id) {
+        setActiveSessionId(next[next.length - 1] ?? null);
+      }
+      return next;
+    });
+  }, []);
+
+  const ensureActiveSession = useCallback(async (): Promise<Session> => {
+    const curId = activeSessionIdRef.current;
+    if (curId && sessionsRef.current[curId]) {
+      return sessionsRef.current[curId];
+    }
+    const ws = activeWorkspaceRef.current;
+    const created = await api.createSession({ workspaceId: ws?.id, cwd: ws?.path });
+    lastServerUpdatedAtRef.current[created.id] = created.updatedAt;
+    setSessionsById((prev) => ({ ...prev, [created.id]: created }));
+    syncSummaryFromSession(created);
+    setActiveSessionId(created.id);
+    openSessionTab(created.id);
+    return created;
+  }, [openSessionTab, syncSummaryFromSession]);
+
+  const sendTextPrompt = useCallback(
+    async (text: string, attachedFiles?: string[], attachedImages?: ImageAttachment[]) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      const target = await ensureActiveSession();
+      const updated = await api.sendPrompt(target.id, trimmed, attachedFiles, attachedImages);
+      reconcileSessionFromServer(updated);
+    },
+    [ensureActiveSession, reconcileSessionFromServer],
+  );
+
+  const handleSendComposer = useCallback(
+    async (behavior: 'send' | 'queue' | 'steer' = 'send', text = '') => {
+      const parts: string[] = [];
+      if (text.trim()) parts.push(text.trim());
+      const currentQuotes = quotesRef.current;
+      if (currentQuotes.length > 0) {
+        parts.push(
+          currentQuotes
+            .map((q) => {
+              const loc = q.filePath
+                ? `${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`
+                : q.source;
+              return `Context from \`${loc}\`:\n\`\`\`\n${q.text}\n\`\`\``;
+            })
+            .join('\n\n'),
+        );
+      }
+      const fullPrompt = parts.join('\n\n');
+      const attached = [...attachmentsRef.current];
+      const attachedImgs = [...imagesRef.current];
+      if (!fullPrompt && attachedImgs.length === 0) return;
+
+      const effectivePrompt = fullPrompt || 'Please inspect the attached image(s).';
+      setAttachments([]);
+      setImages([]);
+      setQuotes([]);
+
+      let targetSession = activeSessionIdRef.current
+        ? sessionsRef.current[activeSessionIdRef.current]
+        : undefined;
+      if (!targetSession) {
+        try {
+          targetSession = await ensureActiveSession();
+        } catch (err) {
+          pushToast(err instanceof Error ? err.message : 'Failed to create session', 'error');
+          return;
+        }
+      }
+      const targetId = targetSession.id;
+
+      if (behavior === 'queue') {
+        try {
+          const updated = await api.enqueuePrompt(targetId, effectivePrompt, attached, attachedImgs);
+          pushToast('Message queued — will send automatically when the current turn finishes.', 'info');
+          reconcileSessionFromServer(updated);
+        } catch (err) {
+          pushToast(err instanceof Error ? err.message : 'Failed to queue message', 'error');
+        }
+        return;
+      }
+
+      // Immediate optimistic user turn + streaming assistant placeholder for 'send' and 'steer'
+      const seq = optimisticSeqRef.current++;
+      const optUserId = `${OPT_TURN_PREFIX}user_${seq}`;
+      const optAssistantId = `${OPT_TURN_PREFIX}assistant_${seq}`;
+      const now = Date.now();
+      const prevStatus: SessionStatus = targetSession.status;
+
+      const optUserTurn: MessageTurn = {
+        id: optUserId,
+        role: 'user',
+        content: effectivePrompt,
+        toolCalls: [],
+        subagents: [],
+        ...(attached.length > 0 ? { attachments: attached } : {}),
+        ...(attachedImgs.length > 0 ? { images: attachedImgs } : {}),
+        model: targetSession.model,
+        effort: targetSession.effort,
+        mode: targetSession.mode,
+        status: 'done',
+        createdAt: now,
+        finishedAt: now,
+      };
+      const optAssistantTurn: MessageTurn = {
+        id: optAssistantId,
+        role: 'assistant',
+        content: '',
+        thinking: '',
+        toolCalls: [],
+        subagents: [],
+        model: targetSession.model,
+        effort: targetSession.effort,
+        mode: targetSession.mode,
+        status: 'streaming',
+        createdAt: now,
+      };
+
+      const pendingEntry: PendingOptimisticSend = {
+        optUserId,
+        optAssistantId,
+        prompt: effectivePrompt,
+      };
+      pendingOptimisticRef.current[targetId] = [
+        ...(pendingOptimisticRef.current[targetId] ?? []),
+        pendingEntry,
+      ];
+
+      const optimisticTitle =
+        targetSession.numTurns === 0 &&
+        (targetSession.title === 'New session' || !targetSession.title)
+          ? deriveOptimisticTitle(effectivePrompt)
+          : targetSession.title;
+
+      setSessionsById((prev) => {
+        const cur = prev[targetId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [targetId]: {
+            ...cur,
+            title: optimisticTitle,
+            status: 'running',
+            numTurns: cur.numTurns + 1,
+            turns: [...cur.turns, optUserTurn, optAssistantTurn],
+          },
+        };
+      });
+      setSessionSummaries((prev) =>
+        prev.map((sum) =>
+          sum.id === targetId
+            ? { ...sum, title: optimisticTitle, status: 'running', numTurns: sum.numTurns + 1 }
+            : sum,
+        ),
+      );
+
+      if (behavior === 'steer') {
+        pushToast('Steering active turn with new instruction.', 'info');
+      }
+
+      try {
+        const updated =
+          behavior === 'steer'
+            ? await api.steerPrompt(targetId, effectivePrompt, attached, attachedImgs)
+            : await api.sendPrompt(targetId, effectivePrompt, attached, attachedImgs);
+
+        // If WS turn:added hasn't consumed this optimistic pair yet, consume it now for HTTP reconciliation
+        const currentPending = pendingOptimisticRef.current[targetId];
+        let consumed: Set<string> | undefined;
+        if (currentPending?.some((p) => p.optUserId === optUserId)) {
+          const rest = currentPending.filter((p) => p.optUserId !== optUserId);
+          if (rest.length > 0) {
+            pendingOptimisticRef.current[targetId] = rest;
+          } else {
+            delete pendingOptimisticRef.current[targetId];
+          }
+          consumed = new Set([optUserId, optAssistantId]);
+        }
+        reconcileSessionFromServer(updated, consumed);
+      } catch (err) {
+        const currentPending = pendingOptimisticRef.current[targetId];
+        if (currentPending) {
+          const rest = currentPending.filter((p) => p.optUserId !== optUserId);
+          if (rest.length > 0) {
+            pendingOptimisticRef.current[targetId] = rest;
+          } else {
+            delete pendingOptimisticRef.current[targetId];
+          }
+        }
+        setSessionsById((prev) => {
+          const cur = prev[targetId];
+          if (!cur) return prev;
+          const remainingTurns = cur.turns.filter(
+            (t) => t.id !== optUserId && t.id !== optAssistantId,
+          );
+          const hasOtherRunning = remainingTurns.some((t) => t.status === 'streaming');
+          return {
+            ...prev,
+            [targetId]: {
+              ...cur,
+              turns: remainingTurns,
+              numTurns: Math.max(0, cur.numTurns - 1),
+              status: hasOtherRunning ? 'running' : prevStatus === 'running' ? 'idle' : prevStatus,
+            },
+          };
+        });
+        setSessionSummaries((prev) =>
+          prev.map((sum) =>
+            sum.id === targetId
+              ? {
+                  ...sum,
+                  numTurns: Math.max(0, sum.numTurns - 1),
+                  status: prevStatus === 'running' ? 'idle' : prevStatus,
+                }
+              : sum,
+          ),
+        );
+        pushToast(err instanceof Error ? err.message : 'Failed to send message', 'error');
+      }
+    },
+    [ensureActiveSession, pushToast, reconcileSessionFromServer],
+  );
+
+  const handleExportActiveSession = useCallback(async () => {
+    const id = activeSessionIdRef.current;
+    if (!id) return;
+    try {
+      const res = await api.exportSession(id);
+      const blob = new Blob([res.markdown], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.filename || `session-${id.slice(0, 8)}.md`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      pushToast(`Exported ${res.filename}`, 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Export failed', 'error');
+    }
+  }, [pushToast]);
+
+  const handleOpenFileTarget = useCallback((rawPath: string, explicitLine?: number) => {
+    const parsed = parseFileTarget(rawPath, explicitLine);
+    if (!parsed.path) return;
+    let relPath = parsed.path;
+    const cwd = (activeCwdRef.current || '').replace(/\/+$/, '');
+    if (relPath.startsWith('/')) {
+      if (cwd && (relPath === cwd || relPath.startsWith(`${cwd}/`))) {
+        relPath = relPath.slice(cwd.length + 1);
+      } else {
+        void navigator.clipboard?.writeText(parsed.path).catch(() => {});
+        pushToast(`Outside workspace — copied path: ${parsed.path}`, 'info');
+        return;
+      }
+    }
+    if (!relPath) return;
+    setActivePage('chat');
+    setRightSurface('files');
+    setTargetFile({ path: relPath, line: parsed.line, nonce: Date.now() });
+  }, [pushToast]);
+
+  const handleRunShellCommand = useCallback((cmd: string) => {
+    const shellId = activeShellRef.current?.id ?? 'shell-1';
+    setActivePage('chat');
+    setRightSurface('terminal');
+    setShells((prev) =>
+      prev.map((sh) =>
+        sh.id === shellId
+          ? {
+              ...sh,
+              running: true,
+              lines: [...sh.lines, { id: `${Date.now()}-cmd`, stream: 'system', data: `$ ${cmd}\n` }],
+            }
+          : sh,
+      ),
+    );
+    socketRef.current?.send({
+      type: 'terminal:exec',
+      terminalId: shellId,
+      cwd: activeCwdRef.current,
+      command: cmd,
+    });
+  }, []);
+
+  const handleAddShell = useCallback(() => {
+    const num = nextShellNumRef.current++;
+    const id = `shell-${num}`;
+    setShells((prev) => [...prev, { id, name: `Shell ${num}`, lines: [], running: false }]);
+    setActiveShellId(id);
+  }, []);
+
+  const handleCloseShell = useCallback((id: string) => {
+    const current = shellsRef.current;
+    if (current.length <= 1) return;
+    socketRef.current?.send({ type: 'terminal:kill', terminalId: id });
+    const next = current.filter((s) => s.id !== id);
+    setShells(next);
+    setActiveShellId((cur) => (cur === id && next[0] ? next[0].id : cur));
+  }, []);
+
+  const handleStartResize = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startWidth = rightPanelWidth;
+      const onMove = (ev: MouseEvent) => {
+        const delta = startX - ev.clientX;
+        setRightPanelWidth(Math.max(320, Math.min(840, startWidth + delta)));
+      };
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    },
+    [rightPanelWidth],
+  );
+
+  const handleUpdateSessionConfig = useCallback(
+    async (patch: {
+      model?: string;
+      effort?: ReasoningEffort;
+      mode?: ExecutionMode;
+      injectUiGuidance?: boolean;
+    }) => {
+      const targetId = activeSessionIdRef.current;
+      if (!targetId) return;
+      const prevSession = sessionsRef.current[targetId];
+      if (!prevSession) return;
+
+      const seq = (configReqSeqRef.current[targetId] ?? 0) + 1;
+      configReqSeqRef.current[targetId] = seq;
+
+      const prevMode = prevSession.mode;
+      const optimisticSession: Session = {
+        ...prevSession,
+        ...(patch.model !== undefined ? { model: patch.model } : {}),
+        ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+        ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
+        ...(patch.injectUiGuidance !== undefined
+          ? { injectUiGuidance: patch.injectUiGuidance }
+          : {}),
+      };
+
+      setSessionsById((prev) => {
+        const cur = prev[targetId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [targetId]: {
+            ...cur,
+            ...(patch.model !== undefined ? { model: patch.model } : {}),
+            ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+            ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
+            ...(patch.injectUiGuidance !== undefined
+              ? { injectUiGuidance: patch.injectUiGuidance }
+              : {}),
+          },
+        };
+      });
+      syncSummaryFromSession(optimisticSession);
+
+      try {
+        const updated = await api.updateSession(targetId, patch);
+        if (configReqSeqRef.current[targetId] !== seq) return;
+        lastServerUpdatedAtRef.current[targetId] = Math.max(
+          lastServerUpdatedAtRef.current[targetId] ?? 0,
+          updated.updatedAt,
+        );
+        const hasPendingOpt = Boolean(pendingOptimisticRef.current[targetId]?.length);
+        setSessionsById((prev) => {
+          const cur = prev[targetId];
+          if (!cur) return { ...prev, [updated.id]: updated };
+          return {
+            ...prev,
+            [targetId]: {
+              ...cur,
+              model: updated.model,
+              effort: updated.effort,
+              mode: updated.mode,
+              injectUiGuidance: updated.injectUiGuidance,
+              pendingPermissions: updated.pendingPermissions,
+              status: hasPendingOpt ? cur.status : updated.status,
+              updatedAt: Math.max(cur.updatedAt, updated.updatedAt),
+            },
+          };
+        });
+        setSessionSummaries((prev) =>
+          prev
+            .map((sum) =>
+              sum.id === targetId
+                ? applySummaryPatch(sum, {
+                    model: updated.model,
+                    effort: updated.effort,
+                    mode: updated.mode,
+                    pendingPermissions: updated.pendingPermissions,
+                    ...(hasPendingOpt ? {} : { status: updated.status }),
+                    updatedAt: updated.updatedAt,
+                  })
+                : sum,
+            )
+            .sort((a, b) => b.updatedAt - a.updatedAt),
+        );
+        if (patch.mode && (patch.mode === 'turbo' || prevMode === 'turbo')) {
+          void api.getCliSettings().then(setCliSettings).catch(() => {});
+        }
+      } catch (err) {
+        if (configReqSeqRef.current[targetId] === seq) {
+          setSessionsById((prev) => {
+            const cur = prev[targetId];
+            if (!cur) return prev;
+            return {
+              ...prev,
+              [targetId]: {
+                ...cur,
+                ...(patch.model !== undefined ? { model: prevSession.model } : {}),
+                ...(patch.effort !== undefined ? { effort: prevSession.effort } : {}),
+                ...(patch.mode !== undefined ? { mode: prevSession.mode } : {}),
+                ...(patch.injectUiGuidance !== undefined
+                  ? { injectUiGuidance: prevSession.injectUiGuidance }
+                  : {}),
+              },
+            };
+          });
+          syncSummaryFromSession(prevSession);
+        }
+        pushToast(err instanceof Error ? err.message : 'Failed to update session', 'error');
+      }
+    },
+    [pushToast, syncSummaryFromSession],
+  );
+
+  // Lazy load full output/diff/parameters when a user expands a compact tool call
+  const handleLoadToolDetails = useCallback(
+    async (sessionId: string, turnId: string, toolId: string): Promise<ToolCallDetails | null> => {
+      const key = `${sessionId}\0${turnId}\0${toolId}`;
+      if (loadedToolDetailsRef.current.has(key)) {
+        const cachedTc = sessionsRef.current[sessionId]?.turns
+          .find((t) => t.id === turnId)
+          ?.toolCalls.find((tc) => tc.id === toolId);
+        if (cachedTc && cachedTc.status !== 'running' && cachedTc.status !== 'waiting_permission') {
+          return {
+            id: cachedTc.id,
+            ...(cachedTc.output !== undefined ? { output: cachedTc.output } : {}),
+            ...(cachedTc.diff !== undefined ? { diff: cachedTc.diff } : {}),
+            ...(cachedTc.parameters !== undefined ? { parameters: cachedTc.parameters } : {}),
+            ...(cachedTc.error !== undefined ? { error: cachedTc.error } : {}),
+          };
+        }
+      }
+      const existingPromise = inFlightToolDetailsRef.current.get(key);
+      if (existingPromise) return existingPromise;
+
+      const promise = api
+        .getToolDetails(sessionId, turnId, toolId)
+        .then((details) => {
+          loadedToolDetailsRef.current.add(key);
+          setSessionsById((prev) => {
+            const s = prev[sessionId];
+            if (!s) return prev;
+            let changed = false;
+            const turns = s.turns.map((t) => {
+              if (t.id !== turnId) return t;
+              let tcChanged = false;
+              const toolCalls = t.toolCalls.map((tc) => {
+                if (tc.id !== toolId) return tc;
+                tcChanged = true;
+                return {
+                  ...tc,
+                  ...(details.output !== undefined ? { output: details.output } : {}),
+                  ...(details.diff !== undefined ? { diff: details.diff } : {}),
+                  ...(details.parameters !== undefined ? { parameters: details.parameters } : {}),
+                  ...(details.error !== undefined ? { error: details.error } : {}),
+                };
+              });
+              if (!tcChanged) return t;
+              changed = true;
+              return { ...t, toolCalls };
+            });
+            if (!changed) return prev;
+            return { ...prev, [sessionId]: { ...s, turns } };
+          });
+          return details;
+        })
+        .catch(() => null)
+        .finally(() => {
+          inFlightToolDetailsRef.current.delete(key);
+        });
+
+      inFlightToolDetailsRef.current.set(key, promise);
+      return promise;
+    },
+    [],
+  );
+
+  // When live account models arrive, align an untouched session if its model is unavailable on this account.
+  useEffect(() => {
+    if (runtime?.modelsSource !== 'account' || !runtime.availableModels.length) return;
+    if (!activeSession || activeSession.numTurns > 0) return;
+    if (findModelDescriptor(runtime.availableModels, activeSession.model)) return;
+    const fallbackModel = runtime.defaultModelId ?? runtime.availableModels[0]?.id;
+    const fallbackEffort = runtime.defaultEffort ?? runtime.availableModels[0]?.defaultEffort;
+    if (!fallbackModel) return;
+    void api
+      .updateSession(activeSession.id, { model: fallbackModel, effort: fallbackEffort })
+      .then((updated) => {
+        reconcileSessionFromServer(updated);
+      })
+      .catch(() => {});
+  }, [runtime, activeSession, reconcileSessionFromServer]);
+
+  // Memoized UI callbacks & derived props
+  const models = useMemo(
+    () => (runtime?.availableModels?.length ? runtime.availableModels : DEFAULT_MODELS),
+    [runtime?.availableModels],
+  );
+  const archivedSessions = useMemo(
+    () => sessionSummaries.filter((s) => s.archived),
+    [sessionSummaries],
+  );
+  const activeWorkspaceName = activeWorkspace?.name ?? 'Workspace';
+
+  const toggleSurface = useCallback(
+    (surface: ContextSurfaceId) => {
+      setActivePage('chat');
+      if (rightSurface === surface) {
+        setRightSurface(null);
+        setRightExpanded(false);
+      } else {
+        setRightSurface(surface);
+      }
+    },
+    [rightSurface],
+  );
+
+  const handleCloseSidebar = useCallback(() => setSidebarOpen(false), []);
+  const handleSelectPage = useCallback((p: ActivePage) => {
+    if (p !== 'chat') setExternalDraft(null);
+    setActivePage(p);
+  }, []);
+  const handleBackToChat = useCallback(() => setActivePage('chat'), []);
+  const handleSelectWorkspace = useCallback(
+    (id: string) => {
+      setActiveWorkspaceId(id);
+      const match = sessionSummariesRef.current.find((s) => s.workspaceId === id && !s.archived);
+      if (match) void handleSelectSession(match.id);
+    },
+    [handleSelectSession],
+  );
+  const handlePinSession = useCallback(
+    (id: string, pinned: boolean) => {
+      void api.updateSession(id, { pinned }).then((s) => {
+        reconcileSessionFromServer(s);
+      });
+    },
+    [reconcileSessionFromServer],
+  );
+  const handleArchiveSession = useCallback(
+    (id: string) => {
+      void api.updateSession(id, { archived: true }).then((s) => {
+        reconcileSessionFromServer(s);
+        handleCloseTab(id);
+      });
+    },
+    [handleCloseTab, reconcileSessionFromServer],
+  );
+  const handleForkSession = useCallback(
+    (id: string) => {
+      void api.forkSession(id).then((forked) => {
+        lastServerUpdatedAtRef.current[forked.id] = forked.updatedAt;
+        setSessionsById((prev) => ({ ...prev, [forked.id]: forked }));
+        syncSummaryFromSession(forked);
+        setActiveSessionId(forked.id);
+        openSessionTab(forked.id);
+        setActivePage('chat');
+      });
+    },
+    [openSessionTab, syncSummaryFromSession],
+  );
+  const handleDeleteSession = useCallback((id: string) => {
+    void api.deleteSession(id);
+  }, []);
+  const handleOpenSettings = useCallback(() => setSettingsOpen(true), []);
+  const handleCloseSettings = useCallback(() => setSettingsOpen(false), []);
+  const handleOpenCommandPalette = useCallback(() => setPaletteOpen(true), []);
+  const handleClosePalette = useCallback(() => setPaletteOpen(false), []);
+  const handleOpenShortcuts = useCallback(() => setShortcutsOpen(true), []);
+  const handleCloseShortcuts = useCallback(() => setShortcutsOpen(false), []);
+  const handleRefreshQuota = useCallback(() => void refreshQuota(true), [refreshQuota]);
+  const handleNewSessionDefault = useCallback(() => void handleNewSession(), [handleNewSession]);
+  const handleToggleRightPanel = useCallback(
+    () => toggleSurface(rightSurface ?? lastSurface),
+    [toggleSurface, rightSurface, lastSurface],
+  );
+
+  const handleForkFromTurn = useCallback(
+    (turnId: string) => {
+      const id = activeSessionIdRef.current;
+      if (!id) return;
+      void api.forkSession(id, turnId).then((forked) => {
+        lastServerUpdatedAtRef.current[forked.id] = forked.updatedAt;
+        setSessionsById((prev) => ({ ...prev, [forked.id]: forked }));
+        syncSummaryFromSession(forked);
+        setActiveSessionId(forked.id);
+        openSessionTab(forked.id);
+      });
+    },
+    [openSessionTab, syncSummaryFromSession],
+  );
+
+  const handleRewindToTurn = useCallback(
+    (turnId: string) => {
+      const id = activeSessionIdRef.current;
+      if (!id) return;
+      void api.rewindSession(id, turnId).then((rewound) => {
+        delete pendingOptimisticRef.current[rewound.id];
+        lastServerUpdatedAtRef.current[rewound.id] = rewound.updatedAt;
+        for (const key of deltaBufferRef.current.keys()) {
+          if (key.startsWith(`${rewound.id}\0`)) {
+            deltaBufferRef.current.delete(key);
+          }
+        }
+        setSessionsById((prev) => ({ ...prev, [rewound.id]: rewound }));
+        syncSummaryFromSession(rewound);
+      });
+    },
+    [syncSummaryFromSession],
+  );
+
+  const handleSubmitUiAnswer = useCallback(
+    (summary: string) => {
+      void sendTextPrompt(summary);
+    },
+    [sendTextPrompt],
+  );
+
+  const handlePickStarter = useCallback((prompt: string) => {
+    setExternalDraft({
+      text: prompt,
+      mode: 'replace',
+      nonce: externalDraftNonceRef.current++,
+    });
+  }, []);
+
+  const handleAddAttachment = useCallback((filePath: string) => {
+    setAttachments((prev) => (prev.includes(filePath) ? prev : [...prev, filePath]));
+  }, []);
+  const handleRemoveAttachment = useCallback((filePath: string) => {
+    setAttachments((prev) => prev.filter((p) => p !== filePath));
+  }, []);
+  const handleAddImage = useCallback((img: ImageAttachment) => {
+    setImages((prev) => [...prev, img]);
+  }, []);
+  const handleRemoveImage = useCallback((id: string) => {
+    setImages((prev) => prev.filter((i) => i.id !== id));
+  }, []);
+  const handleRemoveQuote = useCallback((id: string) => {
+    setQuotes((prev) => prev.filter((q) => q.id !== id));
+  }, []);
+
+  const handleRefreshModels = useCallback(async () => {
+    try {
+      const next = await api.refreshRuntime();
+      setRuntime(next);
+      pushToast(
+        next.modelsSource === 'account'
+          ? `Loaded ${next.availableModels.length} models for this account.`
+          : 'Sign in to load account models — showing default list.',
+        next.modelsSource === 'account' ? 'success' : 'warning',
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to refresh models', 'error');
+    }
+  }, [pushToast]);
+
+  const handleSearchFiles = useCallback((q: string) => {
+    const cwd = activeCwdRef.current;
+    return cwd ? api.searchFiles(cwd, q) : Promise.resolve([]);
+  }, []);
+
+  const handleComposerSend = useCallback(
+    (behavior: 'send' | 'queue' | 'steer', text: string) => {
+      void handleSendComposer(behavior, text);
+    },
+    [handleSendComposer],
+  );
+
+  const handleRemoveQueuedPrompt = useCallback(
+    (queueId: string) => {
+      const id = activeSessionIdRef.current;
+      if (!id) return;
+      void api.removeQueuedPrompt(id, queueId).then((s) => {
+        reconcileSessionFromServer(s);
+      });
+    },
+    [reconcileSessionFromServer],
+  );
+
+  const handleSendQueuedNow = useCallback(
+    (queueId: string, prompt: string, qAttachments?: string[], qImages?: ImageAttachment[]) => {
+      const id = activeSessionIdRef.current;
+      if (!id) return;
+      void api
+        .removeQueuedPrompt(id, queueId)
+        .then(() => api.steerPrompt(id, prompt, qAttachments, qImages))
+        .then((s) => {
+          reconcileSessionFromServer(s);
+        })
+        .catch((err) => pushToast(err instanceof Error ? err.message : 'Failed to steer', 'error'));
+    },
+    [pushToast, reconcileSessionFromServer],
+  );
+
+  const handleCancelTurn = useCallback(() => {
+    const id = activeSessionIdRef.current;
+    if (id) void api.cancelTurn(id);
+  }, []);
+
+  const handleResolvePermission = useCallback((permissionId: string, optionId: string) => {
+    const id = activeSessionIdRef.current;
+    if (!id) return;
+    void api.resolvePermission(id, permissionId, optionId);
+  }, []);
+
+  const handleUpdateConfigFromComposer = useCallback(
+    (patch: { model?: string; effort?: ReasoningEffort; mode?: ExecutionMode }) => {
+      void handleUpdateSessionConfig(patch);
+    },
+    [handleUpdateSessionConfig],
+  );
+
+  const handleToggleUiGuidance = useCallback(
+    (enabled: boolean) => {
+      void handleUpdateSessionConfig({ injectUiGuidance: enabled });
+    },
+    [handleUpdateSessionConfig],
+  );
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    try {
+      await api.login(passwordInput);
+      setAuthState({ checked: true, required: true, authed: true });
+      await bootstrapData();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Login failed');
+    }
+  };
+
+  if (authState.checked && authState.required && !authState.authed) {
+    return (
+      <main className="auth-screen">
+        <form className="auth-card" onSubmit={handleLogin}>
+          <div className="brand-mark">
+            <Logo size={24} className="brand-logo" />
+            <span className="brand-name">Graviton</span>
+          </div>
+          <p className="auth-desc">Enter the configured UI password to unlock this workspace.</p>
+          <input
+            type="password"
+            className="field-input"
+            placeholder="Password"
+            value={passwordInput}
+            onChange={(e) => setPasswordInput(e.target.value)}
+            autoFocus
+          />
+          {authError && <div className="auth-error">{authError}</div>}
+          <button type="submit" className="btn btn-primary">
+            Unlock
+          </button>
+        </form>
+      </main>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      {sidebarOpen && <div className="mobile-backdrop" onClick={handleCloseSidebar} />}
+      {isMobile && activePage === 'chat' && rightSurface && (
+        <div
+          className="mobile-backdrop sheet-backdrop"
+          onClick={() => {
+            setRightSurface(null);
+            setRightExpanded(false);
+          }}
+        />
+      )}
+
+      <Sidebar
+        open={sidebarOpen}
+        onClose={handleCloseSidebar}
+        activePage={activePage}
+        onSelectPage={handleSelectPage}
+        workspaces={workspaces}
+        activeWorkspaceId={activeWorkspaceId}
+        onSelectWorkspace={handleSelectWorkspace}
+        sessions={sessionSummaries}
+        activeSessionId={activeSessionId}
+        onSelectSession={handleSelectSession}
+        onNewSession={handleNewSession}
+        onPinSession={handlePinSession}
+        onArchiveSession={handleArchiveSession}
+        onForkSession={handleForkSession}
+        onDeleteSession={handleDeleteSession}
+        onOpenSettings={handleOpenSettings}
+        onOpenCommandPalette={handleOpenCommandPalette}
+        runtime={runtime}
+        quota={quota}
+        quotaLoading={quotaLoading}
+        switchingProfile={switchingProfile}
+        onSwitchProfile={async (profileId) => {
+          if (switchingProfile || profileId === runtime?.activeProfileId) return;
+          setSwitchingProfile(true);
+          try {
+            const res = await api.activateProfile(profileId);
+            setRuntime(res.runtime);
+            if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
+            void api.getCliSettings().then(setCliSettings).catch(() => undefined);
+            void refreshQuota(true);
+            const target = res.profiles.find((p) => p.id === profileId);
+            if (target) pushToast(`Switched account to ${target.name}`, 'info');
+          } catch (err) {
+            pushToast(err instanceof Error ? err.message : 'Failed to switch account', 'error');
+          } finally {
+            setSwitchingProfile(false);
+          }
+        }}
+        activeModelId={activeSession?.model}
+        onRefreshQuota={handleRefreshQuota}
+        wsConnected={wsConnected}
+        themeId={themeId}
+        onSelectTheme={setThemeId}
+        archivedCount={archivedSessions.length}
+      />
+
+      <div className="workspace-column">
+        <TopBar
+          activePage={activePage}
+          onBackToChat={handleBackToChat}
+          openTabIds={openTabIds}
+          sessions={sessionSummaries}
+          activeSession={activeSession}
+          onSelectSession={handleSelectSession}
+          onCloseTab={handleCloseTab}
+          onNewSession={handleNewSessionDefault}
+          models={models}
+          rightPanelOpen={rightSurface !== null}
+          onToggleRightPanel={handleToggleRightPanel}
+          onOpenSidebar={openSidebar}
+          onOpenCommandPalette={handleOpenCommandPalette}
+        />
+
+        <div className="workspace-body">
+          <div className="workspace-split">
+            {/* Main Chat or Full-Area Surface Page */}
+            <main className={`main-stage ${rightSurface && rightExpanded && activePage === 'chat' ? 'hidden-by-expand' : ''}`}>
+              {activePage === 'chat' && (
+                <>
+                  <ChatTimeline
+                    session={activeSession}
+                    workspaceName={activeWorkspaceName}
+                    onForkFromTurn={handleForkFromTurn}
+                    onRewindToTurn={handleRewindToTurn}
+                    onSubmitUiAnswer={handleSubmitUiAnswer}
+                    onRunShellCommand={handleRunShellCommand}
+                    onOpenFile={handleOpenFileTarget}
+                    onPickStarter={handlePickStarter}
+                    onLoadToolDetails={handleLoadToolDetails}
+                  />
+
+                  <RuntimeNotice runtime={runtime} onOpenSettings={handleOpenSettings} />
+
+                  <Composer
+                    session={activeSession}
+                    runtime={runtime}
+                    externalDraft={externalDraft}
+                    attachments={attachments}
+                    onAddAttachment={handleAddAttachment}
+                    onRemoveAttachment={handleRemoveAttachment}
+                    images={images}
+                    onAddImage={handleAddImage}
+                    onRemoveImage={handleRemoveImage}
+                    quotes={quotes}
+                    onRemoveQuote={handleRemoveQuote}
+                    models={models}
+                    skills={skills}
+                    onRefreshModels={handleRefreshModels}
+                    onSearchFiles={handleSearchFiles}
+                    onSend={handleComposerSend}
+                    onRemoveQueuedPrompt={handleRemoveQueuedPrompt}
+                    onSendQueuedNow={handleSendQueuedNow}
+                    onCancel={handleCancelTurn}
+                    onResolvePermission={handleResolvePermission}
+                    chatWidth={chatWidth}
+                    onChatWidthChange={setChatWidth}
+                    onUpdateSessionConfig={handleUpdateConfigFromComposer}
+                  />
+                </>
+              )}
+
+              {activePage === 'archive' && (
+                <Suspense fallback={null}>
+                  <ArchiveView
+                    sessions={archivedSessions}
+                    workspaces={workspaces}
+                    onRestoreSession={async (id) => {
+                      const restored = await api.updateSession(id, { archived: false });
+                      reconcileSessionFromServer(restored);
+                    }}
+                    onDeleteSession={async (id) => {
+                      await api.deleteSession(id);
+                    }}
+                    onOpenSession={(id) => void handleSelectSession(id)}
+                  />
+                </Suspense>
+              )}
+
+              {activePage === 'stats' && (
+                <Suspense fallback={null}>
+                  <StatsView
+                    stats={stats}
+                    loading={statsLoading}
+                    onRefresh={() => void refreshStats()}
+                  />
+                </Suspense>
+              )}
+
+              {activePage === 'skills' && (
+                <Suspense fallback={null}>
+                  <SkillsMcpView
+                    skills={skills}
+                    mcpServers={mcpServers}
+                    onRefresh={() => void refreshExtensions(activeCwd)}
+                    onUseSkill={(name) => {
+                      setExternalDraft({
+                        text: `$${name} `,
+                        mode: 'append',
+                        nonce: externalDraftNonceRef.current++,
+                      });
+                      setActivePage('chat');
+                    }}
+                    onOpenCliSettings={handleOpenSettings}
+                  />
+                </Suspense>
+              )}
+            </main>
+
+            {/* Docked, resizable side panel */}
+            {activePage === 'chat' && rightSurface && (
+              <section
+                className={`oc-context-panel surface-${rightSurface} ${rightExpanded ? 'expanded' : ''}`}
+                style={
+                  rightExpanded || isMobile
+                    ? undefined
+                    : ({ '--panel-w': `${rightPanelWidth}px` } as React.CSSProperties)
+                }
+                aria-label={SURFACE_LABELS[rightSurface]}
+              >
+                {!rightExpanded && (
+                  <div
+                    className="oc-resize-handle"
+                    role="separator"
+                    aria-orientation="vertical"
+                    aria-label="Resize panel"
+                    onMouseDown={handleStartResize}
+                  />
+                )}
+
+                <div className="oc-context-panel-head">
+                  <span className="oc-context-panel-title">{SURFACE_LABELS[rightSurface]}</span>
+                  <div className="oc-sheet-tabs" role="tablist" aria-label="Panel sections">
+                    {SURFACE_TABS.map(({ id, icon: Icon }) => (
+                      <button
+                        key={id}
+                        type="button"
+                        role="tab"
+                        aria-selected={rightSurface === id}
+                        aria-label={SURFACE_LABELS[id]}
+                        className={`icon-btn ${rightSurface === id ? 'active' : ''}`}
+                        onClick={() => setRightSurface(id)}
+                      >
+                        <Icon size={16} />
+                      </button>
+                    ))}
+                  </div>
+                  <div className="oc-context-panel-actions">
+                    <button
+                      type="button"
+                      className="icon-btn xs hide-sm"
+                      title={rightExpanded ? 'Restore split view' : 'Expand panel'}
+                      onClick={() => setRightExpanded((e) => !e)}
+                    >
+                      {rightExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn xs oc-panel-close"
+                      aria-label="Close panel"
+                      title="Close panel"
+                      onClick={() => {
+                        setRightSurface(null);
+                        setRightExpanded(false);
+                      }}
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="oc-context-panel-body">
+                  {rightSurface === 'context' && (
+                    <ContextInspector
+                      session={activeSession}
+                      runtime={runtime}
+                      models={models}
+                      onToggleUiGuidance={handleToggleUiGuidance}
+                      onOpenSettings={handleOpenSettings}
+                    />
+                  )}
+
+                  {rightSurface === 'files' && (
+                    <Suspense fallback={null}>
+                      <FileExplorer
+                        cwd={activeCwd}
+                        targetFile={targetFile}
+                        onChanged={() => void refreshFiles(activeCwd)}
+                        onMentionFile={(relPath) => {
+                          handleAddAttachment(relPath);
+                          setRightExpanded(false);
+                        }}
+                        onQuoteSelection={(q) => {
+                          setQuotes((prev) => [
+                            ...prev,
+                            {
+                              id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                              source: q.filePath,
+                              filePath: q.filePath,
+                              lineRange: q.lineRange,
+                              text: q.text,
+                            },
+                          ]);
+                          setRightExpanded(false);
+                          pushToast(`Quoted ${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`, 'info');
+                        }}
+                      />
+                    </Suspense>
+                  )}
+
+                  {rightSurface === 'terminal' && (
+                    <Suspense fallback={null}>
+                      <TerminalPanel
+                        cwd={activeCwd}
+                        terminalOutput={activeShell?.lines ?? []}
+                        running={activeShell?.running ?? false}
+                        shells={shells}
+                        activeShellId={activeShell?.id ?? 'shell-1'}
+                        onSelectShell={setActiveShellId}
+                        onAddShell={handleAddShell}
+                        onCloseShell={handleCloseShell}
+                        onRunCommand={handleRunShellCommand}
+                        onKillCommand={() => {
+                          const shellId = activeShell?.id ?? 'shell-1';
+                          socketRef.current?.send({
+                            type: 'terminal:kill',
+                            terminalId: shellId,
+                          });
+                          setShells((prev) =>
+                            prev.map((sh) => (sh.id === shellId ? { ...sh, running: false } : sh)),
+                          );
+                        }}
+                        onClearTerminal={() => {
+                          const shellId = activeShell?.id ?? 'shell-1';
+                          setShells((prev) =>
+                            prev.map((sh) => (sh.id === shellId ? { ...sh, lines: [] } : sh)),
+                          );
+                        }}
+                      />
+                    </Suspense>
+                  )}
+
+                  {rightSurface === 'notes' && (
+                    <Suspense fallback={null}>
+                      <NotesPanel
+                        workspaceName={activeWorkspaceName}
+                        content={noteContent}
+                        updatedAt={noteUpdatedAt}
+                        saving={noteSaving}
+                        onChangeContent={handleNoteChange}
+                        onSaveNow={() => void saveNoteNow()}
+                        onAttachNoteToPrompt={(text) => {
+                          setQuotes((prev) => [
+                            ...prev,
+                            {
+                              id: `note-${Date.now()}`,
+                              source: `${activeWorkspaceName} Notes`,
+                              text,
+                            },
+                          ]);
+                          setRightExpanded(false);
+                          pushToast('Attached workspace notes to prompt', 'info');
+                        }}
+                      />
+                    </Suspense>
+                  )}
+                </div>
+              </section>
+            )}
+          </div>
+
+          {/* Slim rail: the quiet way to open the side panel */}
+          <ContextPanelRail
+            activeSurface={activePage === 'chat' ? rightSurface : null}
+            onToggleSurface={toggleSurface}
+            onOpenSettings={handleOpenSettings}
+            onOpenShortcuts={handleOpenShortcuts}
+          />
+        </div>
+      </div>
+
+      {/* Command Palette (⌘K) */}
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            onClose={handleClosePalette}
+            sessions={sessionSummaries}
+            workspaces={workspaces}
+            models={models}
+            activeThemeId={themeId}
+            onSelectSession={(id) => void handleSelectSession(id)}
+            onNewSession={() => void handleNewSession()}
+            onNavigatePage={(page) => {
+              if (page === 'files' || page === 'terminal') {
+                setActivePage('chat');
+                setRightSurface(page);
+              } else {
+                handleSelectPage(page);
+              }
+            }}
+            onSelectModel={(modelId) => {
+              const picked = findModelDescriptor(models, modelId);
+              void handleUpdateSessionConfig({ model: modelId, effort: picked?.defaultEffort });
+            }}
+            onSelectTheme={setThemeId}
+            onOpenSettings={handleOpenSettings}
+            onSearchFiles={(q) => (activeCwd ? api.searchFiles(activeCwd, q) : Promise.resolve([]))}
+            onOpenFile={handleOpenFileTarget}
+            onSearchMessages={(q) => api.searchMessages(q)}
+            onExportSession={() => void handleExportActiveSession()}
+            onOpenShortcuts={handleOpenShortcuts}
+            onOpenNotes={() => {
+              setActivePage('chat');
+              setRightSurface('notes');
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Keyboard Shortcuts Reference Modal (?) */}
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsModal open={shortcutsOpen} onClose={handleCloseShortcuts} />
+        </Suspense>
+      )}
+
+      {/* Settings Modal */}
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            onClose={handleCloseSettings}
+            runtime={runtime}
+            cliSettings={cliSettings}
+            workspaces={workspaces}
+            hasGeminiApiKey={hasGeminiApiKey}
+            authMethod={authMethod}
+            gcpProject={gcp.project}
+            gcpLocation={gcp.location}
+            openaiProvider={runtime?.openaiProvider}
+            onSaveGeminiApiKey={async (apiKey) => {
+              const res = await api.saveRuntimeEnv({ geminiApiKey: apiKey });
+              setHasGeminiApiKey(res.hasGeminiApiKey);
+              if (res.authMethod) setAuthMethod(res.authMethod);
+              if (res.runtime) setRuntime(res.runtime);
+            }}
+            onSelectAuthMethod={async (method) => {
+              const res = await api.saveRuntimeEnv({ authMethod: method });
+              setHasGeminiApiKey(res.hasGeminiApiKey);
+              if (res.authMethod) setAuthMethod(res.authMethod);
+              if (res.runtime) setRuntime(res.runtime);
+              void refreshQuota(true);
+            }}
+            onSaveGcp={async (project, location) => {
+              const res = await api.saveRuntimeEnv({ gcpProject: project, gcpLocation: location });
+              setGcp({ project: res.gcpProject ?? '', location: res.gcpLocation ?? '' });
+              if (res.runtime) setRuntime(res.runtime);
+              void refreshQuota(true);
+            }}
+            onSaveOpenAiProvider={async (payload) => {
+              const res = await api.saveOpenAiProvider(payload);
+              setRuntime(res.runtime);
+              if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
+              void refreshQuota(true);
+            }}
+            onSaveAgyBin={async (agyBin) => {
+              const next = await api.saveAgyBin(agyBin);
+              setRuntime(next);
+              if (next.authMethod) setAuthMethod(next.authMethod);
+              void refreshQuota(true);
+            }}
+            onSignedIn={async () => {
+              const next = await api.getRuntime();
+              setRuntime(next);
+              if (next.authMethod) setAuthMethod(next.authMethod);
+              void refreshQuota(true);
+            }}
+            onCreateProfile={async (name) => {
+              const res = await api.createProfile(name);
+              setRuntime(res.runtime);
+              return res.profile;
+            }}
+            onActivateProfile={async (profileId) => {
+              const res = await api.activateProfile(profileId);
+              setRuntime(res.runtime);
+              if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
+              void api.getCliSettings().then(setCliSettings).catch(() => undefined);
+              void refreshQuota(true);
+            }}
+            onRenameProfile={async (profileId, name) => {
+              const res = await api.renameProfile(profileId, name);
+              setRuntime(res.runtime);
+            }}
+            onDeleteProfile={async (profileId) => {
+              const res = await api.deleteProfile(profileId);
+              setRuntime(res.runtime);
+              if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
+              void api.getCliSettings().then(setCliSettings).catch(() => undefined);
+              void refreshQuota(true);
+            }}
+            onSaveCliSettings={async (settings) => {
+              setCliSettings(await api.saveCliSettings(settings));
+            }}
+            onAddWorkspace={async (dirPath, name) => {
+              const added = await api.addWorkspace(dirPath, name);
+              setWorkspaces((prev) => (prev.some((w) => w.id === added.id) ? prev : [...prev, added]));
+              setActiveWorkspaceId(added.id);
+            }}
+            onRemoveWorkspace={async (id) => {
+              await api.removeWorkspace(id);
+              const list = await api.listWorkspaces();
+              setWorkspaces(list);
+              if (activeWorkspaceId === id && list[0]) setActiveWorkspaceId(list[0].id);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Non-blocking Toast Notifications */}
+      {toasts.length > 0 && (
+        <div className="toast-stack" role="status" aria-live="polite">
+          {toasts.map((t) => (
+            <div key={t.id} className={`toast-item toast-${t.kind}`}>
+              <span>{t.text}</span>
+              <button
+                type="button"
+                className="icon-btn xs"
+                aria-label="Dismiss"
+                onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
