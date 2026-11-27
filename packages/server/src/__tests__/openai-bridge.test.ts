@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -239,6 +239,7 @@ describe('OpenAI-compatible localhost Gemini bridge (Option B)', () => {
 
   it('enforces bridge token auth, routes per-session models + fast title model, retries without unsupported stream_options, and never leaks upstream API keys into agy env', async () => {
     const receivedReqs: Array<{ auth?: string; body: Record<string, unknown> }> = [];
+    let lastModelsAuth: string | undefined;
     let failStreamOptsOnce = true;
 
     const mockOpenAi = http.createServer(async (req, res) => {
@@ -247,6 +248,7 @@ describe('OpenAI-compatible localhost Gemini bridge (Option B)', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
 
       if (req.url === '/v1/models' && req.method === 'GET') {
+        lastModelsAuth = req.headers.authorization;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ data: [{ id: 'gpt-4.1' }, { id: 'o3-mini' }] }));
         return;
@@ -393,9 +395,12 @@ describe('OpenAI-compatible localhost Gemini bridge (Option B)', () => {
           ['gpt-4.1', 'o3-mini'],
         );
 
-        // Verify runtime.json survives restart without persisting the secret key
+        // Verify runtime.json remains free of secrets while private 0600 provider-credentials.json preserves the key
         const rawRuntimeJson = await readFile(path.join(dataDir, 'runtime.json'), 'utf8');
         assert.doesNotMatch(rawRuntimeJson, /upstream-secret-key/);
+        const credsPath = path.join(dataDir, 'provider-credentials.json');
+        const credsStat = await stat(credsPath);
+        assert.equal(credsStat.mode & 0o777, 0o600);
 
         await srv.close();
         srv = await startServer({
@@ -410,7 +415,28 @@ describe('OpenAI-compatible localhost Gemini bridge (Option B)', () => {
         const reloaded = (await (await fetch(`${base}/api/runtime`)).json()) as RuntimeStatus;
         assert.equal(reloaded.authMethod, 'openai-compatible');
         assert.equal(reloaded.openaiProvider?.baseUrl, cfg.baseUrl);
-        assert.equal(reloaded.openaiProvider?.hasApiKey, false);
+        assert.equal(reloaded.openaiProvider?.hasApiKey, true);
+
+        // Verify the reloaded server uses the persisted Bearer key on upstream requests
+        lastModelsAuth = undefined;
+        const modelsAfterRestartRes = await fetch(`${base}/api/runtime/openai/models`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        assert.equal(modelsAfterRestartRes.status, 200);
+        assert.equal(lastModelsAuth, 'Bearer upstream-secret-key');
+
+        // Clearing the key removes provider-credentials.json and resets hasApiKey across restart
+        const clearRes = await fetch(`${base}/api/runtime/openai`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apiKey: '' }),
+        });
+        assert.equal(clearRes.status, 200);
+        const cleared = (await clearRes.json()) as { openaiProvider: OpenAiProviderPublicConfig };
+        assert.equal(cleared.openaiProvider.hasApiKey, false);
+        await assert.rejects(stat(credsPath));
       } finally {
         await srv.close();
         await rm(tmp, { recursive: true, force: true });

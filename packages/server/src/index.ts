@@ -1,5 +1,6 @@
+import { randomBytes } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -338,10 +339,57 @@ async function loadRuntimeSettings(dataDir: string): Promise<PersistedRuntimeSet
   }
 }
 
+const PROVIDER_CREDENTIALS_FILENAME = 'provider-credentials.json';
+
+interface PersistedProviderCredentials {
+  openaiApiKey?: string;
+}
+
+async function loadProviderCredentials(dataDir: string): Promise<PersistedProviderCredentials> {
+  try {
+    const raw = await readFile(path.join(dataDir, PROVIDER_CREDENTIALS_FILENAME), 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: PersistedProviderCredentials = {};
+    if (typeof parsed.openaiApiKey === 'string' && parsed.openaiApiKey.trim()) {
+      out.openaiApiKey = parsed.openaiApiKey.trim();
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function saveProviderCredentials(
+  dataDir: string,
+  creds: PersistedProviderCredentials,
+): Promise<void> {
+  const filePath = path.join(dataDir, PROVIDER_CREDENTIALS_FILENAME);
+  const clean: PersistedProviderCredentials = {};
+  if (creds.openaiApiKey && creds.openaiApiKey.trim()) {
+    clean.openaiApiKey = creds.openaiApiKey.trim();
+  }
+  try {
+    if (Object.keys(clean).length === 0) {
+      await rm(filePath, { force: true });
+      return;
+    }
+    await mkdir(dataDir, { recursive: true });
+    const tmpPath = `${filePath}.${randomBytes(6).toString('hex')}.tmp`;
+    await writeFile(tmpPath, `${JSON.stringify(clean, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    await chmod(tmpPath, 0o600).catch(() => undefined);
+    await rename(tmpPath, filePath);
+  } catch {
+    // Non-fatal persistence failure
+  }
+}
+
 async function saveRuntimeSettings(dataDir: string, settings: PersistedRuntimeSettings): Promise<void> {
   try {
     await mkdir(dataDir, { recursive: true });
-    // Non-secret only: the API key is held in memory and never written to disk.
+    // Non-secret only: API keys are never written to runtime.json.
     await writeFile(path.join(dataDir, 'runtime.json'), `${JSON.stringify(settings, null, 2)}\n`, 'utf8');
   } catch {
     // Non-fatal persistence failure
@@ -351,10 +399,11 @@ async function saveRuntimeSettings(dataDir: string, settings: PersistedRuntimeSe
 export async function startServer(overrides?: Partial<ServerConfig>): Promise<GravitonServer> {
   const config = loadServerConfig(overrides);
   const persisted = await loadRuntimeSettings(config.dataDir);
+  const persistedCreds = await loadProviderCredentials(config.dataDir);
   let authMethod: AntigravityAuthMethod = persisted.authMethod ?? 'oauth-personal';
   let gcpProject = persisted.gcpProject ?? '';
   let gcpLocation = persisted.gcpLocation ?? '';
-  // API keys live in server memory only and are never written to disk.
+  // Gemini API key lives in server memory only and is never written to disk.
   let apiKey = '';
   let openaiEnabled = persisted.openaiProvider?.enabled !== false;
   let openaiName = persisted.openaiProvider?.name ?? '';
@@ -372,7 +421,18 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   let openaiExtraHeaders = persisted.openaiProvider?.extraHeaders;
   let openaiMaxTokens = persisted.openaiProvider?.maxTokens;
   let openaiSendReasoningEffort = Boolean(persisted.openaiProvider?.sendReasoningEffort);
-  let openaiApiKey = '';
+  let openaiApiKey = persistedCreds.openaiApiKey ?? '';
+  let providerCredsPersistQueue: Promise<void> = Promise.resolve();
+  const persistProviderCredentials = (): Promise<void> => {
+    const snapshot: PersistedProviderCredentials = {
+      ...(openaiApiKey ? { openaiApiKey } : {}),
+    };
+    providerCredsPersistQueue = providerCredsPersistQueue.then(
+      () => saveProviderCredentials(config.dataDir, snapshot),
+      () => saveProviderCredentials(config.dataDir, snapshot),
+    );
+    return providerCredsPersistQueue;
+  };
   const observedContextWindows: Record<string, Record<string, number>> =
     persisted.observedContextWindows ?? {};
 
@@ -1128,8 +1188,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           if (typeof body.fastModel === 'string') {
             openaiFastModel = body.fastModel.trim().slice(0, 200);
           }
+          let apiKeyChanged = false;
           if (typeof body.apiKey === 'string') {
             openaiApiKey = body.apiKey.trim();
+            apiKeyChanged = true;
           }
           if (body.extraHeaders !== undefined) {
             openaiExtraHeaders = sanitizeExtraHeaders(body.extraHeaders);
@@ -1152,6 +1214,9 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           }
 
           await persistRuntimeSettings();
+          if (apiKeyChanged) {
+            await persistProviderCredentials();
+          }
           if (authMethod === 'openai-compatible' || prevAuthMethod !== authMethod) {
             await syncProfile();
             await refreshRuntime();

@@ -746,7 +746,7 @@ export function SettingsModal({
       setFeedback({
         kind: 'ok',
         text: clearKey
-          ? 'OpenAI-compatible API key cleared from server memory.'
+          ? 'OpenAI-compatible API key cleared.'
           : currentAuth === 'openai-compatible'
             ? `OpenAI-compatible provider saved (${visibleIds.length} visible model${visibleIds.length === 1 ? '' : 's'}).`
             : nextEnabled
@@ -1386,15 +1386,15 @@ export function SettingsModal({
                     label="API key (optional for local servers)"
                     help={
                       effectiveOpenAi?.hasApiKey
-                        ? 'An API key is stored in server memory only. It is never written to disk or passed to agy.'
-                        : 'Leave blank for local Ollama / LM Studio / vLLM. Kept in server memory only.'
+                        ? 'An API key is saved privately on the server (0600, persists across restarts) and is never passed to agy or returned to the browser.'
+                        : 'Leave blank for local Ollama / LM Studio / vLLM. Saved privately on the server (0600) so it persists across restarts.'
                     }
                   >
                     <div className="settings-auth-key-row">
                       <input
                         type="password"
                         className="field-input"
-                        placeholder={effectiveOpenAi?.hasApiKey ? '•••••••• (set in memory)' : 'sk-...'}
+                        placeholder={effectiveOpenAi?.hasApiKey ? '•••••••• (saved on server)' : 'sk-...'}
                         aria-label="OpenAI-compatible API key"
                         value={oaiApiKey}
                         onChange={(e) => setOaiApiKey(e.target.value)}

@@ -58,7 +58,7 @@ export interface OpenAiProviderPublicConfig {
   lastFetchedAt?: number;
   /** Optional lightweight model used for auxiliary non-tool calls (such as title generation). */
   fastModel?: string;
-  /** True when an upstream API key is held in server memory (never written to disk). */
+  /** True when an upstream API key is configured on the server (stored privately with 0600 permissions, never returned to clients). */
   hasApiKey: boolean;
   /** Optional non-secret custom headers forwarded to the upstream provider. */
   extraHeaders?: Record<string, string>;
