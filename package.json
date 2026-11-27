@@ -1,6 +1,7 @@
 {
   "name": "graviton",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "description": "Graviton — Antigravity WebUI harness for driving Google Antigravity CLI (agy)",
   "type": "module",

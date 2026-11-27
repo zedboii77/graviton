@@ -1,5 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
-  <style>.ring{stroke:#1c1b1a}@media (prefers-color-scheme:dark){.ring{stroke:#ecebe9}}</style>
-  <path class="ring" d="M10.5 5.3A12.5 12.5 0 1 0 21.5 5.3" stroke-width="2.75" stroke-linecap="round"/>
-  <circle cx="16" cy="21.25" r="4.75" fill="#da7c47"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <style>.ring{stroke:#1f1e1a}.well{fill:#1f1e1a}.core{fill:#b35017}@media (prefers-color-scheme:dark){.ring{stroke:#ebe7dc}.well{fill:#ebe7dc}.core{fill:#da7c47}}</style>
+  <circle class="ring" cx="32" cy="32" r="22" stroke-width="4.8"/>
+  <path class="well" d="M11.32 29.57 C17.21 29.15 22.19 32.26 26.45 35.89 C27.88 37.11 29.90 39.30 32.00 39.30 C34.10 39.30 36.12 37.11 37.55 35.89 C41.81 32.26 46.79 29.15 52.68 29.57 L52.92 33.16 C49.24 33.41 45.98 34.91 43.19 37.26 C39.94 40.02 36.69 44.30 32.00 44.30 C27.31 44.30 24.06 40.02 20.81 37.26 C18.02 34.91 14.76 33.41 11.08 33.16Z"/>
+  <circle class="core" cx="32" cy="22.8" r="6.8"/>
 </svg>

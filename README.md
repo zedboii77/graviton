@@ -1,21 +1,24 @@
 <div align="center">
 
+<img src="docs/logo.svg" alt="Graviton Logo" width="84" height="84" />
+
 # Graviton
 
 ### Antigravity WebUI
 
 A sleek, cloud-first web interface for **Google Antigravity CLI (`agy`)**, built on the official Agent Client Protocol (ACP v1).
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-da7c47?style=flat-square)](./LICENSE)
 ![Node.js 20+](https://img.shields.io/badge/Node.js-20%2B-339933?style=flat-square&logo=node.js&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white)
 ![Protocol](https://img.shields.io/badge/Protocol-ACP%20v1-5A67D8?style=flat-square)
 ![agy](https://img.shields.io/badge/agy-1.5.1%2B-4285F4?style=flat-square)
 
-[Features](#features) · [Screenshots](#screenshots) · [Quick Start](#quick-start) · [Providers](#providers--sign-in) · [CLI & Configuration](#cli--configuration) · [Architecture](#architecture)
+[Features](#features) · [Screenshots](#screenshots) · [Quick Start](#quick-start) · [Providers](#providers--sign-in) · [CLI & Configuration](#cli--configuration) · [Architecture](#architecture) · [Inspiration](#inspiration) · [License](#license)
 
 <br />
 
-<img src="docs/screenshots/hero-dark.png" alt="Graviton — Antigravity WebUI in Dark Mode" width="100%" />
+<img src="docs/screenshots/hero-dark.png" alt="Graviton — Desktop and Mobile Antigravity WebUI" width="100%" />
 
 </div>
 
@@ -23,13 +26,13 @@ A sleek, cloud-first web interface for **Google Antigravity CLI (`agy`)**, built
 
 ## Overview
 
-**Graviton** gives `agy` a fast, desktop-grade browser studio for local and remote machines. It launches the **unmodified `agy acp` binary** inside an isolated profile and communicates strictly over standard JSON-RPC ACP—no binary patching, no prompt rewriting, and no credential scraping.
+**Graviton** gives `agy` a fast, desktop-grade browser studio for local and remote machines—complete with a responsive mobile/PWA layout for reviewing runs and approving tool permissions on the go. It launches the **unmodified `agy acp` binary** inside an isolated profile and communicates strictly over standard JSON-RPC ACP—no binary patching, no prompt rewriting, and no credential scraping.
 
 ## Features
 
-- **Clean Studio Workspace** — Collapsible session sidebar, multi-session tab strip, live context-window usage ring, and 6 curated themes across Dark and Light modes (OpenChamber & Flexoki presets).
+- **Clean Studio Workspace & Mobile PWA** — Collapsible session sidebar, multi-session tab strip, live context-window usage ring, touch-friendly mobile layout, and 6 curated themes across Dark and Light modes (OpenChamber & Flexoki presets).
 - **Rich Markdown & Clickable File Chips** — `file://` references render with file-type icons and jump directly to the referenced `#L` line in the docked Files viewer. Includes Vitesse syntax highlighting, GFM tables, task checklists, GitHub callout alerts, and one-click copy on prompts and responses.
-- **Tool Activity, Diffs & Permissions** — Color-coded tool rows (*Thinking*, *Read*, *Edit*, *Bash*, *Search*, *Subagents*) with expandable unified diffs (`+add / -del`), interactive permission approval prompts, and mid-turn **Queue / Steer** with image paste & drag-and-drop.
+- **Tool Activity, Diffs & Permissions** — Color-coded tool rows (*Thinking*, *Read*, *Edit*, *Bash*, *Search*, *Subagents*) with expandable unified diffs (`+add / -del`), interactive permission approval prompts on desktop and mobile, and mid-turn **Queue / Steer** with image paste & drag-and-drop.
 - **Docked Workspace Tools** — Resizable right-hand drawer with a File Tree & inline editor (`⌘S`), persistent-CWD multi-shell ANSI Terminal, per-workspace Markdown Notes, Context controls, and Skills/MCP inspector.
 - **Visual Reports (`openui-lang`)** — Optional 22-component interactive UI renderer for charts, KPI cards, tables, and structured reports delivered via `agy`'s native system-prompt extension.
 - **Live Quota & Account Profiles** — Sidebar Quota monitor (`5h` and `Weekly` windows) with explicit manual switching between isolated Google account profiles.
@@ -165,3 +168,18 @@ npm run typecheck
 # Run server integration & unit tests (ACP, sign-in flow, profiles, OpenAI bridge, HTTP API)
 npm test
 ```
+
+---
+
+## Inspiration
+
+Graviton draws design and architectural inspiration from two great open-source coding-agent workspaces:
+
+- **[OpenChamber](https://github.com/openchamber/openchamber)** — warm studio workspace aesthetics, theme palettes, and visual kit primitives.
+- **[T3 Code](https://github.com/pingdotgg/t3code)** — local-first coding-agent control plane architecture and seamless desktop + mobile supervision workflows.
+
+---
+
+## License
+
+Graviton is released under the [MIT License](./LICENSE).
