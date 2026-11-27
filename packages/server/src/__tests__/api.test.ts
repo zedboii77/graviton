@@ -881,4 +881,58 @@ describe('Server performance optimizations', () => {
       await rm(tmpData, { recursive: true, force: true });
     }
   });
+
+  it('returns 404 (not index.html) for missing static assets while keeping SPA fallback', async () => {
+    const tmpWorkspace = await mkdtemp(path.join(os.tmpdir(), 'gc-static-ws-'));
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'gc-static-data-'));
+    const tmpStatic = await mkdtemp(path.join(os.tmpdir(), 'gc-static-dist-'));
+    await mkdir(path.join(tmpStatic, 'assets'), { recursive: true });
+    await writeFile(path.join(tmpStatic, 'index.html'), '<!doctype html><html><body>SPA</body></html>', 'utf8');
+    await writeFile(path.join(tmpStatic, 'assets', 'SettingsModal-new123.js'), 'export const x = 1;\n', 'utf8');
+
+    const fakeAgy = await createFakeAgy(tmpData);
+    const srv = await startServer({
+      port: 0,
+      host: '127.0.0.1',
+      defaultCwd: tmpWorkspace,
+      dataDir: tmpData,
+      staticDir: tmpStatic,
+      agyBin: fakeAgy,
+      userHome: tmpData,
+    });
+
+    const base = `http://127.0.0.1:${srv.port}`;
+    try {
+      // Missing hashed JS chunk must return 404 (never 200 text/html SPA fallback)
+      const staleChunk = await fetch(`${base}/assets/SettingsModal-old999.js`);
+      assert.equal(staleChunk.status, 404);
+      assert.equal(staleChunk.headers.get('cache-control'), 'no-store');
+
+      // Missing top-level asset with file extension must also return 404
+      const missingIcon = await fetch(`${base}/missing-icon.png`);
+      assert.equal(missingIcon.status, 404);
+
+      // Existing hashed JS chunk serves JS with immutable cache header
+      const liveChunk = await fetch(`${base}/assets/SettingsModal-new123.js`);
+      assert.equal(liveChunk.status, 200);
+      assert.match(liveChunk.headers.get('content-type') ?? '', /javascript/);
+      assert.match(liveChunk.headers.get('cache-control') ?? '', /immutable/);
+
+      // Root & SPA client route return index.html with no-cache
+      const rootRes = await fetch(`${base}/`);
+      assert.equal(rootRes.status, 200);
+      assert.match(rootRes.headers.get('content-type') ?? '', /text\/html/);
+      assert.equal(rootRes.headers.get('cache-control'), 'no-cache');
+
+      const spaRes = await fetch(`${base}/sessions/abc-123`);
+      assert.equal(spaRes.status, 200);
+      assert.match(await spaRes.text(), /SPA/);
+      assert.equal(spaRes.headers.get('cache-control'), 'no-cache');
+    } finally {
+      await srv.close();
+      await rm(tmpWorkspace, { recursive: true, force: true });
+      await rm(tmpData, { recursive: true, force: true });
+      await rm(tmpStatic, { recursive: true, force: true });
+    }
+  });
 });

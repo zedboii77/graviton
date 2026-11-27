@@ -29,6 +29,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { Logo } from './Logo';
+import { ErrorBoundary } from './ErrorBoundary';
 import {
   computeCacheHitRate,
   type CompactionSummary,
@@ -786,6 +787,22 @@ const TurnView = React.memo(function TurnView({
   const [copied, setCopied] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
 
+  const effectiveCompaction: CompactionSummary | undefined = useMemo(() => {
+    if (turn.role === 'user') return undefined;
+    if (turn.compaction) return turn.compaction;
+    if (isCompactCommand && turn.status === 'done' && !turn.content.trim() && !turn.error) {
+      const before = turn.usage
+        ? (turn.usage.inputTokens || 0) + (turn.usage.cacheReadTokens || 0)
+        : 0;
+      const summaryTokens = turn.usage?.outputTokens || 0;
+      return {
+        ...(before > 0 ? { beforeTokens: before } : {}),
+        ...(summaryTokens > 0 ? { summaryTokens } : {}),
+      };
+    }
+    return undefined;
+  }, [turn.role, turn.compaction, isCompactCommand, turn.status, turn.content, turn.error, turn.usage]);
+
   const handleCopy = () => {
     if (!turn.content) return;
     void navigator.clipboard.writeText(turn.content).catch(() => {});
@@ -873,21 +890,6 @@ const TurnView = React.memo(function TurnView({
   const cacheHit = turn.usage
     ? Math.round(computeCacheHitRate(turn.usage.inputTokens, turn.usage.cacheReadTokens) * 100)
     : 0;
-
-  const effectiveCompaction: CompactionSummary | undefined = useMemo(() => {
-    if (turn.compaction) return turn.compaction;
-    if (isCompactCommand && turn.status === 'done' && !turn.content.trim() && !turn.error) {
-      const before = turn.usage
-        ? (turn.usage.inputTokens || 0) + (turn.usage.cacheReadTokens || 0)
-        : 0;
-      const summaryTokens = turn.usage?.outputTokens || 0;
-      return {
-        ...(before > 0 ? { beforeTokens: before } : {}),
-        ...(summaryTokens > 0 ? { summaryTokens } : {}),
-      };
-    }
-    return undefined;
-  }, [turn.compaction, isCompactCommand, turn.status, turn.content, turn.error, turn.usage]);
 
   return (
     <article className="turn turn-assistant">
@@ -1223,12 +1225,13 @@ export const ChatTimeline = React.memo(function ChatTimeline({
   }, [sessionId, userTurnCount, updateScrollIndicator]);
 
   // Keep the jump-to-bottom button accurate when content grows below the fold (without scrolling!).
+  const lastTurn = turns.length > 0 ? turns[turns.length - 1] : undefined;
   useEffect(() => {
     updateScrollIndicator();
   }, [
     turns.length,
-    turns.at(-1)?.content.length,
-    turns.at(-1)?.toolCalls.length,
+    lastTurn?.content?.length,
+    lastTurn?.toolCalls?.length,
     updateScrollIndicator,
   ]);
 
@@ -1300,20 +1303,26 @@ export const ChatTimeline = React.memo(function ChatTimeline({
               prevTurn?.role === 'user' &&
               /^\/compact(?:\s|$)/i.test(prevTurn.content.trim());
             return (
-              <TurnView
+              <ErrorBoundary
                 key={turn.id}
-                sessionId={session.id}
-                turn={turn}
-                isCompactCommand={isCompactCommand}
-                userTurnRef={turn.id === lastUserTurnId ? lastUserTurnRef : undefined}
-                onFork={onForkFromTurn}
-                onRewind={onRewindToTurn}
-                onSubmitUiAnswer={onSubmitUiAnswer}
-                onRunShellCommand={onRunShellCommand}
-                onOpenFile={onOpenFile}
-                onOpenImage={setLightboxImage}
-                onLoadToolDetails={onLoadToolDetails}
-              />
+                variant="inline"
+                title="Message"
+                resetKeys={[turn.id, turn.status]}
+              >
+                <TurnView
+                  sessionId={session.id}
+                  turn={turn}
+                  isCompactCommand={isCompactCommand}
+                  userTurnRef={turn.id === lastUserTurnId ? lastUserTurnRef : undefined}
+                  onFork={onForkFromTurn}
+                  onRewind={onRewindToTurn}
+                  onSubmitUiAnswer={onSubmitUiAnswer}
+                  onRunShellCommand={onRunShellCommand}
+                  onOpenFile={onOpenFile}
+                  onOpenImage={setLightboxImage}
+                  onLoadToolDetails={onLoadToolDetails}
+                />
+              </ErrorBoundary>
             );
           })}
         </div>

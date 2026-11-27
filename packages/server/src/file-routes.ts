@@ -65,6 +65,54 @@ function parseRange(header: string, size: number): { start: number; end: number 
   return { start, end };
 }
 
+function streamFileResponse(
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  target: { abs: string; name: string; size: number; mtimeMs: number; mime: string },
+  wantInline: boolean,
+): void {
+  const inline = wantInline && canInline(target.mime);
+  const headers: Record<string, string | number> = {
+    'Content-Type': target.mime,
+    'Content-Disposition': contentDisposition(inline ? 'inline' : 'attachment', target.name),
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+    'Last-Modified': new Date(target.mtimeMs).toUTCString(),
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'",
+  };
+  let start = 0;
+  let end = target.size - 1;
+  let status = 200;
+  const rangeHeader = req.headers.range;
+  if (rangeHeader) {
+    const r = parseRange(rangeHeader, target.size);
+    if (r === 'invalid') {
+      res.writeHead(416, { 'Content-Range': `bytes */${target.size}`, 'Cache-Control': 'no-store' });
+      res.end();
+      return;
+    }
+    if (r) {
+      start = r.start;
+      end = r.end;
+      status = 206;
+      headers['Content-Range'] = `bytes ${start}-${end}/${target.size}`;
+    }
+  }
+  const length = target.size === 0 ? 0 : end - start + 1;
+  headers['Content-Length'] = length;
+  res.writeHead(status, headers);
+  if (method === 'HEAD' || length === 0) {
+    res.end();
+    return;
+  }
+  const stream = createReadStream(target.abs, { start, end });
+  stream.on('error', () => res.destroy());
+  res.on('close', () => stream.destroy());
+  stream.pipe(res);
+}
+
 /**
  * Handles the file-manager API under /api/files/*. Returns false for routes it does not own
  * (legacy tree/read/write/search), so the caller can fall through.
@@ -113,6 +161,15 @@ export async function handleFileRoutes(
       send(res, 200, await fsvc.readText(await checkCwd(q('cwd')), q('path')));
       return true;
     }
+    if (pathname === '/api/files/preview' && method === 'GET') {
+      send(res, 200, await fsvc.readExternalText(q('path')));
+      return true;
+    }
+    if (pathname === '/api/files/preview/raw' && (method === 'GET' || method === 'HEAD')) {
+      const target = await fsvc.openExternalDownload(q('path'));
+      streamFileResponse(req, res, method, target, q('inline') === '1');
+      return true;
+    }
 
     if (pathname === '/api/files/download' && (method === 'GET' || method === 'HEAD')) {
       const cwd = await checkCwd(q('cwd'));
@@ -144,45 +201,7 @@ export async function handleFileRoutes(
         return true;
       }
 
-      const inline = wantInline && canInline(target.mime);
-      const headers: Record<string, string | number> = {
-        'Content-Type': target.mime === 'image/svg+xml' ? target.mime : target.mime,
-        'Content-Disposition': contentDisposition(inline ? 'inline' : 'attachment', target.name),
-        'Accept-Ranges': 'bytes',
-        'Cache-Control': 'no-store',
-        'Last-Modified': new Date(target.mtimeMs).toUTCString(),
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'",
-      };
-      let start = 0;
-      let end = target.size - 1;
-      let status = 200;
-      const rangeHeader = req.headers.range;
-      if (rangeHeader) {
-        const r = parseRange(rangeHeader, target.size);
-        if (r === 'invalid') {
-          res.writeHead(416, { 'Content-Range': `bytes */${target.size}`, 'Cache-Control': 'no-store' });
-          res.end();
-          return true;
-        }
-        if (r) {
-          start = r.start;
-          end = r.end;
-          status = 206;
-          headers['Content-Range'] = `bytes ${start}-${end}/${target.size}`;
-        }
-      }
-      const length = target.size === 0 ? 0 : end - start + 1;
-      headers['Content-Length'] = length;
-      res.writeHead(status, headers);
-      if (method === 'HEAD' || length === 0) {
-        res.end();
-        return true;
-      }
-      const stream = createReadStream(target.abs, { start, end });
-      stream.on('error', () => res.destroy());
-      res.on('close', () => stream.destroy());
-      stream.pipe(res);
+      streamFileResponse(req, res, method, target, wantInline);
       return true;
     }
 

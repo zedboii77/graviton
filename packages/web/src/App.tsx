@@ -1,6 +1,5 @@
 import {
   Suspense,
-  lazy,
   startTransition,
   useCallback,
   useEffect,
@@ -60,36 +59,38 @@ import { Composer } from './components/Composer';
 import { ContextInspector } from './components/ContextInspector';
 import { RuntimeNotice } from './components/RuntimeNotice';
 import { Logo } from './components/Logo';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { lazyWithRetry } from './lib/lazy-retry';
 import type { TerminalShellEntry } from './components/TerminalPanel';
 
-const FileExplorer = lazy(() =>
+const FileExplorer = lazyWithRetry(() =>
   import('./components/FileExplorer').then((m) => ({ default: m.FileExplorer })),
 );
-const TerminalPanel = lazy(() =>
+const TerminalPanel = lazyWithRetry(() =>
   import('./components/TerminalPanel').then((m) => ({ default: m.TerminalPanel })),
 );
-const NotesPanel = lazy(() =>
+const NotesPanel = lazyWithRetry(() =>
   import('./components/NotesPanel').then((m) => ({ default: m.NotesPanel })),
 );
-const ShortcutsModal = lazy(() =>
+const ShortcutsModal = lazyWithRetry(() =>
   import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })),
 );
-const SettingsModal = lazy(() =>
+const SettingsModal = lazyWithRetry(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
 );
-const FolderPickerModal = lazy(() =>
+const FolderPickerModal = lazyWithRetry(() =>
   import('./components/FolderPickerModal').then((m) => ({ default: m.FolderPickerModal })),
 );
-const CommandPalette = lazy(() =>
+const CommandPalette = lazyWithRetry(() =>
   import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
 );
-const StatsView = lazy(() =>
+const StatsView = lazyWithRetry(() =>
   import('./components/StatsView').then((m) => ({ default: m.StatsView })),
 );
-const ArchiveView = lazy(() =>
+const ArchiveView = lazyWithRetry(() =>
   import('./components/ArchiveView').then((m) => ({ default: m.ArchiveView })),
 );
-const SkillsMcpView = lazy(() =>
+const SkillsMcpView = lazyWithRetry(() =>
   import('./components/SkillsMcpView').then((m) => ({ default: m.SkillsMcpView })),
 );
 
@@ -393,7 +394,7 @@ export function App() {
   const [quotes, setQuotes] = useState<QuoteContext[]>([]);
 
   const [fileTree, setFileTree] = useState<FileTreeNode[]>([]);
-  const [targetFile, setTargetFile] = useState<{ path: string; line?: number; nonce: number } | null>(null);
+  const [targetFile, setTargetFile] = useState<{ path: string; line?: number; external?: boolean; nonce: number } | null>(null);
 
   // Multi-shell terminal state
   const [shells, setShells] = useState<TerminalShellEntry[]>([
@@ -1680,21 +1681,37 @@ export function App() {
     const parsed = parseFileTarget(rawPath, explicitLine);
     if (!parsed.path) return;
     let relPath = parsed.path;
+    let external = false;
     const cwd = (activeCwdRef.current || '').replace(/\/+$/, '');
-    if (relPath.startsWith('/')) {
+
+    if (relPath.startsWith('~/')) {
+      external = true;
+    } else if (relPath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(relPath)) {
       if (cwd && (relPath === cwd || relPath.startsWith(`${cwd}/`))) {
         relPath = relPath.slice(cwd.length + 1);
       } else {
-        void navigator.clipboard?.writeText(parsed.path).catch(() => {});
-        pushToast(`Outside workspace — copied path: ${parsed.path}`, 'info');
-        return;
+        external = true;
+      }
+    } else if (relPath.startsWith('../') && cwd) {
+      const parts = cwd.split('/').filter(Boolean);
+      for (const seg of relPath.split('/')) {
+        if (!seg || seg === '.') continue;
+        if (seg === '..') parts.pop();
+        else parts.push(seg);
+      }
+      const resolved = `/${parts.join('/')}`;
+      if (resolved === cwd || resolved.startsWith(`${cwd}/`)) {
+        relPath = resolved.slice(cwd.length + 1);
+      } else {
+        relPath = resolved;
+        external = true;
       }
     }
     if (!relPath) return;
     setActivePage('chat');
     setRightSurface('files');
-    setTargetFile({ path: relPath, line: parsed.line, nonce: Date.now() });
-  }, [pushToast]);
+    setTargetFile({ path: relPath, line: parsed.line, external, nonce: Date.now() });
+  }, []);
 
   const handleRunShellCommand = useCallback((cmd: string) => {
     const shellId = activeShellRef.current?.id ?? 'shell-1';
@@ -2355,17 +2372,19 @@ export function App() {
             <main className={`main-stage ${rightSurface && rightExpanded && activePage === 'chat' ? 'hidden-by-expand' : ''}`}>
               {activePage === 'chat' && (
                 <>
-                  <ChatTimeline
-                    session={activeSession}
-                    workspaceName={activeWorkspaceName}
-                    onForkFromTurn={handleForkFromTurn}
-                    onRewindToTurn={handleRewindToTurn}
-                    onSubmitUiAnswer={handleSubmitUiAnswer}
-                    onRunShellCommand={handleRunShellCommand}
-                    onOpenFile={handleOpenFileTarget}
-                    onPickStarter={handlePickStarter}
-                    onLoadToolDetails={handleLoadToolDetails}
-                  />
+                  <ErrorBoundary variant="panel" title="Chat timeline" resetKeys={[activeSessionId]}>
+                    <ChatTimeline
+                      session={activeSession}
+                      workspaceName={activeWorkspaceName}
+                      onForkFromTurn={handleForkFromTurn}
+                      onRewindToTurn={handleRewindToTurn}
+                      onSubmitUiAnswer={handleSubmitUiAnswer}
+                      onRunShellCommand={handleRunShellCommand}
+                      onOpenFile={handleOpenFileTarget}
+                      onPickStarter={handlePickStarter}
+                      onLoadToolDetails={handleLoadToolDetails}
+                    />
+                  </ErrorBoundary>
 
                   <RuntimeNotice runtime={runtime} onOpenSettings={handleOpenSettings} />
 
@@ -2398,49 +2417,55 @@ export function App() {
               )}
 
               {activePage === 'archive' && (
-                <Suspense fallback={null}>
-                  <ArchiveView
-                    sessions={archivedSessions}
-                    workspaces={workspaces}
-                    onRestoreSession={async (id) => {
-                      const restored = await api.updateSession(id, { archived: false });
-                      reconcileSessionFromServer(restored);
-                    }}
-                    onDeleteSession={async (id) => {
-                      await api.deleteSession(id);
-                    }}
-                    onOpenSession={(id) => void handleSelectSession(id)}
-                  />
-                </Suspense>
+                <ErrorBoundary variant="panel" title="Archive" resetKeys={[activePage]}>
+                  <Suspense fallback={null}>
+                    <ArchiveView
+                      sessions={archivedSessions}
+                      workspaces={workspaces}
+                      onRestoreSession={async (id) => {
+                        const restored = await api.updateSession(id, { archived: false });
+                        reconcileSessionFromServer(restored);
+                      }}
+                      onDeleteSession={async (id) => {
+                        await api.deleteSession(id);
+                      }}
+                      onOpenSession={(id) => void handleSelectSession(id)}
+                    />
+                  </Suspense>
+                </ErrorBoundary>
               )}
 
               {activePage === 'stats' && (
-                <Suspense fallback={null}>
-                  <StatsView
-                    stats={stats}
-                    loading={statsLoading}
-                    onRefresh={() => void refreshStats()}
-                  />
-                </Suspense>
+                <ErrorBoundary variant="panel" title="Stats" resetKeys={[activePage]}>
+                  <Suspense fallback={null}>
+                    <StatsView
+                      stats={stats}
+                      loading={statsLoading}
+                      onRefresh={() => void refreshStats()}
+                    />
+                  </Suspense>
+                </ErrorBoundary>
               )}
 
               {activePage === 'skills' && (
-                <Suspense fallback={null}>
-                  <SkillsMcpView
-                    skills={skills}
-                    mcpServers={mcpServers}
-                    onRefresh={() => void refreshExtensions(activeCwd)}
-                    onUseSkill={(name) => {
-                      setExternalDraft({
-                        text: `$${name} `,
-                        mode: 'append',
-                        nonce: externalDraftNonceRef.current++,
-                      });
-                      setActivePage('chat');
-                    }}
-                    onOpenCliSettings={handleOpenSettings}
-                  />
-                </Suspense>
+                <ErrorBoundary variant="panel" title="Skills & MCP" resetKeys={[activePage]}>
+                  <Suspense fallback={null}>
+                    <SkillsMcpView
+                      skills={skills}
+                      mcpServers={mcpServers}
+                      onRefresh={() => void refreshExtensions(activeCwd)}
+                      onUseSkill={(name) => {
+                        setExternalDraft({
+                          text: `$${name} `,
+                          mode: 'append',
+                          nonce: externalDraftNonceRef.current++,
+                        });
+                        setActivePage('chat');
+                      }}
+                      onOpenCliSettings={handleOpenSettings}
+                    />
+                  </Suspense>
+                </ErrorBoundary>
               )}
             </main>
 
@@ -2507,100 +2532,106 @@ export function App() {
                 </div>
 
                 <div className="oc-context-panel-body">
-                  {rightSurface === 'context' && (
-                    <ContextInspector
-                      session={activeSession}
-                      runtime={runtime}
-                      models={models}
-                      onToggleUiGuidance={handleToggleUiGuidance}
-                      onOpenSettings={handleOpenSettings}
-                    />
-                  )}
-
-                  {rightSurface === 'files' && (
-                    <Suspense fallback={null}>
-                      <FileExplorer
-                        cwd={activeCwd}
-                        targetFile={targetFile}
-                        onChanged={() => void refreshFiles(activeCwd)}
-                        onMentionFile={(relPath) => {
-                          handleAddAttachment(relPath);
-                          setRightExpanded(false);
-                        }}
-                        onQuoteSelection={(q) => {
-                          setQuotes((prev) => [
-                            ...prev,
-                            {
-                              id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                              source: q.filePath,
-                              filePath: q.filePath,
-                              lineRange: q.lineRange,
-                              text: q.text,
-                            },
-                          ]);
-                          setRightExpanded(false);
-                          pushToast(`Quoted ${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`, 'info');
-                        }}
+                  <ErrorBoundary
+                    variant="panel"
+                    title={SURFACE_LABELS[rightSurface]}
+                    resetKeys={[rightSurface, activeCwd]}
+                  >
+                    {rightSurface === 'context' && (
+                      <ContextInspector
+                        session={activeSession}
+                        runtime={runtime}
+                        models={models}
+                        onToggleUiGuidance={handleToggleUiGuidance}
+                        onOpenSettings={handleOpenSettings}
                       />
-                    </Suspense>
-                  )}
+                    )}
 
-                  {rightSurface === 'terminal' && (
-                    <Suspense fallback={null}>
-                      <TerminalPanel
-                        cwd={activeCwd}
-                        terminalOutput={activeShell?.lines ?? []}
-                        running={activeShell?.running ?? false}
-                        shells={shells}
-                        activeShellId={activeShell?.id ?? 'shell-1'}
-                        onSelectShell={setActiveShellId}
-                        onAddShell={handleAddShell}
-                        onCloseShell={handleCloseShell}
-                        onRunCommand={handleRunShellCommand}
-                        onKillCommand={() => {
-                          const shellId = activeShell?.id ?? 'shell-1';
-                          socketRef.current?.send({
-                            type: 'terminal:kill',
-                            terminalId: shellId,
-                          });
-                          setShells((prev) =>
-                            prev.map((sh) => (sh.id === shellId ? { ...sh, running: false } : sh)),
-                          );
-                        }}
-                        onClearTerminal={() => {
-                          const shellId = activeShell?.id ?? 'shell-1';
-                          setShells((prev) =>
-                            prev.map((sh) => (sh.id === shellId ? { ...sh, lines: [] } : sh)),
-                          );
-                        }}
-                      />
-                    </Suspense>
-                  )}
+                    {rightSurface === 'files' && (
+                      <Suspense fallback={null}>
+                        <FileExplorer
+                          cwd={activeCwd}
+                          targetFile={targetFile}
+                          onChanged={() => void refreshFiles(activeCwd)}
+                          onMentionFile={(relPath) => {
+                            handleAddAttachment(relPath);
+                            setRightExpanded(false);
+                          }}
+                          onQuoteSelection={(q) => {
+                            setQuotes((prev) => [
+                              ...prev,
+                              {
+                                id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                                source: q.filePath,
+                                filePath: q.filePath,
+                                lineRange: q.lineRange,
+                                text: q.text,
+                              },
+                            ]);
+                            setRightExpanded(false);
+                            pushToast(`Quoted ${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`, 'info');
+                          }}
+                        />
+                      </Suspense>
+                    )}
 
-                  {rightSurface === 'notes' && (
-                    <Suspense fallback={null}>
-                      <NotesPanel
-                        workspaceName={activeWorkspaceName}
-                        content={noteContent}
-                        updatedAt={noteUpdatedAt}
-                        saving={noteSaving}
-                        onChangeContent={handleNoteChange}
-                        onSaveNow={() => void saveNoteNow()}
-                        onAttachNoteToPrompt={(text) => {
-                          setQuotes((prev) => [
-                            ...prev,
-                            {
-                              id: `note-${Date.now()}`,
-                              source: `${activeWorkspaceName} Notes`,
-                              text,
-                            },
-                          ]);
-                          setRightExpanded(false);
-                          pushToast('Attached workspace notes to prompt', 'info');
-                        }}
-                      />
-                    </Suspense>
-                  )}
+                    {rightSurface === 'terminal' && (
+                      <Suspense fallback={null}>
+                        <TerminalPanel
+                          cwd={activeCwd}
+                          terminalOutput={activeShell?.lines ?? []}
+                          running={activeShell?.running ?? false}
+                          shells={shells}
+                          activeShellId={activeShell?.id ?? 'shell-1'}
+                          onSelectShell={setActiveShellId}
+                          onAddShell={handleAddShell}
+                          onCloseShell={handleCloseShell}
+                          onRunCommand={handleRunShellCommand}
+                          onKillCommand={() => {
+                            const shellId = activeShell?.id ?? 'shell-1';
+                            socketRef.current?.send({
+                              type: 'terminal:kill',
+                              terminalId: shellId,
+                            });
+                            setShells((prev) =>
+                              prev.map((sh) => (sh.id === shellId ? { ...sh, running: false } : sh)),
+                            );
+                          }}
+                          onClearTerminal={() => {
+                            const shellId = activeShell?.id ?? 'shell-1';
+                            setShells((prev) =>
+                              prev.map((sh) => (sh.id === shellId ? { ...sh, lines: [] } : sh)),
+                            );
+                          }}
+                        />
+                      </Suspense>
+                    )}
+
+                    {rightSurface === 'notes' && (
+                      <Suspense fallback={null}>
+                        <NotesPanel
+                          workspaceName={activeWorkspaceName}
+                          content={noteContent}
+                          updatedAt={noteUpdatedAt}
+                          saving={noteSaving}
+                          onChangeContent={handleNoteChange}
+                          onSaveNow={() => void saveNoteNow()}
+                          onAttachNoteToPrompt={(text) => {
+                            setQuotes((prev) => [
+                              ...prev,
+                              {
+                                id: `note-${Date.now()}`,
+                                source: `${activeWorkspaceName} Notes`,
+                                text,
+                              },
+                            ]);
+                            setRightExpanded(false);
+                            pushToast('Attached workspace notes to prompt', 'info');
+                          }}
+                        />
+                      </Suspense>
+                    )}
+                  </ErrorBoundary>
                 </div>
               </section>
             )}
@@ -2620,157 +2651,185 @@ export function App() {
 
       {/* Command Palette (⌘K) */}
       {paletteOpen && (
-        <Suspense fallback={null}>
-          <CommandPalette
-            open={paletteOpen}
-            onClose={handleClosePalette}
-            sessions={sessionSummaries}
-            workspaces={workspaces}
-            models={models}
-            activeThemeId={themeId}
-            onSelectSession={(id) => void handleSelectSession(id)}
-            onNewSession={() => void handleNewSession()}
-            onNavigatePage={(page) => {
-              if (page === 'files' || page === 'terminal') {
+        <ErrorBoundary
+          variant="modal"
+          title="Command palette"
+          onClose={handleClosePalette}
+          resetKeys={[paletteOpen]}
+        >
+          <Suspense fallback={null}>
+            <CommandPalette
+              open={paletteOpen}
+              onClose={handleClosePalette}
+              sessions={sessionSummaries}
+              workspaces={workspaces}
+              models={models}
+              activeThemeId={themeId}
+              onSelectSession={(id) => void handleSelectSession(id)}
+              onNewSession={() => void handleNewSession()}
+              onNavigatePage={(page) => {
+                if (page === 'files' || page === 'terminal') {
+                  setActivePage('chat');
+                  setRightSurface(page);
+                } else {
+                  handleSelectPage(page);
+                }
+              }}
+              onSelectModel={(modelId) => {
+                const picked = findModelDescriptor(models, modelId);
+                void handleUpdateSessionConfig({ model: modelId, effort: picked?.defaultEffort });
+              }}
+              onSelectTheme={setThemeId}
+              onOpenSettings={handleOpenSettings}
+              onSearchFiles={(q) => (activeCwd ? api.searchFiles(activeCwd, q) : Promise.resolve([]))}
+              onOpenFile={handleOpenFileTarget}
+              onSearchMessages={(q) => api.searchMessages(q)}
+              onExportSession={() => void handleExportActiveSession()}
+              onRenameSession={activeSession ? handleTriggerRenameActiveSession : undefined}
+              onOpenShortcuts={handleOpenShortcuts}
+              onOpenNotes={() => {
                 setActivePage('chat');
-                setRightSurface(page);
-              } else {
-                handleSelectPage(page);
-              }
-            }}
-            onSelectModel={(modelId) => {
-              const picked = findModelDescriptor(models, modelId);
-              void handleUpdateSessionConfig({ model: modelId, effort: picked?.defaultEffort });
-            }}
-            onSelectTheme={setThemeId}
-            onOpenSettings={handleOpenSettings}
-            onSearchFiles={(q) => (activeCwd ? api.searchFiles(activeCwd, q) : Promise.resolve([]))}
-            onOpenFile={handleOpenFileTarget}
-            onSearchMessages={(q) => api.searchMessages(q)}
-            onExportSession={() => void handleExportActiveSession()}
-            onRenameSession={activeSession ? handleTriggerRenameActiveSession : undefined}
-            onOpenShortcuts={handleOpenShortcuts}
-            onOpenNotes={() => {
-              setActivePage('chat');
-              setRightSurface('notes');
-            }}
-          />
-        </Suspense>
+                setRightSurface('notes');
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Keyboard Shortcuts Reference Modal (?) */}
       {shortcutsOpen && (
-        <Suspense fallback={null}>
-          <ShortcutsModal open={shortcutsOpen} onClose={handleCloseShortcuts} />
-        </Suspense>
+        <ErrorBoundary
+          variant="modal"
+          title="Keyboard shortcuts"
+          onClose={handleCloseShortcuts}
+          resetKeys={[shortcutsOpen]}
+        >
+          <Suspense fallback={null}>
+            <ShortcutsModal open={shortcutsOpen} onClose={handleCloseShortcuts} />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Settings Modal */}
       {settingsOpen && (
-        <Suspense fallback={null}>
-          <SettingsModal
-            open={settingsOpen}
-            onClose={handleCloseSettings}
-            runtime={runtime}
-            cliSettings={cliSettings}
-            workspaces={workspaces}
-            hasGeminiApiKey={hasGeminiApiKey}
-            authMethod={authMethod}
-            gcpProject={gcp.project}
-            gcpLocation={gcp.location}
-            openaiProvider={runtime?.openaiProvider}
-            onSaveGeminiApiKey={async (apiKey) => {
-              const res = await api.saveRuntimeEnv({ geminiApiKey: apiKey });
-              setHasGeminiApiKey(res.hasGeminiApiKey);
-              if (res.authMethod) setAuthMethod(res.authMethod);
-              if (res.runtime) setRuntime(res.runtime);
-            }}
-            onSelectAuthMethod={async (method) => {
-              const res = await api.saveRuntimeEnv({ authMethod: method });
-              setHasGeminiApiKey(res.hasGeminiApiKey);
-              if (res.authMethod) setAuthMethod(res.authMethod);
-              if (res.runtime) setRuntime(res.runtime);
-              void refreshQuota(true);
-            }}
-            onSaveGcp={async (project, location) => {
-              const res = await api.saveRuntimeEnv({ gcpProject: project, gcpLocation: location });
-              setGcp({ project: res.gcpProject ?? '', location: res.gcpLocation ?? '' });
-              if (res.runtime) setRuntime(res.runtime);
-              void refreshQuota(true);
-            }}
-            onSaveOpenAiProvider={async (payload) => {
-              const res = await api.saveOpenAiProvider(payload);
-              setRuntime(res.runtime);
-              if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
-              void refreshQuota(true);
-            }}
-            onSaveAgyBin={async (agyBin) => {
-              const next = await api.saveAgyBin(agyBin);
-              setRuntime(next);
-              if (next.authMethod) setAuthMethod(next.authMethod);
-              void refreshQuota(true);
-            }}
-            onSignedIn={async () => {
-              const next = await api.getRuntime();
-              setRuntime(next);
-              if (next.authMethod) setAuthMethod(next.authMethod);
-              void refreshQuota(true);
-            }}
-            onCreateProfile={async (name) => {
-              const res = await api.createProfile(name);
-              setRuntime(res.runtime);
-              return res.profile;
-            }}
-            onActivateProfile={async (profileId) => {
-              const res = await api.activateProfile(profileId);
-              setRuntime(res.runtime);
-              if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
-              void api.getCliSettings().then(setCliSettings).catch(() => undefined);
-              void refreshQuota(true);
-            }}
-            onRenameProfile={async (profileId, name) => {
-              const res = await api.renameProfile(profileId, name);
-              setRuntime(res.runtime);
-            }}
-            onDeleteProfile={async (profileId) => {
-              const res = await api.deleteProfile(profileId);
-              setRuntime(res.runtime);
-              if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
-              void api.getCliSettings().then(setCliSettings).catch(() => undefined);
-              void refreshQuota(true);
-            }}
-            onSaveCliSettings={async (settings) => {
-              setCliSettings(await api.saveCliSettings(settings));
-            }}
-            onAddWorkspace={handleAddWorkspace}
-            onBrowseWorkspace={handleOpenFolderPicker}
-            onRemoveWorkspace={async (id) => {
-              await api.removeWorkspace(id);
-              const list = await api.listWorkspaces();
-              setWorkspaces(list);
-              if (activeWorkspaceId === id && list[0]) setActiveWorkspaceId(list[0].id);
-            }}
-            themeId={themeId}
-            onSelectTheme={setThemeId}
-            chatWidth={chatWidth}
-            onChatWidthChange={setChatWidth}
-            uiPrefs={uiPrefs}
-            onChangeUiPrefs={handleChangeUiPrefs}
-            onResetUiPrefs={handleResetUiPrefs}
-          />
-        </Suspense>
+        <ErrorBoundary
+          variant="modal"
+          title="Settings"
+          onClose={handleCloseSettings}
+          resetKeys={[settingsOpen]}
+        >
+          <Suspense fallback={null}>
+            <SettingsModal
+              open={settingsOpen}
+              onClose={handleCloseSettings}
+              runtime={runtime}
+              cliSettings={cliSettings}
+              workspaces={workspaces}
+              hasGeminiApiKey={hasGeminiApiKey}
+              authMethod={authMethod}
+              gcpProject={gcp.project}
+              gcpLocation={gcp.location}
+              openaiProvider={runtime?.openaiProvider}
+              onSaveGeminiApiKey={async (apiKey) => {
+                const res = await api.saveRuntimeEnv({ geminiApiKey: apiKey });
+                setHasGeminiApiKey(res.hasGeminiApiKey);
+                if (res.authMethod) setAuthMethod(res.authMethod);
+                if (res.runtime) setRuntime(res.runtime);
+              }}
+              onSelectAuthMethod={async (method) => {
+                const res = await api.saveRuntimeEnv({ authMethod: method });
+                setHasGeminiApiKey(res.hasGeminiApiKey);
+                if (res.authMethod) setAuthMethod(res.authMethod);
+                if (res.runtime) setRuntime(res.runtime);
+                void refreshQuota(true);
+              }}
+              onSaveGcp={async (project, location) => {
+                const res = await api.saveRuntimeEnv({ gcpProject: project, gcpLocation: location });
+                setGcp({ project: res.gcpProject ?? '', location: res.gcpLocation ?? '' });
+                if (res.runtime) setRuntime(res.runtime);
+                void refreshQuota(true);
+              }}
+              onSaveOpenAiProvider={async (payload) => {
+                const res = await api.saveOpenAiProvider(payload);
+                setRuntime(res.runtime);
+                if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
+                void refreshQuota(true);
+              }}
+              onSaveAgyBin={async (agyBin) => {
+                const next = await api.saveAgyBin(agyBin);
+                setRuntime(next);
+                if (next.authMethod) setAuthMethod(next.authMethod);
+                void refreshQuota(true);
+              }}
+              onSignedIn={async () => {
+                const next = await api.getRuntime();
+                setRuntime(next);
+                if (next.authMethod) setAuthMethod(next.authMethod);
+                void refreshQuota(true);
+              }}
+              onCreateProfile={async (name) => {
+                const res = await api.createProfile(name);
+                setRuntime(res.runtime);
+                return res.profile;
+              }}
+              onActivateProfile={async (profileId) => {
+                const res = await api.activateProfile(profileId);
+                setRuntime(res.runtime);
+                if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
+                void api.getCliSettings().then(setCliSettings).catch(() => undefined);
+                void refreshQuota(true);
+              }}
+              onRenameProfile={async (profileId, name) => {
+                const res = await api.renameProfile(profileId, name);
+                setRuntime(res.runtime);
+              }}
+              onDeleteProfile={async (profileId) => {
+                const res = await api.deleteProfile(profileId);
+                setRuntime(res.runtime);
+                if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
+                void api.getCliSettings().then(setCliSettings).catch(() => undefined);
+                void refreshQuota(true);
+              }}
+              onSaveCliSettings={async (settings) => {
+                setCliSettings(await api.saveCliSettings(settings));
+              }}
+              onAddWorkspace={handleAddWorkspace}
+              onBrowseWorkspace={handleOpenFolderPicker}
+              onRemoveWorkspace={async (id) => {
+                await api.removeWorkspace(id);
+                const list = await api.listWorkspaces();
+                setWorkspaces(list);
+                if (activeWorkspaceId === id && list[0]) setActiveWorkspaceId(list[0].id);
+              }}
+              themeId={themeId}
+              onSelectTheme={setThemeId}
+              chatWidth={chatWidth}
+              onChatWidthChange={setChatWidth}
+              uiPrefs={uiPrefs}
+              onChangeUiPrefs={handleChangeUiPrefs}
+              onResetUiPrefs={handleResetUiPrefs}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Folder Picker Modal */}
       {folderPickerOpen && (
-        <Suspense fallback={null}>
-          <FolderPickerModal
-            open={folderPickerOpen}
-            onClose={handleCloseFolderPicker}
-            initialPath={activeWorkspace?.path}
-            onSelectFolder={handleAddWorkspace}
-          />
-        </Suspense>
+        <ErrorBoundary
+          variant="modal"
+          title="Folder picker"
+          onClose={handleCloseFolderPicker}
+          resetKeys={[folderPickerOpen]}
+        >
+          <Suspense fallback={null}>
+            <FolderPickerModal
+              open={folderPickerOpen}
+              onClose={handleCloseFolderPicker}
+              initialPath={activeWorkspace?.path}
+              onSelectFolder={handleAddWorkspace}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Non-blocking Toast Notifications */}

@@ -1387,6 +1387,8 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       // ---- Static Web UI SPA serving ----
       const cleanRel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
       const candidate = path.resolve(staticDir, cleanRel);
+      const isAssetRequest =
+        pathname.startsWith('/assets/') || (cleanRel !== 'index.html' && Boolean(path.extname(cleanRel)));
       let fileToServe: string | undefined;
 
       if (candidate.startsWith(staticDir)) {
@@ -1394,8 +1396,17 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           const st = await stat(candidate);
           if (st.isFile()) fileToServe = candidate;
         } catch {
-          // fall through to SPA index.html
+          // fall through to 404 (for static assets) or SPA index.html (for client routes)
         }
+      }
+
+      if (!fileToServe && isAssetRequest) {
+        res.writeHead(404, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end('Not found');
+        return;
       }
 
       if (!fileToServe) {
@@ -1411,8 +1422,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       if (fileToServe) {
         const ext = path.extname(fileToServe);
         const content = await readFile(fileToServe);
+        const isHashedAsset = pathname.startsWith('/assets/') && fileToServe === candidate;
         const headers: Record<string, string> = {
           'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
+          'Cache-Control': isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
         };
         if (GZIP_STATIC_EXTS.has(ext) && content.length > GZIP_MIN_BYTES) {
           headers['Vary'] = 'Accept-Encoding';

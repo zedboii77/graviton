@@ -71,6 +71,8 @@ export const fsApi = {
     call<{ path: string; entries: FsEntry[] }>(`/api/files/list?${qs({ cwd, path })}`),
   open: (cwd: string, path: string) =>
     call<FsOpenResult>(`/api/files/open?${qs({ cwd, path })}`),
+  preview: (path: string) =>
+    call<FsOpenResult>(`/api/files/preview?${qs({ path })}`),
   save: (cwd: string, path: string, content: string, etag?: string, overwrite = false) =>
     post<{ path: string; size: number; mtimeMs: number; etag: string }>('save', {
       cwd, path, content, etag, overwrite,
@@ -84,6 +86,8 @@ export const fsApi = {
   /** Plain URL for <a href>/<img src>; auth cookie is sent automatically (same origin). */
   downloadUrl: (cwd: string, path: string, inline = false) =>
     `/api/files/download?${qs({ cwd, path, ...(inline ? { inline: '1' } : {}) })}`,
+  previewRawUrl: (path: string, inline = false) =>
+    `/api/files/preview/raw?${qs({ path, ...(inline ? { inline: '1' } : {}) })}`,
 
   uploadInit: (cwd: string, dir: string, name: string, size: number, overwrite: boolean) =>
     post<{ uploadId: string; chunkSize: number; maxBytes: number }>('upload/init', {

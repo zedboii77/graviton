@@ -145,7 +145,10 @@ export const Sidebar = memo(function Sidebar({
       .filter((s) => {
         if (s.archived) return false;
         if (!q) return true;
-        return s.title.toLowerCase().includes(q) || s.model.toLowerCase().includes(q);
+        return (
+          (s.title ?? '').toLowerCase().includes(q) ||
+          (s.model ?? '').toLowerCase().includes(q)
+        );
       })
       .sort((a, b) => Number(b.pinned) - Number(a.pinned));
   }, [sessions, query]);

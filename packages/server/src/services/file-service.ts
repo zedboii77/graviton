@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { createReadStream, createWriteStream, type Stats } from 'node:fs';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Readable, Transform, pipeline } from 'node:stream';
 import zlib from 'node:zlib';
@@ -260,10 +261,78 @@ export class FileService {
   }> {
     const root = await this.realRoot(cwd);
     const { abs, rel: cleanRel } = await this.resolve(root, rel);
+    return this.readFilePayload(abs, cleanRel);
+  }
+
+  /** Resolve an absolute (or ~/...) file path outside a workspace for read-only preview. */
+  async resolveExternalFile(rawPath: string): Promise<string> {
+    if (!rawPath || typeof rawPath !== 'string' || rawPath.includes('\0')) {
+      throw new FileError(400, 'File path is required');
+    }
+    const expanded = rawPath.startsWith('~/')
+      ? path.join(os.homedir(), rawPath.slice(2))
+      : rawPath;
+    if (!path.isAbsolute(expanded)) {
+      throw new FileError(400, 'An absolute file path is required');
+    }
+    let real: string;
+    try {
+      real = await fs.realpath(expanded);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') throw new FileError(404, 'File not found');
+      if (code === 'EACCES' || code === 'EPERM') throw new FileError(403, 'Permission denied');
+      throw err;
+    }
+    const st = await this.statFile(real);
+    if (!st.isFile()) throw new FileError(400, 'Not a file');
+    return real;
+  }
+
+  async readExternalText(rawPath: string): Promise<{
+    path: string;
+    name: string;
+    size: number;
+    mtimeMs: number;
+    etag: string;
+    mime: string;
+    binary: boolean;
+    tooLarge: boolean;
+    content: string;
+  }> {
+    const real = await this.resolveExternalFile(rawPath);
+    return this.readFilePayload(real, real);
+  }
+
+  async openExternalDownload(rawPath: string): Promise<{
+    kind: 'file';
+    abs: string;
+    name: string;
+    size: number;
+    mtimeMs: number;
+    mime: string;
+  }> {
+    const real = await this.resolveExternalFile(rawPath);
+    const st = await this.statFile(real);
+    const name = path.basename(real);
+    return { kind: 'file', abs: real, name, size: st.size, mtimeMs: st.mtimeMs, mime: mimeFor(name) };
+  }
+
+  private async readFilePayload(abs: string, displayPath: string): Promise<{
+    path: string;
+    name: string;
+    size: number;
+    mtimeMs: number;
+    etag: string;
+    mime: string;
+    binary: boolean;
+    tooLarge: boolean;
+    content: string;
+  }> {
     const st = await this.statFile(abs);
     const name = path.basename(abs);
     const base = {
-      path: cleanRel,
+      path: displayPath,
       name,
       size: st.size,
       mtimeMs: st.mtimeMs,

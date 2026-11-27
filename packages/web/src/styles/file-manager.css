@@ -13,7 +13,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--bg-surface);
+  background: var(--bg-sidebar);
   color: var(--text-primary);
 }
 
@@ -69,9 +69,9 @@
 .fm-search { position: relative; display: flex; align-items: center; }
 .fm-search-ico { position: absolute; left: 11px; color: var(--text-muted); pointer-events: none; }
 .fm-search-input { width: 100%; min-height: 40px; padding-left: 34px; padding-right: 38px; font-size: 14px; border-color: transparent; background: color-mix(in srgb, var(--foreground) 5%, transparent); }
-.fm-search-input:focus { background: var(--bg-surface); }
+.fm-search-input:focus { background: color-mix(in srgb, var(--foreground) 7%, transparent); border-color: color-mix(in srgb, var(--accent) 60%, transparent); }
 :root[data-theme='light'] .fm-search-input { background: var(--bg-surface); border-color: var(--border-default); }
-:root[data-theme='light'] .fm-search-input:focus { border-color: var(--accent); }
+:root[data-theme='light'] .fm-search-input:focus { background: var(--bg-surface); border-color: var(--accent); }
 :root[data-theme='light'] .fm-crumb-sep { opacity: 0.85; }
 :root[data-theme='light'] .fm-row-more { opacity: 0.9; }
 .fm-search-input::-webkit-search-cancel-button { display: none; }
@@ -170,7 +170,7 @@
   display: flex;
   flex-direction: column;
   border-top: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  background: var(--bg-sidebar);
 }
 .fm-uploads-head { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; min-height: 44px; }
 .fm-uploads-title { flex: 1; font-size: 13px; font-weight: 600; }
@@ -201,6 +201,16 @@
 .fm-back, .fm-more { flex: none; min-width: 44px; min-height: 44px; }
 .fm-viewer-title { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
 .fm-viewer-name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-ext-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+}
 .fm-dirty { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--warn); }
 .fm-hbtn { flex: none; min-height: 40px; padding: 0 12px; }
 .fm-viewer-meta {
@@ -225,7 +235,7 @@
   border: none;
   outline: none;
   padding: 12px 14px 24px;
-  background: var(--bg-code);
+  background: transparent;
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 13px;
@@ -234,7 +244,24 @@
   white-space: pre;
   overflow: auto;
 }
-.fm-preview { flex: 1; display: flex; align-items: center; justify-content: center; padding: 12px; min-height: 0; background: var(--bg-code); }
+.fm-editor-wrap {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+.fm-markdown {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 16px 18px 28px;
+  overflow-wrap: break-word;
+}
+.fm-markdown .md-root {
+  font-size: 14px;
+  line-height: 1.65;
+}
+.fm-preview { flex: 1; display: flex; align-items: center; justify-content: center; padding: 12px; min-height: 0; background: transparent; }
 .fm-image { display: block; max-width: 100%; height: auto; max-height: 75vh; object-fit: contain; border-radius: var(--radius-sm); background: repeating-conic-gradient(var(--bg-hover) 0% 25%, transparent 0% 50%) 50% / 16px 16px; }
 .fm-audio { width: 100%; }
 .fm-nopreview h3 { margin: 4px 0 0; font-size: 15px; color: var(--text-primary); }
@@ -255,6 +282,7 @@
 :root[data-theme='light'] .fm-dialog-backdrop { background: rgba(20, 18, 15, 0.32); }
 @keyframes fm-fade { from { opacity: 0; } }
 @keyframes fm-pop { from { opacity: 0; transform: translateY(6px) scale(0.985); } }
+@keyframes fm-menu-pop { from { opacity: 0; transform: translateY(3px) scale(0.98); } }
 .fm-dialog {
   width: 100%;
   max-width: 400px;
@@ -348,7 +376,7 @@
   align-items: center;
   justify-content: center;
   gap: 10px;
-  background: color-mix(in srgb, var(--bg-surface) 88%, var(--accent));
+  background: color-mix(in srgb, var(--bg-sidebar) 88%, var(--accent));
   border: 2px dashed var(--accent);
   color: var(--accent);
   font-weight: 600;
@@ -361,12 +389,64 @@
   .fm-tool span { display: inline; }
   .fm-dialog-backdrop.fm-sheet-backdrop { align-items: center; padding: 16px; }
   .fm-sheet { border-radius: var(--radius-xl); border-bottom: 1px solid var(--border-default); max-width: 340px; padding-bottom: 10px; }
+  .fm-dialog-backdrop.fm-sheet-anchored-backdrop {
+    background: transparent;
+    padding: 0;
+    animation: none;
+  }
+  .fm-sheet.fm-sheet-anchored {
+    position: fixed;
+    left: var(--mx, 8px);
+    top: var(--my, 8px);
+    width: 224px;
+    max-width: calc(100vw - 16px);
+    max-height: min(420px, calc(100vh - 16px));
+    padding: 4px;
+    border: none;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-floating);
+    animation: fm-menu-pop 120ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  :root[data-theme='light'] .fm-sheet.fm-sheet-anchored {
+    background: var(--bg-surface);
+  }
+  .fm-sheet.fm-sheet-anchored .fm-sheet-head {
+    padding: 6px 10px 7px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .fm-sheet.fm-sheet-anchored .fm-sheet-title {
+    font-size: 12.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fm-sheet.fm-sheet-anchored .fm-sheet-sub {
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fm-sheet.fm-sheet-anchored .fm-sheet-item {
+    min-height: 34px;
+    padding: 0 10px;
+    gap: 10px;
+    font-size: 13px;
+  }
+  .fm-sheet.fm-sheet-anchored .fm-sheet-icon {
+    width: 18px;
+  }
+  .fm-sheet.fm-sheet-anchored .fm-sheet-cancel {
+    display: none;
+  }
   .fm-row-main { min-height: 50px; }
   .fm-row-more { min-height: 50px; min-width: 40px; }
   .fm-sheet-item { min-height: 40px; font-size: 14px; }
 }
 
 @media (max-width: 860px) {
+  .oc-context-panel .fm { background: transparent; }
   .fm-toolbar { gap: 4px; }
   .fm-tool { flex: 1 1 0; }
 }

@@ -419,6 +419,107 @@
   object-fit: contain;
 }
 
+.md-html-img-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  max-width: 100%;
+}
+
+.md-html-img {
+  display: inline-block;
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-md);
+  object-fit: contain;
+}
+
+.md-html-img-block {
+  display: block;
+}
+
+.md-align {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.md-align-center {
+  align-items: center;
+  text-align: center;
+}
+
+.md-align-right {
+  align-items: flex-end;
+  text-align: right;
+}
+
+.md-align-center .md-html-img-wrap {
+  align-items: center;
+}
+
+.md-align-center .md-h1,
+.md-align-center .md-h2 {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.md-spacer {
+  height: 6px;
+}
+
+.md-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.md-align-center .md-badge-row {
+  justify-content: center;
+}
+
+.md-badge-row .md-inline-img,
+.md-badge-img {
+  display: block;
+  height: 20px;
+  width: auto;
+  max-width: 100%;
+  margin: 0;
+  border: none;
+  border-radius: 3px;
+}
+
+.md-img-link,
+.md-img-link-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  line-height: 0;
+  text-decoration: none;
+}
+
+.md-img-link:hover,
+.md-img-link-btn:hover {
+  opacity: 0.88;
+}
+
+.md-kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  font-family: var(--font-mono);
+  font-size: 0.82em;
+  line-height: 1.4;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+  border: 1px solid var(--border-default);
+  border-radius: 4px;
+}
+
 /* Collapsible <details> */
 .md-details {
   border-radius: 10px;

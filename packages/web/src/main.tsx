@@ -6,9 +6,12 @@ import './styles/openui.css';
 import './styles/panels.css';
 import './styles/mobile-views.css';
 import { App } from './App';
+import { ErrorBoundary } from './components/ErrorBoundary';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    <ErrorBoundary variant="page" title="Graviton">
+      <App />
+    </ErrorBoundary>
   </StrictMode>,
 );

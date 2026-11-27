@@ -31,7 +31,7 @@ import {
   parentPath,
   type FsEntry,
 } from '../lib/files-api';
-import { ActionSheet, type SheetAction } from './files/ActionSheet';
+import { ActionSheet, type SheetAction, type SheetAnchor } from './files/ActionSheet';
 import { ConfirmDialog, PromptDialog } from './files/ConfirmDialog';
 import { FileViewer } from './files/FileViewer';
 import { UploadQueue } from './files/UploadQueue';
@@ -41,8 +41,8 @@ import '../styles/file-manager.css';
 export interface FileExplorerProps {
   /** Project folder (absolute path); every file path is relative to it. */
   cwd: string;
-  /** Open a file (optionally at a line), e.g. from a chat link. */
-  targetFile?: { path: string; line?: number; nonce: number } | null;
+  /** Open a file (optionally at a line), e.g. from a chat link. Set external=true for files outside cwd. */
+  targetFile?: { path: string; line?: number; external?: boolean; nonce: number } | null;
   onMentionFile?: (relPath: string) => void;
   onQuoteSelection?: (quote: { filePath: string; lineRange?: string; text: string }) => void;
   /** Called after files change on disk (create/rename/delete/upload/save). */
@@ -55,7 +55,7 @@ type DialogState =
   | { kind: 'rename'; entry: FsEntry }
   | { kind: 'move'; entry: FsEntry }
   | { kind: 'delete'; entry: FsEntry }
-  | { kind: 'discardOpen'; path: string; line?: number }
+  | { kind: 'discardOpen'; path: string; line?: number; external?: boolean }
   | null;
 
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico', 'svg']);
@@ -83,9 +83,9 @@ export function FileExplorer({
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
   const [showHidden, setShowHidden] = useState(true);
-  const [viewing, setViewing] = useState<{ path: string; line?: number; key: number } | null>(null);
+  const [viewing, setViewing] = useState<{ path: string; line?: number; external?: boolean; key: number } | null>(null);
   const [dialog, setDialog] = useState<DialogState>(null);
-  const [sheet, setSheet] = useState<FsEntry | null>(null);
+  const [sheet, setSheet] = useState<{ entry: FsEntry; anchor?: SheetAnchor } | null>(null);
   const [notice, setNotice] = useState<{ text: string; kind: 'ok' | 'err' } | null>(null);
   const [dragging, setDragging] = useState(false);
 
@@ -153,9 +153,9 @@ export function FileExplorer({
     changed();
   });
 
-  const openFile = useCallback((path: string, line?: number) => {
-    setViewing({ path, line, key: Date.now() });
-    setDir(parentPath(path));
+  const openFile = useCallback((path: string, line?: number, external = false) => {
+    setViewing({ path, line, external, key: Date.now() });
+    if (!external) setDir(parentPath(path));
   }, []);
 
   // Open a file requested from elsewhere (chat links).
@@ -163,8 +163,16 @@ export function FileExplorer({
   useEffect(() => {
     if (!targetFile?.path || lastNonce.current === targetFile.nonce) return;
     lastNonce.current = targetFile.nonce;
-    if (dirtyRef.current) setDialog({ kind: 'discardOpen', path: targetFile.path, line: targetFile.line });
-    else openFile(targetFile.path, targetFile.line);
+    if (dirtyRef.current) {
+      setDialog({
+        kind: 'discardOpen',
+        path: targetFile.path,
+        line: targetFile.line,
+        external: targetFile.external,
+      });
+    } else {
+      openFile(targetFile.path, targetFile.line, Boolean(targetFile.external));
+    }
   }, [targetFile, openFile]);
 
   const visible = useMemo(() => {
@@ -233,24 +241,24 @@ export function FileExplorer({
 
   const sheetActions = (e: FsEntry): SheetAction[] => [
     ...(e.type === 'file'
-      ? [{ key: 'open', label: 'Open', icon: <FileIcon size={18} />, onSelect: () => openFile(e.path) }]
-      : [{ key: 'open', label: 'Open folder', icon: <Folder size={18} />, onSelect: () => setDir(e.path) }]),
-    { key: 'rename', label: 'Rename', icon: <Pencil size={18} />, onSelect: () => setDialog({ kind: 'rename', entry: e }) },
-    { key: 'move', label: 'Move to...', icon: <FolderInput size={18} />, onSelect: () => setDialog({ kind: 'move', entry: e }) },
+      ? [{ key: 'open', label: 'Open', icon: <FileIcon size={16} />, onSelect: () => openFile(e.path) }]
+      : [{ key: 'open', label: 'Open folder', icon: <Folder size={16} />, onSelect: () => setDir(e.path) }]),
+    { key: 'rename', label: 'Rename', icon: <Pencil size={16} />, onSelect: () => setDialog({ kind: 'rename', entry: e }) },
+    { key: 'move', label: 'Move to...', icon: <FolderInput size={16} />, onSelect: () => setDialog({ kind: 'move', entry: e }) },
     {
       key: 'dl',
       label: e.type === 'directory' ? 'Download as .zip' : 'Download',
-      icon: <Download size={18} />,
+      icon: <Download size={16} />,
       href: fsApi.downloadUrl(cwd, e.path),
       download: true,
     },
     ...(onMentionFile
-      ? [{ key: 'mention', label: 'Mention in prompt', icon: <AtSign size={18} />, onSelect: () => onMentionFile(e.path) }]
+      ? [{ key: 'mention', label: 'Mention in prompt', icon: <AtSign size={16} />, onSelect: () => onMentionFile(e.path) }]
       : []),
-    { key: 'delete', label: 'Delete', icon: <Trash2 size={18} />, danger: true, onSelect: () => setDialog({ kind: 'delete', entry: e }) },
+    { key: 'delete', label: 'Delete', icon: <Trash2 size={16} />, danger: true, onSelect: () => setDialog({ kind: 'delete', entry: e }) },
   ];
 
-  // Long-press (touch) opens the action sheet. Right-click / Android long-press fires contextmenu.
+  // Long-press (touch) opens the action sheet. Right-click opens at the cursor.
   const press = useRef<{ timer: number; x: number; y: number; fired: boolean } | null>(null);
   const clearPress = () => {
     if (press.current) window.clearTimeout(press.current.timer);
@@ -266,7 +274,7 @@ export function FileExplorer({
         timer: window.setTimeout(() => {
           state.fired = true;
           if (navigator.vibrate) navigator.vibrate(12);
-          setSheet(e);
+          setSheet({ entry: e });
         }, 480),
       };
       press.current = state;
@@ -278,10 +286,6 @@ export function FileExplorer({
     onPointerUp: clearPress,
     onPointerCancel: clearPress,
     onPointerLeave: clearPress,
-    onContextMenu: (ev: React.MouseEvent) => {
-      ev.preventDefault();
-      setSheet(e);
-    },
     onClick: (ev: React.MouseEvent) => {
       if (press.current?.fired) {
         press.current.fired = false;
@@ -330,10 +334,11 @@ export function FileExplorer({
     return (
       <div className="fm">
         <FileViewer
-          key={`${viewing.path}:${viewing.key}`}
+          key={`${viewing.external ? 'ext:' : ''}${viewing.path}:${viewing.key}`}
           cwd={cwd}
           path={viewing.path}
           line={viewing.line}
+          external={viewing.external}
           dirtyRef={dirtyRef}
           onBack={() => setViewing(null)}
           onChanged={() => {
@@ -343,6 +348,7 @@ export function FileExplorer({
           onNotify={notify}
           onMention={onMentionFile}
           onQuote={onQuoteSelection}
+          onOpenFile={openFile}
         />
         {notice && <div className={`fm-notice fm-notice-${notice.kind}`} role="status">{notice.text}</div>}
         {dialog?.kind === 'discardOpen' && (
@@ -356,7 +362,7 @@ export function FileExplorer({
               const d = dialog;
               setDialog(null);
               dirtyRef.current = false;
-              openFile(d.path, d.line);
+              openFile(d.path, d.line, Boolean(d.external));
             }}
             onCancel={() => setDialog(null)}
           />
@@ -477,7 +483,14 @@ export function FileExplorer({
         ) : (
           <ul className="fm-list">
             {visible.map((e) => (
-              <li key={e.path} className={`fm-row${e.hidden ? ' fm-hidden' : ''}`}>
+              <li
+                key={e.path}
+                className={`fm-row${e.hidden ? ' fm-hidden' : ''}`}
+                onContextMenu={(ev) => {
+                  ev.preventDefault();
+                  setSheet({ entry: e, anchor: { x: ev.clientX, y: ev.clientY } });
+                }}
+              >
                 <button type="button" className="fm-row-main" {...rowHandlers(e)}>
                   <FileGlyph entry={e} />
                   <span className="fm-row-text">
@@ -490,7 +503,10 @@ export function FileExplorer({
                 <button
                   type="button"
                   className="icon-btn fm-row-more"
-                  onClick={() => setSheet(e)}
+                  onClick={(ev) => {
+                    const r = ev.currentTarget.getBoundingClientRect();
+                    setSheet({ entry: e, anchor: { x: r.right, y: r.bottom + 4, alignRight: true } });
+                  }}
                   aria-label={`Actions for ${e.name}`}
                   aria-haspopup="menu"
                 >
@@ -532,7 +548,15 @@ export function FileExplorer({
         </div>
       )}
 
-      {sheet && <ActionSheet title={sheet.name} subtitle={`/${sheet.path}`} actions={sheetActions(sheet)} onClose={() => setSheet(null)} />}
+      {sheet && (
+        <ActionSheet
+          title={sheet.entry.name}
+          subtitle={`/${sheet.entry.path}`}
+          actions={sheetActions(sheet.entry)}
+          anchor={sheet.anchor}
+          onClose={() => setSheet(null)}
+        />
+      )}
 
       {(dialog?.kind === 'newFile' || dialog?.kind === 'newFolder') && (
         <PromptDialog

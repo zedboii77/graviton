@@ -29,6 +29,8 @@ export interface MarkdownViewProps {
   onSubmitUiAnswer?: (summary: string, data: Record<string, unknown>) => void;
   onRunCommand?: (cmd: string) => void;
   onOpenFile?: (path: string, line?: number) => void;
+  /** Resolve relative/local image paths (e.g. `docs/logo.svg`) to loadable URLs. */
+  resolveImageSrc?: (src: string) => string | null;
 }
 
 // ============================================================
@@ -137,7 +139,7 @@ function parseFileUrl(rawUrl: string): ParsedFileLink | null {
 }
 
 const FILE_PATH_RE =
-  /^(?:\.{0,2}\/)?(?:[A-Za-z0-9_@.-]+\/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}(?::(\d+)(?:-(\d+))?)?$/;
+  /^(?:\.{0,2}\/|~\/)?(?:[A-Za-z0-9_@.-]+\/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}(?::(\d+)(?:-(\d+))?)?$/;
 
 function parseInlineFileRef(text: string): ParsedFileLink | null {
   const trimmed = text.trim();
@@ -193,13 +195,107 @@ function labelAlreadyHasLine(label: string, line?: number): boolean {
 }
 
 // ============================================================
+// HTML Attribute, Slug & Safe Image Helpers
+// ============================================================
+
+function parseHtmlAttrs(raw: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const re = /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    attrs[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4] ?? '';
+  }
+  return attrs;
+}
+
+function parseSafeDimension(val?: string): string | undefined {
+  if (!val) return undefined;
+  const trimmed = val.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) return `${trimmed}px`;
+  if (/^\d+(?:\.\d+)?(?:px|%|rem|em)$/.test(trimmed)) return trimmed;
+  return undefined;
+}
+
+function resolveImgUrl(src: string, resolveImageSrc?: (src: string) => string | null): string | null {
+  const trimmed = src.trim();
+  if (!trimmed) return null;
+  if (isSafeHttpUrl(trimmed)) return trimmed;
+  if (resolveImageSrc) {
+    const resolved = resolveImageSrc(trimmed);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
+function slugifyHeading(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/<[^>]+>/g, '')
+    .replace(/[`*_~[\]()]/g, '')
+    .replace(/[^\w -]/g, '')
+    .trim()
+    .replace(/ /g, '-');
+}
+
+function handleAnchorClick(e: React.MouseEvent<HTMLAnchorElement>, href: string): void {
+  const id = decodeURIComponent(href.slice(1)).toLowerCase();
+  if (!id) return;
+  const root = e.currentTarget.closest('.md-root');
+  const escaped =
+    typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(id)
+      : id.replace(/["\\]/g, '\\$&');
+  const target = root?.querySelector(`#${escaped}`) ?? document.getElementById(id);
+  if (target) {
+    e.preventDefault();
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+function renderSafeHtmlImage(
+  key: string,
+  attrStr: string,
+  resolveImageSrc?: (src: string) => string | null,
+  onOpenFile?: (path: string, line?: number) => void,
+  block = false,
+): React.ReactNode {
+  const attrs = parseHtmlAttrs(attrStr);
+  const src = attrs.src ?? '';
+  const alt = attrs.alt ?? '';
+  const width = parseSafeDimension(attrs.width);
+  const height = parseSafeDimension(attrs.height);
+  const resolved = resolveImgUrl(src, resolveImageSrc);
+  if (resolved) {
+    const style: React.CSSProperties = {};
+    if (width) style.width = width;
+    if (height) style.height = height;
+    return (
+      <img
+        key={key}
+        src={resolved}
+        alt={alt || 'Image'}
+        className={block ? 'md-html-img md-html-img-block' : 'md-html-img'}
+        style={Object.keys(style).length ? style : undefined}
+        loading="lazy"
+      />
+    );
+  }
+  const fileRef = parseFileUrl(src);
+  if (fileRef) {
+    return renderFileLinkNode(key, alt || fileRef.path.split('/').pop() || 'Image', fileRef, onOpenFile);
+  }
+  return alt ? <span key={key}>{alt}</span> : null;
+}
+
+// ============================================================
 // Inline Renderer
 // ============================================================
 
 // Order matters: escaped chars -> double-backtick code -> single-backtick code ->
-// image -> markdown link -> bare http(s) url -> bold+italic -> bold -> strike -> italic
+// linked image -> image -> markdown link -> safe inline HTML -> bare http(s) url ->
+// bold+italic -> bold -> strike -> italic
 const INLINE_TOKEN_RE =
-  /\\([\\`*_{}[\]()#+\-.!~|])|``([^`\n]+(?:`[^`\n]+)*)``|`([^`\n]+)`|!\[([^\]\n]*)\]\(((?:[^)\s]|\([^)\s]*\))+)\)|\[((?:[^\]\n\\]|\\.)+)\]\(((?:[^)\s]|\([^)\s]*\))+)\)|(https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)|\*\*\*([^*\n]+)\*\*\*|\*\*([^*\n]+)\*\*|(?<![A-Za-z0-9_])__([^_\n]+)__(?![A-Za-z0-9_])|~~([^~\n]+)~~|\*([^*\n]+)\*|(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])/g;
+  /\\(?<esc>[\\`*_{}[\]()#+\-.!~|])|``(?<code2>[^`\n]+(?:`[^`\n]+)*)``|`(?<code1>[^`\n]+)`|\[!\[(?<limgAlt>[^\]\n]*)\]\((?<limgSrc>(?:[^)\s]|\([^)\s]*\))+)\)\]\((?<limgHref>(?:[^)\s]|\([^)\s]*\))+)\)|!\[(?<imgAlt>[^\]\n]*)\]\((?<imgSrc>(?:[^)\s]|\([^)\s]*\))+)\)|\[(?<linkLabel>(?:[^\]\n\\]|\\.)+)\]\((?<linkUrl>(?:[^)\s]|\([^)\s]*\))+)\)|(?<htmlBr><br\s*\/?>)|<img\s+(?<htmlImg>[^>\n]*?)\/?>|<a\s+(?<htmlAAttrs>[^>\n]*?)>(?<htmlABody>.*?)<\/a>|<(?<htmlTag>strong|b|em|i|code|del|s|kbd|sup|sub)>(?<htmlBody>.*?)<\/\k<htmlTag>>|(?<bareUrl>https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)|\*\*\*(?<bi>[^*\n]+)\*\*\*|\*\*(?<b1>[^*\n]+)\*\*|(?<![A-Za-z0-9_])__(?<b2>[^_\n]+)__(?![A-Za-z0-9_])|~~(?<del>[^~\n]+)~~|\*(?<em1>[^*\n]+)\*|(?<![A-Za-z0-9_])_(?<em2>[^_\n]+)_(?![A-Za-z0-9_])/gi;
 
 function renderFileLinkNode(
   key: string,
@@ -239,6 +335,7 @@ function renderInline(
   text: string,
   keyPrefix: string,
   onOpenFile?: (path: string, line?: number) => void,
+  resolveImageSrc?: (src: string) => string | null,
 ): React.ReactNode[] {
   if (!text) return [];
   const nodes: React.ReactNode[] = [];
@@ -259,14 +356,13 @@ function renderInline(
 
     cursor = match.index + match[0].length;
     const key = `${keyPrefix}-i-${idx++}`;
+    const g = match.groups ?? {};
 
-    if (match[1] !== undefined) {
-      // Escaped punctuation
-      nodes.push(match[1]);
-    } else if (match[2] !== undefined || match[3] !== undefined) {
-      // Inline code (`...` or ``...``)
-      const codeText = (match[2] ?? match[3] ?? '').trim();
-      const rawCode = match[2] ?? match[3] ?? '';
+    if (g.esc !== undefined) {
+      nodes.push(g.esc);
+    } else if (g.code2 !== undefined || g.code1 !== undefined) {
+      const rawCode = g.code2 ?? g.code1 ?? '';
+      const codeText = rawCode.trim();
       const fileRef = parseInlineFileRef(codeText);
       if (fileRef && onOpenFile) {
         const displayName = fileRef.line
@@ -280,15 +376,57 @@ function renderInline(
           </code>,
         );
       }
-    } else if (match[4] !== undefined && match[5] !== undefined) {
+    } else if (g.limgSrc !== undefined && g.limgHref !== undefined) {
+      // Linked image [![alt](imgSrc)](linkHref)
+      const alt = g.limgAlt ?? '';
+      const resolvedImg = resolveImgUrl(g.limgSrc, resolveImageSrc);
+      const href = g.limgHref.trim();
+      const imgNode = resolvedImg ? (
+        <img src={resolvedImg} alt={alt || 'Image'} className="md-badge-img" loading="lazy" />
+      ) : (
+        <span>{alt || g.limgSrc}</span>
+      );
+
+      if (isSafeHttpUrl(href)) {
+        nodes.push(
+          <a key={key} href={href} target="_blank" rel="noopener noreferrer" className="md-img-link" title={alt || href}>
+            {imgNode}
+          </a>,
+        );
+      } else if (href.startsWith('#')) {
+        nodes.push(
+          <a key={key} href={href} className="md-img-link" onClick={(e) => handleAnchorClick(e, href)}>
+            {imgNode}
+          </a>,
+        );
+      } else {
+        const fileRef = parseFileUrl(href);
+        if (fileRef && onOpenFile) {
+          nodes.push(
+            <button
+              key={key}
+              type="button"
+              className="md-img-link-btn"
+              title={`Open ${fileRef.path}`}
+              onClick={() => onOpenFile(fileRef.path, fileRef.line)}
+            >
+              {imgNode}
+            </button>,
+          );
+        } else {
+          nodes.push(<React.Fragment key={key}>{imgNode}</React.Fragment>);
+        }
+      }
+    } else if (g.imgSrc !== undefined) {
       // Image ![alt](url)
-      const alt = match[4];
-      const src = match[5].trim();
-      if (isSafeHttpUrl(src)) {
+      const alt = g.imgAlt ?? '';
+      const src = g.imgSrc.trim();
+      const resolved = resolveImgUrl(src, resolveImageSrc);
+      if (resolved) {
         nodes.push(
           <img
             key={key}
-            src={src}
+            src={resolved}
             alt={alt || 'Image'}
             className="md-inline-img"
             loading="lazy"
@@ -302,10 +440,10 @@ function renderInline(
           nodes.push(<span key={key}>{alt || match[0]}</span>);
         }
       }
-    } else if (match[6] !== undefined && match[7] !== undefined) {
+    } else if (g.linkLabel !== undefined && g.linkUrl !== undefined) {
       // Markdown link [label](url)
-      const rawLabel = match[6].replace(/\\([\\`*_{}[\]()#+\-.!~|])/g, '$1');
-      const url = match[7].trim();
+      const rawLabel = g.linkLabel.replace(/\\([\\`*_{}[\]()#+\-.!~|])/g, '$1');
+      const url = g.linkUrl.trim();
 
       if (isSafeHttpUrl(url)) {
         nodes.push(
@@ -316,7 +454,7 @@ function renderInline(
             rel="noopener noreferrer"
             className="md-link"
           >
-            <span>{renderInline(rawLabel, `${key}-l`, onOpenFile)}</span>
+            <span>{renderInline(rawLabel, `${key}-l`, onOpenFile, resolveImageSrc)}</span>
             <ExternalLink size={11} strokeWidth={2} className="md-link-ext" aria-hidden="true" />
           </a>,
         );
@@ -334,17 +472,70 @@ function renderInline(
           nodes.push(renderFileLinkNode(key, displayLabel, fileRef, onOpenFile));
         } else if (url.startsWith('#')) {
           nodes.push(
-            <a key={key} href={url} className="md-link">
-              {renderInline(rawLabel, `${key}-a`, onOpenFile)}
+            <a key={key} href={url} className="md-link" onClick={(e) => handleAnchorClick(e, url)}>
+              {renderInline(rawLabel, `${key}-a`, onOpenFile, resolveImageSrc)}
             </a>,
           );
         } else {
-          nodes.push(<span key={key}>{renderInline(rawLabel, `${key}-t`, onOpenFile)}</span>);
+          nodes.push(<span key={key}>{renderInline(rawLabel, `${key}-t`, onOpenFile, resolveImageSrc)}</span>);
         }
       }
-    } else if (match[8] !== undefined) {
+    } else if (g.htmlBr !== undefined) {
+      nodes.push(<br key={key} />);
+    } else if (g.htmlImg !== undefined) {
+      const imgEl = renderSafeHtmlImage(key, g.htmlImg, resolveImageSrc, onOpenFile, false);
+      if (imgEl) nodes.push(imgEl);
+    } else if (g.htmlAAttrs !== undefined && g.htmlABody !== undefined) {
+      const attrs = parseHtmlAttrs(g.htmlAAttrs);
+      const href = (attrs.href ?? '').trim();
+      const innerNodes = renderInline(g.htmlABody, `${key}-ha`, onOpenFile, resolveImageSrc);
+      if (isSafeHttpUrl(href)) {
+        nodes.push(
+          <a key={key} href={href} target="_blank" rel="noopener noreferrer" className="md-link">
+            <span>{innerNodes}</span>
+            <ExternalLink size={11} strokeWidth={2} className="md-link-ext" aria-hidden="true" />
+          </a>,
+        );
+      } else if (href.startsWith('#')) {
+        nodes.push(
+          <a key={key} href={href} className="md-link" onClick={(e) => handleAnchorClick(e, href)}>
+            {innerNodes}
+          </a>,
+        );
+      } else {
+        const fileRef = parseFileUrl(href);
+        if (fileRef) {
+          nodes.push(renderFileLinkNode(key, formatFileLabel(g.htmlABody.replace(/<[^>]+>/g, ''), fileRef), fileRef, onOpenFile));
+        } else {
+          nodes.push(<span key={key}>{innerNodes}</span>);
+        }
+      }
+    } else if (g.htmlTag !== undefined && g.htmlBody !== undefined) {
+      const tag = g.htmlTag.toLowerCase();
+      if (tag === 'code') {
+        nodes.push(
+          <code key={key} className="md-inline-code">
+            {g.htmlBody}
+          </code>,
+        );
+      } else if (tag === 'kbd') {
+        nodes.push(
+          <kbd key={key} className="md-kbd">
+            {g.htmlBody}
+          </kbd>,
+        );
+      } else {
+        const innerNodes = renderInline(g.htmlBody, `${key}-ht`, onOpenFile, resolveImageSrc);
+        if (tag === 'strong' || tag === 'b') nodes.push(<strong key={key}>{innerNodes}</strong>);
+        else if (tag === 'em' || tag === 'i') nodes.push(<em key={key}>{innerNodes}</em>);
+        else if (tag === 'del' || tag === 's') nodes.push(<del key={key}>{innerNodes}</del>);
+        else if (tag === 'sup') nodes.push(<sup key={key}>{innerNodes}</sup>);
+        else if (tag === 'sub') nodes.push(<sub key={key}>{innerNodes}</sub>);
+        else nodes.push(<span key={key}>{innerNodes}</span>);
+      }
+    } else if (g.bareUrl !== undefined) {
       // Bare HTTP(S) autolink — strip trailing sentence punctuation
-      let rawUrl = match[8];
+      let rawUrl = g.bareUrl;
       let trailing = '';
       while (/[.,;:!?]$/.test(rawUrl)) {
         trailing = rawUrl[rawUrl.length - 1] + trailing;
@@ -366,22 +557,22 @@ function renderInline(
           </React.Fragment>,
         );
       } else {
-        nodes.push(match[8]);
+        nodes.push(g.bareUrl);
       }
-    } else if (match[9] !== undefined) {
+    } else if (g.bi !== undefined) {
       nodes.push(
         <strong key={key}>
-          <em>{renderInline(match[9], `${key}-bi`, onOpenFile)}</em>
+          <em>{renderInline(g.bi, `${key}-bi`, onOpenFile, resolveImageSrc)}</em>
         </strong>,
       );
-    } else if (match[10] !== undefined || match[11] !== undefined) {
-      const inner = match[10] ?? match[11] ?? '';
-      nodes.push(<strong key={key}>{renderInline(inner, `${key}-b`, onOpenFile)}</strong>);
-    } else if (match[12] !== undefined) {
-      nodes.push(<del key={key}>{renderInline(match[12], `${key}-s`, onOpenFile)}</del>);
-    } else if (match[13] !== undefined || match[14] !== undefined) {
-      const inner = match[13] ?? match[14] ?? '';
-      nodes.push(<em key={key}>{renderInline(inner, `${key}-em`, onOpenFile)}</em>);
+    } else if (g.b1 !== undefined || g.b2 !== undefined) {
+      const inner = g.b1 ?? g.b2 ?? '';
+      nodes.push(<strong key={key}>{renderInline(inner, `${key}-b`, onOpenFile, resolveImageSrc)}</strong>);
+    } else if (g.del !== undefined) {
+      nodes.push(<del key={key}>{renderInline(g.del, `${key}-s`, onOpenFile, resolveImageSrc)}</del>);
+    } else if (g.em1 !== undefined || g.em2 !== undefined) {
+      const inner = g.em1 ?? g.em2 ?? '';
+      nodes.push(<em key={key}>{renderInline(inner, `${key}-em`, onOpenFile, resolveImageSrc)}</em>);
     }
   }
 
@@ -749,11 +940,13 @@ const TableBlock = React.memo(function TableBlock({
   alignments,
   rows,
   onOpenFile,
+  resolveImageSrc,
 }: {
   headers: string[];
   alignments: ColAlign[];
   rows: string[][];
   onOpenFile?: (path: string, line?: number) => void;
+  resolveImageSrc?: (src: string) => string | null;
 }) {
   const [nowrap, setNowrap] = useState(false);
 
@@ -813,7 +1006,7 @@ const TableBlock = React.memo(function TableBlock({
             <tr>
               {headers.map((h, idx) => (
                 <th key={idx} style={{ textAlign: alignments[idx] ?? 'left' }}>
-                  {renderInline(h, `th-${idx}`, onOpenFile)}
+                  {renderInline(h, `th-${idx}`, onOpenFile, resolveImageSrc)}
                 </th>
               ))}
             </tr>
@@ -823,7 +1016,7 @@ const TableBlock = React.memo(function TableBlock({
               <tr key={rIdx}>
                 {headers.map((_, cIdx) => (
                   <td key={cIdx} style={{ textAlign: alignments[cIdx] ?? 'left' }}>
-                    {renderInline(row[cIdx] ?? '', `td-${rIdx}-${cIdx}`, onOpenFile)}
+                    {renderInline(row[cIdx] ?? '', `td-${rIdx}-${cIdx}`, onOpenFile, resolveImageSrc)}
                   </td>
                 ))}
               </tr>
@@ -851,12 +1044,22 @@ type Block =
   | { type: 'code'; language: string; code: string }
   | { type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; text: string }
   | { type: 'hr' }
+  | { type: 'spacer' }
+  | { type: 'htmlImage'; attrs: string }
+  | { type: 'container'; align?: 'center' | 'left' | 'right'; children: Block[] }
   | { type: 'alert'; kind: AlertKind; lines: string[] }
   | { type: 'blockquote'; lines: string[] }
   | { type: 'table'; headers: string[]; alignments: ColAlign[]; rows: string[][] }
   | { type: 'details'; summary: string; body: string }
   | { type: 'list'; ordered: boolean; start: number; items: ListItemNode[] }
   | { type: 'paragraph'; lines: string[] };
+
+const HTML_BLOCK_OPEN_DIV_RE = /^\s*<(div|p)(?:\s+([^>]*))?>\s*$/i;
+const HTML_BLOCK_IMG_RE = /^\s*<img\s+([^>]*?)\/?>\s*$/i;
+const HTML_BLOCK_BR_RE = /^\s*<br\s*\/?>\s*$/i;
+const HTML_BLOCK_HR_RE = /^\s*<hr\s*\/?>\s*$/i;
+const BADGE_ONLY_LINE_RE =
+  /^(?:\s*(?:!\[[^\]\n]*\]\((?:[^)\s]|\([^)\s]*\))+\)|\[!\[[^\]\n]*\]\((?:[^)\s]|\([^)\s]*\))+\)\]\((?:[^)\s]|\([^)\s]*\))+\)|<img\s+[^>\n]*\/?>|<a\s+[^>\n]*><img\s+[^>\n]*\/?><\/a>)\s*)+$/i;
 
 const ALERT_HEADER_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i;
 const UL_ITEM_RE = /^(\s*)([-*+])\s+(.*)$/;
@@ -1069,6 +1272,80 @@ function parseBlocksUncached(content: string): Block[] {
       continue;
     }
 
+    // HTML comment <!-- ... -->
+    if (/^\s*<!--/.test(line)) {
+      let j = i;
+      while (j < lines.length && !lines[j].includes('-->')) j += 1;
+      i = Math.min(lines.length, j + 1);
+      continue;
+    }
+
+    // Standalone HTML <br /> or <hr /> or <img ... />
+    if (HTML_BLOCK_BR_RE.test(line)) {
+      blocks.push({ type: 'spacer' });
+      i += 1;
+      continue;
+    }
+    if (HTML_BLOCK_HR_RE.test(line)) {
+      blocks.push({ type: 'hr' });
+      i += 1;
+      continue;
+    }
+    const htmlImgMatch = HTML_BLOCK_IMG_RE.exec(line);
+    if (htmlImgMatch) {
+      blocks.push({ type: 'htmlImage', attrs: htmlImgMatch[1] });
+      i += 1;
+      continue;
+    }
+
+    // HTML container <div align="center">...</div> or <p align="center">...</p>
+    const divOpen = HTML_BLOCK_OPEN_DIV_RE.exec(line);
+    if (divOpen) {
+      const tagName = divOpen[1].toLowerCase();
+      const attrs = parseHtmlAttrs(divOpen[2] ?? '');
+      const rawAlign = attrs.align?.toLowerCase();
+      const align =
+        rawAlign === 'center' || rawAlign === 'left' || rawAlign === 'right' ? rawAlign : undefined;
+      const openRe = new RegExp(`^\\s*<${tagName}(?:\\s+[^>]*)?>\\s*$`, 'i');
+      const closeRe = new RegExp(`^\\s*<\\/${tagName}>\\s*$`, 'i');
+      let depth = 1;
+      let j = i + 1;
+      const innerLines: string[] = [];
+      let closed = false;
+      while (j < lines.length) {
+        if (openRe.test(lines[j])) {
+          depth += 1;
+          innerLines.push(lines[j]);
+        } else if (closeRe.test(lines[j])) {
+          depth -= 1;
+          if (depth === 0) {
+            closed = true;
+            j += 1;
+            break;
+          }
+          innerLines.push(lines[j]);
+        } else {
+          innerLines.push(lines[j]);
+        }
+        j += 1;
+      }
+      if (closed) {
+        blocks.push({
+          type: 'container',
+          align,
+          children: parseBlocksUncached(innerLines.join('\n')),
+        });
+        i = j;
+        continue;
+      }
+    }
+
+    // Stray closing </div> or </p>
+    if (/^\s*<\/(?:div|p)>\s*$/i.test(line)) {
+      i += 1;
+      continue;
+    }
+
     // HTML <details><summary>...</summary>...</details>
     const detailsOpen = /^\s*<details(?:\s+open)?>\s*$/i.exec(line);
     if (detailsOpen) {
@@ -1166,6 +1443,12 @@ function parseBlocksUncached(content: string): Block[] {
       i < lines.length &&
       lines[i].trim() !== '' &&
       !/^(`{3,}|~{3,})/.test(lines[i].trimStart()) &&
+      !/^\s*<!--/.test(lines[i]) &&
+      !HTML_BLOCK_BR_RE.test(lines[i]) &&
+      !HTML_BLOCK_HR_RE.test(lines[i]) &&
+      !HTML_BLOCK_IMG_RE.test(lines[i]) &&
+      !HTML_BLOCK_OPEN_DIV_RE.test(lines[i]) &&
+      !/^\s*<\/(?:div|p)>\s*$/i.test(lines[i]) &&
       !/^\s*<details(?:\s+open)?>\s*$/i.test(lines[i]) &&
       !(lines[i].includes('|') && i + 1 < lines.length && parseSeparatorRow(lines[i + 1]) !== null) &&
       !/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(lines[i]) &&
@@ -1211,10 +1494,12 @@ function AlertBlock({
   kind,
   lines,
   onOpenFile,
+  resolveImageSrc,
 }: {
   kind: AlertKind;
   lines: string[];
   onOpenFile?: (path: string, line?: number) => void;
+  resolveImageSrc?: (src: string) => string | null;
 }) {
   const meta: Record<AlertKind, { label: string; Icon: React.ComponentType<{ size?: number }> }> = {
     note: { label: 'Note', Icon: Info },
@@ -1234,7 +1519,7 @@ function AlertBlock({
       {lines.map((line, idx) =>
         line.trim() === '' ? null : (
           <p key={idx} className="md-p">
-            {renderInline(line, `al-${idx}`, onOpenFile)}
+            {renderInline(line, `al-${idx}`, onOpenFile, resolveImageSrc)}
           </p>
         ),
       )}
@@ -1255,9 +1540,10 @@ function renderBlockList(
     onSubmitUiAnswer?: (summary: string, data: Record<string, unknown>) => void;
     onRunCommand?: (cmd: string) => void;
     onOpenFile?: (path: string, line?: number) => void;
+    resolveImageSrc?: (src: string) => string | null;
   },
 ): React.ReactNode[] {
-  const { compact, interactive, onSubmitUiAnswer, onRunCommand, onOpenFile } = opts;
+  const { compact, interactive, onSubmitUiAnswer, onRunCommand, onOpenFile, resolveImageSrc } = opts;
 
   return blocks.map((block, index) => {
     const key = `${keyPrefix}-${index}`;
@@ -1295,27 +1581,53 @@ function renderBlockList(
       }
 
       case 'heading': {
-        const children = renderInline(block.text, key, onOpenFile);
-        if (block.level === 1) return <h1 key={key} className="md-h1">{children}</h1>;
-        if (block.level === 2) return <h2 key={key} className="md-h2">{children}</h2>;
-        if (block.level === 3) return <h3 key={key} className="md-h3">{children}</h3>;
-        if (block.level === 4) return <h4 key={key} className="md-h4">{children}</h4>;
-        if (block.level === 5) return <h5 key={key} className="md-h5">{children}</h5>;
-        return <h6 key={key} className="md-h6">{children}</h6>;
+        const id = slugifyHeading(block.text) || undefined;
+        const children = renderInline(block.text, key, onOpenFile, resolveImageSrc);
+        if (block.level === 1) return <h1 key={key} id={id} className="md-h1">{children}</h1>;
+        if (block.level === 2) return <h2 key={key} id={id} className="md-h2">{children}</h2>;
+        if (block.level === 3) return <h3 key={key} id={id} className="md-h3">{children}</h3>;
+        if (block.level === 4) return <h4 key={key} id={id} className="md-h4">{children}</h4>;
+        if (block.level === 5) return <h5 key={key} id={id} className="md-h5">{children}</h5>;
+        return <h6 key={key} id={id} className="md-h6">{children}</h6>;
       }
 
       case 'hr':
         return <hr key={key} className="md-hr" />;
 
+      case 'spacer':
+        return <div key={key} className="md-spacer" aria-hidden="true" />;
+
+      case 'htmlImage':
+        return (
+          <div key={key} className="md-html-img-wrap">
+            {renderSafeHtmlImage(key, block.attrs, resolveImageSrc, onOpenFile, true)}
+          </div>
+        );
+
+      case 'container':
+        return (
+          <div key={key} className={`md-align${block.align ? ` md-align-${block.align}` : ''}`}>
+            {renderBlockList(block.children, `${key}-c`, opts)}
+          </div>
+        );
+
       case 'alert':
-        return <AlertBlock key={key} kind={block.kind} lines={block.lines} onOpenFile={onOpenFile} />;
+        return (
+          <AlertBlock
+            key={key}
+            kind={block.kind}
+            lines={block.lines}
+            onOpenFile={onOpenFile}
+            resolveImageSrc={resolveImageSrc}
+          />
+        );
 
       case 'blockquote':
         return (
           <blockquote key={key} className="md-blockquote">
             {block.lines.map((line, lIdx) => (
               <p key={`${key}-q-${lIdx}`}>
-                {renderInline(line, `${key}-q-${lIdx}`, onOpenFile)}
+                {renderInline(line, `${key}-q-${lIdx}`, onOpenFile, resolveImageSrc)}
               </p>
             ))}
           </blockquote>
@@ -1329,6 +1641,7 @@ function renderBlockList(
             alignments={block.alignments}
             rows={block.rows}
             onOpenFile={onOpenFile}
+            resolveImageSrc={resolveImageSrc}
           />
         );
 
@@ -1337,7 +1650,7 @@ function renderBlockList(
           <details key={key} className="md-details">
             <summary>
               <ChevronRight size={14} className="md-details-chev" aria-hidden="true" />
-              <span>{renderInline(block.summary, `${key}-sum`, onOpenFile)}</span>
+              <span>{renderInline(block.summary, `${key}-sum`, onOpenFile, resolveImageSrc)}</span>
             </summary>
             <div className="md-details-body">
               <MarkdownView
@@ -1347,6 +1660,7 @@ function renderBlockList(
                 onSubmitUiAnswer={onSubmitUiAnswer}
                 onRunCommand={onRunCommand}
                 onOpenFile={onOpenFile}
+                resolveImageSrc={resolveImageSrc}
               />
             </div>
           </details>
@@ -1374,7 +1688,7 @@ function renderBlockList(
                     {item.lines.map((ln, lnIdx) => (
                       <React.Fragment key={`${itemKey}-l-${lnIdx}`}>
                         {lnIdx > 0 && ' '}
-                        {renderInline(ln, `${itemKey}-l-${lnIdx}`, onOpenFile)}
+                        {renderInline(ln, `${itemKey}-l-${lnIdx}`, onOpenFile, resolveImageSrc)}
                       </React.Fragment>
                     ))}
                   </span>
@@ -1384,7 +1698,7 @@ function renderBlockList(
                   {item.lines.map((ln, lnIdx) => (
                     <React.Fragment key={`${itemKey}-l-${lnIdx}`}>
                       {lnIdx > 0 && ' '}
-                      {renderInline(ln, `${itemKey}-l-${lnIdx}`, onOpenFile)}
+                      {renderInline(ln, `${itemKey}-l-${lnIdx}`, onOpenFile, resolveImageSrc)}
                     </React.Fragment>
                   ))}
                 </span>
@@ -1416,17 +1730,31 @@ function renderBlockList(
         );
       }
 
-      case 'paragraph':
+      case 'paragraph': {
+        const isBadgeRow =
+          block.lines.length > 0 && block.lines.every((ln) => BADGE_ONLY_LINE_RE.test(ln));
+        if (isBadgeRow) {
+          return (
+            <div key={key} className="md-badge-row">
+              {block.lines.map((line, lIdx) => (
+                <React.Fragment key={`${key}-b-${lIdx}`}>
+                  {renderInline(line, `${key}-b-${lIdx}`, onOpenFile, resolveImageSrc)}
+                </React.Fragment>
+              ))}
+            </div>
+          );
+        }
         return (
           <p key={key} className="md-p">
             {block.lines.map((line, lIdx) => (
               <React.Fragment key={`${key}-p-${lIdx}`}>
                 {lIdx > 0 && <br />}
-                {renderInline(line, `${key}-p-${lIdx}`, onOpenFile)}
+                {renderInline(line, `${key}-p-${lIdx}`, onOpenFile, resolveImageSrc)}
               </React.Fragment>
             ))}
           </p>
         );
+      }
     }
   });
 }
@@ -1442,6 +1770,7 @@ export const MarkdownView = React.memo(function MarkdownView({
   onSubmitUiAnswer,
   onRunCommand,
   onOpenFile,
+  resolveImageSrc,
 }: MarkdownViewProps) {
   useInsertionEffect(injectKitStyles, []);
 
@@ -1462,6 +1791,7 @@ export const MarkdownView = React.memo(function MarkdownView({
         onSubmitUiAnswer,
         onRunCommand,
         onOpenFile,
+        resolveImageSrc,
       })}
     </div>
   );

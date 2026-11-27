@@ -12,22 +12,27 @@ import {
   Save,
 } from 'lucide-react';
 import { highlightCodeLines } from '../../lib/syntax';
-import { FsError, fsApi, formatAgo, formatBytes, type FsOpenResult } from '../../lib/files-api';
-import { ActionSheet, type SheetAction } from './ActionSheet';
+import { MarkdownView } from '../../lib/markdown';
+import { FsError, fsApi, formatAgo, formatBytes, parentPath, type FsOpenResult } from '../../lib/files-api';
+import { ActionSheet, type SheetAction, type SheetAnchor } from './ActionSheet';
 import { ConfirmDialog } from './ConfirmDialog';
 
 const HIGHLIGHT_LIMIT = 200 * 1024;
+const MARKDOWN_EXTS = new Set(['md', 'markdown', 'mdx']);
 
 export interface FileViewerProps {
   cwd: string;
   path: string;
   line?: number;
+  /** Read-only preview of a file outside the active workspace. */
+  external?: boolean;
   dirtyRef: React.MutableRefObject<boolean>;
   onBack: () => void;
   onChanged: () => void;
   onNotify: (message: string, kind?: 'ok' | 'err') => void;
   onMention?: (relPath: string) => void;
   onQuote?: (q: { filePath: string; lineRange?: string; text: string }) => void;
+  onOpenFile?: (path: string, line?: number, external?: boolean) => void;
 }
 
 function ext(p: string): string | undefined {
@@ -36,16 +41,73 @@ function ext(p: string): string | undefined {
   return dot > 0 ? base.slice(dot + 1).toLowerCase() : undefined;
 }
 
+function resolveLinkedTarget(
+  currentFilePath: string,
+  target: string,
+  cwd: string,
+  external: boolean,
+): { path: string; external: boolean } | null {
+  const cleanCwd = cwd.replace(/\/+$/, '');
+  const raw = target.trim();
+  if (!raw) return null;
+
+  if (raw.startsWith('~/')) {
+    return { path: raw, external: true };
+  }
+
+  if (raw.startsWith('/')) {
+    if (cleanCwd && (raw === cleanCwd || raw.startsWith(`${cleanCwd}/`))) {
+      return { path: raw.slice(cleanCwd.length + 1), external: false };
+    }
+    return { path: raw, external: true };
+  }
+
+  if (external) {
+    const baseParts = parentPath(currentFilePath).split('/').filter(Boolean);
+    for (const part of raw.split('/')) {
+      if (!part || part === '.') continue;
+      if (part === '..') baseParts.pop();
+      else baseParts.push(part);
+    }
+    const abs = `/${baseParts.join('/')}`;
+    if (cleanCwd && (abs === cleanCwd || abs.startsWith(`${cleanCwd}/`))) {
+      return { path: abs.slice(cleanCwd.length + 1), external: false };
+    }
+    return { path: abs, external: true };
+  }
+
+  const baseParts = parentPath(currentFilePath).split('/').filter(Boolean);
+  const resolved = [...baseParts];
+  let escaped = 0;
+  for (const part of raw.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (resolved.length > 0) resolved.pop();
+      else escaped += 1;
+    } else {
+      resolved.push(part);
+    }
+  }
+  if (escaped > 0 && cleanCwd) {
+    const cwdParts = cleanCwd.split('/').filter(Boolean);
+    for (let k = 0; k < escaped; k += 1) cwdParts.pop();
+    return { path: `/${[...cwdParts, ...resolved].join('/')}`, external: true };
+  }
+  return resolved.length > 0 ? { path: resolved.join('/'), external: false } : null;
+}
+
 export function FileViewer({
   cwd,
   path,
   line,
+  external = false,
   dirtyRef,
   onBack,
   onChanged,
   onNotify,
   onMention,
   onQuote,
+  onOpenFile,
 }: FileViewerProps) {
   const [file, setFile] = useState<FsOpenResult | null>(null);
   const [loading, setLoading] = useState(true);
@@ -53,7 +115,7 @@ export function FileViewer({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
-  const [menu, setMenu] = useState(false);
+  const [menu, setMenu] = useState<SheetAnchor | null>(null);
   const [dialog, setDialog] = useState<'conflict' | 'discard' | null>(null);
   const [conflictMsg, setConflictMsg] = useState('');
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -84,11 +146,13 @@ export function FileViewer({
     setLoading(true);
     setError(null);
     try {
-      const f = await fsApi.open(cwd, path);
+      const f = external ? await fsApi.preview(path) : await fsApi.open(cwd, path);
       setFile(f);
       setDraft(f.content);
       const big = f.content.length > HIGHLIGHT_LIMIT;
-      setEditing(big && !f.binary && !f.tooLarge);
+      const fExt = ext(f.path);
+      const md = !f.binary && !f.tooLarge && Boolean(fExt && MARKDOWN_EXTS.has(fExt));
+      setEditing(!external && big && !f.binary && !f.tooLarge && !md);
       return f;
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to open file');
@@ -96,7 +160,7 @@ export function FileViewer({
     } finally {
       setLoading(false);
     }
-  }, [cwd, path]);
+  }, [cwd, path, external]);
 
   useEffect(() => {
     void load();
@@ -106,8 +170,13 @@ export function FileViewer({
   const isMedia = Boolean(file && /^(audio|video)\//.test(file.mime));
   const isPdf = file?.mime === 'application/pdf';
   const textual = Boolean(file && !file.binary && !file.tooLarge);
-  const inlineUrl = fsApi.downloadUrl(cwd, path, true) + (file ? `&v=${Math.round(file.mtimeMs)}` : '');
-  const downloadUrl = fsApi.downloadUrl(cwd, path);
+  const fileExt = ext(file?.path ?? path);
+  const isMarkdown = Boolean(textual && fileExt && MARKDOWN_EXTS.has(fileExt));
+  const filePathForUrl = file?.path ?? path;
+  const inlineUrl =
+    (external ? fsApi.previewRawUrl(filePathForUrl, true) : fsApi.downloadUrl(cwd, filePathForUrl, true)) +
+    (file ? `&v=${Math.round(file.mtimeMs)}` : '');
+  const downloadUrl = external ? fsApi.previewRawUrl(filePathForUrl, false) : fsApi.downloadUrl(cwd, filePathForUrl);
 
   // Scroll to the target line in view mode.
   useEffect(() => {
@@ -237,8 +306,28 @@ export function FileViewer({
   };
 
   const highlighted = useMemo(
-    () => (file && textual && !editing && file.content.length <= HIGHLIGHT_LIMIT ? highlightCodeLines(file.content, ext(file.path)) : []),
-    [file, textual, editing],
+    () => (file && textual && !editing && !isMarkdown && file.content.length <= HIGHLIGHT_LIMIT ? highlightCodeLines(file.content, ext(file.path)) : []),
+    [file, textual, editing, isMarkdown],
+  );
+
+  const handleOpenLinkedFile = useCallback(
+    (target: string, targetLine?: number) => {
+      if (!onOpenFile) return;
+      const resolved = resolveLinkedTarget(file?.path ?? path, target, cwd, external);
+      if (resolved) onOpenFile(resolved.path, targetLine, resolved.external);
+    },
+    [onOpenFile, file?.path, path, cwd, external],
+  );
+
+  const resolveMarkdownImage = useCallback(
+    (src: string): string | null => {
+      const resolved = resolveLinkedTarget(file?.path ?? path, src, cwd, external);
+      if (!resolved) return null;
+      return resolved.external
+        ? fsApi.previewRawUrl(resolved.path, true)
+        : fsApi.downloadUrl(cwd, resolved.path, true);
+    },
+    [file?.path, path, cwd, external],
   );
 
   const name = file?.name ?? path.split('/').pop() ?? path;
@@ -257,10 +346,15 @@ export function FileViewer({
           <ArrowLeft size={18} />
         </button>
         <div className="fm-viewer-title">
-          <span className="fm-viewer-name" title={path}>{name}</span>
+          <span className="fm-viewer-name" title={file?.path ?? path}>{name}</span>
+          {external && (
+            <span className="fm-ext-badge" title="Read-only preview of a file outside this workspace">
+              External
+            </span>
+          )}
           {dirty && <span className="fm-dirty" role="img" aria-label="Unsaved changes" title="Unsaved changes" />}
         </div>
-        {textual && !editing && (
+        {textual && !editing && !external && (
           <button type="button" className="btn btn-ghost fm-hbtn" onClick={startEdit}>
             <Pencil size={16} />
             <span>Edit</span>
@@ -283,7 +377,16 @@ export function FileViewer({
             </button>
           </>
         )}
-        <button type="button" className="icon-btn fm-more" onClick={() => setMenu(true)} aria-label="File actions" aria-haspopup="menu">
+        <button
+          type="button"
+          className="icon-btn fm-more"
+          onClick={(ev) => {
+            const r = ev.currentTarget.getBoundingClientRect();
+            setMenu({ x: r.right, y: r.bottom + 4, alignRight: true });
+          }}
+          aria-label="File actions"
+          aria-haspopup="menu"
+        >
           <MoreVertical size={18} />
         </button>
       </header>
@@ -333,15 +436,30 @@ export function FileViewer({
         ) : editing ? (
           <textarea
             ref={taRef}
-            className="fm-editor"
+            className={`fm-editor${isMarkdown ? ' fm-editor-wrap' : ''}`}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             spellCheck={false}
             autoCapitalize="off"
             autoCorrect="off"
-            wrap="off"
+            wrap={isMarkdown ? 'soft' : 'off'}
             aria-label={`Editing ${name}`}
           />
+        ) : file && isMarkdown ? (
+          <div className="fm-markdown">
+            {file.content.trim() === '' ? (
+              <div className="fm-empty-file">
+                {external ? 'This file is empty.' : 'This file is empty. Tap Edit to add content.'}
+              </div>
+            ) : (
+              <MarkdownView
+                content={file.content}
+                interactive={false}
+                onOpenFile={onOpenFile ? handleOpenLinkedFile : undefined}
+                resolveImageSrc={resolveMarkdownImage}
+              />
+            )}
+          </div>
         ) : file ? (
           <table className="code-viewer-table fm-code">
             <tbody>
@@ -368,7 +486,7 @@ export function FileViewer({
         ) : null}
       </div>
 
-      {menu && <ActionSheet title={name} subtitle={path} actions={actions} onClose={() => setMenu(false)} />}
+      {menu && <ActionSheet title={name} subtitle={path} actions={actions} anchor={menu} onClose={() => setMenu(null)} />}
 
       {dialog === 'conflict' && (
         <ConfirmDialog
