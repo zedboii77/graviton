@@ -24,6 +24,16 @@ import {
   type OpenAiProviderPublicConfig,
   type ReasoningEffort,
 } from '@graviton/shared';
+import {
+  buildGeminiWebSearchResponse,
+  executeWebSearch,
+  toPublicWebSearchConfig,
+  type OpenAiWebSearchConfig,
+  type WebSearchResponse,
+  type WebSearchRunOptions,
+} from './web-search.js';
+
+export type { OpenAiWebSearchConfig } from './web-search.js';
 
 export interface OpenAiProviderConfig {
   enabled?: boolean;
@@ -39,6 +49,7 @@ export interface OpenAiProviderConfig {
   extraHeaders?: Record<string, string>;
   maxTokens?: number;
   sendReasoningEffort?: boolean;
+  webSearch?: OpenAiWebSearchConfig;
 }
 
 export interface SessionModelTarget {
@@ -374,6 +385,7 @@ export function toPublicOpenAiConfig(cfg: OpenAiProviderConfig): OpenAiProviderP
       : {}),
     ...(cfg.maxTokens !== undefined ? { maxTokens: cfg.maxTokens } : {}),
     ...(cfg.sendReasoningEffort ? { sendReasoningEffort: true } : {}),
+    webSearch: toPublicWebSearchConfig(cfg.webSearch),
   };
 }
 
@@ -489,6 +501,10 @@ export interface GeminiGenerateContentRequest {
       parameters?: unknown;
       parametersJsonSchema?: unknown;
     }>;
+    googleSearch?: Record<string, unknown>;
+    google_search?: Record<string, unknown>;
+    googleSearchRetrieval?: Record<string, unknown>;
+    google_search_retrieval?: Record<string, unknown>;
   }>;
   toolConfig?: {
     functionCallingConfig?: {
@@ -507,6 +523,95 @@ export interface GeminiGenerateContentRequest {
       thinkingBudget?: number;
     };
   };
+}
+
+/** True when a Gemini request is a pure Google Search grounding call (e.g. `agy`'s `search_web` tool). */
+export function isGeminiWebSearchRequest(body: GeminiGenerateContentRequest): boolean {
+  if (!Array.isArray(body.tools) || body.tools.length === 0) return false;
+  const hasFunctionDecls = body.tools.some(
+    (t) => Array.isArray(t?.functionDeclarations) && t.functionDeclarations.length > 0,
+  );
+  if (hasFunctionDecls) return false;
+  return body.tools.some(
+    (t) =>
+      t !== null &&
+      typeof t === 'object' &&
+      ('googleSearch' in t ||
+        'google_search' in t ||
+        'googleSearchRetrieval' in t ||
+        'google_search_retrieval' in t),
+  );
+}
+
+/** Extracts the search query text from a Gemini `googleSearch` grounding request. */
+export function extractGeminiSearchQuery(body: GeminiGenerateContentRequest): string {
+  const contents = Array.isArray(body.contents) ? body.contents : [];
+  for (let i = contents.length - 1; i >= 0; i--) {
+    const content = contents[i];
+    if (!content || !Array.isArray(content.parts)) continue;
+    const role = (content.role ?? 'user').toLowerCase();
+    if (role !== 'user' && i > 0) continue;
+    const text = content.parts
+      .map((p) => (typeof p?.text === 'string' && !p.thought ? p.text : ''))
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+    if (text) return text;
+  }
+  for (let i = contents.length - 1; i >= 0; i--) {
+    const content = contents[i];
+    if (!content || !Array.isArray(content.parts)) continue;
+    const text = content.parts
+      .map((p) => (typeof p?.text === 'string' && !p.thought ? p.text : ''))
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+    if (text) return text;
+  }
+  return '';
+}
+
+function schemaAllowsNull(schema: unknown): boolean {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return false;
+  const obj = schema as Record<string, unknown>;
+  if (obj.nullable === true) return true;
+  if (typeof obj.type === 'string' && obj.type.toLowerCase() === 'null') return true;
+  if (Array.isArray(obj.type) && obj.type.some((t) => typeof t === 'string' && t.toLowerCase() === 'null')) {
+    return true;
+  }
+  for (const key of ['anyOf', 'oneOf'] as const) {
+    if (Array.isArray(obj[key]) && (obj[key] as unknown[]).some((item) => schemaAllowsNull(item))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Records which top-level parameter keys explicitly accept `null` for each declared tool. */
+export function extractToolNullableKeys(
+  tools: GeminiGenerateContentRequest['tools'],
+): Map<string, Set<string>> {
+  const map = new Map<string, Set<string>>();
+  if (!Array.isArray(tools)) return map;
+  for (const group of tools) {
+    if (!group || !Array.isArray(group.functionDeclarations)) continue;
+    for (const fn of group.functionDeclarations) {
+      if (!fn || typeof fn.name !== 'string' || !fn.name.trim()) continue;
+      const nullableKeys = new Set<string>();
+      const rawSchema = (fn.parametersJsonSchema ?? fn.parameters) as Record<string, unknown> | undefined;
+      const props =
+        rawSchema && typeof rawSchema === 'object' && rawSchema.properties && typeof rawSchema.properties === 'object'
+          ? (rawSchema.properties as Record<string, unknown>)
+          : undefined;
+      if (props) {
+        for (const [k, propSchema] of Object.entries(props)) {
+          if (schemaAllowsNull(propSchema)) nullableKeys.add(k);
+        }
+      }
+      map.set(fn.name, nullableKeys);
+    }
+  }
+  return map;
 }
 
 export interface OpenAiTool {
@@ -915,13 +1020,31 @@ function mapOpenAiUsage(usage?: OpenAiUsage): Record<string, number> | undefined
   };
 }
 
-function safeParseToolArgs(raw: string): Record<string, unknown> {
+function sanitizeToolCallArgs(
+  args: Record<string, unknown>,
+  nullableKeys?: ReadonlySet<string>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args)) {
+    if (value === undefined) continue;
+    // Many OpenAI-compatible models emit `null` for omitted optional parameters (e.g. `domain: null`
+    // on `search_web`), which agy's strict JSON Schema validator rejects when the field is non-nullable.
+    if (value === null && !nullableKeys?.has(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function safeParseToolArgs(
+  raw: string,
+  nullableKeys?: ReadonlySet<string>,
+): Record<string, unknown> {
   const trimmed = raw.trim();
   if (!trimmed) return {};
   try {
     const parsed: unknown = JSON.parse(trimmed);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
+      return sanitizeToolCallArgs(parsed as Record<string, unknown>, nullableKeys);
     }
     return { value: parsed };
   } catch {
@@ -929,8 +1052,15 @@ function safeParseToolArgs(raw: string): Record<string, unknown> {
   }
 }
 
+export interface OpenAiResponseTranslateOptions {
+  nullableKeysByTool?: Map<string, Set<string>>;
+}
+
 /** Converts a non-streaming OpenAI Chat Completions JSON response into a Gemini response object. */
-export function convertOpenAiResponseToGemini(data: Record<string, unknown>): Record<string, unknown> {
+export function convertOpenAiResponseToGemini(
+  data: Record<string, unknown>,
+  opts?: OpenAiResponseTranslateOptions,
+): Record<string, unknown> {
   const choices = Array.isArray(data.choices) ? (data.choices as Array<Record<string, unknown>>) : [];
   const first = choices[0] ?? {};
   const msg = (first.message ?? {}) as Record<string, unknown>;
@@ -955,7 +1085,10 @@ export function convertOpenAiResponseToGemini(data: Record<string, unknown>): Re
       const name = typeof fn.name === 'string' ? fn.name : '';
       if (!name) continue;
       const id = typeof tc.id === 'string' && tc.id ? tc.id : `call_${idx++}`;
-      const args = safeParseToolArgs(typeof fn.arguments === 'string' ? fn.arguments : '{}');
+      const args = safeParseToolArgs(
+        typeof fn.arguments === 'string' ? fn.arguments : '{}',
+        opts?.nullableKeysByTool?.get(name),
+      );
       parts.push({ functionCall: { id, name, args } });
     }
   }
@@ -979,7 +1112,7 @@ export function convertOpenAiResponseToGemini(data: Record<string, unknown>): Re
  * Accumulates streamed `delta.tool_calls` fragments and flushes complete Gemini `functionCall`
  * parts cleanly when the turn finishes.
  */
-export function createOpenAiStreamTranslator() {
+export function createOpenAiStreamTranslator(opts?: OpenAiResponseTranslateOptions) {
   const toolBuffers = new Map<number, { id: string; name: string; arguments: string }>();
   let flushedTools = false;
   let lastFinishReason: string | undefined;
@@ -998,7 +1131,7 @@ export function createOpenAiStreamTranslator() {
           functionCall: {
             id: buf.id || `call_${fallbackCallIdx++}`,
             name: buf.name,
-            args: safeParseToolArgs(buf.arguments),
+            args: safeParseToolArgs(buf.arguments, opts?.nullableKeysByTool?.get(buf.name)),
           },
         };
       })
@@ -1465,15 +1598,25 @@ function extractUpstreamErrorMessage(rawBody: string, status: number): string {
   return clean || `Upstream OpenAI-compatible provider returned HTTP ${status}`;
 }
 
+export interface OpenAiGeminiBridgeOptions {
+  /** Optional custom web search runner (defaults to `executeWebSearch`; injectable for tests). */
+  runWebSearch?: (query: string, opts: WebSearchRunOptions) => Promise<WebSearchResponse>;
+}
+
 export class OpenAiGeminiBridge {
   readonly token: string;
   private readonly server: http.Server;
   private readonly sessionTargets = new Map<string, SessionModelTarget>();
+  private readonly runWebSearch: (query: string, opts: WebSearchRunOptions) => Promise<WebSearchResponse>;
   private port = 0;
   private started = false;
 
-  constructor(private readonly getConfig: () => OpenAiProviderConfig) {
+  constructor(
+    private readonly getConfig: () => OpenAiProviderConfig,
+    options?: OpenAiGeminiBridgeOptions,
+  ) {
     this.token = randomBytes(32).toString('hex');
+    this.runWebSearch = options?.runWebSearch ?? executeWebSearch;
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
@@ -1608,9 +1751,69 @@ export class OpenAiGeminiBridge {
       return;
     }
 
+    const isStream = action === 'streamGenerateContent';
+    const controller = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    // Intercept Gemini Google Search grounding calls (sent by `agy`'s built-in `search_web` tool)
+    // and execute live web search directly instead of forwarding an ungrounded chat completion to
+    // the upstream OpenAI-compatible model (unless explicitly configured as `'passthrough'`).
+    if (isGeminiWebSearchRequest(geminiReq)) {
+      const cfg = this.getConfig();
+      if (cfg.webSearch?.provider !== 'passthrough') {
+        const query = extractGeminiSearchQuery(geminiReq);
+        try {
+          const searchResult = await this.runWebSearch(query, {
+            config: cfg.webSearch,
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted || res.writableEnded) return;
+          const geminiResp = buildGeminiWebSearchResponse(query, searchResult);
+          if (isStream) {
+            res.writeHead(200, {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-cache',
+            });
+            res.write(`data: ${JSON.stringify(geminiResp)}\n\n`);
+            res.end();
+          } else {
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(geminiResp));
+          }
+          return;
+        } catch (err) {
+          if (controller.signal.aborted) {
+            if (!res.writableEnded) res.end();
+            return;
+          }
+          const geminiResp = buildGeminiWebSearchResponse(query, {
+            query,
+            providerUsed: cfg.webSearch?.provider ?? 'auto',
+            results: [],
+            errors: [err instanceof Error ? err.message : String(err)],
+          });
+          if (isStream) {
+            res.writeHead(200, {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-cache',
+            });
+            res.write(`data: ${JSON.stringify(geminiResp)}\n\n`);
+            res.end();
+          } else {
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(geminiResp));
+          }
+          return;
+        }
+      }
+    }
+
     const hasTools = Boolean(
       geminiReq.tools?.some((t) => Array.isArray(t.functionDeclarations) && t.functionDeclarations.length > 0),
     );
+    const nullableKeysByTool = extractToolNullableKeys(geminiReq.tools);
     const { config, model, effort, maxTokens } = this.resolveTarget(sessionId, geminiModel, hasTools);
 
     const issue = validateOpenAiProviderConfig(config);
@@ -1621,7 +1824,6 @@ export class OpenAiGeminiBridge {
 
     const upstreamBase = normalizeOpenAiBaseUrl(config.baseUrl);
     const upstreamUrl = `${upstreamBase}/chat/completions`;
-    const isStream = action === 'streamGenerateContent';
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -1631,11 +1833,6 @@ export class OpenAiGeminiBridge {
     if (config.apiKey.trim()) {
       headers.Authorization = `Bearer ${config.apiKey.trim()}`;
     }
-
-    const controller = new AbortController();
-    req.on('close', () => {
-      if (!res.writableEnded) controller.abort();
-    });
 
     const callUpstream = async (
       includeUsage: boolean,
@@ -1696,7 +1893,7 @@ export class OpenAiGeminiBridge {
       // Non-streaming path (or upstream returned JSON despite stream=true)
       if (!isStream || contentType.includes('application/json')) {
         const json = (await upstreamRes.json()) as Record<string, unknown>;
-        const geminiResp = convertOpenAiResponseToGemini(json);
+        const geminiResp = convertOpenAiResponseToGemini(json, { nullableKeysByTool });
         if (isStream) {
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1717,7 +1914,7 @@ export class OpenAiGeminiBridge {
         'Cache-Control': 'no-cache',
       });
 
-      const translator = createOpenAiStreamTranslator();
+      const translator = createOpenAiStreamTranslator({ nullableKeysByTool });
       const reader = upstreamRes.body?.getReader();
       if (!reader) {
         res.end();

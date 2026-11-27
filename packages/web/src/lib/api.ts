@@ -13,6 +13,7 @@ import type {
   MessageSearchHit,
   OpenAiModelConfig,
   OpenAiProviderPublicConfig,
+  OpenAiWebSearchProvider,
   PendingSecretRequest,
   QuoteContext,
   ReasoningEffort,
@@ -137,6 +138,11 @@ export const api = {
     extraHeaders?: Record<string, string>;
     maxTokens?: number | null;
     sendReasoningEffort?: boolean;
+    webSearch?: {
+      provider?: OpenAiWebSearchProvider;
+      baseUrl?: string;
+      apiKey?: string;
+    };
     activate?: boolean;
   }) =>
     request<{

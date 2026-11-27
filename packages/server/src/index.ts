@@ -16,6 +16,7 @@ import {
   type ImageAttachment,
   type ModelDescriptor,
   type OpenAiModelConfig,
+  type OpenAiWebSearchProvider,
   type QuoteContext,
   type ReasoningEffort,
   type RuntimeStatus,
@@ -57,6 +58,11 @@ import {
   toPublicOpenAiConfig,
   type OpenAiProviderConfig,
 } from './services/openai-bridge.js';
+import {
+  VALID_WEB_SEARCH_PROVIDERS,
+  normalizeWebSearchBaseUrl,
+  normalizeWebSearchProvider,
+} from './services/web-search.js';
 import { ProfileRegistry, ProfileRegistryError } from './services/profile-registry.js';
 import { QuotaService } from './services/quota-service.js';
 import { WorkspaceService } from './services/workspace-service.js';
@@ -207,6 +213,10 @@ interface PersistedOpenAiSettings {
   extraHeaders?: Record<string, string>;
   maxTokens?: number;
   sendReasoningEffort?: boolean;
+  webSearch?: {
+    provider?: OpenAiWebSearchProvider;
+    baseUrl?: string;
+  };
 }
 
 interface PersistedRuntimeSettings {
@@ -329,6 +339,21 @@ async function loadRuntimeSettings(dataDir: string): Promise<PersistedRuntimeSet
       if (o.sendReasoningEffort === true) {
         oa.sendReasoningEffort = true;
       }
+      if (o.webSearch && typeof o.webSearch === 'object' && !Array.isArray(o.webSearch)) {
+        const ws = o.webSearch as Record<string, unknown>;
+        const cleanWs: NonNullable<PersistedOpenAiSettings['webSearch']> = {};
+        if (typeof ws.provider === 'string' && VALID_WEB_SEARCH_PROVIDERS.has(ws.provider.trim().toLowerCase() as OpenAiWebSearchProvider)) {
+          cleanWs.provider = normalizeWebSearchProvider(ws.provider);
+        }
+        if (typeof ws.baseUrl === 'string' && ws.baseUrl.trim()) {
+          try {
+            cleanWs.baseUrl = normalizeWebSearchBaseUrl(ws.baseUrl);
+          } catch {
+            // ignore invalid saved web search URL
+          }
+        }
+        if (Object.keys(cleanWs).length > 0) oa.webSearch = cleanWs;
+      }
       if (Object.keys(oa).length > 0) out.openaiProvider = oa;
     }
     const observed = sanitizeObservedContextWindows(parsed.observedContextWindows);
@@ -343,6 +368,7 @@ const PROVIDER_CREDENTIALS_FILENAME = 'provider-credentials.json';
 
 interface PersistedProviderCredentials {
   openaiApiKey?: string;
+  webSearchApiKey?: string;
 }
 
 async function loadProviderCredentials(dataDir: string): Promise<PersistedProviderCredentials> {
@@ -352,6 +378,9 @@ async function loadProviderCredentials(dataDir: string): Promise<PersistedProvid
     const out: PersistedProviderCredentials = {};
     if (typeof parsed.openaiApiKey === 'string' && parsed.openaiApiKey.trim()) {
       out.openaiApiKey = parsed.openaiApiKey.trim();
+    }
+    if (typeof parsed.webSearchApiKey === 'string' && parsed.webSearchApiKey.trim()) {
+      out.webSearchApiKey = parsed.webSearchApiKey.trim();
     }
     return out;
   } catch {
@@ -367,6 +396,9 @@ async function saveProviderCredentials(
   const clean: PersistedProviderCredentials = {};
   if (creds.openaiApiKey && creds.openaiApiKey.trim()) {
     clean.openaiApiKey = creds.openaiApiKey.trim();
+  }
+  if (creds.webSearchApiKey && creds.webSearchApiKey.trim()) {
+    clean.webSearchApiKey = creds.webSearchApiKey.trim();
   }
   try {
     if (Object.keys(clean).length === 0) {
@@ -421,11 +453,17 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   let openaiExtraHeaders = persisted.openaiProvider?.extraHeaders;
   let openaiMaxTokens = persisted.openaiProvider?.maxTokens;
   let openaiSendReasoningEffort = Boolean(persisted.openaiProvider?.sendReasoningEffort);
+  let openaiWebSearchProvider: OpenAiWebSearchProvider = normalizeWebSearchProvider(
+    persisted.openaiProvider?.webSearch?.provider,
+  );
+  let openaiWebSearchBaseUrl = persisted.openaiProvider?.webSearch?.baseUrl ?? '';
   let openaiApiKey = persistedCreds.openaiApiKey ?? '';
+  let openaiWebSearchApiKey = persistedCreds.webSearchApiKey ?? '';
   let providerCredsPersistQueue: Promise<void> = Promise.resolve();
   const persistProviderCredentials = (): Promise<void> => {
     const snapshot: PersistedProviderCredentials = {
       ...(openaiApiKey ? { openaiApiKey } : {}),
+      ...(openaiWebSearchApiKey ? { webSearchApiKey: openaiWebSearchApiKey } : {}),
     };
     providerCredsPersistQueue = providerCredsPersistQueue.then(
       () => saveProviderCredentials(config.dataDir, snapshot),
@@ -450,6 +488,11 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     ...(openaiExtraHeaders ? { extraHeaders: openaiExtraHeaders } : {}),
     ...(openaiMaxTokens !== undefined ? { maxTokens: openaiMaxTokens } : {}),
     ...(openaiSendReasoningEffort ? { sendReasoningEffort: true } : {}),
+    webSearch: {
+      provider: openaiWebSearchProvider,
+      ...(openaiWebSearchBaseUrl ? { baseUrl: openaiWebSearchBaseUrl } : {}),
+      ...(openaiWebSearchApiKey ? { apiKey: openaiWebSearchApiKey } : {}),
+    },
   });
 
   const openaiBridge = new OpenAiGeminiBridge(getOpenAiConfig);
@@ -519,9 +562,12 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         openaiFastModel ||
         openaiMaxTokens !== undefined ||
         openaiSendReasoningEffort ||
+        openaiWebSearchProvider !== 'auto' ||
+        openaiWebSearchBaseUrl ||
         !openaiEnabled ||
         !openaiAutoFetchModels,
     );
+    const hasCustomWebSearch = openaiWebSearchProvider !== 'auto' || Boolean(openaiWebSearchBaseUrl);
     const openaiPersisted: PersistedOpenAiSettings = hasOpenAiContent
       ? {
           enabled: openaiEnabled,
@@ -542,6 +588,14 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             : {}),
           ...(openaiMaxTokens !== undefined ? { maxTokens: openaiMaxTokens } : {}),
           ...(openaiSendReasoningEffort ? { sendReasoningEffort: true } : {}),
+          ...(hasCustomWebSearch
+            ? {
+                webSearch: {
+                  provider: openaiWebSearchProvider,
+                  ...(openaiWebSearchBaseUrl ? { baseUrl: openaiWebSearchBaseUrl } : {}),
+                },
+              }
+            : {}),
         }
       : {};
     const hasObserved = Object.keys(observedContextWindows).length > 0;
@@ -1125,6 +1179,11 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             extraHeaders?: Record<string, string>;
             maxTokens?: number | null;
             sendReasoningEffort?: boolean;
+            webSearch?: {
+              provider?: OpenAiWebSearchProvider;
+              baseUrl?: string;
+              apiKey?: string;
+            };
             activate?: boolean;
           }>(req);
 
@@ -1207,6 +1266,37 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           }
           if (typeof body.sendReasoningEffort === 'boolean') {
             openaiSendReasoningEffort = body.sendReasoningEffort;
+          }
+          if (body.webSearch && typeof body.webSearch === 'object' && !Array.isArray(body.webSearch)) {
+            if (body.webSearch.provider !== undefined) {
+              const rawProv = typeof body.webSearch.provider === 'string'
+                ? body.webSearch.provider.trim().toLowerCase()
+                : '';
+              if (!VALID_WEB_SEARCH_PROVIDERS.has(rawProv as OpenAiWebSearchProvider)) {
+                sendJson(res, 400, { error: `Unknown web search provider '${String(body.webSearch.provider)}'` });
+                return;
+              }
+              openaiWebSearchProvider = rawProv as OpenAiWebSearchProvider;
+            }
+            if (typeof body.webSearch.baseUrl === 'string') {
+              const trimmed = body.webSearch.baseUrl.trim();
+              if (!trimmed) {
+                openaiWebSearchBaseUrl = '';
+              } else {
+                try {
+                  openaiWebSearchBaseUrl = normalizeWebSearchBaseUrl(trimmed);
+                } catch (err) {
+                  sendJson(res, 400, {
+                    error: err instanceof Error ? err.message : 'Invalid Web search Base URL.',
+                  });
+                  return;
+                }
+              }
+            }
+            if (typeof body.webSearch.apiKey === 'string') {
+              openaiWebSearchApiKey = body.webSearch.apiKey.trim();
+              apiKeyChanged = true;
+            }
           }
           const prevAuthMethod = authMethod;
           if (body.activate) {

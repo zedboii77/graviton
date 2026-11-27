@@ -63,6 +63,7 @@ import { ContextInspector } from './components/ContextInspector';
 import { RuntimeNotice } from './components/RuntimeNotice';
 import { Logo } from './components/Logo';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import type { SettingsTab } from './components/SettingsModal';
 import { lazyWithRetry } from './lib/lazy-retry';
 import type { TerminalShellEntry } from './components/TerminalPanel';
 
@@ -388,6 +389,7 @@ export function App() {
   const [rightExpanded, setRightExpanded] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined);
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -2382,7 +2384,10 @@ export function App() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [pendingDeleteSession, deletingSession]);
-  const handleOpenSettings = useCallback(() => setSettingsOpen(true), []);
+  const handleOpenSettings = useCallback((tab?: SettingsTab) => {
+    setSettingsTab(typeof tab === 'string' ? tab : undefined);
+    setSettingsOpen(true);
+  }, []);
   const handleCloseSettings = useCallback(() => setSettingsOpen(false), []);
   const handleOpenFolderPicker = useCallback(() => setFolderPickerOpen(true), []);
   const handleCloseFolderPicker = useCallback(() => setFolderPickerOpen(false), []);
@@ -2816,7 +2821,7 @@ export function App() {
                     />
                   </ErrorBoundary>
 
-                  <RuntimeNotice runtime={runtime} onOpenSettings={handleOpenSettings} />
+                  <RuntimeNotice runtime={runtime} onOpenSettings={() => handleOpenSettings('runtime')} />
 
                   <Composer
                     session={activeSession}
@@ -3153,6 +3158,7 @@ export function App() {
           <Suspense fallback={null}>
             <SettingsModal
               open={settingsOpen}
+              initialTab={settingsTab}
               onClose={handleCloseSettings}
               runtime={runtime}
               cliSettings={cliSettings}

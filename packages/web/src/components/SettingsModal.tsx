@@ -1,21 +1,26 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Check,
   ChevronRight,
   Code2,
   Copy,
+  Cpu,
+  Folder,
   FolderOpen,
   FolderPlus,
+  Globe,
   KeyRound,
   LogIn,
   Palette,
   Pencil,
-  Plug,
   Plus,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   SlidersHorizontal,
+  Terminal,
   Trash2,
   Unplug,
   UserPlus,
@@ -29,6 +34,7 @@ import {
   type ChatWidth,
   type OpenAiModelConfig,
   type OpenAiProviderPublicConfig,
+  type OpenAiWebSearchProvider,
   type RuntimeStatus,
   type ToolPermissionPreset,
   type WorkspaceProject,
@@ -36,6 +42,14 @@ import {
 import type { FontSizeScale, UiDensity, UiPreferences } from '../lib/ui-prefs';
 import { GoogleSignIn } from './GoogleSignIn';
 import { OpenAiModelManager } from './OpenAiModelManager';
+
+export type SettingsTab =
+  | 'account'
+  | 'providers'
+  | 'cli'
+  | 'workspaces'
+  | 'customization'
+  | 'runtime';
 
 export interface OpenAiProviderDraftPayload {
   enabled?: boolean;
@@ -49,11 +63,17 @@ export interface OpenAiProviderDraftPayload {
   apiKey?: string;
   maxTokens?: number | null;
   sendReasoningEffort?: boolean;
+  webSearch?: {
+    provider?: OpenAiWebSearchProvider;
+    baseUrl?: string;
+    apiKey?: string;
+  };
   activate?: boolean;
 }
 
 export interface SettingsModalProps {
   open: boolean;
+  initialTab?: SettingsTab;
   onClose: () => void;
   runtime: RuntimeStatus | null;
   cliSettings: AntigravityCliSettings;
@@ -91,31 +111,33 @@ const AUTH_METHOD_OPTIONS: Array<{
   id: AntigravityAuthMethod;
   label: string;
   desc: string;
+  fullWidth?: boolean;
 }> = [
   {
     id: 'oauth-personal',
     label: 'Google account',
-    desc: 'Sign in with your own Google account, from any device.',
-  },
-  {
-    id: 'oauth-business',
-    label: 'Gemini Enterprise',
-    desc: 'Work or school account. Needs a GCP project and location.',
+    desc: 'Personal Google sign-in from any device with multi-profile support.',
   },
   {
     id: 'gemini-api-key',
     label: 'Gemini API key',
-    desc: 'Use a Gemini API key. No browser sign-in needed.',
+    desc: 'Direct Gemini API key kept in server memory only.',
+  },
+  {
+    id: 'oauth-business',
+    label: 'Gemini Enterprise',
+    desc: 'Work or school account using a GCP project and location.',
   },
   {
     id: 'agent-platform',
     label: 'Agent Platform (Vertex AI)',
-    desc: 'Use an API key, or a GCP project and location.',
+    desc: 'Connect via Vertex AI API key or GCP project & location.',
   },
   {
     id: 'openai-compatible',
-    label: 'OpenAI-compatible only (no Google sign-in)',
-    desc: 'Use only your OpenAI-compatible provider as the sole backend. To use it alongside Google, keep Google account selected and enable the provider below.',
+    label: 'Custom OpenAI-compatible only (no Google sign-in)',
+    desc: 'Use your custom OpenAI-compatible provider as the sole backend. To use both side-by-side, keep Google account selected and enable Custom Provider.',
+    fullWidth: true,
   },
 ];
 
@@ -123,8 +145,68 @@ const OPENAI_PRESETS: Array<{ label: string; name: string; baseUrl: string; samp
   { label: 'OpenRouter', name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', sampleModel: 'anthropic/claude-sonnet-4.5' },
   { label: 'OpenAI', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', sampleModel: 'gpt-4.1' },
   { label: 'DeepSeek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', sampleModel: 'deepseek-chat' },
-  { label: 'Ollama (local)', name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', sampleModel: 'qwen2.5-coder:32b' },
-  { label: 'LM Studio (local)', name: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', sampleModel: 'local-model' },
+  { label: 'Ollama', name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', sampleModel: 'qwen2.5-coder:32b' },
+  { label: 'LM Studio', name: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', sampleModel: 'local-model' },
+];
+
+const OPENAI_WEB_SEARCH_OPTIONS: Array<{
+  id: OpenAiWebSearchProvider;
+  label: string;
+  needsKey: boolean;
+  optionalKey?: boolean;
+  needsBaseUrl?: boolean;
+  keyPlaceholder?: string;
+  help: string;
+}> = [
+  {
+    id: 'auto',
+    label: 'Built-in auto (Exa + Bing RSS, no key needed)',
+    needsKey: false,
+    help: 'Searches the live web via Exa with automatic Bing RSS and DuckDuckGo/Wikipedia fallbacks so search_web works out of the box.',
+  },
+  {
+    id: 'tavily',
+    label: 'Tavily API',
+    needsKey: true,
+    keyPlaceholder: 'tvly-...',
+    help: 'AI-focused search with synthesized answers and domain filtering. Falls back to built-in search if unavailable.',
+  },
+  {
+    id: 'brave',
+    label: 'Brave Search API',
+    needsKey: true,
+    keyPlaceholder: 'BSA...',
+    help: 'Independent web index via Brave Search API (X-Subscription-Token). Falls back to built-in search if unavailable.',
+  },
+  {
+    id: 'serper',
+    label: 'Serper.dev (Google)',
+    needsKey: true,
+    keyPlaceholder: 'Serper API key',
+    help: 'Google SERP and answer boxes via Serper.dev. Falls back to built-in search if unavailable.',
+  },
+  {
+    id: 'exa',
+    label: 'Exa Search API',
+    needsKey: true,
+    keyPlaceholder: 'Exa API key',
+    help: 'Dedicated Exa Search API with highlights and domain filtering. Falls back to built-in search if unavailable.',
+  },
+  {
+    id: 'searxng',
+    label: 'SearXNG (self-hosted)',
+    needsKey: false,
+    optionalKey: true,
+    needsBaseUrl: true,
+    keyPlaceholder: 'Optional Bearer token',
+    help: 'Queries your self-hosted SearXNG instance (/search?format=json). Falls back to built-in search if unreachable.',
+  },
+  {
+    id: 'passthrough',
+    label: 'Upstream provider passthrough',
+    needsKey: false,
+    help: 'Forwards search_web sub-requests directly to your OpenAI-compatible endpoint (for search-native providers like Perplexity).',
+  },
 ];
 
 function hydrateInitialCatalog(cfg?: OpenAiProviderPublicConfig): OpenAiModelConfig[] {
@@ -161,36 +243,76 @@ const PERMISSION_LABELS: Record<ToolPermissionPreset, string> = {
   strict: 'Strict',
 };
 
-type SettingsTab = 'connection' | 'customization' | 'cli' | 'workspaces';
-
-const SETTINGS_TABS: Array<{ id: SettingsTab; label: string; icon: React.ReactNode }> = [
-  { id: 'connection', label: 'Connection', icon: <Plug size={16} strokeWidth={1.75} /> },
-  { id: 'customization', label: 'Customization', icon: <Palette size={16} strokeWidth={1.75} /> },
-  { id: 'cli', label: 'Agent & tools', icon: <SlidersHorizontal size={16} strokeWidth={1.75} /> },
-  { id: 'workspaces', label: 'Workspaces', icon: <FolderPlus size={16} strokeWidth={1.75} /> },
+const NAV_GROUPS: Array<{
+  heading: string;
+  items: Array<{ id: SettingsTab; label: string; icon: React.ReactNode }>;
+}> = [
+  {
+    heading: 'Providers & Auth',
+    items: [
+      { id: 'account', label: 'Account', icon: <ShieldCheck size={15} strokeWidth={1.8} /> },
+      { id: 'providers', label: 'Custom Provider', icon: <Cpu size={15} strokeWidth={1.8} /> },
+    ],
+  },
+  {
+    heading: 'Agent & Workspace',
+    items: [
+      { id: 'cli', label: 'Agent & Tools', icon: <SlidersHorizontal size={15} strokeWidth={1.8} /> },
+      { id: 'workspaces', label: 'Workspaces', icon: <FolderOpen size={15} strokeWidth={1.8} /> },
+    ],
+  },
+  {
+    heading: 'Preferences & System',
+    items: [
+      { id: 'customization', label: 'Appearance', icon: <Palette size={15} strokeWidth={1.8} /> },
+      { id: 'runtime', label: 'CLI & Runtime', icon: <Terminal size={15} strokeWidth={1.8} /> },
+    ],
+  },
 ];
+
+function SettingsPageHeader({
+  title,
+  desc,
+  action,
+}: {
+  title: string;
+  desc?: React.ReactNode;
+  action?: React.ReactNode;
+}) {
+  return (
+    <header className="settings-page-head">
+      <div className="settings-page-head-text">
+        <h3>{title}</h3>
+        {desc && <p>{desc}</p>}
+      </div>
+      {action && <div className="settings-page-head-action">{action}</div>}
+    </header>
+  );
+}
 
 function SettingsGroup({
   title,
   desc,
   action,
+  flush,
   children,
 }: {
   title: string;
   desc?: string;
   action?: React.ReactNode;
+  flush?: boolean;
   children: React.ReactNode;
 }) {
   return (
     <section className="settings-group">
       <header className="settings-group-head">
         <div>
-          <h3>{title}</h3>
+          <h4>{title}</h4>
           {desc && <p>{desc}</p>}
         </div>
         {action}
       </header>
-      <div className="settings-group-body">{children}</div>
+      <div className={`settings-group-body${flush ? ' flush' : ''}`}>{children}</div>
     </section>
   );
 }
@@ -278,6 +400,7 @@ function splitShellArgs(raw: string): string[] {
 
 export function SettingsModal({
   open,
+  initialTab,
   onClose,
   runtime,
   cliSettings,
@@ -309,13 +432,15 @@ export function SettingsModal({
   onChangeUiPrefs,
   onResetUiPrefs,
 }: SettingsModalProps) {
-  const [activeTab, setActiveTab] = useState<SettingsTab>('connection');
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'account');
+  const bodyRef = useRef<HTMLDivElement | null>(null);
 
-  // Connection state
+  // Runtime / CLI state
   const [agyBin, setAgyBin] = useState(runtime?.agyPath ?? '');
   const [driverBusy, setDriverBusy] = useState(false);
-  const [copiedInstall, setCopiedInstall] = useState(false);
-  const [copiedLogin, setCopiedLogin] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Account & Auth state
   const [gcpProjectInput, setGcpProjectInput] = useState(gcpProject ?? '');
   const [gcpLocationInput, setGcpLocationInput] = useState(gcpLocation ?? '');
   const [gcpBusy, setGcpBusy] = useState(false);
@@ -329,7 +454,7 @@ export function SettingsModal({
   const [renamingProfileId, setRenamingProfileId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
 
-  // OpenAI-compatible bridge state
+  // Custom OpenAI-compatible provider state
   const effectiveOpenAi = openaiProvider ?? runtime?.openaiProvider;
   const [oaiEnabled, setOaiEnabled] = useState(effectiveOpenAi?.enabled !== false);
   const [oaiName, setOaiName] = useState(effectiveOpenAi?.name ?? '');
@@ -348,14 +473,19 @@ export function SettingsModal({
     effectiveOpenAi?.maxTokens ? String(effectiveOpenAi.maxTokens) : '',
   );
   const [oaiSendEffort, setOaiSendEffort] = useState(Boolean(effectiveOpenAi?.sendReasoningEffort));
+  const [oaiWebSearchProvider, setOaiWebSearchProvider] = useState<OpenAiWebSearchProvider>(
+    effectiveOpenAi?.webSearch?.provider ?? 'auto',
+  );
+  const [oaiWebSearchBaseUrl, setOaiWebSearchBaseUrl] = useState(
+    effectiveOpenAi?.webSearch?.baseUrl ?? '',
+  );
+  const [oaiWebSearchApiKey, setOaiWebSearchApiKey] = useState('');
   const [oaiBusy, setOaiBusy] = useState(false);
 
   // CLI Settings state
   const [draftSettings, setDraftSettings] = useState<AntigravityCliSettings>(cliSettings);
   const [rawJsonMode, setRawJsonMode] = useState(false);
-  const [rawJsonText, setRawJsonText] = useState(() =>
-    JSON.stringify(cliSettings, null, 2)
-  );
+  const [rawJsonText, setRawJsonText] = useState(() => JSON.stringify(cliSettings, null, 2));
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [newAllowRule, setNewAllowRule] = useState('');
   const [newDenyRule, setNewDenyRule] = useState('');
@@ -370,9 +500,36 @@ export function SettingsModal({
   const [newWsName, setNewWsName] = useState('');
   const [wsBusy, setWsBusy] = useState(false);
 
-  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
-    null
-  );
+  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const syncOpenAiDraftFromSaved = (curOai?: OpenAiProviderPublicConfig) => {
+    setOaiEnabled(curOai?.enabled !== false);
+    setOaiName(curOai?.name ?? '');
+    setOaiBaseUrl(curOai?.baseUrl ?? '');
+    setOaiModel(curOai?.model ?? '');
+    setOaiCatalog(hydrateInitialCatalog(curOai));
+    setOaiAutoFetch(curOai?.autoFetchModels !== false);
+    setOaiLastFetchedAt(curOai?.lastFetchedAt);
+    setOaiFastModel(curOai?.fastModel ?? '');
+    setOaiApiKey('');
+    setOaiMaxTokens(curOai?.maxTokens ? String(curOai.maxTokens) : '');
+    setOaiSendEffort(Boolean(curOai?.sendReasoningEffort));
+    setOaiWebSearchProvider(curOai?.webSearch?.provider ?? 'auto');
+    setOaiWebSearchBaseUrl(curOai?.webSearch?.baseUrl ?? '');
+    setOaiWebSearchApiKey('');
+  };
+
+  // Pick initial tab on modal open
+  useEffect(() => {
+    if (!open) return;
+    if (initialTab) {
+      setActiveTab(initialTab);
+    } else if (runtime && !runtime.agyInstalled) {
+      setActiveTab('runtime');
+    } else {
+      setActiveTab('account');
+    }
+  }, [open, initialTab]);
 
   useEffect(() => {
     if (!open) return;
@@ -386,18 +543,7 @@ export function SettingsModal({
     setFeedback(null);
     setRenamingProfileId(null);
     setRenameDraft('');
-    const curOai = openaiProvider ?? runtime?.openaiProvider;
-    setOaiEnabled(curOai?.enabled !== false);
-    setOaiName(curOai?.name ?? '');
-    setOaiBaseUrl(curOai?.baseUrl ?? '');
-    setOaiModel(curOai?.model ?? '');
-    setOaiCatalog(hydrateInitialCatalog(curOai));
-    setOaiAutoFetch(curOai?.autoFetchModels !== false);
-    setOaiLastFetchedAt(curOai?.lastFetchedAt);
-    setOaiFastModel(curOai?.fastModel ?? '');
-    setOaiApiKey('');
-    setOaiMaxTokens(curOai?.maxTokens ? String(curOai.maxTokens) : '');
-    setOaiSendEffort(Boolean(curOai?.sendReasoningEffort));
+    syncOpenAiDraftFromSaved(openaiProvider ?? runtime?.openaiProvider);
     setSignInProfileId((prev) => {
       const list = runtime?.profiles ?? [];
       if (list.some((p) => p.id === prev)) return prev;
@@ -408,17 +554,89 @@ export function SettingsModal({
   useEffect(() => {
     if (!open) return;
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !renamingProfileId) {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [open, onClose]);
+  }, [open, onClose, renamingProfileId]);
+
+  const savedOaiSnapshot = useMemo(() => {
+    const cur = effectiveOpenAi;
+    return JSON.stringify({
+      enabled: cur?.enabled !== false,
+      name: cur?.name ?? '',
+      baseUrl: cur?.baseUrl ?? '',
+      model: cur?.model ?? '',
+      catalog: hydrateInitialCatalog(cur),
+      autoFetch: cur?.autoFetchModels !== false,
+      fastModel: cur?.fastModel ?? '',
+      maxTokens: cur?.maxTokens ? String(cur.maxTokens) : '',
+      sendEffort: Boolean(cur?.sendReasoningEffort),
+      wsProvider: cur?.webSearch?.provider ?? 'auto',
+      wsBaseUrl: cur?.webSearch?.baseUrl ?? '',
+    });
+  }, [effectiveOpenAi]);
+
+  const oaiDirty = useMemo(() => {
+    if (oaiApiKey.trim() || oaiWebSearchApiKey.trim()) return true;
+    const curSnap = JSON.stringify({
+      enabled: oaiEnabled,
+      name: oaiName.trim(),
+      baseUrl: oaiBaseUrl.trim(),
+      model: oaiModel.trim(),
+      catalog: oaiCatalog,
+      autoFetch: oaiAutoFetch,
+      fastModel: oaiFastModel.trim(),
+      maxTokens: oaiMaxTokens.trim(),
+      sendEffort: oaiSendEffort,
+      wsProvider: oaiWebSearchProvider,
+      wsBaseUrl: oaiWebSearchBaseUrl.trim(),
+    });
+    return curSnap !== savedOaiSnapshot;
+  }, [
+    oaiApiKey,
+    oaiWebSearchApiKey,
+    oaiEnabled,
+    oaiName,
+    oaiBaseUrl,
+    oaiModel,
+    oaiCatalog,
+    oaiAutoFetch,
+    oaiFastModel,
+    oaiMaxTokens,
+    oaiSendEffort,
+    oaiWebSearchProvider,
+    oaiWebSearchBaseUrl,
+    savedOaiSnapshot,
+  ]);
+
+  const cliDirty = useMemo(() => {
+    const saved = JSON.stringify(cliSettings, null, 2);
+    if (rawJsonMode) return rawJsonText !== saved;
+    return JSON.stringify(draftSettings, null, 2) !== saved;
+  }, [cliSettings, draftSettings, rawJsonMode, rawJsonText]);
 
   if (!open) {
     return null;
   }
+
+  const switchTab = (next: SettingsTab) => {
+    setActiveTab(next);
+    setFeedback(null);
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  };
+
+  const copyText = async (id: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1800);
+    } catch {
+      setCopiedId(null);
+    }
+  };
 
   const handleSaveAgyBin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -426,7 +644,7 @@ export function SettingsModal({
     setFeedback(null);
     try {
       await onSaveAgyBin(agyBin.trim() || undefined);
-      setFeedback({ kind: 'ok', text: 'Saved. agy was checked again.' });
+      setFeedback({ kind: 'ok', text: 'Saved. Antigravity CLI status refreshed.' });
     } catch (err) {
       setFeedback({
         kind: 'err',
@@ -443,7 +661,7 @@ export function SettingsModal({
     setFeedback(null);
     try {
       await onSaveGcp(gcpProjectInput.trim(), gcpLocationInput.trim());
-      setFeedback({ kind: 'ok', text: 'GCP project and location saved.' });
+      setFeedback({ kind: 'ok', text: 'Google Cloud project and location saved.' });
     } catch (err) {
       setFeedback({
         kind: 'err',
@@ -454,26 +672,7 @@ export function SettingsModal({
     }
   };
 
-  const handleCopyInstall = async () => {
-    try {
-      await navigator.clipboard.writeText(INSTALL_CMD);
-      setCopiedInstall(true);
-      window.setTimeout(() => setCopiedInstall(false), 1800);
-    } catch {
-      setCopiedInstall(false);
-    }
-  };
-
   const loginCmd = `agy acp --gemini-dir ${runtime?.profilePath ?? '<profile>'} --app-data-dir antigravity-acp --login`;
-  const handleCopyLogin = async () => {
-    try {
-      await navigator.clipboard.writeText(loginCmd);
-      setCopiedLogin(true);
-      window.setTimeout(() => setCopiedLogin(false), 1800);
-    } catch {
-      setCopiedLogin(false);
-    }
-  };
 
   const handleSaveApiKey = async (nextKey: string) => {
     if (!onSaveGeminiApiKey) return;
@@ -580,7 +779,7 @@ export function SettingsModal({
       await onSaveCliSettings(payload);
       setDraftSettings(payload);
       setRawJsonText(JSON.stringify(payload, null, 2));
-      setFeedback({ kind: 'ok', text: 'Antigravity CLI settings saved.' });
+      setFeedback({ kind: 'ok', text: 'Agent & tool settings saved.' });
     } catch (err) {
       setFeedback({
         kind: 'err',
@@ -650,7 +849,17 @@ export function SettingsModal({
     profiles.find((p) => p.active) ??
     profiles[0];
   const learnMore =
-    'Graviton runs the official agy command (agy acp) in its own isolated profile (--gemini-dir) and sends your prompts exactly as typed. Each Google account profile has its own isolated directory and signs in via official agy acp --login. Switching profiles is strictly manual—Graviton never auto-rotates accounts, copies tokens, or polls inactive accounts. Saved API keys live in server memory only.';
+    'Graviton runs the official agy command (agy acp) in its own isolated profile (--gemini-dir) and sends your prompts untouched. Each Google account profile has its own directory and signs in via official agy acp --login. Switching profiles is strictly manual—Graviton never auto-rotates accounts, copies tokens, or polls inactive accounts.';
+
+  const visibleOaiCount = oaiCatalog.filter((m) => m.visible).length;
+  const oaiConfiguredAndOn = Boolean(
+    (effectiveOpenAi?.baseUrl?.trim() || oaiBaseUrl.trim()) &&
+      (currentAuth === 'openai-compatible' || effectiveOpenAi?.enabled !== false),
+  );
+  const accountNeedsAttention = Boolean(runtime?.authRequired || runtime?.authConfigIssue);
+  const runtimeNeedsAttention = Boolean(
+    runtime && (!runtime.agyInstalled || runtime.agyVersionWarning),
+  );
 
   const handleCreateProfile = async () => {
     const trimmed = newProfileName.trim();
@@ -716,7 +925,11 @@ export function SettingsModal({
     }
   };
 
-  const handleSaveOpenAi = async (clearKey = false, enabledOverride?: boolean) => {
+  const handleSaveOpenAi = async (
+    clearKey = false,
+    enabledOverride?: boolean,
+    clearWebSearchKey = false,
+  ) => {
     if (!onSaveOpenAiProvider) return;
     setOaiBusy(true);
     setFeedback(null);
@@ -740,23 +953,35 @@ export function SettingsModal({
         ...(clearKey ? { apiKey: '' } : oaiApiKey.trim() ? { apiKey: oaiApiKey.trim() } : {}),
         maxTokens: maxTokNum && Number.isFinite(maxTokNum) && maxTokNum > 0 ? maxTokNum : null,
         sendReasoningEffort: oaiSendEffort,
+        webSearch: {
+          provider: oaiWebSearchProvider,
+          baseUrl: oaiWebSearchBaseUrl.trim(),
+          ...(clearWebSearchKey
+            ? { apiKey: '' }
+            : oaiWebSearchApiKey.trim()
+              ? { apiKey: oaiWebSearchApiKey.trim() }
+              : {}),
+        },
         activate: currentAuth === 'openai-compatible',
       });
       setOaiApiKey('');
+      setOaiWebSearchApiKey('');
       setFeedback({
         kind: 'ok',
-        text: clearKey
-          ? 'OpenAI-compatible API key cleared.'
-          : currentAuth === 'openai-compatible'
-            ? `OpenAI-compatible provider saved (${visibleIds.length} visible model${visibleIds.length === 1 ? '' : 's'}).`
-            : nextEnabled
-              ? `OpenAI-compatible provider saved (${visibleIds.length} model${visibleIds.length === 1 ? '' : 's'} visible alongside your primary account).`
-              : 'OpenAI-compatible provider disabled in the model picker.',
+        text: clearWebSearchKey
+          ? 'Web search API key cleared.'
+          : clearKey
+            ? 'Provider API key cleared.'
+            : currentAuth === 'openai-compatible'
+              ? `Custom provider saved (${visibleIds.length} visible model${visibleIds.length === 1 ? '' : 's'}).`
+              : nextEnabled
+                ? `Custom provider saved (${visibleIds.length} model${visibleIds.length === 1 ? '' : 's'} active alongside primary account).`
+                : 'Custom provider hidden from the model picker.',
       });
     } catch (err) {
       setFeedback({
         kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to save OpenAI-compatible provider',
+        text: err instanceof Error ? err.message : 'Failed to save custom provider',
       });
     } finally {
       setOaiBusy(false);
@@ -800,6 +1025,34 @@ export function SettingsModal({
     }
   };
 
+  const renderNavMeta = (tabId: SettingsTab) => {
+    if (tabId === 'account') {
+      return (
+        <span
+          className={`settings-nav-dot ${accountNeedsAttention ? 'warn' : 'ok'}`}
+          title={accountNeedsAttention ? 'Action required' : 'Connected'}
+          aria-hidden="true"
+        />
+      );
+    }
+    if (tabId === 'providers') {
+      if (currentAuth === 'openai-compatible') {
+        return <span className="settings-nav-pill ok">Sole</span>;
+      }
+      if (oaiConfiguredAndOn && visibleOaiCount > 0) {
+        return <span className="settings-nav-pill">{visibleOaiCount}</span>;
+      }
+      return null;
+    }
+    if (tabId === 'workspaces' && workspaces.length > 0) {
+      return <span className="settings-nav-pill">{workspaces.length}</span>;
+    }
+    if (tabId === 'runtime' && runtimeNeedsAttention) {
+      return <span className="settings-nav-dot warn" title="Attention needed" aria-hidden="true" />;
+    }
+    return null;
+  };
+
   const renderRuleGroup = (kind: 'allow' | 'deny') => {
     const value = kind === 'allow' ? newAllowRule : newDenyRule;
     const setValue = kind === 'allow' ? setNewAllowRule : setNewDenyRule;
@@ -810,8 +1063,8 @@ export function SettingsModal({
         label={kind === 'allow' ? 'Always allow' : 'Always block'}
         help={
           kind === 'allow'
-            ? 'Commands that run without asking.'
-            : 'Commands the agent can never run.'
+            ? 'Commands that run without prompting for approval.'
+            : 'Commands the agent is never allowed to run.'
         }
       >
         <div className="cli-rule-input-row">
@@ -856,6 +1109,9 @@ export function SettingsModal({
   };
 
   const mcpEntries = Object.entries(getMcpServerMap(draftSettings));
+  const activeWsOpt =
+    OPENAI_WEB_SEARCH_OPTIONS.find((o) => o.id === oaiWebSearchProvider) ??
+    OPENAI_WEB_SEARCH_OPTIONS[0];
 
   return (
     <div
@@ -868,9 +1124,12 @@ export function SettingsModal({
       }}
     >
       <div className="modal-card settings-modal">
-        <header className="modal-header">
+        <header className="modal-header settings-modal-header">
           <div className="modal-title-row">
             <h2>Settings</h2>
+            {runtime?.agyVersion && (
+              <span className="settings-header-meta">agy {runtime.agyVersion}</span>
+            )}
           </div>
           <button
             type="button"
@@ -884,24 +1143,27 @@ export function SettingsModal({
 
         <div className="settings-layout">
           <nav className="settings-nav" aria-label="Settings sections">
-            {SETTINGS_TABS.map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                className={`settings-nav-item${activeTab === tab.id ? ' active' : ''}`}
-                aria-current={activeTab === tab.id ? 'page' : undefined}
-                onClick={() => {
-                  setActiveTab(tab.id);
-                  setFeedback(null);
-                }}
-              >
-                {tab.icon}
-                <span>{tab.label}</span>
-              </button>
+            {NAV_GROUPS.map((group) => (
+              <div key={group.heading} className="settings-nav-group">
+                <div className="settings-nav-heading">{group.heading}</div>
+                {group.items.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    className={`settings-nav-item${activeTab === tab.id ? ' active' : ''}`}
+                    aria-current={activeTab === tab.id ? 'page' : undefined}
+                    onClick={() => switchTab(tab.id)}
+                  >
+                    <span className="settings-nav-ico">{tab.icon}</span>
+                    <span className="settings-nav-label">{tab.label}</span>
+                    {renderNavMeta(tab.id)}
+                  </button>
+                ))}
+              </div>
             ))}
           </nav>
 
-          <div className="modal-body settings-body">
+          <div ref={bodyRef} className="modal-body settings-body">
             {feedback && (
               <div
                 role="status"
@@ -909,72 +1171,46 @@ export function SettingsModal({
                   feedback.kind === 'ok' ? 'settings-feedback-ok' : 'settings-feedback-err'
                 }`}
               >
-                {feedback.text}
+                <span className="settings-feedback-ico" aria-hidden="true">
+                  {feedback.kind === 'ok' ? <Check size={14} /> : <AlertTriangle size={14} />}
+                </span>
+                <span className="settings-feedback-text">{feedback.text}</span>
+                <button
+                  type="button"
+                  className="icon-btn xs settings-feedback-close"
+                  onClick={() => setFeedback(null)}
+                  aria-label="Dismiss notification"
+                >
+                  <X size={13} />
+                </button>
               </div>
             )}
 
-            {activeTab === 'connection' && (
-              <form className="settings-section" onSubmit={handleSaveAgyBin}>
-                <SettingsGroup
-                  title="Antigravity CLI"
-                  desc="The agy command-line tool that does the work."
-                >
-                  <SettingsRow label="Status">
-                    <span className={`badge ${runtime?.agyInstalled ? 'badge-ok' : 'badge-warn'}`}>
-                      {runtime?.agyInstalled ? 'Installed' : 'Not found'}
+            {/* ===================== ACCOUNT & AUTH ===================== */}
+            {activeTab === 'account' && (
+              <div className="settings-section">
+                <SettingsPageHeader
+                  title="Account & Sign-in"
+                  desc="Choose how Antigravity authenticates and manage isolated Google account profiles."
+                  action={
+                    <span className={`badge ${accountNeedsAttention ? 'badge-warn' : 'badge-ok'}`}>
+                      {accountNeedsAttention ? 'Setup needed' : 'Connected'}
                     </span>
-                  </SettingsRow>
-                  <SettingsRow label="Version">
-                    <span className="settings-value">{runtime?.agyVersion ?? '—'}</span>
-                  </SettingsRow>
-                  <SettingsRow label="Location" stacked>
-                    <code className="settings-path">{runtime?.agyPath ?? 'Not found on PATH'}</code>
-                  </SettingsRow>
-                  <SettingsRow label="Profile" help="Graviton keeps its own agy sign-in and settings here." stacked>
-                    <code className="settings-path">{runtime?.profilePath ?? '—'}</code>
-                  </SettingsRow>
-                  {runtime?.agyVersionWarning && (
-                    <div className="settings-note warn">
-                      <AlertTriangle size={14} />
-                      <span>{runtime.agyVersionWarning}</span>
-                    </div>
-                  )}
-                  {runtime && !runtime.agyInstalled && runtime.authHint && (
-                    <div className="settings-note warn">
-                      <AlertTriangle size={14} />
-                      <span>{runtime.authHint}</span>
-                    </div>
-                  )}
-                  <details className="settings-more" open={!runtime?.agyInstalled}>
-                    <summary>
-                      <ChevronRight size={14} className="ci-chev" aria-hidden="true" />
-                      <span>Setup commands</span>
-                    </summary>
-                    <div className="settings-cmd">
-                      <small>Install or update agy</small>
-                      <div className="install-cmd-row">
-                        <code>{INSTALL_CMD}</code>
-                        <button type="button" className="btn btn-ghost" onClick={handleCopyInstall}>
-                          {copiedInstall ? <Check size={14} /> : <Copy size={14} />}
-                          <span>{copiedInstall ? 'Copied' : 'Copy'}</span>
-                        </button>
-                      </div>
-                    </div>
-                    <div className="settings-cmd">
-                      <small>Sign in from a terminal on the server (needed for Gemini Enterprise)</small>
-                      <div className="install-cmd-row">
-                        <code>{loginCmd}</code>
-                        <button type="button" className="btn btn-ghost" onClick={handleCopyLogin}>
-                          {copiedLogin ? <Check size={14} /> : <Copy size={14} />}
-                          <span>{copiedLogin ? 'Copied' : 'Copy'}</span>
-                        </button>
-                      </div>
-                    </div>
-                  </details>
-                </SettingsGroup>
+                  }
+                />
 
-                <SettingsGroup title="Sign-in" desc="Choose how agy signs in to Google.">
-                  <div className="settings-choices" role="radiogroup" aria-label="Sign-in method">
+                {runtime?.authConfigIssue && (
+                  <div className="settings-banner warn" role="alert">
+                    <AlertTriangle size={15} />
+                    <span>{runtime.authConfigIssue}</span>
+                  </div>
+                )}
+
+                <SettingsGroup
+                  title="Primary sign-in method"
+                  desc="Changes take effect immediately for new turns."
+                >
+                  <div className="settings-auth-grid" role="radiogroup" aria-label="Sign-in method">
                     {AUTH_METHOD_OPTIONS.map((opt) => {
                       const active = currentAuth === opt.id;
                       return (
@@ -983,7 +1219,7 @@ export function SettingsModal({
                           type="button"
                           role="radio"
                           aria-checked={active}
-                          className={`settings-choice${active ? ' active' : ''}`}
+                          className={`settings-auth-tile${active ? ' active' : ''}${opt.fullWidth ? ' full' : ''}`}
                           disabled={!onSelectAuthMethod || apiKeyBusy}
                           onClick={() => void selectAuth(opt.id, opt.label)}
                         >
@@ -996,21 +1232,34 @@ export function SettingsModal({
                       );
                     })}
                   </div>
+                </SettingsGroup>
 
-                  {runtime?.authConfigIssue && (
-                    <div className="settings-note warn">
-                      <AlertTriangle size={14} />
-                      <span>{runtime.authConfigIssue}</span>
+                {currentAuth === 'openai-compatible' && (
+                  <div className="settings-callout">
+                    <div className="settings-callout-text">
+                      <strong>Using Custom Provider as your sole backend</strong>
+                      <span>
+                        Configure your OpenAI-compatible base URL, API key, models, and live web search in Custom Provider.
+                      </span>
                     </div>
-                  )}
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => switchTab('providers')}
+                    >
+                      <span>Open Custom Provider</span>
+                      <ArrowRight size={14} />
+                    </button>
+                  </div>
+                )}
 
-                  {currentAuth === 'oauth-personal' && (
-                    <>
-                      <SettingsRow
-                        stacked
-                        label="Google account profiles"
-                        help="Keep a primary account and optional fallback accounts (e.g. Work or Backup) in separate isolated agy profiles. Switching is always manual—inactive accounts are never polled or rotated automatically."
-                      >
+                {currentAuth === 'oauth-personal' && (
+                  <>
+                    <SettingsGroup
+                      title="Google account profiles"
+                      desc="Keep primary and optional fallback accounts in isolated agy directories. Switching is always manual."
+                    >
+                      <div className="settings-row stacked">
                         <ul className="profile-list" aria-label="Google account profiles">
                           {profiles.map((p) => {
                             const isRenaming = renamingProfileId === p.id;
@@ -1156,21 +1405,22 @@ export function SettingsModal({
                               onClick={() => void handleCreateProfile()}
                             >
                               <UserPlus size={14} />
-                              <span>Add account</span>
+                              <span>Add profile</span>
                             </button>
                           </div>
                         )}
-                      </SettingsRow>
+                      </div>
+                    </SettingsGroup>
 
-                      <SettingsRow
-                        stacked
-                        label={
-                          signInProfile
-                            ? `Sign in "${signInProfile.name}" with Google`
-                            : 'Google account'
-                        }
-                        help="agy runs on this server, so sign in here: open the link on any device and paste the code back."
-                      >
+                    <SettingsGroup
+                      title={
+                        signInProfile
+                          ? `Sign in "${signInProfile.name}" with Google`
+                          : 'Remote Google sign-in'
+                      }
+                      desc="Open the link on any device, authorize Google, and paste the code back here."
+                    >
+                      <div className="settings-row stacked">
                         <GoogleSignIn
                           profileId={signInProfile?.id}
                           profileName={signInProfile?.name}
@@ -1179,134 +1429,160 @@ export function SettingsModal({
                             await onSignedIn?.();
                           }}
                         />
-                      </SettingsRow>
-                    </>
-                  )}
+                      </div>
+                    </SettingsGroup>
+                  </>
+                )}
 
-                  {showKeyField && (
-                    <SettingsRow
-                      stacked
-                      label={currentAuth === 'agent-platform' ? 'API key (optional)' : 'Gemini API key'}
-                      help={
-                        hasGeminiApiKey
-                          ? 'A key is set. It lives in server memory only and is never written to disk.'
-                          : currentAuth === 'agent-platform'
-                            ? 'Use a key, or fill in the project and location below. Kept in server memory only.'
-                            : 'Kept in server memory only and never written to disk.'
-                      }
-                    >
-                      <div className="settings-auth-key-row">
-                        <input
-                          type="password"
-                          className="field-input"
-                          placeholder="Paste API key"
-                          value={geminiApiKeyInput}
-                          onChange={(e) => setGeminiApiKeyInput(e.target.value)}
-                          disabled={!onSaveGeminiApiKey || apiKeyBusy}
-                          aria-label="API key"
-                          autoComplete="off"
-                        />
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          disabled={!onSaveGeminiApiKey || apiKeyBusy || !geminiApiKeyInput.trim()}
-                          onClick={() => void handleSaveApiKey(geminiApiKeyInput.trim())}
-                        >
-                          <KeyRound size={14} />
-                          <span>{apiKeyBusy ? 'Saving...' : 'Set key'}</span>
-                        </button>
-                        {hasGeminiApiKey && (
+                {(showKeyField || showGcpFields) && (
+                  <SettingsGroup
+                    title="Credentials & project"
+                    desc="Configure credentials for the selected sign-in method."
+                  >
+                    {showKeyField && (
+                      <SettingsRow
+                        stacked
+                        label={
+                          currentAuth === 'agent-platform' ? 'API key (optional)' : 'Gemini API key'
+                        }
+                        help={
+                          hasGeminiApiKey
+                            ? 'A key is stored in server memory only (never written to disk).'
+                            : currentAuth === 'agent-platform'
+                              ? 'Provide an API key or fill in your GCP project and location below.'
+                              : 'Stored in server memory only and never written to disk.'
+                        }
+                      >
+                        <div className="settings-auth-key-row">
+                          <input
+                            type="password"
+                            className="field-input"
+                            placeholder={hasGeminiApiKey ? '•••••••• (in server memory)' : 'Paste API key'}
+                            value={geminiApiKeyInput}
+                            onChange={(e) => setGeminiApiKeyInput(e.target.value)}
+                            disabled={!onSaveGeminiApiKey || apiKeyBusy}
+                            aria-label="API key"
+                            autoComplete="off"
+                          />
                           <button
                             type="button"
-                            className="btn btn-ghost"
-                            disabled={!onSaveGeminiApiKey || apiKeyBusy}
-                            onClick={() => void handleSaveApiKey('')}
+                            className="btn btn-primary"
+                            disabled={!onSaveGeminiApiKey || apiKeyBusy || !geminiApiKeyInput.trim()}
+                            onClick={() => void handleSaveApiKey(geminiApiKeyInput.trim())}
                           >
-                            <X size={14} />
-                            <span>Clear</span>
+                            <KeyRound size={14} />
+                            <span>{apiKeyBusy ? 'Saving...' : 'Set key'}</span>
                           </button>
-                        )}
+                          {hasGeminiApiKey && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              disabled={!onSaveGeminiApiKey || apiKeyBusy}
+                              onClick={() => void handleSaveApiKey('')}
+                            >
+                              <X size={14} />
+                              <span>Clear</span>
+                            </button>
+                          )}
+                        </div>
+                      </SettingsRow>
+                    )}
+
+                    {showGcpFields && (
+                      <SettingsRow
+                        stacked
+                        label="Google Cloud project & location"
+                        help={
+                          currentAuth === 'oauth-business'
+                            ? 'Required for Gemini Enterprise. Stored on the server (non-secret).'
+                            : 'Required when not using an API key. Stored on the server (non-secret).'
+                        }
+                      >
+                        <div className="settings-gcp-grid">
+                          <input
+                            type="text"
+                            className="field-input"
+                            placeholder="Project ID (e.g. my-project-123)"
+                            aria-label="GCP project"
+                            value={gcpProjectInput}
+                            onChange={(e) => setGcpProjectInput(e.target.value)}
+                            autoComplete="off"
+                            autoCapitalize="none"
+                            spellCheck={false}
+                          />
+                          <input
+                            type="text"
+                            className="field-input"
+                            placeholder="Location (e.g. us-central1)"
+                            aria-label="GCP location"
+                            value={gcpLocationInput}
+                            onChange={(e) => setGcpLocationInput(e.target.value)}
+                            autoComplete="off"
+                            autoCapitalize="none"
+                            spellCheck={false}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={!onSaveGcp || gcpBusy || !gcpDirty}
+                            onClick={() => void handleSaveGcp()}
+                          >
+                            <Check size={14} />
+                            <span>{gcpBusy ? 'Saving...' : 'Save'}</span>
+                          </button>
+                        </div>
+                      </SettingsRow>
+                    )}
+
+                    {currentAuth === 'oauth-business' && (
+                      <div className="settings-note">
+                        <span>
+                          Gemini Enterprise signs in from a server terminal.{' '}
+                          <button
+                            type="button"
+                            className="settings-inline-link"
+                            onClick={() => switchTab('runtime')}
+                          >
+                            View login command in CLI &amp; Runtime
+                          </button>
+                        </span>
                       </div>
-                    </SettingsRow>
-                  )}
+                    )}
+                  </SettingsGroup>
+                )}
 
-                  {showGcpFields && (
-                    <SettingsRow
-                      stacked
-                      label="Google Cloud project and location"
-                      help={
-                        currentAuth === 'oauth-business'
-                          ? 'Required for Gemini Enterprise. Saved on the server; these are not secrets.'
-                          : 'Needed when you do not use an API key. Saved on the server; these are not secrets.'
-                      }
-                    >
-                      <div className="settings-gcp-grid">
-                        <input
-                          type="text"
-                          className="field-input"
-                          placeholder="Project ID, e.g. my-project-123"
-                          aria-label="GCP project"
-                          value={gcpProjectInput}
-                          onChange={(e) => setGcpProjectInput(e.target.value)}
-                          autoComplete="off"
-                          autoCapitalize="none"
-                          spellCheck={false}
-                        />
-                        <input
-                          type="text"
-                          className="field-input"
-                          placeholder="Location, e.g. us-central1"
-                          aria-label="GCP location"
-                          value={gcpLocationInput}
-                          onChange={(e) => setGcpLocationInput(e.target.value)}
-                          autoComplete="off"
-                          autoCapitalize="none"
-                          spellCheck={false}
-                        />
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          disabled={!onSaveGcp || gcpBusy || !gcpDirty}
-                          onClick={() => void handleSaveGcp()}
-                        >
-                          <Check size={14} />
-                          <span>{gcpBusy ? 'Saving...' : 'Save'}</span>
-                        </button>
-                      </div>
-                    </SettingsRow>
-                  )}
+                <details className="settings-footnote">
+                  <summary>
+                    <ChevronRight size={14} className="ci-chev" aria-hidden="true" />
+                    <span>How Graviton isolates profiles &amp; credentials</span>
+                  </summary>
+                  <p className="settings-more-text">{learnMore}</p>
+                </details>
+              </div>
+            )}
 
-                  {currentAuth === 'oauth-business' && (
-                    <div className="settings-note">
-                      <span>
-                        Gemini Enterprise signs in from a terminal on the server. Run the sign-in command under
-                        “Setup commands” above, then come back here.
-                      </span>
-                    </div>
-                  )}
-
-                  <details className="settings-more">
-                    <summary>
-                      <ChevronRight size={14} className="ci-chev" aria-hidden="true" />
-                      <span>Learn more</span>
-                    </summary>
-                    <p className="settings-more-text">{learnMore}</p>
-                  </details>
-                </SettingsGroup>
-
-                <SettingsGroup
-                  title="OpenAI-compatible provider"
+            {/* ===================== CUSTOM PROVIDER ===================== */}
+            {activeTab === 'providers' && (
+              <form
+                className="settings-section"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleSaveOpenAi(false);
+                }}
+              >
+                <SettingsPageHeader
+                  title="Custom Provider"
                   desc={
                     currentAuth === 'openai-compatible'
-                      ? 'Active as your sole provider through Graviton’s localhost Gemini→OpenAI bridge.'
-                      : 'Use custom OpenAI-compatible models (OpenRouter, OpenAI, DeepSeek, Ollama, LM Studio, vLLM, or custom proxies) directly in the model picker alongside your primary account.'
+                      ? 'Active as your sole model provider via Graviton’s localhost Gemini→OpenAI bridge.'
+                      : 'Add OpenRouter, OpenAI, DeepSeek, Ollama, LM Studio, or any OpenAI-compatible endpoint alongside your primary account.'
                   }
                   action={
                     currentAuth === 'openai-compatible' ? (
-                      <span className="badge badge-ok">Primary</span>
+                      <span className="badge badge-ok">Sole provider</span>
                     ) : (
                       <label className="oai-header-toggle">
-                        <span>{oaiEnabled && oaiBaseUrl.trim() ? 'Enabled' : 'Off'}</span>
+                        <span>{oaiEnabled ? 'Enabled' : 'Disabled'}</span>
                         <input
                           type="checkbox"
                           className="gc-switch"
@@ -1324,12 +1600,13 @@ export function SettingsModal({
                       </label>
                     )
                   }
+                />
+
+                <SettingsGroup
+                  title="Endpoint & credentials"
+                  desc="Choose a preset or enter any OpenAI-compatible /v1 API root."
                 >
-                  <SettingsRow
-                    stacked
-                    label="Provider presets"
-                    help="Quick-fill an OpenAI-compatible endpoint, or enter any custom /v1 URL below."
-                  >
+                  <SettingsRow stacked label="Quick presets">
                     <div className="oai-presets">
                       {OPENAI_PRESETS.map((preset) => (
                         <button
@@ -1353,14 +1630,14 @@ export function SettingsModal({
 
                   <SettingsRow
                     stacked
-                    label="Provider name & Base URL"
-                    help="Display label is shown as the provider group in the model picker. Base URL is your OpenAI-compatible API root (e.g. https://openrouter.ai/api/v1)."
+                    label="Display name & Base URL"
+                    help="Display name labels this group in the model picker."
                   >
                     <div className="oai-conn-grid">
                       <input
                         type="text"
                         className="field-input"
-                        placeholder="Label (optional, e.g. OpenRouter)"
+                        placeholder="Label (e.g. OpenRouter)"
                         aria-label="OpenAI-compatible provider name"
                         maxLength={64}
                         value={oaiName}
@@ -1386,8 +1663,8 @@ export function SettingsModal({
                     label="API key (optional for local servers)"
                     help={
                       effectiveOpenAi?.hasApiKey
-                        ? 'An API key is saved privately on the server (0600, persists across restarts) and is never passed to agy or returned to the browser.'
-                        : 'Leave blank for local Ollama / LM Studio / vLLM. Saved privately on the server (0600) so it persists across restarts.'
+                        ? 'Saved privately on the server (0600, persists across restarts). Never sent to browsers or agy.'
+                        : 'Leave blank for local Ollama / LM Studio / vLLM. Saved privately on the server (0600).'
                     }
                   >
                     <div className="settings-auth-key-row">
@@ -1416,9 +1693,9 @@ export function SettingsModal({
 
                   <label className="settings-row">
                     <div className="settings-row-text">
-                      <div className="settings-row-label">Auto-fetch models & context windows</div>
+                      <div className="settings-row-label">Auto-sync /models on startup</div>
                       <div className="settings-row-help">
-                        Automatically sync <code>/models</code> on server startup and model picker refresh while keeping your visibility toggles and custom overrides.
+                        Refreshes available models and context windows while keeping your visibility choices and custom overrides.
                       </div>
                     </div>
                     <div className="settings-row-control">
@@ -1430,7 +1707,13 @@ export function SettingsModal({
                       />
                     </div>
                   </label>
+                </SettingsGroup>
 
+                <SettingsGroup
+                  title="Models"
+                  desc="Fetch models from /models or add IDs manually, toggle picker visibility, and customize context windows."
+                  flush
+                >
                   <OpenAiModelManager
                     baseUrl={oaiBaseUrl}
                     apiKeyDraft={oaiApiKey}
@@ -1448,23 +1731,118 @@ export function SettingsModal({
                         kind: 'ok',
                         text:
                           total > 0
-                            ? `Fetched ${total} model${total === 1 ? '' : 's'} from /models${added > 0 ? ` (${added} new)` : ''}. Toggle visibility below and save.`
+                            ? `Fetched ${total} model${total === 1 ? '' : 's'} from /models${added > 0 ? ` (${added} new)` : ''}. Save provider to apply.`
                             : 'Connected, but /models returned an empty list. Add a model ID manually.',
                       });
                     }}
                     onError={(msg) => setFeedback({ kind: 'err', text: msg })}
                   />
+                </SettingsGroup>
+
+                <SettingsGroup
+                  title="Web search & bridge"
+                  desc="Powers agy's search_web tool and request translation for custom provider models."
+                  action={
+                    <span className="badge">
+                      <Globe size={11} />
+                      <span>{oaiWebSearchProvider === 'auto' ? 'Auto' : oaiWebSearchProvider}</span>
+                    </span>
+                  }
+                >
+                  <SettingsRow
+                    stacked
+                    label="Web search backend (search_web)"
+                    help={activeWsOpt.help}
+                  >
+                    <select
+                      className="field-select"
+                      aria-label="Web search backend for OpenAI-compatible models"
+                      value={oaiWebSearchProvider}
+                      onChange={(e) =>
+                        setOaiWebSearchProvider(e.target.value as OpenAiWebSearchProvider)
+                      }
+                    >
+                      {OPENAI_WEB_SEARCH_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </SettingsRow>
+
+                  {activeWsOpt.needsBaseUrl && (
+                    <SettingsRow
+                      stacked
+                      label="SearXNG Base URL"
+                      help="Root URL of your SearXNG server (must enable format=json)."
+                    >
+                      <input
+                        type="url"
+                        className="field-input"
+                        placeholder="https://search.example.com"
+                        aria-label="SearXNG Base URL"
+                        value={oaiWebSearchBaseUrl}
+                        onChange={(e) => setOaiWebSearchBaseUrl(e.target.value)}
+                        autoComplete="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                      />
+                    </SettingsRow>
+                  )}
+
+                  {(activeWsOpt.needsKey || activeWsOpt.optionalKey) && (
+                    <SettingsRow
+                      stacked
+                      label={
+                        activeWsOpt.optionalKey
+                          ? 'Web search API key (optional)'
+                          : `${activeWsOpt.label} key`
+                      }
+                      help={
+                        effectiveOpenAi?.webSearch?.hasApiKey
+                          ? 'Saved privately on the server (0600, persists across restarts).'
+                          : 'Saved privately on the server (0600) and never returned to browsers.'
+                      }
+                    >
+                      <div className="settings-auth-key-row">
+                        <input
+                          type="password"
+                          className="field-input"
+                          placeholder={
+                            effectiveOpenAi?.webSearch?.hasApiKey
+                              ? '•••••••• (saved on server)'
+                              : activeWsOpt.keyPlaceholder ?? 'API key'
+                          }
+                          aria-label="Web search API key"
+                          value={oaiWebSearchApiKey}
+                          onChange={(e) => setOaiWebSearchApiKey(e.target.value)}
+                          autoComplete="off"
+                        />
+                        {effectiveOpenAi?.webSearch?.hasApiKey && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            disabled={oaiBusy}
+                            onClick={() => void handleSaveOpenAi(false, undefined, true)}
+                          >
+                            <X size={14} />
+                            <span>Clear key</span>
+                          </button>
+                        )}
+                      </div>
+                    </SettingsRow>
+                  )}
 
                   <details className="settings-more">
                     <summary>
                       <ChevronRight size={14} className="ci-chev" aria-hidden="true" />
-                      <span>Bridge options (fast title model, max tokens, reasoning effort)</span>
+                      <span>Advanced bridge options (fast title model, max tokens, reasoning effort)</span>
                     </summary>
                     <div className="oai-advanced">
                       <SettingsRow
                         stacked
                         label="Fast / title model (optional)"
-                        help="Used for lightweight non-tool calls like conversation title generation. Defaults to your selected model."
+                        help="Used for lightweight non-tool calls like conversation title generation."
                       >
                         <input
                           type="text"
@@ -1479,7 +1857,7 @@ export function SettingsModal({
                       </SettingsRow>
                       <SettingsRow
                         label="Default max output tokens"
-                        help="Fallback cap when a model has no per-model max output override. Blank omits max_tokens."
+                        help="Fallback cap when a model has no per-model override. Blank omits max_tokens."
                       >
                         <input
                           type="number"
@@ -1496,7 +1874,7 @@ export function SettingsModal({
                         <div className="settings-row-text">
                           <div className="settings-row-label">Forward reasoning effort</div>
                           <div className="settings-row-help">
-                            Send <code>reasoning_effort</code> (for o-series / OpenRouter reasoning models). Automatically retries without it if rejected.
+                            Sends <code>reasoning_effort</code> for o-series and reasoning models (auto-retries without if unsupported).
                           </div>
                         </div>
                         <div className="settings-row-control">
@@ -1510,63 +1888,62 @@ export function SettingsModal({
                       </label>
                     </div>
                   </details>
-
-                  <div className="oai-save-row">
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={oaiBusy || (!oaiBaseUrl.trim() && oaiEnabled)}
-                      onClick={() => void handleSaveOpenAi(false)}
-                    >
-                      <Check size={14} />
-                      <span>{oaiBusy ? 'Saving...' : 'Save OpenAI provider'}</span>
-                    </button>
-                  </div>
-                </SettingsGroup>
-
-                <SettingsGroup title="agy location" desc="Where Graviton finds the agy command.">
-                  <SettingsRow
-                    stacked
-                    label="Custom agy path"
-                    help="Optional. Leave empty to use agy from your PATH."
-                  >
-                    <input
-                      type="text"
-                      className="field-input"
-                      placeholder="/usr/local/bin/agy"
-                      value={agyBin}
-                      onChange={(e) => setAgyBin(e.target.value)}
-                      aria-label="Custom agy binary path"
-                    />
-                  </SettingsRow>
                 </SettingsGroup>
 
                 <div className="settings-actions">
-                  <button type="submit" className="btn btn-primary" disabled={driverBusy}>
-                    <RefreshCw size={14} className={driverBusy ? 'spin' : ''} />
-                    <span>{driverBusy ? 'Checking...' : 'Save and check'}</span>
-                  </button>
+                  {oaiDirty && (
+                    <span className="settings-dirty-hint">
+                      <span className="settings-dirty-dot" aria-hidden="true" />
+                      Unsaved changes
+                    </span>
+                  )}
+                  <div className="settings-actions-btns">
+                    {oaiDirty && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        disabled={oaiBusy}
+                        onClick={() => syncOpenAiDraftFromSaved(effectiveOpenAi)}
+                      >
+                        Discard
+                      </button>
+                    )}
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={oaiBusy || (!oaiBaseUrl.trim() && oaiEnabled)}
+                    >
+                      <Check size={14} />
+                      <span>{oaiBusy ? 'Saving...' : 'Save provider'}</span>
+                    </button>
+                  </div>
                 </div>
               </form>
             )}
 
+            {/* ===================== AGENT & TOOLS ===================== */}
             {activeTab === 'cli' && (
               <form className="settings-section" onSubmit={handleSaveCliSettings}>
-                <div className="cli-settings-topbar">
-                  <span className="cli-settings-path" title="Settings file">
-                    <code>{runtime?.settingsPath ?? 'agy profile settings.json'}</code>
-                  </span>
-                  <button type="button" className="btn btn-ghost" onClick={toggleRawMode}>
-                    <Code2 size={14} />
-                    <span>{rawJsonMode ? 'Back to form' : 'Edit as JSON'}</span>
-                  </button>
-                </div>
+                <SettingsPageHeader
+                  title="Agent & Tools"
+                  desc={
+                    <code className="settings-inline-code">
+                      {runtime?.settingsPath ?? 'agy profile settings.json'}
+                    </code>
+                  }
+                  action={
+                    <button type="button" className="btn btn-ghost" onClick={toggleRawMode}>
+                      <Code2 size={14} />
+                      <span>{rawJsonMode ? 'Back to form' : 'Edit as JSON'}</span>
+                    </button>
+                  }
+                />
 
                 {rawJsonMode ? (
                   <div className="cli-raw-editor">
                     <textarea
                       className="field-input cli-raw-textarea"
-                      rows={14}
+                      rows={16}
                       value={rawJsonText}
                       onChange={(e) => handleRawJsonChange(e.target.value)}
                       spellCheck={false}
@@ -1576,8 +1953,14 @@ export function SettingsModal({
                   </div>
                 ) : (
                   <>
-                    <SettingsGroup title="Behavior" desc="Defaults for new agent runs.">
-                      <SettingsRow label="Tool permissions" help="When the agent should ask before acting.">
+                    <SettingsGroup
+                      title="Behavior & safety"
+                      desc="Default permissions, reply detail, and workspace boundaries for new runs."
+                    >
+                      <SettingsRow
+                        label="Tool permissions"
+                        help="When the agent should ask before running tools."
+                      >
                         <select
                           className="field-select"
                           aria-label="Tool permissions"
@@ -1596,7 +1979,10 @@ export function SettingsModal({
                           ))}
                         </select>
                       </SettingsRow>
-                      <SettingsRow label="Verbosity" help="How much detail replies include.">
+                      <SettingsRow
+                        label="Verbosity"
+                        help="How much detail agent responses include."
+                      >
                         <select
                           className="field-select"
                           aria-label="Verbosity"
@@ -1613,13 +1999,12 @@ export function SettingsModal({
                           <option value="high">High</option>
                         </select>
                       </SettingsRow>
-                    </SettingsGroup>
-
-                    <SettingsGroup title="Safety" desc="Limits on what the agent can touch.">
                       <label className="settings-row">
                         <div className="settings-row-text">
-                          <div className="settings-row-label">Access files outside the workspace</div>
-                          <div className="settings-row-help">Off by default. Turn on only if you need it.</div>
+                          <div className="settings-row-label">Access files outside workspace</div>
+                          <div className="settings-row-help">
+                            Off by default. Enable only when tasks need files outside the project folder.
+                          </div>
                         </div>
                         <div className="settings-row-control">
                           <input
@@ -1639,7 +2024,7 @@ export function SettingsModal({
                         <div className="settings-row-text">
                           <div className="settings-row-label">Use AI credits for quota overages</div>
                           <div className="settings-row-help">
-                            Official Antigravity fallback (<code>useG1Credits</code>): draws from your purchased AI credits after your plan quota runs out. Personal accounts only.
+                            Official Antigravity fallback (<code>useG1Credits</code>) for personal accounts after plan quota is exhausted.
                           </div>
                         </div>
                         <div className="settings-row-control">
@@ -1658,14 +2043,17 @@ export function SettingsModal({
                       </label>
                     </SettingsGroup>
 
-                    <SettingsGroup title="Permission rules" desc="Fine-grained command rules.">
+                    <SettingsGroup
+                      title="Command permission rules"
+                      desc="Override approval prompts for specific tool patterns."
+                    >
                       {renderRuleGroup('allow')}
                       {renderRuleGroup('deny')}
                     </SettingsGroup>
 
                     <SettingsGroup
                       title="MCP servers"
-                      desc="External tools the agent can use."
+                      desc="External Model Context Protocol tools available to agents."
                       action={<span className="badge">{mcpEntries.length} configured</span>}
                     >
                       <div className="cli-mcp-add-row">
@@ -1688,7 +2076,7 @@ export function SettingsModal({
                         </select>
                         <input
                           type="text"
-                          className="field-input"
+                          className="field-input cli-mcp-target"
                           placeholder={
                             newMcpTransport === 'http'
                               ? 'https://mcp.example.com/sse'
@@ -1701,7 +2089,7 @@ export function SettingsModal({
                         {newMcpTransport === 'stdio' && (
                           <input
                             type="text"
-                            className="field-input"
+                            className="field-input cli-mcp-args"
                             placeholder="Arguments (e.g. -y @modelcontextprotocol/server-github)"
                             value={newMcpArgs}
                             onChange={(e) => setNewMcpArgs(e.target.value)}
@@ -1736,8 +2124,8 @@ export function SettingsModal({
 
                       {mcpEntries.length === 0 ? (
                         <div className="settings-empty">
-                          <Unplug size={18} strokeWidth={1.75} />
-                          <span>No MCP servers yet.</span>
+                          <Unplug size={16} strokeWidth={1.75} />
+                          <span>No MCP servers configured yet.</span>
                         </div>
                       ) : (
                         <ul className="cli-mcp-list">
@@ -1797,23 +2185,159 @@ export function SettingsModal({
                 )}
 
                 <div className="settings-actions">
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={cliBusy || (rawJsonMode && Boolean(jsonError))}
-                  >
-                    <Check size={14} />
-                    <span>{cliBusy ? 'Saving...' : 'Save changes'}</span>
-                  </button>
+                  {cliDirty && (
+                    <span className="settings-dirty-hint">
+                      <span className="settings-dirty-dot" aria-hidden="true" />
+                      Unsaved changes
+                    </span>
+                  )}
+                  <div className="settings-actions-btns">
+                    {cliDirty && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        disabled={cliBusy}
+                        onClick={() => {
+                          setDraftSettings(cliSettings);
+                          setRawJsonText(JSON.stringify(cliSettings, null, 2));
+                          setJsonError(null);
+                        }}
+                      >
+                        Discard
+                      </button>
+                    )}
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={cliBusy || (rawJsonMode && Boolean(jsonError))}
+                    >
+                      <Check size={14} />
+                      <span>{cliBusy ? 'Saving...' : 'Save changes'}</span>
+                    </button>
+                  </div>
                 </div>
               </form>
             )}
 
+            {/* ===================== WORKSPACES ===================== */}
+            {activeTab === 'workspaces' && (
+              <div className="settings-section">
+                <SettingsPageHeader
+                  title="Workspaces"
+                  desc="Project directories registered for sessions, files, and terminal access."
+                  action={
+                    onBrowseWorkspace ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={onBrowseWorkspace}
+                      >
+                        <FolderOpen size={14} />
+                        <span>Browse folders…</span>
+                      </button>
+                    ) : undefined
+                  }
+                />
+
+                <SettingsGroup
+                  title="Add by path"
+                  desc="Enter an absolute folder path on this server directly."
+                >
+                  <form className="workspace-add-form" onSubmit={handleAddWorkspace}>
+                    <div className="workspace-add-grid">
+                      <input
+                        type="text"
+                        className="field-input"
+                        placeholder="/path/to/project"
+                        aria-label="Project folder path"
+                        value={newWsPath}
+                        onChange={(e) => setNewWsPath(e.target.value)}
+                        required
+                      />
+                      <input
+                        type="text"
+                        className="field-input"
+                        placeholder="Label (optional)"
+                        aria-label="Display name"
+                        value={newWsName}
+                        onChange={(e) => setNewWsName(e.target.value)}
+                      />
+                      <button
+                        type="submit"
+                        className="btn btn-ghost"
+                        disabled={wsBusy || !newWsPath.trim()}
+                      >
+                        <FolderPlus size={14} />
+                        <span>Add</span>
+                      </button>
+                    </div>
+                  </form>
+                </SettingsGroup>
+
+                <SettingsGroup
+                  title="Registered workspaces"
+                  action={<span className="badge">{workspaces.length}</span>}
+                >
+                  {workspaces.length === 0 ? (
+                    <div className="settings-empty">
+                      <FolderPlus size={16} strokeWidth={1.75} />
+                      <span>No workspaces registered yet.</span>
+                    </div>
+                  ) : (
+                    <ul className="workspace-list">
+                      {workspaces.map((ws) => (
+                        <li key={ws.id} className="workspace-row">
+                          <span className="workspace-row-ico" aria-hidden="true">
+                            <Folder size={15} strokeWidth={1.75} />
+                          </span>
+                          <div className="workspace-row-info">
+                            <div className="workspace-row-title">
+                              <strong>{ws.name}</strong>
+                            </div>
+                            <code className="workspace-row-path">{ws.path}</code>
+                          </div>
+                          <button
+                            type="button"
+                            className="icon-btn danger"
+                            disabled={wsBusy}
+                            onClick={() => handleRemoveWorkspace(ws.id)}
+                            aria-label={`Remove workspace ${ws.name}`}
+                            title={`Remove ${ws.name}`}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </SettingsGroup>
+              </div>
+            )}
+
+            {/* ===================== APPEARANCE ===================== */}
             {activeTab === 'customization' && (
               <div className="settings-section">
+                <SettingsPageHeader
+                  title="Appearance"
+                  desc="Theme palette, typography, and layout preferences. Changes apply immediately."
+                  action={
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => {
+                        onResetUiPrefs();
+                        setFeedback({ kind: 'ok', text: 'Layout and display settings restored to defaults.' });
+                      }}
+                    >
+                      <RotateCcw size={14} />
+                      <span>Reset defaults</span>
+                    </button>
+                  }
+                />
+
                 <SettingsGroup
-                  title="Theme"
-                  desc="Choose a color palette for the interface and code blocks."
+                  title="Color theme"
+                  desc="Sets interface surfaces, accents, and code syntax colors."
                 >
                   <div className="settings-theme-grid" role="radiogroup" aria-label="Color theme">
                     {THEME_PRESETS.map((t) => {
@@ -1860,7 +2384,7 @@ export function SettingsModal({
 
                 <SettingsGroup
                   title="Reading & density"
-                  desc="Adjust text scale, chat column width, and spacing."
+                  desc="Tune typography scale, conversation column width, and vertical rhythm."
                 >
                   <SettingsRow
                     label="Text size"
@@ -1889,7 +2413,7 @@ export function SettingsModal({
 
                   <SettingsRow
                     label="Chat width"
-                    help="How wide messages and the composer stretch on large screens."
+                    help="Maximum width of messages and composer on wide screens."
                   >
                     <div className="settings-segmented" role="group" aria-label="Chat width">
                       {(
@@ -1914,7 +2438,7 @@ export function SettingsModal({
 
                   <SettingsRow
                     label="Interface density"
-                    help="Compact trims padding in the sidebar, top bar, and messages."
+                    help="Compact trims spacing in the sidebar, top bar, and timeline."
                   >
                     <div className="settings-segmented" role="group" aria-label="Interface density">
                       {(
@@ -1938,14 +2462,14 @@ export function SettingsModal({
                 </SettingsGroup>
 
                 <SettingsGroup
-                  title="Top bar & layout"
-                  desc="Choose which chrome elements stay visible while you work."
+                  title="Top bar & panels"
+                  desc="Choose which chrome controls remain visible while chatting."
                 >
                   <label className="settings-row">
                     <div className="settings-row-text">
                       <div className="settings-row-label">Session tabs</div>
                       <div className="settings-row-help">
-                        Show open sessions as tabs in the top bar. When off, only the active session title is shown.
+                        Show open sessions as tabs in the top bar instead of only the active title.
                       </div>
                     </div>
                     <div className="settings-row-control">
@@ -1962,7 +2486,7 @@ export function SettingsModal({
                     <div className="settings-row-text">
                       <div className="settings-row-label">Context usage ring</div>
                       <div className="settings-row-help">
-                        Show the active context window fill percentage in the top bar.
+                        Display live context window fill percentage in the top bar.
                       </div>
                     </div>
                     <div className="settings-row-control">
@@ -1979,7 +2503,7 @@ export function SettingsModal({
                     <div className="settings-row-text">
                       <div className="settings-row-label">Right utility rail</div>
                       <div className="settings-row-help">
-                        Show the vertical icon rail for Context, Files, Terminal, and Notes. You can still toggle the side panel from the top bar.
+                        Show the vertical icon rail for Context, Files, Terminal, and Notes.
                       </div>
                     </div>
                     <div className="settings-row-control">
@@ -1995,13 +2519,13 @@ export function SettingsModal({
 
                 <SettingsGroup
                   title="Sidebar"
-                  desc="Control extra details shown in the session list and footer."
+                  desc="Control extra metadata and shortcuts inside the left sidebar."
                 >
                   <label className="settings-row">
                     <div className="settings-row-text">
                       <div className="settings-row-label">Plan quota &amp; account switcher</div>
                       <div className="settings-row-help">
-                        Display your Antigravity usage meter above the sidebar footer.
+                        Show the Antigravity usage meter above the sidebar footer.
                       </div>
                     </div>
                     <div className="settings-row-control">
@@ -2018,7 +2542,7 @@ export function SettingsModal({
                     <div className="settings-row-text">
                       <div className="settings-row-label">Session timestamps</div>
                       <div className="settings-row-help">
-                        Show relative last-active times (such as 5m ago) on each session row.
+                        Show relative last-active times (e.g. 5m ago) on each session row.
                       </div>
                     </div>
                     <div className="settings-row-control">
@@ -2052,114 +2576,155 @@ export function SettingsModal({
                     </div>
                   </label>
                 </SettingsGroup>
-
-                <div className="settings-actions">
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    onClick={() => {
-                      onResetUiPrefs();
-                      setFeedback({ kind: 'ok', text: 'Layout and display settings restored to defaults.' });
-                    }}
-                  >
-                    <RotateCcw size={14} />
-                    <span>Reset layout defaults</span>
-                  </button>
-                </div>
               </div>
             )}
 
-            {activeTab === 'workspaces' && (
-              <div className="settings-section">
-                <SettingsGroup
-                  title="Add a workspace"
-                  desc="Pick a project folder from the server or enter a path manually."
+            {/* ===================== CLI & RUNTIME ===================== */}
+            {activeTab === 'runtime' && (
+              <form className="settings-section" onSubmit={handleSaveAgyBin}>
+                <SettingsPageHeader
+                  title="CLI & Runtime"
+                  desc="Antigravity CLI (agy) binary, isolated profile paths, and server setup helpers."
                   action={
-                    onBrowseWorkspace ? (
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={onBrowseWorkspace}
-                      >
-                        <FolderOpen size={14} />
-                        <span>Browse folders…</span>
-                      </button>
-                    ) : undefined
+                    <span className={`badge ${runtime?.agyInstalled ? 'badge-ok' : 'badge-warn'}`}>
+                      {runtime?.agyInstalled ? 'Installed' : 'Not found'}
+                    </span>
                   }
+                />
+
+                <div className="settings-runtime-strip">
+                  <div className="settings-runtime-tile">
+                    <span className="settings-runtime-label">CLI status</span>
+                    <strong className={runtime?.agyInstalled ? 'tone-ok' : 'tone-warn'}>
+                      {runtime?.agyInstalled ? 'Ready' : 'Missing'}
+                    </strong>
+                  </div>
+                  <div className="settings-runtime-tile">
+                    <span className="settings-runtime-label">Version</span>
+                    <strong>{runtime?.agyVersion ?? '—'}</strong>
+                  </div>
+                  <div className="settings-runtime-tile">
+                    <span className="settings-runtime-label">Protocol</span>
+                    <strong>{runtime?.acpSupported ? 'ACP v1' : '—'}</strong>
+                  </div>
+                  <div className="settings-runtime-tile">
+                    <span className="settings-runtime-label">Environment</span>
+                    <strong>{runtime?.platform ?? '—'}</strong>
+                  </div>
+                </div>
+
+                {runtime?.agyVersionWarning && (
+                  <div className="settings-banner warn" role="alert">
+                    <AlertTriangle size={15} />
+                    <span>{runtime.agyVersionWarning}</span>
+                  </div>
+                )}
+                {runtime && !runtime.agyInstalled && runtime.authHint && (
+                  <div className="settings-banner warn" role="alert">
+                    <AlertTriangle size={15} />
+                    <span>{runtime.authHint}</span>
+                  </div>
+                )}
+
+                <SettingsGroup
+                  title="Binary & paths"
+                  desc="Override the agy executable path or inspect Graviton's isolated profile directory."
                 >
-                  <form className="workspace-add-form" onSubmit={handleAddWorkspace}>
-                    <div className="workspace-path-row">
-                      <input
-                        type="text"
-                        className="field-input"
-                        placeholder="/path/to/project"
-                        aria-label="Project folder path"
-                        value={newWsPath}
-                        onChange={(e) => setNewWsPath(e.target.value)}
-                        required
-                      />
-                      {onBrowseWorkspace && (
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          onClick={onBrowseWorkspace}
-                        >
-                          <FolderOpen size={14} />
-                          <span>Browse</span>
-                        </button>
-                      )}
-                    </div>
+                  <SettingsRow
+                    stacked
+                    label="Custom agy binary path"
+                    help="Optional. Leave empty to resolve agy from your server PATH."
+                  >
                     <input
                       type="text"
                       className="field-input"
-                      placeholder="Display name (optional)"
-                      aria-label="Display name"
-                      value={newWsName}
-                      onChange={(e) => setNewWsName(e.target.value)}
+                      placeholder="/usr/local/bin/agy"
+                      value={agyBin}
+                      onChange={(e) => setAgyBin(e.target.value)}
+                      aria-label="Custom agy binary path"
                     />
-                    <button
-                      type="submit"
-                      className="btn btn-primary"
-                      disabled={wsBusy || !newWsPath.trim()}
-                    >
-                      <FolderPlus size={14} />
-                      <span>Add folder</span>
-                    </button>
-                  </form>
+                  </SettingsRow>
+                  <SettingsRow stacked label="Resolved executable">
+                    <div className="settings-copy-row">
+                      <code className="settings-path">{runtime?.agyPath ?? 'Not found on PATH'}</code>
+                      {runtime?.agyPath && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost xs"
+                          onClick={() => void copyText('agyPath', runtime.agyPath!)}
+                        >
+                          {copiedId === 'agyPath' ? <Check size={13} /> : <Copy size={13} />}
+                          <span>{copiedId === 'agyPath' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </SettingsRow>
+                  <SettingsRow
+                    stacked
+                    label="Isolated profile directory"
+                    help="Graviton stores agy sign-in state and profile settings here."
+                  >
+                    <div className="settings-copy-row">
+                      <code className="settings-path">{runtime?.profilePath ?? '—'}</code>
+                      {runtime?.profilePath && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost xs"
+                          onClick={() => void copyText('profilePath', runtime.profilePath!)}
+                        >
+                          {copiedId === 'profilePath' ? <Check size={13} /> : <Copy size={13} />}
+                          <span>{copiedId === 'profilePath' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </SettingsRow>
                 </SettingsGroup>
 
-                <SettingsGroup title="Your workspaces">
-                  {workspaces.length === 0 ? (
-                    <div className="settings-empty">
-                      <FolderPlus size={18} strokeWidth={1.75} />
-                      <span>No workspaces yet.</span>
+                <SettingsGroup
+                  title="Setup commands"
+                  desc="Run these in a terminal on the Graviton server when installing or signing into Gemini Enterprise."
+                >
+                  <div className="settings-row stacked">
+                    <div className="settings-cmd">
+                      <small>Install or update agy</small>
+                      <div className="install-cmd-row">
+                        <code>{INSTALL_CMD}</code>
+                        <button
+                          type="button"
+                          className="btn btn-ghost xs"
+                          onClick={() => void copyText('install', INSTALL_CMD)}
+                        >
+                          {copiedId === 'install' ? <Check size={13} /> : <Copy size={13} />}
+                          <span>{copiedId === 'install' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
                     </div>
-                  ) : (
-                    <ul className="workspace-list">
-                      {workspaces.map((ws) => (
-                        <li key={ws.id} className="workspace-row">
-                          <div className="workspace-row-info">
-                            <div className="workspace-row-title">
-                              <strong>{ws.name}</strong>
-                            </div>
-                            <code className="workspace-row-path">{ws.path}</code>
-                          </div>
-                          <button
-                            type="button"
-                            className="btn btn-ghost"
-                            disabled={wsBusy}
-                            onClick={() => handleRemoveWorkspace(ws.id)}
-                            aria-label={`Remove workspace ${ws.name}`}
-                          >
-                            <Trash2 size={14} />
-                            <span>Remove</span>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                    <div className="settings-cmd">
+                      <small>Server terminal sign-in (Gemini Enterprise)</small>
+                      <div className="install-cmd-row">
+                        <code>{loginCmd}</code>
+                        <button
+                          type="button"
+                          className="btn btn-ghost xs"
+                          onClick={() => void copyText('login', loginCmd)}
+                        >
+                          {copiedId === 'login' ? <Check size={13} /> : <Copy size={13} />}
+                          <span>{copiedId === 'login' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 </SettingsGroup>
-              </div>
+
+                <div className="settings-actions">
+                  <div className="settings-actions-btns">
+                    <button type="submit" className="btn btn-primary" disabled={driverBusy}>
+                      <RefreshCw size={14} className={driverBusy ? 'spin' : ''} />
+                      <span>{driverBusy ? 'Checking...' : 'Save & re-check'}</span>
+                    </button>
+                  </div>
+                </div>
+              </form>
             )}
           </div>
         </div>

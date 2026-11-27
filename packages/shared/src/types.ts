@@ -38,6 +38,25 @@ export interface OpenAiModelConfig {
   source?: 'fetched' | 'manual';
 }
 
+export type OpenAiWebSearchProvider =
+  | 'auto'
+  | 'tavily'
+  | 'brave'
+  | 'serper'
+  | 'exa'
+  | 'searxng'
+  | 'passthrough';
+
+/** Non-secret web search configuration powering `agy`'s `search_web` tool on OpenAI-compatible models. */
+export interface OpenAiWebSearchPublicConfig {
+  /** Search backend (`'auto'` uses built-in zero-config Exa + Bing RSS fallback). */
+  provider: OpenAiWebSearchProvider;
+  /** Optional base URL for self-hosted providers like SearXNG. */
+  baseUrl?: string;
+  /** True when a search API key is stored privately on the server (`0600`, never returned to clients). */
+  hasApiKey: boolean;
+}
+
 /** Non-secret configuration for Graviton's localhost Gemini→OpenAI bridge (`openai-compatible`). */
 export interface OpenAiProviderPublicConfig {
   /** Whether the OpenAI-compatible provider is active alongside the primary sign-in method. */
@@ -66,6 +85,8 @@ export interface OpenAiProviderPublicConfig {
   maxTokens?: number;
   /** Forward reasoning effort as OpenAI `reasoning_effort` (auto-retries without if unsupported). */
   sendReasoningEffort?: boolean;
+  /** Web search backend configuration powering `search_web` for custom provider models. */
+  webSearch?: OpenAiWebSearchPublicConfig;
 }
 
 export type ExecutionMode = 'default' | 'accept-edits' | 'auto' | 'plan' | 'turbo';

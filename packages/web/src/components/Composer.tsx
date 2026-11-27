@@ -41,6 +41,7 @@ import {
   type Session,
   type SkillDescriptor,
 } from '@graviton/shared';
+import type { SettingsTab } from './SettingsModal';
 import { formatTokens } from '../lib/format';
 import { FileTypeIcon } from '../lib/file-icons';
 import { draftKeyForSession, getComposerDraft, setComposerDraft } from '../lib/composer-drafts';
@@ -63,7 +64,7 @@ export interface ComposerProps {
   models: ModelDescriptor[];
   skills: SkillDescriptor[];
   onRefreshModels?: () => Promise<void> | void;
-  onOpenSettings?: () => void;
+  onOpenSettings?: (tab?: SettingsTab) => void;
   onSearchFiles: (q: string) => Promise<string[]>;
   onSend: (behavior: 'send' | 'queue' | 'steer', text: string) => void;
   onRemoveQueuedPrompt: (queueId: string) => void;
@@ -997,7 +998,7 @@ export const Composer = memo(function Composer({
                               className="oc-model-manage-link"
                               onClick={() => {
                                 setModelPickerOpen(false);
-                                onOpenSettings();
+                                onOpenSettings('providers');
                               }}
                             >
                               Manage
@@ -1019,7 +1020,7 @@ export const Composer = memo(function Composer({
                             className="oc-model-manage-link"
                             onClick={() => {
                               setModelPickerOpen(false);
-                              onOpenSettings();
+                              onOpenSettings('providers');
                             }}
                           >
                             Manage
