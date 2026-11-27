@@ -45,7 +45,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, HarnessSocket, subscribeUnauthorized } from './lib/api';
-import { clearComposerDraft, draftKeyForSession } from './lib/composer-drafts';
+import { clearComposerDraft, draftKeyForSession, getComposerDraft } from './lib/composer-drafts';
 import { applyThemePalette } from './lib/theme';
 import {
   DEFAULT_UI_PREFS,
@@ -607,9 +607,16 @@ export function App() {
   imagesRef.current = images;
   const quotesRef = useRef(quotes);
   quotesRef.current = quotes;
+  const attachmentsByKeyRef = useRef(attachmentsByKey);
+  attachmentsByKeyRef.current = attachmentsByKey;
+  const imagesByKeyRef = useRef(imagesByKey);
+  imagesByKeyRef.current = imagesByKey;
+  const quotesByKeyRef = useRef(quotesByKey);
+  quotesByKeyRef.current = quotesByKey;
   const noteContentRef = useRef(noteContent);
   noteContentRef.current = noteContent;
 
+  const discardingSessionsRef = useRef<Set<string>>(new Set());
   const pendingOptimisticRef = useRef<Record<string, PendingOptimisticSend[]>>({});
   const optimisticSeqRef = useRef(1);
   const lastServerUpdatedAtRef = useRef<Record<string, number>>({});
@@ -1492,6 +1499,88 @@ export function App() {
     if (activePage === 'skills') void refreshExtensions(activeCwd);
   }, [activePage, activeCwd, refreshStats, refreshExtensions]);
 
+  const isDiscardableEmptySession = useCallback((sessionId: string | null | undefined): boolean => {
+    if (!sessionId) return false;
+    if (discardingSessionsRef.current.has(sessionId)) return false;
+    if (pendingOptimisticRef.current[sessionId]?.length) return false;
+
+    const session = sessionsRef.current[sessionId];
+    const summary = sessionSummariesRef.current.find((s) => s.id === sessionId);
+    if (!session && !summary) return false;
+
+    const numTurns = session
+      ? Math.max(session.numTurns, session.turns.length)
+      : (summary?.numTurns ?? 0);
+    if (numTurns > 0) return false;
+
+    const status = session?.status ?? summary?.status ?? 'idle';
+    if (status !== 'idle') return false;
+
+    if (session?.queuedPrompts && session.queuedPrompts.length > 0) return false;
+    if (session?.pinned || summary?.pinned) return false;
+    if (session?.archived || summary?.archived) return false;
+    if (session?.parentSessionId) return false;
+
+    const title = (session?.title ?? summary?.title ?? '').trim();
+    if (title && title !== 'New session') return false;
+
+    if (getComposerDraft(sessionId).trim().length > 0) return false;
+    if ((attachmentsByKeyRef.current[sessionId]?.length ?? 0) > 0) return false;
+    if ((imagesByKeyRef.current[sessionId]?.length ?? 0) > 0) return false;
+    if ((quotesByKeyRef.current[sessionId]?.length ?? 0) > 0) return false;
+
+    return true;
+  }, []);
+
+  const discardEmptySession = useCallback(
+    (sessionId: string) => {
+      if (!isDiscardableEmptySession(sessionId)) return;
+      discardingSessionsRef.current.add(sessionId);
+
+      delete pendingOptimisticRef.current[sessionId];
+      delete lastServerUpdatedAtRef.current[sessionId];
+      clearComposerDraft(sessionId);
+      setSessionSummaries((prev) => prev.filter((s) => s.id !== sessionId));
+      setOpenTabIds((prev) => prev.filter((id) => id !== sessionId));
+      setSessionsById((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[sessionId];
+        return copy;
+      });
+      setActiveSessionId((prev) => (prev === sessionId ? null : prev));
+
+      void api
+        .deleteSession(sessionId)
+        .catch(() => {
+          // Ignore if already deleted on server
+        })
+        .finally(() => {
+          discardingSessionsRef.current.delete(sessionId);
+        });
+    },
+    [isDiscardableEmptySession],
+  );
+
+  // Auto-discard untouched empty new sessions when switching away to another session or leaving chat
+  const prevActiveSessionIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prevId = prevActiveSessionIdRef.current;
+    prevActiveSessionIdRef.current = activeSessionId;
+    if (prevId && prevId !== activeSessionId) {
+      discardEmptySession(prevId);
+    }
+  }, [activeSessionId, discardEmptySession]);
+
+  const prevActivePageRef = useRef<ActivePage>(activePage);
+  useEffect(() => {
+    const prevPage = prevActivePageRef.current;
+    prevActivePageRef.current = activePage;
+    if (prevPage === 'chat' && activePage !== 'chat' && activeSessionIdRef.current) {
+      discardEmptySession(activeSessionIdRef.current);
+    }
+  }, [activePage, discardEmptySession]);
+
   const handleSelectSession = useCallback(
     async (id: string) => {
       const cached = sessionsRef.current[id];
@@ -1531,6 +1620,22 @@ export function App() {
         workspaces.find((w) => w.id === workspaceIdOverride) ??
         activeWorkspaceRef.current ??
         workspaces[0];
+
+      // Reuse the current untouched empty session if it is already in the target workspace
+      if (
+        curSession &&
+        (!ws?.id || curSession.workspaceId === ws.id) &&
+        isDiscardableEmptySession(curSession.id)
+      ) {
+        openSessionTab(curSession.id);
+        setActivePage('chat');
+        setSidebarOpen(false);
+        window.requestAnimationFrame(() => {
+          document.getElementById('prompt-composer')?.focus();
+        });
+        return;
+      }
+
       const created = await api.createSession({
         workspaceId: ws?.id,
         cwd: ws?.path,
@@ -1546,18 +1651,22 @@ export function App() {
       setActivePage('chat');
       setSidebarOpen(false);
     },
-    [workspaces, openSessionTab, syncSummaryFromSession],
+    [workspaces, openSessionTab, syncSummaryFromSession, isDiscardableEmptySession],
   );
 
-  const handleCloseTab = useCallback((id: string) => {
-    setOpenTabIds((prev) => {
-      const next = prev.filter((t) => t !== id);
-      if (activeSessionIdRef.current === id) {
-        setActiveSessionId(next[next.length - 1] ?? null);
-      }
-      return next;
-    });
-  }, []);
+  const handleCloseTab = useCallback(
+    (id: string) => {
+      setOpenTabIds((prev) => {
+        const next = prev.filter((t) => t !== id);
+        if (activeSessionIdRef.current === id) {
+          setActiveSessionId(next[next.length - 1] ?? null);
+        }
+        return next;
+      });
+      discardEmptySession(id);
+    },
+    [discardEmptySession],
+  );
 
   const ensureActiveSession = useCallback(async (): Promise<Session> => {
     const curId = activeSessionIdRef.current;
@@ -2134,9 +2243,16 @@ export function App() {
     (id: string) => {
       setActiveWorkspaceId(id);
       const match = sessionSummariesRef.current.find((s) => s.workspaceId === id && !s.archived);
-      if (match) void handleSelectSession(match.id);
+      if (match) {
+        void handleSelectSession(match.id);
+      } else if (
+        activeSessionIdRef.current &&
+        isDiscardableEmptySession(activeSessionIdRef.current)
+      ) {
+        setActiveSessionId(null);
+      }
     },
-    [handleSelectSession],
+    [handleSelectSession, isDiscardableEmptySession],
   );
   const handleRenameSession = useCallback(
     (id: string, title: string) => {
