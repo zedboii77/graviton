@@ -758,11 +758,16 @@ export function App() {
     setSessionSummaries(summaries);
 
     const activeOnes = summaries.filter((s) => !s.archived);
+    let initialCwd = firstWs?.path;
     if (activeOnes.length > 0) {
       const first = await api.getSession(activeOnes[0].id);
       lastServerUpdatedAtRef.current[first.id] = first.updatedAt;
       setSessionsById((prev) => ({ ...prev, [first.id]: first }));
       setActiveSessionId(first.id);
+      if (first.workspaceId && wsList.some((w) => w.id === first.workspaceId)) {
+        setActiveWorkspaceId(first.workspaceId);
+      }
+      initialCwd = first.cwd || initialCwd;
       setOpenTabIds(activeOnes.slice(0, 4).map((s) => s.id));
     } else if (firstWs) {
       const created = await api.createSession({ workspaceId: firstWs.id, cwd: firstWs.path });
@@ -775,7 +780,7 @@ export function App() {
 
     void refreshStats();
     void refreshQuota(false);
-    void refreshExtensions(firstWs?.path);
+    void refreshExtensions(initialCwd);
   }, [syncSummaryFromSession, refreshStats, refreshQuota, refreshExtensions]);
 
   useEffect(() => {
@@ -785,9 +790,20 @@ export function App() {
     });
   }, [bootstrapData]);
 
-  // Load workspace notes whenever activeWorkspaceId changes
+  // Cancel any pending debounced note save if the active workspace changes
   useEffect(() => {
-    if (!activeWorkspaceId || !authState.authed) return;
+    return () => {
+      if (noteSaveTimerRef.current) {
+        window.clearTimeout(noteSaveTimerRef.current);
+        noteSaveTimerRef.current = null;
+      }
+    };
+  }, [activeWorkspaceId]);
+
+  // Load workspace notes whenever activeWorkspaceId changes or the Notes panel is opened
+  const notesPanelOpen = rightSurface === 'notes';
+  useEffect(() => {
+    if (!activeWorkspaceId || !authState.authed || !notesPanelOpen) return;
     let cancelled = false;
     void api
       .getNote(activeWorkspaceId)
@@ -804,7 +820,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeWorkspaceId, authState.authed]);
+  }, [activeWorkspaceId, authState.authed, notesPanelOpen]);
 
   const saveNoteNow = useCallback(
     async (contentOverride?: string) => {
