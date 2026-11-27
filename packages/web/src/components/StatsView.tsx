@@ -1,11 +1,12 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { BarChart3, RefreshCw } from 'lucide-react';
-import type { WorkspaceStats } from '@graviton/shared';
+import type { WorkspaceProject, WorkspaceStats } from '@graviton/shared';
 import { formatTokens } from '../lib/format';
 import { EmptyState, PageHeader } from './PageKit';
 
 export interface StatsViewProps {
   stats: WorkspaceStats | null;
+  workspaces?: WorkspaceProject[];
   loading: boolean;
   onRefresh: () => void;
 }
@@ -18,8 +19,16 @@ function formatShortDate(isoDate: string): string {
   return isoDate;
 }
 
-export function StatsView({ stats, loading, onRefresh }: StatsViewProps) {
+export function StatsView({ stats, workspaces = [], loading, onRefresh }: StatsViewProps) {
   const [hoveredDay, setHoveredDay] = useState<string | null>(null);
+
+  const workspaceNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ws of workspaces) {
+      map.set(ws.id, ws.name);
+    }
+    return map;
+  }, [workspaces]);
 
   const maxDayTokens = useMemo(() => {
     if (!stats || stats.byDay.length === 0) return 1;
@@ -35,6 +44,18 @@ export function StatsView({ stats, loading, onRefresh }: StatsViewProps) {
     if (!stats) return [];
     return [...stats.byModel].sort((a, b) => b.tokens - a.tokens);
   }, [stats]);
+
+  const sortedProjects = useMemo(() => {
+    if (!stats?.byWorkspace) return [];
+    return [...stats.byWorkspace].sort(
+      (a, b) => b.tokens - a.tokens || b.sessions - a.sessions,
+    );
+  }, [stats]);
+
+  const maxProjectTokens = useMemo(() => {
+    if (sortedProjects.length === 0) return 1;
+    return Math.max(1, ...sortedProjects.map((p) => p.tokens));
+  }, [sortedProjects]);
 
   const composition = useMemo(() => {
     if (!stats) {
@@ -97,6 +118,7 @@ export function StatsView({ stats, loading, onRefresh }: StatsViewProps) {
 
   const tiles: Array<{ label: string; value: ReactNode }> = stats
     ? [
+        { label: 'Projects', value: Math.max(sortedProjects.length, workspaces.length) },
         { label: 'Sessions', value: stats.totalSessions },
         {
           label: 'Active / archived',
@@ -117,7 +139,7 @@ export function StatsView({ stats, loading, onRefresh }: StatsViewProps) {
     <div className="workspace-page stats-page">
       <PageHeader
         title="Stats"
-        description="Sessions, token usage and activity across this workspace."
+        description="Overall sessions, token usage, and activity across all projects."
         actions={
           <button type="button" className="btn btn-ghost" onClick={onRefresh} disabled={loading} aria-label="Refresh">
             <RefreshCw size={16} strokeWidth={1.75} className={loading ? 'spin' : ''} />
@@ -227,7 +249,7 @@ export function StatsView({ stats, loading, onRefresh }: StatsViewProps) {
               <div className="stats-card-header">
                 <div>
                   <h3>Models</h3>
-                  <p>Ranked by tokens used</p>
+                  <p>Ranked by tokens used across all projects</p>
                 </div>
               </div>
 
@@ -255,6 +277,36 @@ export function StatsView({ stats, loading, onRefresh }: StatsViewProps) {
               )}
             </section>
           </div>
+
+          {sortedProjects.length > 0 && (
+            <section className="stats-panel-card">
+              <div className="stats-card-header">
+                <div>
+                  <h3>Usage by project</h3>
+                  <p>Overall breakdown across {sortedProjects.length} {sortedProjects.length === 1 ? 'project' : 'projects'}</p>
+                </div>
+              </div>
+              <ul className="model-usage-list">
+                {sortedProjects.map((entry) => {
+                  const widthPct = Math.max(4, Math.round((entry.tokens / maxProjectTokens) * 100));
+                  const projectName = workspaceNames.get(entry.workspaceId) ?? entry.workspaceId;
+                  return (
+                    <li key={entry.workspaceId} className="model-usage-row">
+                      <div className="model-usage-top">
+                        <span className="model-usage-name">{projectName}</span>
+                        <span className="model-usage-meta">
+                          {formatTokens(entry.tokens)} · {entry.turns} turns · {entry.sessions} {entry.sessions === 1 ? 'session' : 'sessions'}
+                        </span>
+                      </div>
+                      <div className="progress-track">
+                        <div className="progress-fill" style={{ width: `${widthPct}%` }} />
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          )}
         </div>
       )}
     </div>

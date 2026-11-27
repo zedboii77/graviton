@@ -471,6 +471,7 @@ export interface WorkspaceStats {
   cacheHitRate: number;
   totalToolCalls: number;
   byModel: Array<{ model: string; sessions: number; turns: number; tokens: number }>;
+  byWorkspace?: Array<{ workspaceId: string; sessions: number; turns: number; tokens: number }>;
   byDay: Array<{ date: string; turns: number; tokens: number }>;
 }
 

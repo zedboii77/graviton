@@ -43,6 +43,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, HarnessSocket, subscribeUnauthorized } from './lib/api';
+import { clearComposerDraft, draftKeyForSession } from './lib/composer-drafts';
 import { applyThemePalette } from './lib/theme';
 import {
   DEFAULT_UI_PREFS,
@@ -320,6 +321,10 @@ function mergeToolCallsPreservingDetails(
   return anyChanged ? merged : prevTcs;
 }
 
+const EMPTY_ATTACHMENTS: string[] = [];
+const EMPTY_IMAGES: ImageAttachment[] = [];
+const EMPTY_QUOTES: QuoteContext[] = [];
+
 export function App() {
   const [themeId, setThemeId] = useState<string>(() => {
     return window.localStorage.getItem('graviton-theme-id') || 'openchamber-dark';
@@ -396,9 +401,22 @@ export function App() {
     nonce: number;
   } | null>(null);
   const externalDraftNonceRef = useRef(1);
-  const [attachments, setAttachments] = useState<string[]>([]);
-  const [images, setImages] = useState<ImageAttachment[]>([]);
-  const [quotes, setQuotes] = useState<QuoteContext[]>([]);
+  const [attachmentsByKey, setAttachmentsByKey] = useState<Record<string, string[]>>({});
+  const [imagesByKey, setImagesByKey] = useState<Record<string, ImageAttachment[]>>({});
+  const [quotesByKey, setQuotesByKey] = useState<Record<string, QuoteContext[]>>({});
+  const [pendingDeleteSession, setPendingDeleteSession] = useState<{
+    id: string;
+    title: string;
+    archived?: boolean;
+  } | null>(null);
+  const [deletingSession, setDeletingSession] = useState(false);
+
+  const activeDraftKey = draftKeyForSession(activeSessionId);
+  const activeDraftKeyRef = useRef(activeDraftKey);
+  activeDraftKeyRef.current = activeDraftKey;
+  const attachments = attachmentsByKey[activeDraftKey] ?? EMPTY_ATTACHMENTS;
+  const images = imagesByKey[activeDraftKey] ?? EMPTY_IMAGES;
+  const quotes = quotesByKey[activeDraftKey] ?? EMPTY_QUOTES;
 
   const [fileTree, setFileTree] = useState<FileTreeNode[]>([]);
   const [targetFile, setTargetFile] = useState<{ path: string; line?: number; external?: boolean; nonce: number } | null>(null);
@@ -1215,6 +1233,25 @@ export function App() {
         case 'session:deleted': {
           delete pendingOptimisticRef.current[evt.sessionId];
           delete lastServerUpdatedAtRef.current[evt.sessionId];
+          clearComposerDraft(evt.sessionId);
+          setAttachmentsByKey((prev) => {
+            if (!(evt.sessionId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[evt.sessionId];
+            return copy;
+          });
+          setImagesByKey((prev) => {
+            if (!(evt.sessionId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[evt.sessionId];
+            return copy;
+          });
+          setQuotesByKey((prev) => {
+            if (!(evt.sessionId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[evt.sessionId];
+            return copy;
+          });
           for (const key of deltaBufferRef.current.keys()) {
             if (key.startsWith(`${evt.sessionId}\0`)) {
               deltaBufferRef.current.delete(key);
@@ -1547,9 +1584,26 @@ export function App() {
       if (!fullPrompt && attachedImgs.length === 0) return;
 
       const effectivePrompt = fullPrompt || 'Please inspect the attached image(s).';
-      setAttachments([]);
-      setImages([]);
-      setQuotes([]);
+      const sentDraftKey = activeDraftKeyRef.current;
+      clearComposerDraft(sentDraftKey);
+      setAttachmentsByKey((prev) => {
+        if (!(sentDraftKey in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[sentDraftKey];
+        return copy;
+      });
+      setImagesByKey((prev) => {
+        if (!(sentDraftKey in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[sentDraftKey];
+        return copy;
+      });
+      setQuotesByKey((prev) => {
+        if (!(sentDraftKey in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[sentDraftKey];
+        return copy;
+      });
 
       let targetSession = activeSessionIdRef.current
         ? sessionsRef.current[activeSessionIdRef.current]
@@ -2132,8 +2186,63 @@ export function App() {
     [openSessionTab, syncSummaryFromSession],
   );
   const handleDeleteSession = useCallback((id: string) => {
-    void api.deleteSession(id);
+    const summary = sessionSummariesRef.current.find((s) => s.id === id);
+    const full = sessionsRef.current[id];
+    setPendingDeleteSession({
+      id,
+      title: summary?.title || full?.title || 'Untitled session',
+      archived: summary?.archived ?? full?.archived,
+    });
   }, []);
+
+  const handleCancelDeleteSession = useCallback(() => {
+    if (deletingSession) return;
+    setPendingDeleteSession(null);
+  }, [deletingSession]);
+
+  const handleConfirmDeleteSession = useCallback(async () => {
+    if (!pendingDeleteSession || deletingSession) return;
+    const { id } = pendingDeleteSession;
+    setDeletingSession(true);
+    try {
+      await api.deleteSession(id);
+      clearComposerDraft(id);
+      setAttachmentsByKey((prev) => {
+        if (!(id in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      });
+      setImagesByKey((prev) => {
+        if (!(id in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      });
+      setQuotesByKey((prev) => {
+        if (!(id in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      });
+      setPendingDeleteSession(null);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to delete session', 'error');
+    } finally {
+      setDeletingSession(false);
+    }
+  }, [pendingDeleteSession, deletingSession, pushToast]);
+
+  useEffect(() => {
+    if (!pendingDeleteSession) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !deletingSession) {
+        setPendingDeleteSession(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pendingDeleteSession, deletingSession]);
   const handleOpenSettings = useCallback(() => setSettingsOpen(true), []);
   const handleCloseSettings = useCallback(() => setSettingsOpen(false), []);
   const handleOpenFolderPicker = useCallback(() => setFolderPickerOpen(true), []);
@@ -2207,20 +2316,67 @@ export function App() {
     });
   }, []);
 
+  const handleConsumeExternalDraft = useCallback(() => {
+    setExternalDraft(null);
+  }, []);
+
   const handleAddAttachment = useCallback((filePath: string) => {
-    setAttachments((prev) => (prev.includes(filePath) ? prev : [...prev, filePath]));
+    const key = activeDraftKeyRef.current;
+    setAttachmentsByKey((prev) => {
+      const cur = prev[key] ?? [];
+      if (cur.includes(filePath)) return prev;
+      return { ...prev, [key]: [...cur, filePath] };
+    });
   }, []);
   const handleRemoveAttachment = useCallback((filePath: string) => {
-    setAttachments((prev) => prev.filter((p) => p !== filePath));
+    const key = activeDraftKeyRef.current;
+    setAttachmentsByKey((prev) => {
+      const cur = prev[key];
+      if (!cur) return prev;
+      const next = cur.filter((p) => p !== filePath);
+      if (next.length === 0) {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: next };
+    });
   }, []);
   const handleAddImage = useCallback((img: ImageAttachment) => {
-    setImages((prev) => [...prev, img]);
+    const key = activeDraftKeyRef.current;
+    setImagesByKey((prev) => ({ ...prev, [key]: [...(prev[key] ?? []), img] }));
   }, []);
   const handleRemoveImage = useCallback((id: string) => {
-    setImages((prev) => prev.filter((i) => i.id !== id));
+    const key = activeDraftKeyRef.current;
+    setImagesByKey((prev) => {
+      const cur = prev[key];
+      if (!cur) return prev;
+      const next = cur.filter((i) => i.id !== id);
+      if (next.length === 0) {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: next };
+    });
+  }, []);
+  const handleAddQuote = useCallback((quote: QuoteContext) => {
+    const key = activeDraftKeyRef.current;
+    setQuotesByKey((prev) => ({ ...prev, [key]: [...(prev[key] ?? []), quote] }));
   }, []);
   const handleRemoveQuote = useCallback((id: string) => {
-    setQuotes((prev) => prev.filter((q) => q.id !== id));
+    const key = activeDraftKeyRef.current;
+    setQuotesByKey((prev) => {
+      const cur = prev[key];
+      if (!cur) return prev;
+      const next = cur.filter((q) => q.id !== id);
+      if (next.length === 0) {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: next };
+    });
   }, []);
 
   const handleRefreshModels = useCallback(async () => {
@@ -2503,6 +2659,7 @@ export function App() {
                     session={activeSession}
                     runtime={runtime}
                     externalDraft={externalDraft}
+                    onConsumeExternalDraft={handleConsumeExternalDraft}
                     attachments={attachments}
                     onAddAttachment={handleAddAttachment}
                     onRemoveAttachment={handleRemoveAttachment}
@@ -2537,9 +2694,7 @@ export function App() {
                         const restored = await api.updateSession(id, { archived: false });
                         reconcileSessionFromServer(restored);
                       }}
-                      onDeleteSession={async (id) => {
-                        await api.deleteSession(id);
-                      }}
+                      onDeleteSession={handleDeleteSession}
                       onOpenSession={(id) => void handleSelectSession(id)}
                     />
                   </Suspense>
@@ -2551,6 +2706,7 @@ export function App() {
                   <Suspense fallback={null}>
                     <StatsView
                       stats={stats}
+                      workspaces={workspaces}
                       loading={statsLoading}
                       onRefresh={() => void refreshStats()}
                     />
@@ -2669,16 +2825,13 @@ export function App() {
                             setRightExpanded(false);
                           }}
                           onQuoteSelection={(q) => {
-                            setQuotes((prev) => [
-                              ...prev,
-                              {
-                                id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                                source: q.filePath,
-                                filePath: q.filePath,
-                                lineRange: q.lineRange,
-                                text: q.text,
-                              },
-                            ]);
+                            handleAddQuote({
+                              id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                              source: q.filePath,
+                              filePath: q.filePath,
+                              lineRange: q.lineRange,
+                              text: q.text,
+                            });
                             setRightExpanded(false);
                             pushToast(`Quoted ${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`, 'info');
                           }}
@@ -2728,14 +2881,11 @@ export function App() {
                           onChangeContent={handleNoteChange}
                           onSaveNow={() => void saveNoteNow()}
                           onAttachNoteToPrompt={(text) => {
-                            setQuotes((prev) => [
-                              ...prev,
-                              {
-                                id: `note-${Date.now()}`,
-                                source: `${activeWorkspaceName} Notes`,
-                                text,
-                              },
-                            ]);
+                            handleAddQuote({
+                              id: `note-${Date.now()}`,
+                              source: `${activeWorkspaceName} Notes`,
+                              text,
+                            });
                             setRightExpanded(false);
                             pushToast('Attached workspace notes to prompt', 'info');
                           }}
@@ -2941,6 +3091,51 @@ export function App() {
             />
           </Suspense>
         </ErrorBoundary>
+      )}
+
+      {/* Delete Session Confirmation Modal */}
+      {pendingDeleteSession && (
+        <div
+          className="confirm-dialog-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) handleCancelDeleteSession();
+          }}
+        >
+          <div
+            className="confirm-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="delete-session-dialog-title"
+          >
+            <h3 id="delete-session-dialog-title" className="confirm-dialog-title">
+              Delete session?
+            </h3>
+            <p className="confirm-dialog-body">
+              Permanently delete{' '}
+              <strong className="confirm-dialog-name">“{pendingDeleteSession.title}”</strong>? This
+              conversation and its history cannot be recovered.
+            </p>
+            <div className="confirm-dialog-actions">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={deletingSession}
+                onClick={handleCancelDeleteSession}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={deletingSession}
+                autoFocus
+                onClick={() => void handleConfirmDeleteSession()}
+              >
+                {deletingSession ? 'Deleting…' : 'Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Non-blocking Toast Notifications */}

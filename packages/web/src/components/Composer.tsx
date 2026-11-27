@@ -39,11 +39,13 @@ import {
   type SkillDescriptor,
 } from '@graviton/shared';
 import { formatTokens } from '../lib/format';
+import { draftKeyForSession, getComposerDraft, setComposerDraft } from '../lib/composer-drafts';
 
 export interface ComposerProps {
   session: Session | null;
   runtime?: RuntimeStatus | null;
   externalDraft?: { text: string; mode: 'replace' | 'append'; nonce: number } | null;
+  onConsumeExternalDraft?: () => void;
   attachments: string[];
   onAddAttachment: (path: string) => void;
   onRemoveAttachment: (path: string) => void;
@@ -154,6 +156,7 @@ export const Composer = memo(function Composer({
   session,
   runtime,
   externalDraft,
+  onConsumeExternalDraft,
   attachments,
   onAddAttachment,
   onRemoveAttachment,
@@ -175,8 +178,19 @@ export const Composer = memo(function Composer({
   onChatWidthChange,
   onUpdateSessionConfig,
 }: ComposerProps) {
-  const [draft, setDraft] = useState('');
+  const draftKey = draftKeyForSession(session?.id);
+  const draftKeyRef = useRef(draftKey);
+  draftKeyRef.current = draftKey;
+  const [draft, setDraft] = useState(() => getComposerDraft(draftKey));
   const lastExternalNonceRef = useRef<number | null>(null);
+
+  const updateDraft = (nextOrUpdater: string | ((prev: string) => string)) => {
+    setDraft((prev) => {
+      const next = typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
+      setComposerDraft(draftKeyRef.current, next);
+      return next;
+    });
+  };
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -230,16 +244,25 @@ export const Composer = memo(function Composer({
       ? session.effort
       : (currentModel?.defaultEffort ?? efforts[0] ?? 'medium');
 
+  // Restore persisted unsent draft whenever switching sessions
+  useEffect(() => {
+    setDraft(getComposerDraft(draftKey));
+    setHistoryIdx(-1);
+    setMentionQuery(null);
+    setMentionMatches([]);
+  }, [draftKey]);
+
   useEffect(() => {
     if (!externalDraft) return;
     if (lastExternalNonceRef.current === externalDraft.nonce) return;
     lastExternalNonceRef.current = externalDraft.nonce;
-    setDraft((prev) =>
+    updateDraft((prev) =>
       externalDraft.mode === 'replace'
         ? externalDraft.text
         : `${prev ? `${prev}${/\s$/.test(prev) ? '' : ' '}` : ''}${externalDraft.text}`,
     );
     setHistoryIdx(-1);
+    onConsumeExternalDraft?.();
     window.requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (!el) return;
@@ -247,7 +270,7 @@ export const Composer = memo(function Composer({
       const len = el.value.length;
       el.setSelectionRange(len, len);
     });
-  }, [externalDraft]);
+  }, [externalDraft, onConsumeExternalDraft]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -309,7 +332,7 @@ export const Composer = memo(function Composer({
     if (!hasPayload) return;
     const text = draft;
     recordPromptHistory(text);
-    setDraft('');
+    updateDraft('');
     setMentionQuery(null);
     setMentionMatches([]);
     if (isRunning) {
@@ -377,12 +400,12 @@ export const Composer = memo(function Composer({
   const otherModels = filteredModels.filter((m) => !favorites.includes(m.id));
 
   const applySlash = (cmd: string) => {
-    setDraft(`${cmd} `);
+    updateDraft(`${cmd} `);
     textareaRef.current?.focus();
   };
 
   const applySkill = (skillName: string) => {
-    setDraft((prev) =>
+    updateDraft((prev) =>
       prev.replace(/(?:^|\s)\$[^\s$]*$/, (m) =>
         m.startsWith(' ') ? ` $${skillName} ` : `$${skillName} `,
       ),
@@ -391,7 +414,7 @@ export const Composer = memo(function Composer({
   };
 
   const applyMention = (filePath: string) => {
-    setDraft((prev) =>
+    updateDraft((prev) =>
       prev.replace(/(?:^|\s)@[^\s@]*$/, (m) => (m.startsWith(' ') ? ' ' : '')).trimStart(),
     );
     onAddAttachment(filePath);
@@ -440,7 +463,7 @@ export const Composer = memo(function Composer({
         e.preventDefault();
         const nextIdx = Math.min(promptHistory.length - 1, historyIdx + 1);
         setHistoryIdx(nextIdx);
-        setDraft(promptHistory[nextIdx] ?? '');
+        updateDraft(promptHistory[nextIdx] ?? '');
       }
       return;
     }
@@ -449,7 +472,7 @@ export const Composer = memo(function Composer({
       e.preventDefault();
       const nextIdx = historyIdx - 1;
       setHistoryIdx(nextIdx);
-      setDraft(nextIdx >= 0 ? (promptHistory[nextIdx] ?? '') : '');
+      updateDraft(nextIdx >= 0 ? (promptHistory[nextIdx] ?? '') : '');
     }
   };
 
@@ -961,7 +984,7 @@ export const Composer = memo(function Composer({
             value={draft}
             onChange={(e) => {
               setHistoryIdx(-1);
-              setDraft(e.target.value);
+              updateDraft(e.target.value);
             }}
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}

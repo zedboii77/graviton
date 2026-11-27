@@ -15,7 +15,7 @@ export interface ArchiveViewProps {
   sessions: SessionSummary[];
   workspaces: WorkspaceProject[];
   onRestoreSession: (id: string) => Promise<void>;
-  onDeleteSession: (id: string) => Promise<void>;
+  onDeleteSession: (id: string) => void | Promise<void>;
   onOpenSession: (id: string) => void;
 }
 
@@ -99,16 +99,9 @@ export function ArchiveView({
     }
   };
 
-  const handleDelete = async (id: string) => {
-    setBusyId(id);
+  const handleDelete = (id: string) => {
     setError(null);
-    try {
-      await onDeleteSession(id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete session');
-    } finally {
-      setBusyId(null);
-    }
+    void onDeleteSession(id);
   };
 
   return (

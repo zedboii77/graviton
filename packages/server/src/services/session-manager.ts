@@ -672,12 +672,25 @@ export class SessionManager {
       string,
       { model: string; sessionIds: Set<string>; turns: number; tokens: number }
     >();
+    const workspaceMap = new Map<
+      string,
+      { workspaceId: string; sessions: number; turns: number; tokens: number }
+    >();
 
     const ensureModel = (model: string) => {
       let entry = modelMap.get(model);
       if (!entry) {
         entry = { model, sessionIds: new Set<string>(), turns: 0, tokens: 0 };
         modelMap.set(model, entry);
+      }
+      return entry;
+    };
+
+    const ensureWorkspace = (wsId: string) => {
+      let entry = workspaceMap.get(wsId);
+      if (!entry) {
+        entry = { workspaceId: wsId, sessions: 0, turns: 0, tokens: 0 };
+        workspaceMap.set(wsId, entry);
       }
       return entry;
     };
@@ -700,6 +713,10 @@ export class SessionManager {
       cacheReadTokens += s.cumulativeUsage.cacheReadTokens;
       totalTokens += s.cumulativeUsage.totalTokens;
 
+      const wsEntry = ensureWorkspace(s.workspaceId || 'default');
+      wsEntry.sessions += 1;
+      wsEntry.tokens += s.cumulativeUsage.totalTokens;
+
       const sessionModelEntry = ensureModel(s.model);
       sessionModelEntry.sessionIds.add(s.id);
 
@@ -715,6 +732,7 @@ export class SessionManager {
         if (t.role === 'user') {
           totalTurns += 1;
           mEntry.turns += 1;
+          wsEntry.turns += 1;
           if (dayEntry) dayEntry.turns += 1;
         } else if (t.role === 'assistant') {
           totalToolCalls += t.toolCalls.length;
@@ -742,6 +760,10 @@ export class SessionManager {
       }))
       .sort((a, b) => b.tokens - a.tokens);
 
+    const byWorkspace = [...workspaceMap.values()].sort(
+      (a, b) => b.tokens - a.tokens || b.sessions - a.sessions,
+    );
+
     const byDay = [...dayMap.values()];
 
     return {
@@ -757,6 +779,7 @@ export class SessionManager {
       cacheHitRate,
       totalToolCalls,
       byModel,
+      byWorkspace,
       byDay,
     };
   }
