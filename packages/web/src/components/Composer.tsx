@@ -882,11 +882,12 @@ export const Composer = memo(function Composer({
           {(attachments.length > 0 || images.length > 0 || quotes.length > 0) && (
             <div className="composer-attachments">
               {attachments.map((filePath) => (
-                <span key={filePath} className="attachment-chip">
-                  @{filePath}
+                <span key={filePath} className="attachment-chip" title={filePath}>
+                  <span className="attachment-label">@{filePath}</span>
                   <button
                     type="button"
                     className="attachment-remove"
+                    title={`Remove ${filePath}`}
                     aria-label={`Remove ${filePath}`}
                     onClick={() => onRemoveAttachment(filePath)}
                   >
@@ -895,16 +896,17 @@ export const Composer = memo(function Composer({
                 </span>
               ))}
               {images.map((img) => (
-                <span key={img.id} className="attachment-chip image-chip">
+                <span key={img.id} className="attachment-chip image-chip" title={img.name}>
                   <img
                     src={`data:${img.mimeType};base64,${img.dataBase64}`}
                     alt={img.name}
                     className="attachment-thumb"
                   />
-                  {img.name}
+                  <span className="attachment-label">{img.name}</span>
                   <button
                     type="button"
                     className="attachment-remove"
+                    title={`Remove ${img.name}`}
                     aria-label={`Remove ${img.name}`}
                     onClick={() => onRemoveImage(img.id)}
                   >
@@ -914,11 +916,14 @@ export const Composer = memo(function Composer({
               ))}
               {quotes.map((q) => (
                 <span key={q.id} className="attachment-chip quote-chip" title={q.text}>
-                  <Quote size={11} />
-                  {q.filePath ? `${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}` : q.source}
+                  <Quote size={11} className="attachment-quote-ico" />
+                  <span className="attachment-label">
+                    {q.filePath ? `${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}` : q.source}
+                  </span>
                   <button
                     type="button"
                     className="attachment-remove"
+                    title="Remove quote"
                     aria-label="Remove quote"
                     onClick={() => onRemoveQuote(q.id)}
                   >

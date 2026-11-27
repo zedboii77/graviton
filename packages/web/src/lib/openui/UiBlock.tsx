@@ -131,12 +131,13 @@ const UI_BLOCK_KIT_CSS = `
 }
 .oc-ui-stat-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr));
+  gap: 10px;
 }
 .oc-ui-stat-grid > .oc-ui-stat {
   width: 100%;
   min-width: 0;
+  overflow: hidden;
 }
 .oc-box {
   box-sizing: border-box;
@@ -302,6 +303,8 @@ const UI_BLOCK_KIT_CSS = `
   align-items: center;
   gap: 4px;
   width: fit-content;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 2px 8px;
   border-radius: 999px;
   background: var(--oc-tile-inset-bg);
@@ -528,13 +531,18 @@ const UI_BLOCK_KIT_CSS = `
 .oc-ui-stat {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 4px;
   width: fit-content;
+  max-width: 100%;
   min-width: 10rem;
+  overflow: hidden;
 }
 .oc-ui-stat-label {
   font-size: 12px;
   color: var(--text-muted);
+  max-width: 100%;
+  overflow-wrap: break-word;
 }
 .oc-ui-stat-value {
   font-size: 26px;
@@ -543,6 +551,21 @@ const UI_BLOCK_KIT_CSS = `
   letter-spacing: -0.015em;
   font-variant-numeric: tabular-nums;
   color: var(--text-primary);
+  max-width: 100%;
+  overflow-wrap: break-word;
+}
+.oc-ui-stat > .oc-badge {
+  align-items: flex-start;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 7px;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.oc-ui-stat > .oc-badge > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 .oc-ui-progress {
   display: flex;
