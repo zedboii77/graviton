@@ -7,6 +7,7 @@ import {
   Code2,
   Copy,
   Cpu,
+  Download,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -37,8 +38,10 @@ import {
   type OpenAiWebSearchProvider,
   type RuntimeStatus,
   type ToolPermissionPreset,
+  type UpdatesStatus,
   type WorkspaceProject,
 } from '@graviton/shared';
+import { api } from '../lib/api';
 import type { FontSizeScale, UiDensity, UiPreferences } from '../lib/ui-prefs';
 import { GoogleSignIn } from './GoogleSignIn';
 import { OpenAiModelManager } from './OpenAiModelManager';
@@ -76,6 +79,8 @@ export interface SettingsModalProps {
   initialTab?: SettingsTab;
   onClose: () => void;
   runtime: RuntimeStatus | null;
+  updatesStatus?: UpdatesStatus | null;
+  onUpdatesStatusChange?: (status: UpdatesStatus) => void;
   cliSettings: AntigravityCliSettings;
   workspaces: WorkspaceProject[];
   hasGeminiApiKey?: boolean;
@@ -403,6 +408,8 @@ export function SettingsModal({
   initialTab,
   onClose,
   runtime,
+  updatesStatus: externalUpdatesStatus,
+  onUpdatesStatusChange,
   cliSettings,
   workspaces,
   hasGeminiApiKey,
@@ -435,10 +442,18 @@ export function SettingsModal({
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'account');
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
-  // Runtime / CLI state
+  // Runtime / CLI & Updates state
   const [agyBin, setAgyBin] = useState(runtime?.agyPath ?? '');
   const [driverBusy, setDriverBusy] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [localUpdates, setLocalUpdates] = useState<UpdatesStatus | null>(null);
+  const [updateSettingsBusy, setUpdateSettingsBusy] = useState(false);
+  const updates = externalUpdatesStatus ?? localUpdates;
+
+  const applyUpdates = (next: UpdatesStatus) => {
+    setLocalUpdates(next);
+    onUpdatesStatusChange?.(next);
+  };
 
   // Account & Auth state
   const [gcpProjectInput, setGcpProjectInput] = useState(gcpProject ?? '');
@@ -451,6 +466,8 @@ export function SettingsModal({
   const [signInProfileId, setSignInProfileId] = useState<string>(
     runtime?.activeProfileId ?? 'default',
   );
+  const [signInPanelOpen, setSignInPanelOpen] = useState(false);
+  const [signInFlowActive, setSignInFlowActive] = useState(false);
   const [renamingProfileId, setRenamingProfileId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
 
@@ -519,7 +536,7 @@ export function SettingsModal({
     setOaiWebSearchApiKey('');
   };
 
-  // Pick initial tab on modal open
+  // Pick initial tab on modal open and load current updates/sign-in status
   useEffect(() => {
     if (!open) return;
     if (initialTab) {
@@ -529,6 +546,29 @@ export function SettingsModal({
     } else {
       setActiveTab('account');
     }
+    setSignInPanelOpen(false);
+    let alive = true;
+    api
+      .getUpdatesStatus()
+      .then((st) => {
+        if (alive) applyUpdates(st);
+      })
+      .catch(() => undefined);
+    api
+      .googleSignInStatus()
+      .then((st) => {
+        if (!alive) return;
+        const inProgress = ['starting', 'awaiting-code', 'verifying'].includes(st.phase);
+        setSignInFlowActive(inProgress);
+        if (inProgress) {
+          setSignInPanelOpen(true);
+          if (st.profileId) setSignInProfileId(st.profileId);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
   }, [open, initialTab]);
 
   useEffect(() => {
@@ -860,6 +900,88 @@ export function SettingsModal({
   const runtimeNeedsAttention = Boolean(
     runtime && (!runtime.agyInstalled || runtime.agyVersionWarning),
   );
+  const updatesAvailableCount =
+    (updates?.agy.updateAvailable ? 1 : 0) + (updates?.graviton.updateAvailable ? 1 : 0);
+
+  const isProfileSignedIn = (p: AccountProfileSummary): boolean => {
+    if (p.active && runtime?.authRequired) return false;
+    return Boolean(p.lastSignedInAt || p.accountTier || (p.active && !runtime?.authRequired));
+  };
+
+  const showSignInPanel = Boolean(runtime?.authRequired) || signInPanelOpen || signInFlowActive;
+
+  const handleCheckUpdates = async () => {
+    setFeedback(null);
+    try {
+      const next = await api.checkForUpdates();
+      applyUpdates(next);
+      const avail =
+        (next.agy.updateAvailable ? 1 : 0) + (next.graviton.updateAvailable ? 1 : 0);
+      setFeedback({
+        kind: 'ok',
+        text:
+          avail > 0
+            ? `${avail} update${avail === 1 ? '' : 's'} available.`
+            : 'Both Antigravity CLI and Graviton are up to date.',
+      });
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to check for updates',
+      });
+    }
+  };
+
+  const handleToggleAutoUpdate = async (patch: {
+    autoUpdateAgy?: boolean;
+    autoUpdateGraviton?: boolean;
+  }) => {
+    setUpdateSettingsBusy(true);
+    setFeedback(null);
+    try {
+      const next = await api.saveUpdateSettings(patch);
+      applyUpdates(next);
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to save auto-update preference',
+      });
+    } finally {
+      setUpdateSettingsBusy(false);
+    }
+  };
+
+  const handleApplyUpdate = async (target: 'agy' | 'graviton') => {
+    setFeedback(null);
+    try {
+      const next = await api.applyUpdate(target);
+      applyUpdates(next);
+      if (target === 'agy') {
+        setFeedback({
+          kind: 'ok',
+          text: next.agy.currentVersion
+            ? `Antigravity CLI updated to v${next.agy.currentVersion}.`
+            : 'Antigravity CLI updated.',
+        });
+      } else {
+        setFeedback({
+          kind: 'ok',
+          text: next.graviton.restarting
+            ? 'Graviton updated and rebuilt. Restarting service in a few seconds…'
+            : 'Graviton updated and rebuilt. Restart the server to load the new build.',
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : `Failed to update ${target}`,
+      });
+      void api
+        .getUpdatesStatus()
+        .then(applyUpdates)
+        .catch(() => undefined);
+    }
+  };
 
   const handleCreateProfile = async () => {
     const trimmed = newProfileName.trim();
@@ -870,6 +992,7 @@ export function SettingsModal({
       const created = await onCreateProfile(trimmed);
       setNewProfileName('');
       setSignInProfileId(created.id);
+      setSignInPanelOpen(true);
       setFeedback({
         kind: 'ok',
         text: `Added isolated account profile "${created.name}". Sign in below to connect it.`,
@@ -1047,8 +1170,20 @@ export function SettingsModal({
     if (tabId === 'workspaces' && workspaces.length > 0) {
       return <span className="settings-nav-pill">{workspaces.length}</span>;
     }
-    if (tabId === 'runtime' && runtimeNeedsAttention) {
-      return <span className="settings-nav-dot warn" title="Attention needed" aria-hidden="true" />;
+    if (tabId === 'runtime') {
+      if (runtimeNeedsAttention) {
+        return <span className="settings-nav-dot warn" title="Attention needed" aria-hidden="true" />;
+      }
+      if (updatesAvailableCount > 0) {
+        return (
+          <span
+            className="settings-nav-pill info"
+            title={`${updatesAvailableCount} update${updatesAvailableCount === 1 ? '' : 's'} available`}
+          >
+            {updatesAvailableCount}
+          </span>
+        );
+      }
     }
     return null;
   };
@@ -1263,7 +1398,9 @@ export function SettingsModal({
                         <ul className="profile-list" aria-label="Google account profiles">
                           {profiles.map((p) => {
                             const isRenaming = renamingProfileId === p.id;
-                            const isSignInTarget = signInProfile?.id === p.id;
+                            const signedIn = isProfileSignedIn(p);
+                            const needsSignInNow = p.active && Boolean(runtime?.authRequired);
+                            const isSignInTarget = showSignInPanel && signInProfile?.id === p.id;
                             return (
                               <li
                                 key={p.id}
@@ -1316,12 +1453,14 @@ export function SettingsModal({
                                       )}
                                     </div>
                                   )}
-                                  <div className="profile-row-sub">
-                                    {p.lastSignedInAt
-                                      ? `Signed in ${new Date(p.lastSignedInAt).toLocaleDateString()}`
-                                      : p.active && !runtime?.authRequired
-                                        ? 'Signed in'
-                                        : 'Not signed in yet'}
+                                  <div className={`profile-row-sub${needsSignInNow ? ' warn' : ''}`}>
+                                    {needsSignInNow
+                                      ? 'Sign-in required'
+                                      : p.lastSignedInAt
+                                        ? `Signed in ${new Date(p.lastSignedInAt).toLocaleDateString()}`
+                                        : signedIn
+                                          ? 'Signed in'
+                                          : 'Not signed in yet'}
                                   </div>
                                 </div>
 
@@ -1337,15 +1476,38 @@ export function SettingsModal({
                                         Switch
                                       </button>
                                     )}
-                                    <button
-                                      type="button"
-                                      className={`btn xs ${isSignInTarget ? 'btn-primary' : 'btn-ghost'}`}
-                                      disabled={profileBusy || !runtime?.agyInstalled}
-                                      onClick={() => setSignInProfileId(p.id)}
-                                    >
-                                      <LogIn size={13} />
-                                      <span>Sign in</span>
-                                    </button>
+                                    {!signedIn ? (
+                                      <button
+                                        type="button"
+                                        className={`btn xs ${needsSignInNow ? 'btn-primary' : 'btn-ghost'}`}
+                                        disabled={profileBusy || !runtime?.agyInstalled}
+                                        onClick={() => {
+                                          setSignInProfileId(p.id);
+                                          setSignInPanelOpen(true);
+                                        }}
+                                      >
+                                        <LogIn size={13} />
+                                        <span>Sign in</span>
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        className={`icon-btn xs${isSignInTarget ? ' active' : ''}`}
+                                        title={`Re-authenticate ${p.name}`}
+                                        aria-label={`Re-authenticate ${p.name}`}
+                                        disabled={profileBusy || !runtime?.agyInstalled}
+                                        onClick={() => {
+                                          if (isSignInTarget && !runtime?.authRequired && !signInFlowActive) {
+                                            setSignInPanelOpen(false);
+                                          } else {
+                                            setSignInProfileId(p.id);
+                                            setSignInPanelOpen(true);
+                                          }
+                                        }}
+                                      >
+                                        <LogIn size={13} />
+                                      </button>
+                                    )}
                                     {onRenameProfile && (
                                       <button
                                         type="button"
@@ -1412,25 +1574,49 @@ export function SettingsModal({
                       </div>
                     </SettingsGroup>
 
-                    <SettingsGroup
-                      title={
-                        signInProfile
-                          ? `Sign in "${signInProfile.name}" with Google`
-                          : 'Remote Google sign-in'
-                      }
-                      desc="Open the link on any device, authorize Google, and paste the code back here."
-                    >
-                      <div className="settings-row stacked">
-                        <GoogleSignIn
-                          profileId={signInProfile?.id}
-                          profileName={signInProfile?.name}
-                          disabled={!runtime?.agyInstalled}
-                          onSignedIn={async () => {
-                            await onSignedIn?.();
-                          }}
-                        />
-                      </div>
-                    </SettingsGroup>
+                    {showSignInPanel && (
+                      <SettingsGroup
+                        title={
+                          signInProfile
+                            ? `Sign in "${signInProfile.name}" with Google`
+                            : 'Remote Google sign-in'
+                        }
+                        desc="Open the link on any device, authorize Google, and paste the code back here."
+                        action={
+                          !runtime?.authRequired && !signInFlowActive ? (
+                            <button
+                              type="button"
+                              className="icon-btn xs"
+                              aria-label="Hide sign-in panel"
+                              title="Hide"
+                              onClick={() => setSignInPanelOpen(false)}
+                            >
+                              <X size={14} />
+                            </button>
+                          ) : undefined
+                        }
+                      >
+                        <div className="settings-row stacked">
+                          <GoogleSignIn
+                            profileId={signInProfile?.id}
+                            profileName={signInProfile?.name}
+                            disabled={!runtime?.agyInstalled}
+                            onPhaseChange={(phase) => {
+                              setSignInFlowActive(
+                                phase === 'starting' ||
+                                  phase === 'awaiting-code' ||
+                                  phase === 'verifying',
+                              );
+                            }}
+                            onSignedIn={async () => {
+                              await onSignedIn?.();
+                              setSignInFlowActive(false);
+                              setSignInPanelOpen(false);
+                            }}
+                          />
+                        </div>
+                      </SettingsGroup>
+                    )}
                   </>
                 )}
 
@@ -2625,6 +2811,198 @@ export function SettingsModal({
                     <span>{runtime.authHint}</span>
                   </div>
                 )}
+
+                <SettingsGroup
+                  title="Updates"
+                  desc={
+                    updates?.lastCheckedAt
+                      ? `Last checked ${new Date(updates.lastCheckedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. Auto-updates only run while idle.`
+                      : 'Check for new releases and configure idle-safe automatic updates.'
+                  }
+                  action={
+                    <button
+                      type="button"
+                      className="btn btn-ghost xs"
+                      disabled={
+                        Boolean(updates?.checking) ||
+                        Boolean(updates?.agy.updating) ||
+                        Boolean(updates?.graviton.updating)
+                      }
+                      onClick={() => void handleCheckUpdates()}
+                    >
+                      <RefreshCw size={13} className={updates?.checking ? 'spin' : ''} />
+                      <span>{updates?.checking ? 'Checking…' : 'Check for updates'}</span>
+                    </button>
+                  }
+                >
+                  <SettingsRow
+                    label="Antigravity CLI (agy)"
+                    help={
+                      updates?.agy.error ? (
+                        <span className="settings-update-err">{updates.agy.error}</span>
+                      ) : updates?.agy.updateAvailable && updates.agy.latestVersion ? (
+                        <span className="settings-update-avail">
+                          v{updates.agy.currentVersion ?? runtime?.agyVersion ?? '?'} → v
+                          {updates.agy.latestVersion} available
+                        </span>
+                      ) : updates?.agy.lastCheckedAt ? (
+                        `v${updates.agy.currentVersion ?? runtime?.agyVersion ?? '—'} · Up to date`
+                      ) : (
+                        runtime?.agyVersion ? `v${runtime.agyVersion}` : 'Not installed'
+                      )
+                    }
+                  >
+                    {updates?.agy.updateAvailable ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary xs"
+                        disabled={updates.agy.updating || updates.checking}
+                        onClick={() => void handleApplyUpdate('agy')}
+                      >
+                        {updates.agy.updating ? (
+                          <RefreshCw size={13} className="spin" />
+                        ) : (
+                          <Download size={13} />
+                        )}
+                        <span>
+                          {updates.agy.updating
+                            ? 'Updating…'
+                            : `Update to v${updates.agy.latestVersion}`}
+                        </span>
+                      </button>
+                    ) : (
+                      <span className={`badge ${updates?.agy.lastCheckedAt && !updates?.agy.error ? 'badge-ok' : ''}`}>
+                        {updates?.agy.updating
+                          ? 'Updating…'
+                          : updates?.agy.lastCheckedAt && !updates?.agy.error
+                            ? 'Up to date'
+                            : runtime?.agyVersion ?? '—'}
+                      </span>
+                    )}
+                  </SettingsRow>
+
+                  <SettingsRow
+                    label="Graviton"
+                    help={
+                      updates?.graviton.error ? (
+                        <span className="settings-update-err">{updates.graviton.error}</span>
+                      ) : updates?.graviton.restarting ? (
+                        <span className="settings-update-avail">
+                          Updated and rebuilt — restarting service…
+                        </span>
+                      ) : updates?.graviton.updateAvailable ? (
+                        <span className="settings-update-avail">
+                          {updates.graviton.behindCount ?? 1} new commit
+                          {(updates.graviton.behindCount ?? 1) === 1 ? '' : 's'}
+                          {updates.graviton.latestCommit ? ` (${updates.graviton.latestCommit})` : ''}
+                          {updates.graviton.latestSummary ? ` · ${updates.graviton.latestSummary}` : ''}
+                          {!updates.graviton.canUpdate && updates.graviton.cannotUpdateReason
+                            ? ` — ${updates.graviton.cannotUpdateReason}`
+                            : ''}
+                        </span>
+                      ) : updates?.graviton.lastCheckedAt ? (
+                        [
+                          `v${updates.graviton.currentVersion}`,
+                          updates.graviton.currentCommit ? `(${updates.graviton.currentCommit})` : '',
+                          updates.graviton.branch ? `on ${updates.graviton.branch}` : '',
+                          updates.graviton.aheadCount && updates.graviton.aheadCount > 0
+                            ? `· ${updates.graviton.aheadCount} ahead`
+                            : '· Up to date',
+                          updates.graviton.dirty ? '· Local changes' : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' ')
+                      ) : (
+                        updates?.graviton.currentVersion
+                          ? `v${updates.graviton.currentVersion}`
+                          : 'Click Check for updates to compare against upstream.'
+                      )
+                    }
+                  >
+                    {updates?.graviton.updateAvailable ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary xs"
+                        disabled={
+                          !updates.graviton.canUpdate ||
+                          updates.graviton.updating ||
+                          updates.checking
+                        }
+                        title={updates.graviton.cannotUpdateReason}
+                        onClick={() => void handleApplyUpdate('graviton')}
+                      >
+                        {updates.graviton.updating ? (
+                          <RefreshCw size={13} className="spin" />
+                        ) : (
+                          <Download size={13} />
+                        )}
+                        <span>
+                          {updates.graviton.updating ? 'Updating…' : 'Update & rebuild'}
+                        </span>
+                      </button>
+                    ) : (
+                      <span
+                        className={`badge ${
+                          updates?.graviton.lastCheckedAt && !updates?.graviton.error
+                            ? 'badge-ok'
+                            : ''
+                        }`}
+                      >
+                        {updates?.graviton.updating
+                          ? 'Updating…'
+                          : updates?.graviton.restarting
+                            ? 'Restarting…'
+                            : updates?.graviton.lastCheckedAt && !updates?.graviton.error
+                              ? 'Up to date'
+                              : updates?.graviton.currentVersion
+                                ? `v${updates.graviton.currentVersion}`
+                                : '—'}
+                      </span>
+                    )}
+                  </SettingsRow>
+
+                  <label className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Auto-update Antigravity CLI</div>
+                      <div className="settings-row-help">
+                        Checks every 6 hours and runs <code>agy update</code> automatically while no sessions are active.
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        aria-label="Auto-update Antigravity CLI"
+                        checked={Boolean(updates?.settings.autoUpdateAgy)}
+                        disabled={updateSettingsBusy}
+                        onChange={(e) =>
+                          void handleToggleAutoUpdate({ autoUpdateAgy: e.target.checked })
+                        }
+                      />
+                    </div>
+                  </label>
+
+                  <label className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Auto-update Graviton</div>
+                      <div className="settings-row-help">
+                        Fast-forwards from upstream, rebuilds, and restarts automatically when idle (skipped if working tree has local edits).
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        aria-label="Auto-update Graviton"
+                        checked={Boolean(updates?.settings.autoUpdateGraviton)}
+                        disabled={updateSettingsBusy}
+                        onChange={(e) =>
+                          void handleToggleAutoUpdate({ autoUpdateGraviton: e.target.checked })
+                        }
+                      />
+                    </div>
+                  </label>
+                </SettingsGroup>
 
                 <SettingsGroup
                   title="Binary & paths"

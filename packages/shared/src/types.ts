@@ -454,6 +454,51 @@ export interface RuntimeStatus {
   platform: string;
 }
 
+export interface UpdateSettings {
+  autoUpdateAgy: boolean;
+  autoUpdateGraviton: boolean;
+}
+
+export interface AgyUpdateInfo {
+  installed: boolean;
+  currentVersion?: string;
+  latestVersion?: string;
+  updateAvailable: boolean;
+  updating: boolean;
+  lastCheckedAt?: number;
+  lastUpdatedAt?: number;
+  error?: string;
+}
+
+export interface GravitonUpdateInfo {
+  currentVersion: string;
+  latestVersion?: string;
+  source: 'git' | 'package';
+  branch?: string;
+  currentCommit?: string;
+  latestCommit?: string;
+  latestSummary?: string;
+  behindCount?: number;
+  aheadCount?: number;
+  dirty?: boolean;
+  updateAvailable: boolean;
+  canUpdate: boolean;
+  cannotUpdateReason?: string;
+  updating: boolean;
+  restarting?: boolean;
+  lastCheckedAt?: number;
+  lastUpdatedAt?: number;
+  error?: string;
+}
+
+export interface UpdatesStatus {
+  settings: UpdateSettings;
+  checking: boolean;
+  lastCheckedAt?: number;
+  agy: AgyUpdateInfo;
+  graviton: GravitonUpdateInfo;
+}
+
 export type QuotaWindow = '5h' | 'weekly' | 'other';
 
 export interface QuotaBucket {
@@ -551,6 +596,7 @@ export type ServerEvent =
   | { type: 'secret:requested'; request: PendingSecretRequest }
   | { type: 'secret:updated'; request: PendingSecretRequest }
   | { type: 'secret:resolved'; sessionId: string; requestId: string }
+  | { type: 'updates:status'; updates: UpdatesStatus }
   | { type: 'terminal:output'; terminalId: string; data: string; stream: 'stdout' | 'stderr' | 'system' }
   | { type: 'terminal:exit'; terminalId: string; code: number | null };
 

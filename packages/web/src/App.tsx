@@ -32,6 +32,7 @@ import {
   type ThinkingBlock,
   type ToolCallDetails,
   type ToolCallItem,
+  type UpdatesStatus,
   type WorkspaceProject,
   type WorkspaceStats,
 } from '@graviton/shared';
@@ -390,6 +391,7 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined);
+  const [updatesStatus, setUpdatesStatus] = useState<UpdatesStatus | null>(null);
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -1003,6 +1005,9 @@ export function App() {
         case 'connected':
           setRuntime(evt.runtime);
           if (evt.runtime.authMethod) setAuthMethod(evt.runtime.authMethod);
+          break;
+        case 'updates:status':
+          setUpdatesStatus(evt.updates);
           break;
         case 'session:updated': {
           flushDeltaBuffer();
@@ -3161,6 +3166,8 @@ export function App() {
               initialTab={settingsTab}
               onClose={handleCloseSettings}
               runtime={runtime}
+              updatesStatus={updatesStatus}
+              onUpdatesStatusChange={setUpdatesStatus}
               cliSettings={cliSettings}
               workspaces={workspaces}
               hasGeminiApiKey={hasGeminiApiKey}

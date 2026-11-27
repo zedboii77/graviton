@@ -10,13 +10,21 @@ export interface GoogleSignInProps {
   profileName?: string;
   /** Called once agy confirms the sign-in, so the app can refresh runtime status. */
   onSignedIn: () => Promise<void> | void;
+  /** Notifies parent when the sign-in flow phase changes. */
+  onPhaseChange?: (phase: GoogleSignInStatus['phase'], activeProfileId?: string) => void;
   disabled?: boolean;
 }
 
 const IDLE: GoogleSignInStatus = { phase: 'idle' };
 
 /** Sign in with a Google account from any device: open the link, paste the code Google shows. */
-export function GoogleSignIn({ profileId, profileName, onSignedIn, disabled }: GoogleSignInProps) {
+export function GoogleSignIn({
+  profileId,
+  profileName,
+  onSignedIn,
+  onPhaseChange,
+  disabled,
+}: GoogleSignInProps) {
   const [status, setStatus] = useState<GoogleSignInStatus>(IDLE);
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
@@ -30,6 +38,7 @@ export function GoogleSignIn({ profileId, profileName, onSignedIn, disabled }: G
   const apply = useCallback(
     (next: GoogleSignInStatus) => {
       setStatus(next);
+      onPhaseChange?.(next.phase, next.profileId);
       if (
         next.phase === 'success' &&
         (!profileId || !next.profileId || next.profileId === profileId) &&
@@ -40,7 +49,7 @@ export function GoogleSignIn({ profileId, profileName, onSignedIn, disabled }: G
         void Promise.resolve(onSignedIn()).catch(() => undefined);
       }
     },
-    [onSignedIn, profileId],
+    [onPhaseChange, onSignedIn, profileId],
   );
 
   // Pick up a flow that is already running (for example after a page reload).

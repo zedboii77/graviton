@@ -1,0 +1,199 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type { UpdatesStatus } from '@graviton/shared';
+import {
+  UpdateService,
+  detectAgyManifestPlatform,
+  type CommandRunner,
+} from '../services/update-service.js';
+import { startServer } from '../index.js';
+import { writeFakeAgy } from './fake-agy.js';
+
+describe('UpdateService (agy CLI & Graviton check + auto-update)', () => {
+  it('detects release manifest platforms accurately', () => {
+    assert.equal(detectAgyManifestPlatform('linux', 'x64', false), 'linux_amd64');
+    assert.equal(detectAgyManifestPlatform('linux', 'arm64', true), 'linux_arm64_musl');
+    assert.equal(detectAgyManifestPlatform('darwin', 'arm64'), 'darwin_arm64');
+    assert.equal(detectAgyManifestPlatform('win32', 'x64'), 'windows_amd64');
+  });
+
+  it('checks agy manifest and Graviton git upstream, runs updates, and honors idle-only auto-update', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'gc-upd-unit-'));
+    await mkdir(path.join(tmp, '.git'), { recursive: true });
+    await writeFile(path.join(tmp, 'package.json'), JSON.stringify({ name: 'graviton', version: '0.1.0' }), 'utf8');
+
+    let installedAgyVersion = '1.5.15';
+    let busy = true;
+    let behind = 2;
+    let dirty = false;
+    let restarted = false;
+    let agyRefreshed = 0;
+    const executedCmds: string[] = [];
+
+    const mockRun: CommandRunner = async (cmd, args) => {
+      executedCmds.push(`${cmd} ${args.join(' ')}`);
+      if (cmd === 'agy' && args[0] === 'update') {
+        installedAgyVersion = '1.5.18';
+        return { stdout: 'Updated to 1.5.18\n', stderr: '' };
+      }
+      if (cmd === 'git') {
+        const sub = args.join(' ');
+        if (sub === 'rev-parse --abbrev-ref HEAD') return { stdout: 'main\n', stderr: '' };
+        if (sub === 'rev-parse --short HEAD') return { stdout: behind > 0 ? 'aaa1111\n' : 'bbb2222\n', stderr: '' };
+        if (sub === 'rev-parse HEAD') return { stdout: 'aaa11110000\n', stderr: '' };
+        if (sub === 'status --porcelain') return { stdout: dirty ? ' M README.md\n' : '', stderr: '' };
+        if (sub.includes('@{u}') && args[0] === 'rev-parse' && args.includes('--symbolic-full-name')) {
+          return { stdout: 'origin/main\n', stderr: '' };
+        }
+        if (args[0] === 'fetch') return { stdout: '', stderr: '' };
+        if (args[0] === 'rev-list') return { stdout: `0\t${behind}\n`, stderr: '' };
+        if (sub === 'rev-parse --short @{u}') return { stdout: 'bbb2222\n', stderr: '' };
+        if (args[0] === 'log') return { stdout: 'Add new awesome feature\n', stderr: '' };
+        if (args[0] === 'show') return { stdout: JSON.stringify({ name: 'graviton', version: '0.1.1' }), stderr: '' };
+        if (args[0] === 'pull') {
+          behind = 0;
+          return { stdout: 'Fast-forward\n', stderr: '' };
+        }
+        if (args[0] === 'diff') return { stdout: 'packages/server/src/index.ts\n', stderr: '' };
+      }
+      if (cmd === 'npm' && args[0] === 'run' && args[1] === 'build') {
+        return { stdout: 'built ok\n', stderr: '' };
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`);
+    };
+
+    const mockFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ version: '1.5.18', url: 'https://example.com/agy', sha512: 'abc' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    const svc = new UpdateService({
+      repoRoot: tmp,
+      disableScheduler: true,
+      getAgyBin: () => 'agy',
+      getAgyVersion: () => installedAgyVersion,
+      isAgyInstalled: () => true,
+      isBusy: () => busy,
+      onAgyUpdated: async () => {
+        agyRefreshed++;
+      },
+      fetchImpl: mockFetch,
+      runCommand: mockRun,
+      scheduleRestart: async () => {
+        restarted = true;
+        return true;
+      },
+    });
+
+    try {
+      // 1. Check detects both updates
+      const checked = await svc.checkNow();
+      assert.equal(checked.agy.currentVersion, '1.5.15');
+      assert.equal(checked.agy.latestVersion, '1.5.18');
+      assert.equal(checked.agy.updateAvailable, true);
+      assert.equal(checked.graviton.updateAvailable, true);
+      assert.equal(checked.graviton.behindCount, 2);
+      assert.equal(checked.graviton.canUpdate, true);
+      assert.equal(checked.graviton.latestSummary, 'Add new awesome feature');
+
+      // 2. Auto-update cycle does NOT apply while sessions are busy
+      await svc.updateSettings({ autoUpdateAgy: true, autoUpdateGraviton: true });
+      await svc.runAutoUpdateCycle();
+      assert.equal(installedAgyVersion, '1.5.15');
+      assert.equal(behind, 2);
+      assert.equal(restarted, false);
+
+      // 3. Dirty working tree blocks Graviton update cleanly
+      dirty = true;
+      const dirtyCheck = await svc.checkNow();
+      assert.equal(dirtyCheck.graviton.canUpdate, false);
+      assert.match(dirtyCheck.graviton.cannotUpdateReason ?? '', /uncommitted changes/i);
+      dirty = false;
+
+      // 4. Once idle, auto-update applies both agy update and Graviton pull + build + restart
+      busy = false;
+      await svc.runAutoUpdateCycle();
+      assert.equal(installedAgyVersion, '1.5.18');
+      assert.equal(agyRefreshed, 1);
+      assert.equal(behind, 0);
+      assert.equal(restarted, true);
+      assert.ok(executedCmds.includes('agy update'));
+      assert.ok(executedCmds.includes('git pull --ff-only'));
+      assert.ok(executedCmds.includes('npm run build'));
+
+      const finalStatus = svc.getStatus();
+      assert.equal(finalStatus.agy.updateAvailable, false);
+      assert.equal(finalStatus.graviton.updateAvailable, false);
+      assert.equal(finalStatus.graviton.restarting, true);
+    } finally {
+      svc.dispose();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('persists auto-update switches across server restarts via HTTP API', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'gc-upd-http-'));
+    const ws = path.join(tmp, 'ws');
+    const dataDir = path.join(tmp, 'data');
+    await mkdir(ws);
+    const fakeBin = await writeFakeAgy(tmp);
+
+    let srv = await startServer({
+      port: 0,
+      host: '127.0.0.1',
+      defaultCwd: ws,
+      dataDir,
+      agyBin: fakeBin,
+      userHome: tmp,
+    });
+    try {
+      let base = `http://127.0.0.1:${srv.port}`;
+
+      const initRes = await fetch(`${base}/api/runtime/updates`);
+      assert.equal(initRes.status, 200);
+      const initStatus = (await initRes.json()) as UpdatesStatus;
+      assert.equal(initStatus.settings.autoUpdateAgy, false);
+      assert.equal(initStatus.settings.autoUpdateGraviton, false);
+
+      const putRes = await fetch(`${base}/api/runtime/updates/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoUpdateAgy: true, autoUpdateGraviton: true }),
+      });
+      assert.equal(putRes.status, 200);
+      const updated = (await putRes.json()) as UpdatesStatus;
+      assert.equal(updated.settings.autoUpdateAgy, true);
+      assert.equal(updated.settings.autoUpdateGraviton, true);
+
+      // Invalid target rejected with 400
+      const badApply = await fetch(`${base}/api/runtime/updates/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'unknown' }),
+      });
+      assert.equal(badApply.status, 400);
+
+      // Restart server and verify persisted auto-update switches survive
+      await srv.close();
+      srv = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        defaultCwd: ws,
+        dataDir,
+        agyBin: fakeBin,
+        userHome: tmp,
+      });
+      base = `http://127.0.0.1:${srv.port}`;
+      const afterRestart = (await (await fetch(`${base}/api/runtime/updates`)).json()) as UpdatesStatus;
+      assert.equal(afterRestart.settings.autoUpdateAgy, true);
+      assert.equal(afterRestart.settings.autoUpdateGraviton, true);
+    } finally {
+      await srv.close();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+});

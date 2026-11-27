@@ -24,6 +24,8 @@ import type {
   SessionSummary,
   SkillDescriptor,
   ToolCallDetails,
+  UpdateSettings,
+  UpdatesStatus,
   WorkspaceProject,
   WorkspaceStats,
 } from '@graviton/shared';
@@ -90,6 +92,22 @@ export const api = {
     request<AccountQuotaSnapshot>(
       refresh ? '/api/runtime/quota?refresh=1' : '/api/runtime/quota',
     ),
+  getUpdatesStatus: () => request<UpdatesStatus>('/api/runtime/updates'),
+  checkForUpdates: () =>
+    request<UpdatesStatus>('/api/runtime/updates/check', {
+      method: 'POST',
+      body: '{}',
+    }),
+  saveUpdateSettings: (settings: Partial<UpdateSettings>) =>
+    request<UpdatesStatus>('/api/runtime/updates/settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+  applyUpdate: (target: 'agy' | 'graviton') =>
+    request<UpdatesStatus>('/api/runtime/updates/apply', {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    }),
   refreshRuntime: () =>
     request<RuntimeStatus>('/api/runtime/refresh', {
       method: 'POST',

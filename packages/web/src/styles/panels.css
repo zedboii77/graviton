@@ -396,6 +396,17 @@ summary::-webkit-details-marker { display: none; }
   background: var(--ok-soft);
   color: var(--ok);
 }
+.settings-nav-pill.info {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.settings-update-avail {
+  color: var(--accent);
+  font-weight: 500;
+}
+.settings-update-err {
+  color: var(--danger);
+}
 
 .modal-card.settings-modal .settings-body {
   flex: 1;
@@ -769,6 +780,10 @@ label.settings-row { cursor: pointer; }
 .profile-row-sub {
   font-size: 12px;
   color: var(--text-muted);
+}
+.profile-row-sub.warn {
+  color: var(--warn);
+  font-weight: 500;
 }
 .profile-row-actions {
   flex: none;

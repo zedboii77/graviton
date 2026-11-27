@@ -23,6 +23,7 @@ import {
   type SecretAnswerPayload,
   type ServerEvent,
   type Session,
+  type UpdateSettings,
 } from '@graviton/shared';
 import {
   getAgySettingsPath,
@@ -65,6 +66,7 @@ import {
 } from './services/web-search.js';
 import { ProfileRegistry, ProfileRegistryError } from './services/profile-registry.js';
 import { QuotaService } from './services/quota-service.js';
+import { UpdateService } from './services/update-service.js';
 import { WorkspaceService } from './services/workspace-service.js';
 import { TerminalService } from './services/terminal-service.js';
 import { SessionManager, toCompactSession } from './services/session-manager.js';
@@ -226,6 +228,8 @@ interface PersistedRuntimeSettings {
   openaiProvider?: PersistedOpenAiSettings;
   /** Live ACP-observed model context windows keyed by scope (`<authMethod>:<profileId>`) then canonical model ID. */
   observedContextWindows?: Record<string, Record<string, number>>;
+  /** Persisted auto-update preferences for Antigravity CLI and Graviton. */
+  updates?: Partial<UpdateSettings>;
 }
 
 const SAFE_HEADER_NAME_RE = /^[A-Za-z0-9-]{1,64}$/;
@@ -358,6 +362,13 @@ async function loadRuntimeSettings(dataDir: string): Promise<PersistedRuntimeSet
     }
     const observed = sanitizeObservedContextWindows(parsed.observedContextWindows);
     if (observed) out.observedContextWindows = observed;
+    if (parsed.updates && typeof parsed.updates === 'object' && !Array.isArray(parsed.updates)) {
+      const u = parsed.updates as Record<string, unknown>;
+      const cleanUpdates: Partial<UpdateSettings> = {};
+      if (typeof u.autoUpdateAgy === 'boolean') cleanUpdates.autoUpdateAgy = u.autoUpdateAgy;
+      if (typeof u.autoUpdateGraviton === 'boolean') cleanUpdates.autoUpdateGraviton = u.autoUpdateGraviton;
+      if (Object.keys(cleanUpdates).length > 0) out.updates = cleanUpdates;
+    }
     return out;
   } catch {
     return {};
@@ -470,6 +481,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       () => saveProviderCredentials(config.dataDir, snapshot),
     );
     return providerCredsPersistQueue;
+  };
+  let updateSettings: UpdateSettings = {
+    autoUpdateAgy: Boolean(persisted.updates?.autoUpdateAgy),
+    autoUpdateGraviton: Boolean(persisted.updates?.autoUpdateGraviton),
   };
   const observedContextWindows: Record<string, Record<string, number>> =
     persisted.observedContextWindows ?? {};
@@ -610,6 +625,9 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
               Object.entries(observedContextWindows).map(([scope, map]) => [scope, { ...map }]),
             ),
           }
+        : {}),
+      ...(updateSettings.autoUpdateAgy || updateSettings.autoUpdateGraviton
+        ? { updates: { ...updateSettings } }
         : {}),
     };
     const next = runtimePersistQueue.then(() => saveRuntimeSettings(config.dataDir, snapshot));
@@ -953,6 +971,26 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     onModelContextWindow: recordObservedContextWindow,
   });
   await sessionManager.init();
+  const updateService = new UpdateService({
+    getAgyBin: () => runtime.agyPath ?? config.agyBin,
+    getAgyVersion: () => runtime.agyVersion,
+    isAgyInstalled: () => runtime.agyInstalled,
+    isBusy: () =>
+      sessionManager
+        .listSummaries()
+        .some((s) => s.status === 'running' || s.status === 'waiting_permission'),
+    onAgyUpdated: async () => {
+      await refreshRuntime();
+    },
+    onSettingsChanged: async (next) => {
+      updateSettings = { ...next };
+      await persistRuntimeSettings();
+    },
+    onStatusChanged: (updates) => {
+      broadcast({ type: 'updates:status', updates });
+    },
+    initialSettings: updateSettings,
+  });
   resolveSecretProjectId = async (sessionId, cwd) => {
     const sess = sessionManager.get(sessionId);
     if (sess?.workspaceId) return sess.workspaceId;
@@ -1085,6 +1123,50 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         if (pathname === '/api/runtime/quota' && method === 'GET') {
           const forceRefresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
           sendJson(res, 200, await quotaService.getQuota(forceRefresh));
+          return;
+        }
+
+        // ---- Updates (Antigravity CLI & Graviton) ----
+        if (pathname === '/api/runtime/updates' && method === 'GET') {
+          await sendJson(res, 200, updateService.getStatus());
+          return;
+        }
+
+        if (pathname === '/api/runtime/updates/check' && method === 'POST') {
+          await sendJson(res, 200, await updateService.checkNow());
+          return;
+        }
+
+        if (pathname === '/api/runtime/updates/settings' && method === 'PUT') {
+          const body = await readJsonBody<Partial<UpdateSettings>>(req);
+          const next = await updateService.updateSettings({
+            ...(typeof body.autoUpdateAgy === 'boolean' ? { autoUpdateAgy: body.autoUpdateAgy } : {}),
+            ...(typeof body.autoUpdateGraviton === 'boolean'
+              ? { autoUpdateGraviton: body.autoUpdateGraviton }
+              : {}),
+          });
+          await sendJson(res, 200, next);
+          return;
+        }
+
+        if (pathname === '/api/runtime/updates/apply' && method === 'POST') {
+          const body = await readJsonBody<{ target?: unknown }>(req);
+          if (body.target !== 'agy' && body.target !== 'graviton') {
+            await sendJson(res, 400, { error: "target must be 'agy' or 'graviton'" });
+            return;
+          }
+          try {
+            const next =
+              body.target === 'agy'
+                ? await updateService.updateAgy()
+                : await updateService.updateGraviton();
+            await sendJson(res, 200, next);
+          } catch (err) {
+            await sendJson(res, 400, {
+              error: err instanceof Error ? err.message : 'Update failed',
+              updates: updateService.getStatus(),
+            });
+          }
           return;
         }
 
@@ -2124,6 +2206,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     secretBridge,
     close: async () => {
       serverAbort.abort();
+      updateService.dispose();
       authService.clearSessions();
       secretService.dispose();
       await secretBridge.close();
