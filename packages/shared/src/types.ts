@@ -206,8 +206,8 @@ export interface SubagentPreset {
   model: string;
   /** Optional reasoning effort forwarded to OpenAiGeminiBridge. */
   effort?: ReasoningEffort;
-  /** Default workspace mode when coordinator spawns this preset. */
-  workspace: SubagentWorkspaceMode;
+  /** Optional workspace override for this preset; omit to inherit `defaultWorkspace`. */
+  workspace?: SubagentWorkspaceMode;
   /** Optional standing instructions appended to this worker's system prompt. */
   systemPrompt?: string;
 }

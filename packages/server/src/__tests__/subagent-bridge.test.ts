@@ -727,6 +727,8 @@ test('Stdio subagent-mcp-shim exposes tools without raw model arg and forwards t
     assert.equal(result.isError, false);
     const parsedPayload = JSON.parse(result.content[0]!.text) as Record<string, unknown>;
     assert.equal(parsedPayload.defaultModel, 'deepseek-v4.1-flash-sg');
+    assert.equal(parsedPayload.defaultEffort, 'high');
+    assert.equal(parsedPayload.defaultWorkspace, 'inherit');
     assert.equal(parsedPayload.maxConcurrent, 4);
   } finally {
     child.kill('SIGTERM');
@@ -927,6 +929,188 @@ test('SessionManager attributes subagent worker tokens by worker model ID before
     assert.equal(archivedEntry.tokens, 1500);
   } finally {
     await sm.flush();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('subagent_wait(mode: "any") without names drains already-settled uncollected workers once, and re-drains on follow-up turns', async () => {
+  const tmp = await makeTempDir('graviton-sub-wait-any-');
+  const gates = new Map<string, () => void>();
+  const driver = new MockSubagentDriver(async (call) => {
+    const slot = call.config.sessionId;
+    if (call.prompt.includes('SLOW')) {
+      await new Promise<void>((resolve) => {
+        gates.set(slot, resolve);
+        call.resolveTurn = resolve;
+      });
+    }
+    call.callbacks.onTextDelta(`Done: ${call.prompt}`);
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+
+  const cfg = makeBridgeConfig({ defaultWorkspace: 'inherit' });
+  const oai = makeOpenAiConfig();
+  const service = new SubagentBridgeService({
+    dataDir: tmp,
+    getConfig: () => cfg,
+    getOpenAiConfig: () => oai,
+    getDriver: () => driver,
+    setSessionTarget: () => {},
+    clearSessionTarget: () => {},
+    getParentSession: (id) => ({ id, cwd: tmp, mode: 'auto', activeTurnId: 'turn-1' }),
+    onSubagentUpdate: () => {},
+    onBoardUpdate: () => {},
+    requestParentPermission: async () => ({ optionId: 'allow_once', kind: 'allow_once' }),
+  });
+
+  try {
+    const spawnRes = await service.handleSpawn('p-any', tmp, {
+      workers: [
+        { name: 'fast', preset: 'researcher', brief: 'FAST 1' },
+        { name: 'slow', preset: 'researcher', brief: 'SLOW 1' },
+      ],
+    });
+    const spawned = spawnRes.workers as Array<{ name: string; id: string }>;
+    const slowId = spawned.find((w) => w.name === 'slow')!.id;
+
+    // Wait a tick so `fast` settles BEFORE the coordinator invokes subagent_wait(mode: 'any')
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1. First wait(mode: 'any') without names immediately drains `fast` while `slow` keeps running
+    const first = await service.handleWait('p-any', { mode: 'any' });
+    assert.equal(first.timedOut, false);
+    const firstResults = first.results as Array<{ name: string; response: string }>;
+    assert.deepEqual(
+      firstResults.map((r) => r.name),
+      ['fast'],
+    );
+    assert.equal(firstResults[0]?.response, 'Done: FAST 1');
+    assert.deepEqual(first.stillRunning, ['slow']);
+
+    // 2. Second wait(mode: 'any') without names does NOT re-return `fast`; it waits for `slow`
+    let secondResolved = false;
+    const secondPromise = service.handleWait('p-any', { mode: 'any' }).then((res) => {
+      secondResolved = true;
+      return res;
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(secondResolved, false);
+
+    gates.get(slowId)?.();
+    const second = await secondPromise;
+    assert.equal(second.timedOut, false);
+    const secondResults = second.results as Array<{ name: string; response: string }>;
+    assert.deepEqual(
+      secondResults.map((r) => r.name),
+      ['slow'],
+    );
+    assert.equal(secondResults[0]?.response, 'Done: SLOW 1');
+    assert.deepEqual(second.stillRunning, []);
+
+    // 3. A follow-up turn via subagent_message(wait: false) that settles early is drained again
+    await service.handleMessage('p-any', {
+      name: 'fast',
+      message: 'FAST 2',
+      wait: false,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const third = await service.handleWait('p-any', { mode: 'any' });
+    const thirdResults = third.results as Array<{ name: string; response: string; turnCount: number }>;
+    assert.deepEqual(
+      thirdResults.map((r) => r.name),
+      ['fast'],
+    );
+    assert.equal(thirdResults[0]?.response, 'Done: FAST 2');
+    assert.equal(thirdResults[0]?.turnCount, 2);
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('subagent_board(status) exposes defaultWorkspace/defaultEffort and presets without workspace inherit defaultWorkspace dynamically', async () => {
+  const tmp = await makeTempDir('graviton-sub-board-defaults-');
+  const driver = new MockSubagentDriver(async (call) => {
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+  const oai = makeOpenAiConfig();
+  let cfg = validateSubagentBridgeConfig(
+    {
+      enabled: true,
+      defaultModel: 'deepseek-v4.1-flash-sg',
+      defaultEffort: 'xhigh',
+      defaultWorkspace: 'worktree',
+      presets: [
+        {
+          id: 'dynamic',
+          label: 'Dynamic Worker',
+          model: 'deepseek-v4.1-flash-sg',
+        },
+        {
+          id: 'pinned',
+          label: 'Pinned Reader',
+          model: 'glm-5.3-flash',
+          workspace: 'inherit',
+        },
+      ],
+    },
+    oai,
+  );
+
+  // Dynamic preset stores workspace as undefined so changing defaultWorkspace updates it live
+  assert.equal(cfg.presets[0]?.workspace, undefined);
+  assert.equal(cfg.presets[1]?.workspace, 'inherit');
+
+  const service = new SubagentBridgeService({
+    dataDir: tmp,
+    getConfig: () => cfg,
+    getOpenAiConfig: () => oai,
+    getDriver: () => driver,
+    setSessionTarget: () => {},
+    clearSessionTarget: () => {},
+    getParentSession: (id) => ({ id, cwd: tmp, mode: 'auto', activeTurnId: 't1' }),
+    onSubagentUpdate: () => {},
+    onBoardUpdate: () => {},
+    requestParentPermission: async () => ({ optionId: 'allow_once', kind: 'allow_once' }),
+  });
+
+  try {
+    const statusWorktree = service.handleBoard('p-def', { action: 'status' });
+    assert.equal(statusWorktree.defaultWorkspace, 'worktree');
+    assert.equal(statusWorktree.defaultEffort, 'xhigh');
+    const presetsBefore = statusWorktree.presets as Array<{
+      id: string;
+      workspace: string;
+      usesDefaultWorkspace?: boolean;
+    }>;
+    assert.equal(presetsBefore[0]?.workspace, 'worktree');
+    assert.equal(presetsBefore[0]?.usesDefaultWorkspace, true);
+    assert.equal(presetsBefore[1]?.workspace, 'inherit');
+    assert.equal(presetsBefore[1]?.usesDefaultWorkspace, undefined);
+
+    // Switching global defaultWorkspace dynamically updates the `dynamic` preset without touching `pinned`
+    cfg = { ...cfg, defaultWorkspace: 'inherit' };
+    const statusInherit = service.handleBoard('p-def', { action: 'status' });
+    assert.equal(statusInherit.defaultWorkspace, 'inherit');
+    const presetsAfter = statusInherit.presets as Array<{
+      id: string;
+      workspace: string;
+      usesDefaultWorkspace?: boolean;
+    }>;
+    assert.equal(presetsAfter[0]?.workspace, 'inherit');
+    assert.equal(presetsAfter[0]?.usesDefaultWorkspace, true);
+    assert.equal(presetsAfter[1]?.workspace, 'inherit');
+
+    // Spawning `dynamic` in a non-git temp dir now succeeds because it inherited `inherit`
+    const spawned = await service.handleSpawn('p-def', tmp, {
+      workers: [{ name: 'dyn-1', preset: 'dynamic', brief: 'run' }],
+      wait: true,
+    });
+    const workers = spawned.workers as Array<{ workspaceMode: string }>;
+    assert.equal(workers[0]?.workspaceMode, 'inherit');
+  } finally {
+    await service.dispose();
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });

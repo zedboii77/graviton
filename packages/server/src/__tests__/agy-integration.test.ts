@@ -432,9 +432,13 @@ describe('reopening saved conversations', () => {
           .filter((m) => m?.startsWith('session/') && m !== 'session/prompt' && m !== 'session/set_mode' && m !== 'session/set_config_option');
         assert.deepEqual(methods, [expected]);
         const [call] = await rpcs(h, expected);
-        if (expected !== 'session/new') assert.equal(call.params?.sessionId, 'saved-conv-9');
-        // _meta rides on every session setup call, as in t3code
-        assert.deepEqual(call.params?._meta, { antigravity: { systemPrompt: { append: 'GUIDE' } } });
+        if (expected !== 'session/new') {
+          assert.equal(call.params?.sessionId, 'saved-conv-9');
+          // Do not re-append systemPrompt on resume/load (agy stacks appends on saved conversations).
+          assert.equal(call.params && '_meta' in call.params, false);
+        } else {
+          assert.deepEqual(call.params?._meta, { antigravity: { systemPrompt: { append: 'GUIDE' } } });
+        }
         await driver.dispose();
       } finally {
         await h.cleanup();
@@ -442,18 +446,29 @@ describe('reopening saved conversations', () => {
     });
   }
 
-  it('falls back to a new session when the saved conversation cannot be reopened', async () => {
+  it('falls back to a new session with systemPrompt.append when the saved conversation cannot be reopened', async () => {
     const h = await harness();
     try {
-      const driver = driverFor(h, { loadSession: true }, PERSONAL, {
+      const driver = driverFor(h, { loadSession: true, ..._meta() }, PERSONAL, {
         method: 'session/load',
         code: -32002,
         message: 'Session not found',
       });
       const cb = callbacks();
-      await driver.sendPrompt(sessionConfig(h, { cliConversationId: 'gone' }), 'hi', undefined, cb);
+      await driver.sendPrompt(
+        sessionConfig(h, { cliConversationId: 'gone', systemPromptAppend: 'GUIDE' }),
+        'hi',
+        undefined,
+        cb,
+      );
       assert.equal(cb.result().status, 'done');
-      assert.equal((await rpcs(h, 'session/new')).length, 1);
+      const [failedLoad] = await rpcs(h, 'session/load');
+      assert.equal(failedLoad.params && '_meta' in failedLoad.params, false);
+      const created = await rpcs(h, 'session/new');
+      assert.equal(created.length, 1);
+      assert.deepEqual(created[0]?.params?._meta, {
+        antigravity: { systemPrompt: { append: 'GUIDE' } },
+      });
       await driver.dispose();
     } finally {
       await h.cleanup();

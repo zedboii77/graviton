@@ -1545,8 +1545,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
 
         if (pathname === '/api/runtime/subagents' && method === 'PUT') {
           const body = await readJsonBody<Record<string, unknown>>(req);
-          const prevEnabled = subagentBridgeConfig.enabled;
-          const prevFingerprint = JSON.stringify(subagentBridgeConfig);
+          const prevAvailable = subagentService.isAvailableForSession('__probe__');
           const validated = validateSubagentBridgeConfig(body, getOpenAiConfig());
           subagentBridgeConfig = validated;
           await persistRuntimeSettings();
@@ -1554,9 +1553,11 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           runtime.serverPort = actualPortRef.value ?? runtime.serverPort;
           broadcast({ type: 'connected', runtime });
 
-          // Recycle idle parent ACP sessions when attachment/presets changed so the next turn
-          // immediately gets updated graviton-subagents MCP tools and coordinator guidance.
-          if (prevEnabled !== validated.enabled || prevFingerprint !== JSON.stringify(validated)) {
+          // Recycle idle parent ACP sessions when MCP availability toggles so the next turn
+          // immediately attaches or detaches `graviton-subagents`. Live preset/default changes are
+          // read dynamically by the bridge and exposed via `subagent_board(status)`.
+          const nextAvailable = subagentService.isAvailableForSession('__probe__');
+          if (prevAvailable !== nextAvailable) {
             const idleIds = sessionManager
               .listSummaries()
               .filter((s) => s.status === 'idle')

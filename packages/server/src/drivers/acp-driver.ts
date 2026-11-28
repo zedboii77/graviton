@@ -139,7 +139,7 @@ export function agySupportsSystemPromptAppend(init: AcpInitializeResult | undefi
   );
 }
 
-/** `_meta` for session/new, session/load and session/resume; undefined unless the runtime advertises support. */
+/** `_meta` for `session/new` only; omitted on `session/resume`/`session/load` so `agy` does not stack duplicate appends. */
 export function agySessionMeta(
   init: AcpInitializeResult | undefined,
   systemPromptAppend: string | undefined,
@@ -679,9 +679,12 @@ export class AcpCliDriver implements CliDriver {
 
     const sessionMeta = agySessionMeta(initResult, config.systemPromptAppend);
     const mcpServers = this.options.getSessionMcpServers?.(config.sessionId, config.cwd) ?? [];
-    const sessionParams = {
+    const baseSessionParams = {
       cwd: config.cwd,
       mcpServers,
+    };
+    const newSessionParams = {
+      ...baseSessionParams,
       ...(sessionMeta ? { _meta: sessionMeta } : {}),
     };
 
@@ -689,9 +692,11 @@ export class AcpCliDriver implements CliDriver {
     const openMethod = chooseSessionOpenMethod(initResult, Boolean(config.cliConversationId));
     if (openMethod !== 'session/new' && config.cliConversationId) {
       try {
+        // Do not re-send `_meta.antigravity.systemPrompt.append` on resume/load: agy persists the
+        // initial append on the conversation and appends again on top of it, causing duplicates.
         sessionResult = (await this.sendRpc(slot, openMethod, {
           sessionId: config.cliConversationId,
-          ...sessionParams,
+          ...baseSessionParams,
         })) as AcpSessionNewResult | undefined;
         slot.acpSessionId = sessionResult?.sessionId || config.cliConversationId;
       } catch (err) {
@@ -701,7 +706,7 @@ export class AcpCliDriver implements CliDriver {
       }
     }
     if (!sessionResult && !slot.acpSessionId) {
-      sessionResult = (await this.sendRpc(slot, 'session/new', sessionParams)) as AcpSessionNewResult;
+      sessionResult = (await this.sendRpc(slot, 'session/new', newSessionParams)) as AcpSessionNewResult;
       slot.acpSessionId = sessionResult.sessionId;
     }
 

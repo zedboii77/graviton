@@ -151,7 +151,11 @@ export function sanitizeSubagentBridgeConfig(raw: unknown): SubagentBridgeConfig
           ? p.label.trim().slice(0, 64)
           : id;
       const effort = normalizeEffort(p.effort);
-      const workspace = normalizeWorkspace(p.workspace, defaultWorkspace);
+      const workspace =
+        typeof p.workspace === 'string' &&
+        VALID_WORKSPACES.has(p.workspace.trim().toLowerCase() as SubagentWorkspaceMode)
+          ? (p.workspace.trim().toLowerCase() as SubagentWorkspaceMode)
+          : undefined;
       const systemPrompt =
         typeof p.systemPrompt === 'string' && p.systemPrompt.trim()
           ? p.systemPrompt.trim().slice(0, 2_000)
@@ -161,7 +165,7 @@ export function sanitizeSubagentBridgeConfig(raw: unknown): SubagentBridgeConfig
         label,
         model,
         ...(effort ? { effort } : {}),
-        workspace,
+        ...(workspace ? { workspace } : {}),
         ...(systemPrompt ? { systemPrompt } : {}),
       });
       if (presets.length >= SUBAGENT_MAX_PRESETS) break;
@@ -305,15 +309,15 @@ export function validateSubagentBridgeConfig(
         }
       }
 
-      let workspace: SubagentWorkspaceMode = defaultWorkspace;
-      if (p.workspace !== undefined) {
+      let workspace: SubagentWorkspaceMode | undefined;
+      if (p.workspace !== undefined && p.workspace !== '') {
         if (
           typeof p.workspace !== 'string' ||
           !VALID_WORKSPACES.has(p.workspace.trim().toLowerCase() as SubagentWorkspaceMode)
         ) {
           throw new SubagentBridgeError(
             400,
-            `presets[${i}].workspace must be 'worktree' or 'inherit'.`,
+            `presets[${i}].workspace must be 'worktree', 'inherit', or omitted to use defaultWorkspace.`,
           );
         }
         workspace = p.workspace.trim().toLowerCase() as SubagentWorkspaceMode;
@@ -329,7 +333,7 @@ export function validateSubagentBridgeConfig(
         label,
         model,
         ...(effort ? { effort } : {}),
-        workspace,
+        ...(workspace ? { workspace } : {}),
         ...(systemPrompt ? { systemPrompt } : {}),
       });
     }
@@ -692,6 +696,8 @@ interface ManagedWorker {
   toolCallCount: number;
   usage: TokenUsage;
   turns: SubagentWorkerTurn[];
+  /** Number of turns already returned to the coordinator via `subagent_wait`. */
+  lastCollectedTurn: number;
   gitSummary?: WorktreeGitSummary;
   activeTurnPromise?: Promise<void>;
   lastProgressEmitAt: number;
@@ -888,7 +894,7 @@ export class SubagentBridgeService {
         ? cfg.presets
             .map(
               (p) =>
-                `- \`${p.id}\` (${p.label}): model \`${p.model}\`${p.effort ? `, effort \`${p.effort}\`` : ''}, workspace \`${p.workspace}\``,
+                `- \`${p.id}\` (${p.label}): model \`${p.model}\`${p.effort ? `, effort \`${p.effort}\`` : ''}, workspace \`${p.workspace ?? cfg.defaultWorkspace}\`${p.workspace ? '' : ' (default)'}`,
             )
             .join('\n')
         : '- (No named presets configured — omit `preset` to use the default model.)';
@@ -904,7 +910,7 @@ export class SubagentBridgeService {
       '- When the user invokes `/cswarm` or asks to delegate work to custom-provider subagents, ALWAYS use the `graviton-subagents` MCP tools (never built-in `invoke_subagent` or `swarm`).',
       '- Only pass configured preset IDs (or omit `preset` for default). Spawn independent workers in one parallel `subagent_spawn` call (or use `tasks[]` to shard), then collect results with `subagent_wait` (`mode: "any"` or `"all"`).',
       '- Use `workspace: "worktree"` for parallel code-editing workers so each gets an isolated git branch; use `workspace: "inherit"` for read-only research/review. Inspect diffs and merge/cherry-pick before calling `subagent_kill(name, removeWorktree: true, deleteBranch: true)`.',
-      '- Keep workers alive across follow-ups with `subagent_message` while they are `waiting`, and use `subagent_board` to share decisions or inspect live status.',
+      '- Keep workers alive across follow-ups with `subagent_message` while they are `waiting`, and use `subagent_board(action: "status")` to inspect authoritative live defaults, presets, and roster state (especially if Subagent Settings changed mid-session).',
       '</graviton_custom_swarm>',
     ].join('\n');
   }
@@ -1053,7 +1059,7 @@ export class SubagentBridgeService {
         role: roleOverride || preset.label,
         model: preset.model,
         effort: preset.effort ?? catalogEntry?.defaultEffort ?? cfg.defaultEffort ?? 'medium',
-        workspace: workspaceOverride ?? preset.workspace,
+        workspace: workspaceOverride ?? preset.workspace ?? cfg.defaultWorkspace,
         systemPrompt: preset.systemPrompt,
         providerName,
       };
@@ -1503,6 +1509,7 @@ export class SubagentBridgeService {
           toolCallCount: 0,
           usage: emptyUsage(),
           turns: [],
+          lastCollectedTurn: 0,
           lastProgressEmitAt: 0,
         };
         createdWorkers.push(worker);
@@ -1589,8 +1596,11 @@ export class SubagentBridgeService {
         });
       }
     } else {
-      const running = [...parent.byName.values()].filter((w) => Boolean(w.activeTurnPromise));
-      targets = running.length > 0 ? running : [...parent.byName.values()].filter((w) => !w.killed);
+      const nonKilled = [...parent.byName.values()].filter((w) => !w.killed);
+      const pending = nonKilled.filter(
+        (w) => Boolean(w.activeTurnPromise) || w.turns.length > w.lastCollectedTurn,
+      );
+      targets = pending.length > 0 ? pending : nonKilled;
     }
 
     const isSettled = (w: ManagedWorker): boolean => !w.activeTurnPromise;
@@ -1615,9 +1625,11 @@ export class SubagentBridgeService {
       });
     }
 
-    const results = targets
-      .filter((w) => !w.activeTurnPromise)
-      .map((w) => this.formatWorkerTurnResult(w));
+    const settledTargets = targets.filter((w) => !w.activeTurnPromise);
+    for (const w of settledTargets) {
+      w.lastCollectedTurn = w.turns.length;
+    }
+    const results = settledTargets.map((w) => this.formatWorkerTurnResult(w));
     const stillRunning = [...parent.byName.values()]
       .filter((w) => Boolean(w.activeTurnPromise))
       .map((w) => w.name);
@@ -1721,12 +1733,15 @@ export class SubagentBridgeService {
         ...(parent.title ? { title: parent.title } : {}),
         provider: oai.baseUrl ? getOpenAiProviderDisplayName(oai) : undefined,
         defaultModel: cfg.defaultModel || stripOpenAiModelPrefix(oai.model || ''),
+        ...(cfg.defaultEffort ? { defaultEffort: cfg.defaultEffort } : {}),
+        defaultWorkspace: cfg.defaultWorkspace,
         presets: cfg.presets.map((p) => ({
           id: p.id,
           label: p.label,
           model: p.model,
           ...(p.effort ? { effort: p.effort } : {}),
-          workspace: p.workspace,
+          workspace: p.workspace ?? cfg.defaultWorkspace,
+          ...(p.workspace ? {} : { usesDefaultWorkspace: true }),
         })),
         maxConcurrent: cfg.maxConcurrent,
         runningCount,

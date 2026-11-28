@@ -145,7 +145,6 @@ export function SubagentSettingsPanel({
       label: candidate.replace(/^\w/, (c) => c.toUpperCase()),
       model: fallbackModel,
       effort: modelMap.get(fallbackModel)?.defaultEffort ?? 'medium',
-      workspace: draft.defaultWorkspace,
       systemPrompt: '',
     };
     setDraft((prev) => ({ ...prev, presets: [...prev.presets, entry] }));
@@ -162,7 +161,6 @@ export function SubagentSettingsPanel({
         label: 'Coder',
         model: first,
         effort: modelMap.get(first)?.efforts.includes('high') ? 'high' : modelMap.get(first)?.defaultEffort ?? 'medium',
-        workspace: 'worktree',
         systemPrompt:
           'Implement assigned changes cleanly, run relevant tests, and report changed files and verification output.',
       },
@@ -223,7 +221,7 @@ export function SubagentSettingsPanel({
           label: p.label.trim(),
           model: p.model.trim(),
           ...(p.effort ? { effort: p.effort } : {}),
-          workspace: p.workspace,
+          ...(p.workspace ? { workspace: p.workspace } : {}),
           ...(p.systemPrompt?.trim() ? { systemPrompt: p.systemPrompt.trim() } : {}),
         })),
       };
@@ -410,6 +408,8 @@ export function SubagentSettingsPanel({
               <div className="settings-row-label">Default workspace isolation</div>
               <div className="settings-row-help">
                 Git worktrees isolate parallel file edits on dedicated branches (<code>graviton/sub-*</code>).
+                Applies to the default worker and any preset set to <strong>Use default</strong>; presets with an
+                explicit workspace override keep their own setting.
               </div>
             </div>
             <div className="settings-row-control">
@@ -548,13 +548,18 @@ export function SubagentSettingsPanel({
                         <span>Workspace</span>
                         <select
                           className="field-select"
-                          value={preset.workspace}
+                          value={preset.workspace ?? ''}
                           onChange={(e) =>
                             updatePreset(idx, {
-                              workspace: e.target.value as SubagentWorkspaceMode,
+                              workspace: (e.target.value || undefined) as
+                                | SubagentWorkspaceMode
+                                | undefined,
                             })
                           }
                         >
+                          <option value="">
+                            Use default ({draft.defaultWorkspace === 'worktree' ? 'Git worktree' : 'Shared'})
+                          </option>
                           <option value="worktree">Git worktree</option>
                           <option value="inherit">Shared (inherit)</option>
                         </select>
