@@ -21,6 +21,7 @@
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .swb-root :is(button, input, select, textarea, summary):focus-visible {
@@ -47,6 +48,8 @@
   flex-shrink: 0;
   max-height: min(62%, 560px);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -441,6 +444,11 @@
   overflow-wrap: anywhere;
 }
 
+.swb-notice-bar {
+  flex-shrink: 0;
+  margin: 6px 12px 0;
+}
+
 .swb-notice-check {
   font-size: 11px;
   font-weight: 700;
@@ -497,6 +505,7 @@
   flex: 1;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
 }
 
 .swb-drill {
@@ -505,14 +514,17 @@
   flex: 1;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
 }
 
 .swb-split {
   display: grid;
   grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   flex: 1;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
 }
 
 .swb-split-left {
@@ -520,6 +532,7 @@
   flex-direction: column;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
   border-right: 1px solid var(--border-subtle);
 }
 
@@ -528,6 +541,7 @@
   flex-direction: column;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
 }
 
 /* ---------- Roster ---------- */
@@ -1016,6 +1030,11 @@
   flex-direction: column;
   gap: 6px;
   padding: 0 12px 12px;
+}
+
+.swb-board-scroll > *,
+.swb-insp-body > * {
+  flex-shrink: 0;
 }
 
 .swb-jump {
@@ -1852,6 +1871,7 @@
   overflow-x: auto;
   max-height: 420px;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .swb-diff > div {
@@ -1936,7 +1956,16 @@
 @media (max-width: 860px) {
   .swb-header {
     padding: 8px 10px 6px;
-    gap: 7px;
+    gap: 6px;
+    max-height: min(58%, 480px);
+  }
+
+  .swb-root.is-drilled > .swb-header {
+    display: none;
+  }
+
+  .swb-notice-bar {
+    margin: 6px 10px 0;
   }
 
   .swb-split {
@@ -1964,6 +1993,13 @@
     padding-right: 10px;
   }
 
+  .swb-insp-head {
+    max-height: 40%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
   .swb-tabs {
     padding: 6px 10px;
   }
@@ -1979,15 +2015,18 @@
 
   /* Touch targets */
   .swb-iconbtn {
-    width: 40px;
-    height: 40px;
+    width: 36px;
+    height: 36px;
   }
 
   .swb-action,
+  .swb-pill,
+  .swb-toggle {
+    min-height: 36px;
+  }
+
   .swb-wbtn,
   .swb-back,
-  .swb-pill,
-  .swb-toggle,
   .swb-empty-btn {
     min-height: 40px;
   }
@@ -2039,6 +2078,7 @@
   .swb-insp-composer {
     padding-left: 10px;
     padding-right: 10px;
+    padding-bottom: 10px;
   }
 
   .swb-jump {

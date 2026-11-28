@@ -661,7 +661,7 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [isWide, setIsWide] = useState(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return false;
-    return window.matchMedia('(min-width: 760px)').matches;
+    return window.matchMedia('(min-width: 861px)').matches;
   });
 
   // Title editing
@@ -716,7 +716,7 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
-    const mq = window.matchMedia('(min-width: 760px)');
+    const mq = window.matchMedia('(min-width: 861px)');
     const onChange = (event: MediaQueryListEvent) => setIsWide(event.matches);
     setIsWide(mq.matches);
     mq.addEventListener('change', onChange);
@@ -1478,12 +1478,17 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
   );
 
   if (!sessionId) {
-    return <div className="swb-root">{emptyState}</div>;
+    return (
+      <div className="swb-root">
+        <div className="swb-scroll">{emptyState}</div>
+      </div>
+    );
   }
 
   const statsEmpty = !snapshot;
 
   const showEmptyBody = isEmpty && Boolean(sessionId);
+  const isDrilled = Boolean(!isSplit && selectedWorker && inspectorView);
   const rightPane =
     selectedWorker && inspectorView
       ? inspectorView
@@ -1492,7 +1497,7 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
         : boardView;
 
   return (
-    <div className={`swb-root${isSplit ? ' is-split' : ''}`}>
+    <div className={`swb-root${isSplit ? ' is-split' : ''}${isDrilled ? ' is-drilled' : ''}`}>
       <div className="swb-header">
         <div className="swb-title-row">
           {titleEditing ? (
@@ -1817,13 +1822,14 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
           </div>
         )}
 
-        {notice && (
-          <div className={`swb-notice${notice.tone === 'error' ? ' is-error' : ''}`} role="status">
-            {notice.tone === 'error' ? <AlertCircle size={12} /> : <CheckCircleMini />}
-            <span>{notice.text}</span>
-          </div>
-        )}
       </div>
+
+      {notice && (
+        <div className={`swb-notice swb-notice-bar${notice.tone === 'error' ? ' is-error' : ''}`} role="status">
+          {notice.tone === 'error' ? <AlertCircle size={12} /> : <CheckCircleMini />}
+          <span>{notice.text}</span>
+        </div>
+      )}
 
       {showEmptyBody ? (
         <div className="swb-scroll">{emptyState}</div>
@@ -1905,7 +1911,9 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
           ) : activeView === 'plan' && planView ? (
             <div className="swb-view-fill">{planView}</div>
           ) : (
-            <div className="swb-view-fill">{rosterList}</div>
+            <div className="swb-view-fill">
+              <div className="swb-scroll">{rosterList}</div>
+            </div>
           )}
         </>
       )}
