@@ -7,6 +7,7 @@ import {
   type AcpInitializeResult,
   type AcpSessionNewResult,
   type AntigravityAuthMethod,
+  type ContextUsage,
   type ExecutionMode,
   type JsonRpcMessage,
   type JsonRpcRequest,
@@ -426,6 +427,85 @@ function extractDiffFromAcpContent(content: unknown): string | undefined {
     }
   }
   return parts.length > 0 ? parts.join('\n') : undefined;
+}
+
+/**
+ * Parses a mid-turn usage object reported by the agent (per-message `usage`, `token_usage`,
+ * `_meta.usage`, ...). Returns `undefined` when the payload carries no usable token counts.
+ */
+export function parseAcpTurnUsage(raw: unknown): TokenUsage | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const u = raw as Record<string, unknown>;
+  const num = (...keys: string[]): number => {
+    for (const key of keys) {
+      const val = u[key];
+      if (typeof val === 'number' && Number.isFinite(val)) return Math.max(0, Math.round(val));
+    }
+    return 0;
+  };
+  const cacheReadTokens = num(
+    'cachedReadTokens',
+    'cached_read_tokens',
+    'cacheReadTokens',
+    'cache_read_tokens',
+    'cachedInputTokens',
+    'cached_input_tokens',
+    'cacheReadInputTokens',
+    'cache_read_input_tokens',
+    'cached_tokens',
+  );
+  const rawInput = num(
+    'inputTokens',
+    'input_tokens',
+    'promptTokens',
+    'prompt_tokens',
+    'promptTokenCount',
+    'prompt_token_count',
+  );
+  // ACP inputTokens is uncached input; OpenAI-style prompt tokens include the cached portion.
+  const includesCache = rawInput > 0 && cacheReadTokens > 0 && rawInput >= cacheReadTokens &&
+    (u.prompt_tokens !== undefined || u.promptTokens !== undefined || u.promptTokenCount !== undefined);
+  const inputTokens = includesCache ? Math.max(0, rawInput - cacheReadTokens) : rawInput;
+  const outputTokens = num(
+    'outputTokens',
+    'output_tokens',
+    'completionTokens',
+    'completion_tokens',
+    'candidatesTokenCount',
+    'candidates_token_count',
+  );
+  const thinkingTokens = num(
+    'thoughtTokens',
+    'thought_tokens',
+    'thinkingTokens',
+    'thinking_tokens',
+    'thoughtsTokenCount',
+    'thoughts_token_count',
+    'reasoningTokens',
+    'reasoning_tokens',
+  );
+  const reportedTotal = num(
+    'totalTokens',
+    'total_tokens',
+    'totalTokenCount',
+    'total_token_count',
+  );
+  const totalTokens =
+    reportedTotal > 0
+      ? reportedTotal
+      : inputTokens + cacheReadTokens + outputTokens + thinkingTokens;
+  if (totalTokens <= 0) return undefined;
+  return { inputTokens, outputTokens, thinkingTokens, cacheReadTokens, totalTokens };
+}
+
+/** Context occupancy (`used`/`size`) embedded in a mid-turn usage payload, when present. */
+export function parseAcpContextUsage(raw: unknown): ContextUsage | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const u = raw as Record<string, unknown>;
+  const used = Number(u.used ?? u.contextUsed ?? u.context_used ?? NaN);
+  const size = Number(u.size ?? u.contextSize ?? u.context_size ?? NaN);
+  if (!Number.isFinite(used) || !Number.isFinite(size) || size <= 0) return undefined;
+  return { used: Math.max(0, used), size };
 }
 
 function extractTextFromAcpContent(content: unknown): string {
@@ -986,6 +1066,39 @@ export class AcpCliDriver implements CliDriver {
     });
   }
 
+  /**
+   * Forwards token usage and/or context occupancy carried by a mid-turn `session/update`.
+   * Agents are inconsistent here: some attach `usage` to message chunks, some send a
+   * `token_usage`/`context_usage` update, some only report at end of turn.
+   */
+  private emitMidTurnUsage(callbacks: DriverCallbacks, update: Record<string, unknown>): void {
+    const meta =
+      update._meta && typeof update._meta === 'object'
+        ? (update._meta as Record<string, unknown>)
+        : undefined;
+    const candidates = [
+      update.usage,
+      update.token_usage,
+      update.tokenUsage,
+      update.usage_update,
+      meta?.usage,
+      meta?.token_usage,
+      meta?.tokenUsage,
+    ];
+    for (const candidate of candidates) {
+      const usage = parseAcpTurnUsage(candidate);
+      if (usage) {
+        callbacks.onTurnUsage?.(usage);
+        break;
+      }
+    }
+
+    const contextCandidate =
+      update.context_usage ?? update.contextUsage ?? meta?.context_usage ?? meta?.contextUsage;
+    const ctx = parseAcpContextUsage(contextCandidate);
+    if (ctx) callbacks.onContextUsage?.(ctx);
+  }
+
   private handleAgentNotification(
     _sessionId: string,
     slot: AcpSessionSlot,
@@ -997,6 +1110,10 @@ export class AcpCliDriver implements CliDriver {
 
     const update = (params.update ?? params) as Record<string, unknown>;
     const updateType = String(update.sessionUpdate ?? update.type ?? '');
+
+    // Mid-turn usage: agents may attach `usage` (per-message/per-step token counts) and/or a
+    // context occupancy to any session update. Forward it immediately so the UI can update live.
+    this.emitMidTurnUsage(callbacks, update);
 
     if (updateType === 'agent_message_chunk') {
       const text = extractTextFromAcpContent(update.content);
@@ -1111,7 +1228,6 @@ export class AcpCliDriver implements CliDriver {
       }
       return;
     }
-
     if (updateType === 'config_option_update' && Array.isArray(update.configOptions)) {
       slot.configOptions = update.configOptions as AcpConfigOptionEntry[];
       if (!slot.usesOpenAiBridge) {

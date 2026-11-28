@@ -2,6 +2,7 @@ import { memo } from 'react';
 import { ChevronRight, Network, Settings } from 'lucide-react';
 import {
   computeCacheHitRate,
+  effectiveSessionUsage,
   estimateSessionContextUsage,
   findModelDescriptor,
   type AntigravityAuthMethod,
@@ -55,11 +56,14 @@ export const ContextInspector = memo(function ContextInspector({
   }
 
   const modelMeta = findModelDescriptor(models, session.model);
-  const { used: ctxUsed, size: ctxWindow } = estimateSessionContextUsage(
-    session,
-    modelMeta?.contextWindow ?? 1_000_000,
-  );
-  const usage = session.cumulativeUsage;
+  const {
+    used: ctxUsed,
+    size: ctxWindow,
+    estimated: ctxEstimated,
+  } = estimateSessionContextUsage(session, modelMeta?.contextWindow ?? 1_000_000);
+  // Live totals = settled cumulative usage + the in-flight turn's streamed usage.
+  const usage = effectiveSessionUsage(session);
+  const isLive = session.status === 'running' || session.status === 'waiting_permission';
   const pct = Math.min(100, (ctxUsed / ctxWindow) * 100);
   const totalInputTokens = usage.inputTokens + usage.cacheReadTokens;
   const cacheHit = computeCacheHitRate(usage.inputTokens, usage.cacheReadTokens) * 100;
@@ -95,6 +99,12 @@ export const ContextInspector = memo(function ContextInspector({
             lastAssistant.durationSeconds,
         )
       : undefined;
+  const liveTurn = isLive
+    ? [...session.turns].reverse().find((t) => t.role === 'assistant' && t.status === 'streaming')
+    : undefined;
+  const liveTurnTokens = liveTurn?.usage
+    ? liveTurn.usage.outputTokens + liveTurn.usage.thinkingTokens
+    : undefined;
 
   const allSubagents = session.turns.flatMap((t) => t.subagents);
 
@@ -113,6 +123,12 @@ export const ContextInspector = memo(function ContextInspector({
     const n = lastAssistant.toolCalls.length;
     lastTurnBits.push(`${n} tool call${n === 1 ? '' : 's'}`);
   }
+  const liveBits: string[] = [];
+  if (liveTurn) {
+    if (liveTurnTokens !== undefined) liveBits.push(`${formatTokens(liveTurnTokens)} tokens`);
+    const n = liveTurn.toolCalls.length;
+    liveBits.push(`${n} tool call${n === 1 ? '' : 's'}`);
+  }
 
   return (
     <div className="inspector-body ci">
@@ -122,16 +138,20 @@ export const ContextInspector = memo(function ContextInspector({
             {formatTokens(ctxUsed)}
             <span className="ci-usage-limit"> / {formatTokens(ctxWindow)}</span>
           </span>
-          <span className="ci-usage-pct">{pct.toFixed(pct < 10 ? 1 : 0)}% used</span>
+          <span className="ci-usage-pct">
+            {isLive && <span className="ci-live-dot" aria-hidden="true" />}
+            {pct.toFixed(pct < 10 ? 1 : 0)}% used
+          </span>
         </div>
         <div className="progress-track ci-track" title="Context window used">
           <div
-            className={`progress-fill ${pct >= 80 ? 'warn' : ''}`}
+            className={`progress-fill ${pct >= 80 ? 'warn' : ''} ${isLive ? 'live' : ''}`}
             style={{ width: `${pct > 0 ? Math.max(1.5, pct) : 0}%` }}
           />
         </div>
         <div className="ci-quiet">
           User {segUser}% · Assistant {segAssistant}% · Tools {segTools}% · System {segSystem}%
+          {ctxEstimated && isLive ? ' · estimated live' : ''}
         </div>
 
         <dl className="ci-stats">
@@ -153,6 +173,13 @@ export const ContextInspector = memo(function ContextInspector({
           </div>
         </dl>
 
+        {liveTurn && (
+          <div className="ci-quiet ci-lastturn ci-live">
+            <span className="ci-live-dot" aria-hidden="true" />
+            Running: {liveBits.join(' · ')}
+            {session.liveUsageEstimated ? ' (estimated)' : ''}
+          </div>
+        )}
         {lastAssistant && (
           <div className="ci-quiet ci-lastturn">Last turn: {lastTurnBits.join(' · ')}</div>
         )}

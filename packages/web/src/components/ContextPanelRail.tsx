@@ -18,6 +18,43 @@ export interface ContextPanelRailProps {
   activeSwarmCount?: number;
   /** True when the active session has a swarm board worth opening, even if idle. */
   hasSwarmActivity?: boolean;
+  /** Live context-window occupancy percentage (0–100) for the active session. */
+  contextUsedPct?: number;
+  /** True while a turn is running, so the context badge reads as live. */
+  contextLive?: boolean;
+}
+
+function ContextBadge({ pct, live }: { pct: number; live: boolean }) {
+  const r = 7;
+  const c = 2 * Math.PI * r;
+  const clamped = Math.min(100, Math.max(0, pct));
+  const offset = c * (1 - clamped / 100);
+  const tone = clamped >= 90 ? 'danger' : clamped >= 75 ? 'warn' : 'ok';
+  return (
+    <svg
+      width={18}
+      height={18}
+      viewBox="0 0 18 18"
+      className={`oc-rail-context ${live ? 'live' : ''}`}
+      role="img"
+      aria-label={`Context window ${clamped.toFixed(0)}% used`}
+    >
+      <circle cx="9" cy="9" r={r} fill="none" stroke="currentColor" strokeOpacity="0.18" strokeWidth="2" />
+      <circle
+        cx="9"
+        cy="9"
+        r={r}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeDasharray={c}
+        strokeDashoffset={offset}
+        strokeLinecap="round"
+        transform="rotate(-90 9 9)"
+        className={`tone-${tone}`}
+      />
+    </svg>
+  );
 }
 
 export function ContextPanelRail({
@@ -26,6 +63,8 @@ export function ContextPanelRail({
   onOpenShortcuts,
   activeSwarmCount = 0,
   hasSwarmActivity = false,
+  contextUsedPct = 0,
+  contextLive = false,
 }: ContextPanelRailProps) {
   const btn = (
     id: ContextSurfaceId,
@@ -58,7 +97,14 @@ export function ContextPanelRail({
   return (
     <aside className="oc-context-rail" aria-label="Side panel">
       <div className="oc-rail-group">
-        {btn('context', 'Context', <PieChart size={16} strokeWidth={1.75} />)}
+        {btn(
+          'context',
+          contextLive
+            ? `Context — ${contextUsedPct.toFixed(0)}% used (live)`
+            : `Context — ${contextUsedPct.toFixed(0)}% used`,
+          <ContextBadge pct={contextUsedPct} live={contextLive} />,
+          contextLive ? <span className="oc-rail-live-pip" aria-hidden="true" /> : undefined,
+        )}
         {btn('swarm', 'Swarm', <Network size={16} strokeWidth={1.75} />, swarmBadge)}
         {btn('files', 'Files', <FileCode2 size={16} strokeWidth={1.75} />)}
         {btn('terminal', 'Terminal', <Terminal size={16} strokeWidth={1.75} />)}

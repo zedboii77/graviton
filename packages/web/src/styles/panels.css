@@ -168,6 +168,20 @@ summary::-webkit-details-marker { display: none; }
 .ci-track { height: 4px; margin: 0; }
 .ci-quiet { font-size: 12px; color: var(--text-muted); line-height: 1.5; }
 .ci-lastturn { padding-top: 2px; }
+.ci-live { color: var(--text-secondary); display: flex; align-items: center; gap: 6px; }
+.ci-live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  vertical-align: middle;
+  animation: oc-live-pulse 1.6s ease-in-out infinite;
+}
+.progress-fill.live {
+  transition: width 220ms ease-out;
+}
 
 .ci-stats {
   display: grid;

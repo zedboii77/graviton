@@ -4,7 +4,37 @@ import type {
   ReasoningEffort,
   Session,
   SlashCommandDescriptor,
+  TokenUsage,
 } from './types.js';
+
+export function emptyTokenUsage(): TokenUsage {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    cacheReadTokens: 0,
+    totalTokens: 0,
+  };
+}
+
+/** Sums two usage records field by field (never negative). */
+export function addTokenUsage(a: TokenUsage, b?: TokenUsage): TokenUsage {
+  if (!b) return { ...a };
+  const safe = (n: number) => (Number.isFinite(n) && n > 0 ? n : 0);
+  return {
+    inputTokens: safe(a.inputTokens) + safe(b.inputTokens),
+    outputTokens: safe(a.outputTokens) + safe(b.outputTokens),
+    thinkingTokens: safe(a.thinkingTokens) + safe(b.thinkingTokens),
+    cacheReadTokens: safe(a.cacheReadTokens) + safe(b.cacheReadTokens),
+    totalTokens: safe(a.totalTokens) + safe(b.totalTokens),
+  };
+}
+
+/** Token usage including the in-flight turn's live usage (which is not yet in `cumulativeUsage`). */
+export function effectiveSessionUsage(session: Session | null | undefined): TokenUsage {
+  if (!session) return emptyTokenUsage();
+  return addTokenUsage(session.cumulativeUsage ?? emptyTokenUsage(), session.liveUsage);
+}
 
 /**
  * Cache hit rate in [0, 1].
@@ -28,10 +58,38 @@ export function estimateSessionContextUsage(
 ): ContextUsage {
   const safeWindow = Math.max(1, fallbackContextWindow);
   if (!session) return { used: 0, size: safeWindow };
-  if (session.contextUsage && session.contextUsage.size > 0) {
+
+  const reported =
+    session.contextUsage && session.contextUsage.size > 0
+      ? {
+          used: Math.max(0, session.contextUsage.used),
+          size: session.contextUsage.size,
+          ...(session.contextUsage.estimated ? { estimated: true } : {}),
+        }
+      : undefined;
+
+  // While a turn is streaming the server may publish a live occupancy estimate. It grows with the
+  // streamed output, so prefer it when it is ahead of the last agent-reported count.
+  const live =
+    session.liveContextUsage && session.liveContextUsage.size > 0
+      ? session.liveContextUsage
+      : undefined;
+  if (live && (session.status === 'running' || session.status === 'waiting_permission')) {
+    if (!reported || live.used > reported.used) {
+      return {
+        used: Math.max(0, live.used),
+        size: live.size,
+        ...(live.estimated ? { estimated: true } : {}),
+      };
+    }
+  }
+
+  if (reported) return reported;
+  if (live) {
     return {
-      used: Math.max(0, session.contextUsage.used),
-      size: session.contextUsage.size,
+      used: Math.max(0, live.used),
+      size: live.size,
+      ...(live.estimated ? { estimated: true } : {}),
     };
   }
   if (session.turns.length === 0) return { used: 0, size: safeWindow };

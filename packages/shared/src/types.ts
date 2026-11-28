@@ -110,6 +110,8 @@ export interface ContextUsage {
   used: number;
   /** Active model context window capacity in tokens. */
   size: number;
+  /** True when `used` was derived from streamed characters instead of an agent-reported count. */
+  estimated?: boolean;
 }
 
 export interface ModelDescriptor {
@@ -638,6 +640,15 @@ export interface Session {
   queuedPrompts?: QueuedPrompt[];
   /** Live context-window occupancy reported by ACP `usage_update`. */
   contextUsage?: ContextUsage;
+  /**
+   * Live token usage accumulated for the in-flight turn. Folded into `cumulativeUsage` when the
+   * turn finishes, so consumers must add it (see `effectiveSessionUsage`) rather than replace.
+   */
+  liveUsage?: TokenUsage;
+  /** True when `liveUsage` is a streamed-character estimate rather than agent-reported usage. */
+  liveUsageEstimated?: boolean;
+  /** Live mid-turn context occupancy estimate used when the agent has not reported `contextUsage`. */
+  liveContextUsage?: ContextUsage;
   cumulativeUsage: TokenUsage;
   /** Per-turn usage records attributed to managed custom-provider subagent workers. */
   subagentUsage?: SubagentUsageRecord[];
@@ -871,6 +882,23 @@ export type ServerEvent =
       cumulativeUsage: TokenUsage;
       contextUsage?: ContextUsage;
       updatedAt: number;
+    }
+  | {
+      /**
+       * Throttled mid-turn usage tick (≤ 4/s). Carries the live turn usage and the latest context
+       * occupancy so the context panel can update while the agent is still streaming.
+       */
+      type: 'session:usage';
+      sessionId: string;
+      turnId?: string;
+      /** Token usage accumulated so far in the running turn (not yet in `cumulativeUsage`). */
+      liveUsage?: TokenUsage;
+      /** True when `liveUsage` is a streamed-character estimate. */
+      liveUsageEstimated?: boolean;
+      /** Latest agent-reported context occupancy. */
+      contextUsage?: ContextUsage;
+      /** Live context occupancy estimate while streaming. */
+      liveContextUsage?: ContextUsage;
     }
   | {
       type: 'turn:plan';

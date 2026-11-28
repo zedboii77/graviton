@@ -9,11 +9,13 @@ import {
 } from 'react';
 import {
   DEFAULT_MODELS,
+  estimateSessionContextUsage,
   findModelDescriptor,
   type AccountQuotaSnapshot,
   type AntigravityAuthMethod,
   type AntigravityCliSettings,
   type ChatWidth,
+  type ContextUsage,
   type ExecutionMode,
   type FileTreeNode,
   type ImageAttachment,
@@ -31,6 +33,7 @@ import {
   type SkillDescriptor,
   type SwarmSnapshot,
   type ThinkingBlock,
+  type TokenUsage,
   type ToolCallDetails,
   type ToolCallItem,
   type UpdatesStatus,
@@ -219,6 +222,24 @@ function deriveOptimisticTitle(prompt: string): string {
   const clean = prompt.replace(/\s+/g, ' ').trim();
   if (!clean) return 'New session';
   return clean.length > 56 ? `${clean.slice(0, 55)}…` : clean;
+}
+
+function sameUsage(a: TokenUsage | undefined, b: TokenUsage | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.inputTokens === b.inputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.thinkingTokens === b.thinkingTokens &&
+    a.cacheReadTokens === b.cacheReadTokens &&
+    a.totalTokens === b.totalTokens
+  );
+}
+
+function sameContextUsage(a: ContextUsage | undefined, b: ContextUsage | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.used === b.used && a.size === b.size && Boolean(a.estimated) === Boolean(b.estimated);
 }
 
 function sessionToSummary(s: Session): SessionSummary {
@@ -1145,6 +1166,14 @@ export function App() {
                 ...s,
                 ...evt.patch,
                 ...(patchedStatus !== undefined ? { status: patchedStatus } : {}),
+                // Leaving the running state (e.g. cancel) drops any stale live telemetry.
+                ...(patchedStatus === 'idle' || patchedStatus === 'error'
+                  ? {
+                      liveUsage: undefined,
+                      liveUsageEstimated: undefined,
+                      liveContextUsage: undefined,
+                    }
+                  : {}),
               },
             };
           });
@@ -1166,6 +1195,38 @@ export function App() {
           ) {
             void refreshQuota(true);
           }
+          break;
+        }
+        case 'session:usage': {
+          // Throttled mid-turn usage tick (≤ 4/s): keeps the context panel live while streaming.
+          setSessionsById((prev) => {
+            const s = prev[evt.sessionId];
+            if (!s) return prev;
+            const liveUsage = evt.liveUsage;
+            const liveContextUsage = evt.liveContextUsage;
+            const contextUsage = evt.contextUsage;
+            const nextUsage = liveUsage ?? s.liveUsage;
+            const nextLiveCtx = liveContextUsage ?? s.liveContextUsage;
+            const nextCtx = contextUsage ?? s.contextUsage;
+            if (
+              sameUsage(nextUsage, s.liveUsage) &&
+              sameContextUsage(nextLiveCtx, s.liveContextUsage) &&
+              sameContextUsage(nextCtx, s.contextUsage) &&
+              (evt.liveUsageEstimated ?? false) === (s.liveUsageEstimated ?? false)
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [s.id]: {
+                ...s,
+                ...(nextUsage ? { liveUsage: nextUsage } : {}),
+                ...(evt.liveUsageEstimated ? { liveUsageEstimated: true } : {}),
+                ...(nextLiveCtx ? { liveContextUsage: nextLiveCtx } : {}),
+                ...(nextCtx ? { contextUsage: nextCtx } : {}),
+              },
+            };
+          });
           break;
         }
         case 'turn:added': {
@@ -1243,6 +1304,10 @@ export function App() {
                 turns: nextTurns,
                 status: evt.status,
                 numTurns: Math.max(evt.numTurns, s.numTurns),
+                // A new turn supersedes any live telemetry from the previous one.
+                liveUsage: undefined,
+                liveUsageEstimated: undefined,
+                liveContextUsage: undefined,
                 ...(evt.title ? { title: evt.title } : {}),
                 updatedAt: evt.updatedAt,
               },
@@ -1304,6 +1369,10 @@ export function App() {
                 status: hasPendingOpt && evt.status === 'idle' ? s.status : evt.status,
                 cumulativeUsage: evt.cumulativeUsage,
                 ...(evt.contextUsage !== undefined ? { contextUsage: evt.contextUsage } : {}),
+                // Final reconciliation: live mid-turn numbers are folded into the turn + totals.
+                liveUsage: undefined,
+                liveUsageEstimated: undefined,
+                liveContextUsage: undefined,
                 updatedAt: evt.updatedAt,
               },
             };
@@ -2363,6 +2432,21 @@ export function App() {
     () => (runtime?.availableModels?.length ? runtime.availableModels : DEFAULT_MODELS),
     [runtime?.availableModels],
   );
+
+  // Live context-window occupancy for the rail badge (updates mid-turn from `session:usage`).
+  const railContext = useMemo(() => {
+    if (!activeSession) return { pct: 0, live: false };
+    const modelMeta = findModelDescriptor(models, activeSession.model);
+    const ctx = estimateSessionContextUsage(
+      activeSession,
+      modelMeta?.contextWindow ?? 1_000_000,
+    );
+    return {
+      pct: ctx.size > 0 ? Math.min(100, (ctx.used / ctx.size) * 100) : 0,
+      live:
+        activeSession.status === 'running' || activeSession.status === 'waiting_permission',
+    };
+  }, [activeSession, models]);
   const archivedSessions = useMemo(
     () => sessionSummaries.filter((s) => s.archived),
     [sessionSummaries],
@@ -3289,6 +3373,8 @@ export function App() {
               onOpenShortcuts={handleOpenShortcuts}
               activeSwarmCount={activeSwarmCount}
               hasSwarmActivity={hasSwarmActivity}
+              contextUsedPct={railContext.pct}
+              contextLive={railContext.live}
             />
           )}
         </div>
