@@ -24,6 +24,13 @@ import {
   type ServerEvent,
   type Session,
   type SubagentBridgeConfig,
+  type SubagentWorkspaceMode,
+  type SwarmActionResult,
+  type SwarmChannelSummary,
+  type SwarmSnapshot,
+  type SwarmSource,
+  type SwarmWorker,
+  type SwarmWorkerDetail,
   type UpdateSettings,
 } from '@graviton/shared';
 import {
@@ -94,6 +101,7 @@ import {
   sanitizeSubagentBridgeConfig,
   validateSubagentBridgeConfig,
 } from './services/subagent-bridge.js';
+import { NativeSwarmService } from './services/native-swarm-service.js';
 
 const gzipAsync = promisify(gzip);
 const GZIP_MIN_BYTES = 2048;
@@ -207,6 +215,7 @@ export interface GravitonServer {
   secretBridge: SecretMcpBridge;
   subagentBridge: SubagentMcpBridge;
   subagentService: SubagentBridgeService;
+  nativeSwarmService: NativeSwarmService;
   close: () => Promise<void>;
 }
 
@@ -695,7 +704,12 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       }
     }
   };
+  const swarmBroadcastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  let scheduleSwarmBroadcast: (sessionId: string) => void = () => {};
+  let maybeWatchNativeSwarmForEvent: (event: ServerEvent) => void = () => {};
+
   const broadcast = (event: ServerEvent): void => {
+    maybeWatchNativeSwarmForEvent(event);
     const data = JSON.stringify(event);
     for (const ws of sockets) {
       if (ws.readyState === WebSocket.OPEN) {
@@ -847,6 +861,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     },
     onSubagentUpdate: (parentSessionId, turnId, activity) => {
       sessionManagerRef?.upsertSubagentActivity(parentSessionId, activity, turnId);
+      scheduleSwarmBroadcast(parentSessionId);
     },
     onBoardUpdate: (parentSessionId, title, entries) => {
       broadcast({
@@ -855,6 +870,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         ...(title ? { title } : {}),
         entries,
       });
+      scheduleSwarmBroadcast(parentSessionId);
     },
     requestParentPermission: (parentSessionId, request) => {
       if (!sessionManagerRef) {
@@ -869,6 +885,228 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   const subagentBridge = new SubagentMcpBridge(subagentService);
   await subagentBridge.start();
   void subagentService.worktrees.pruneOrphans().catch(() => undefined);
+
+  const getSwarmProfileDirs = (): string[] => {
+    const dirs: string[] = [];
+    const pushProfile = (rawDir?: string) => {
+      if (!rawDir) return;
+      dirs.push(resolveAgyProfile(rawDir).acpDirectory);
+      dirs.push(rawDir);
+    };
+    pushProfile(activeProfileDir());
+    pushProfile(openaiProfileDir);
+    for (const p of profileRegistry.list()) {
+      try {
+        pushProfile(profileRegistry.resolveProfileDir(p.id).profileDir);
+      } catch {
+        // ignore invalid profile entry
+      }
+    }
+    return dirs;
+  };
+
+  const nativeSwarmService = new NativeSwarmService({
+    getProfileDirs: getSwarmProfileDirs,
+    onSwarmChange: (sessionId) => {
+      scheduleSwarmBroadcast(sessionId);
+    },
+  });
+
+  const buildSwarmSnapshot = (sessionId: string): SwarmSnapshot => {
+    const session = sessionManagerRef?.get(sessionId);
+    const cswarm = subagentService.getSwarmData(sessionId);
+    const sessionRunning = Boolean(
+      session && (session.status === 'running' || session.status === 'waiting_permission'),
+    );
+    const native = session?.cliConversationId
+      ? nativeSwarmService.getSwarmData(session.cliConversationId, { sessionRunning })
+      : null;
+
+    // Fold any legacy/plain non-managed invoke_subagent activities that aren't already in native swarm
+    const matchedNativeIds = new Set<string>();
+    if (native) {
+      for (const w of native.workers) {
+        matchedNativeIds.add(w.id);
+        if (w.conversationId) matchedNativeIds.add(w.conversationId);
+        matchedNativeIds.add(w.name.toLowerCase());
+      }
+    }
+    const matchedCswarmIds = new Set<string>(cswarm.workers.map((w) => w.id));
+    const legacyWorkers: SwarmWorker[] = [];
+    if (session) {
+      const seenLegacy = new Set<string>();
+      for (const turn of session.turns) {
+        for (const sa of turn.subagents) {
+          if (sa.managed || matchedCswarmIds.has(sa.id)) continue;
+          if (
+            matchedNativeIds.has(sa.id) ||
+            (sa.conversationId && matchedNativeIds.has(sa.conversationId)) ||
+            (sa.workerName && matchedNativeIds.has(sa.workerName.toLowerCase()))
+          ) {
+            continue;
+          }
+          if (seenLegacy.has(sa.id)) continue;
+          seenLegacy.add(sa.id);
+          legacyWorkers.push({
+            id: sa.id,
+            source: 'swarm',
+            name: sa.workerName || sa.role || sa.typeName || sa.id,
+            role: sa.role || sa.typeName || 'subagent',
+            status: sa.status,
+            ...(sa.model ? { model: sa.model } : {}),
+            ...(sa.conversationId ? { conversationId: sa.conversationId } : {}),
+            ...(sa.currentStep ? { currentStep: sa.currentStep } : {}),
+            ...(sa.summary ? { summary: sa.summary } : {}),
+            ...(sa.error ? { error: sa.error } : {}),
+            startedAt: sa.startedAt,
+            ...(sa.finishedAt !== undefined ? { finishedAt: sa.finishedAt } : {}),
+            ...(sa.toolCallCount !== undefined ? { toolCallCount: sa.toolCallCount } : {}),
+            ...(sa.usage ? { usage: sa.usage } : {}),
+            canMessage: false,
+            canKill: false,
+            canRespawn: false,
+            canInspectTranscript: Boolean(sa.conversationId),
+            canInspectDiff: false,
+            hasWorktree: false,
+          });
+        }
+      }
+    }
+
+    const workers: SwarmWorker[] = [
+      ...cswarm.workers,
+      ...(native?.workers ?? []),
+      ...legacyWorkers,
+    ];
+    const messages = [...cswarm.messages, ...(native?.messages ?? [])].sort((a, b) => {
+      if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+      return (a.seq ?? 0) - (b.seq ?? 0);
+    });
+
+    const channelMap = new Map<string, SwarmChannelSummary>();
+    if (native) {
+      for (const ch of native.channels) {
+        channelMap.set(ch.name, { ...ch });
+      }
+    }
+    if (cswarm.messages.length > 0) {
+      const existing = channelMap.get('main');
+      if (existing) {
+        existing.messageCount += cswarm.messages.length;
+      } else {
+        channelMap.set('main', { name: 'main', messageCount: cswarm.messages.length });
+      }
+    }
+    const channels = [...channelMap.values()];
+
+    const sources: SwarmSource[] = [];
+    if (cswarm.workers.length > 0 || cswarm.messages.length > 0 || Boolean(cswarm.title)) {
+      sources.push('cswarm');
+    }
+    if (
+      (native && (native.workers.length > 0 || native.messages.length > 0 || Boolean(native.plan))) ||
+      legacyWorkers.length > 0
+    ) {
+      sources.push('swarm');
+    }
+
+    const titles: Partial<Record<SwarmSource, string>> = {};
+    if (cswarm.title) titles.cswarm = cswarm.title;
+    if (native?.title) titles.swarm = native.title;
+    const title = cswarm.title || native?.title;
+
+    let runningCount = 0;
+    let waitingCount = 0;
+    let totalTokens = cswarm.totalTokens + (native?.totalTokens ?? 0);
+    for (const w of workers) {
+      if (w.status === 'running') runningCount += 1;
+      else if (w.status === 'waiting') waitingCount += 1;
+    }
+    for (const lw of legacyWorkers) {
+      totalTokens += lw.usage?.totalTokens ?? 0;
+    }
+
+    const updatedAt = Math.max(cswarm.updatedAt, native?.updatedAt ?? 0, Date.now());
+
+    return {
+      sessionId,
+      sources,
+      ...(title ? { title } : {}),
+      ...(Object.keys(titles).length > 0 ? { titles } : {}),
+      runningCount,
+      waitingCount,
+      totalWorkers: workers.length,
+      cswarmAvailable: cswarm.cswarmAvailable,
+      ...(cswarm.cswarmProviderName ? { cswarmProviderName: cswarm.cswarmProviderName } : {}),
+      cswarmPresets: cswarm.cswarmPresets,
+      ...(cswarm.cswarmDefaultModel ? { cswarmDefaultModel: cswarm.cswarmDefaultModel } : {}),
+      cswarmDefaultWorkspace: cswarm.cswarmDefaultWorkspace,
+      workers,
+      messages,
+      channels,
+      ...(native?.plan ? { plan: native.plan } : {}),
+      totalTokens,
+      updatedAt,
+    };
+  };
+
+  scheduleSwarmBroadcast = (sessionId: string): void => {
+    if (!sessionManagerRef?.get(sessionId)) return;
+    const existing = swarmBroadcastTimers.get(sessionId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      swarmBroadcastTimers.delete(sessionId);
+      if (!sessionManagerRef?.get(sessionId)) return;
+      const snapshot = buildSwarmSnapshot(sessionId);
+      broadcast({ type: 'swarm:updated', sessionId, snapshot });
+    }, 180);
+    timer.unref?.();
+    swarmBroadcastTimers.set(sessionId, timer);
+  };
+
+  maybeWatchNativeSwarmForEvent = (event: ServerEvent): void => {
+    if (
+      event.type !== 'tool:update' &&
+      event.type !== 'subagent:update' &&
+      event.type !== 'turn:added' &&
+      event.type !== 'session:patch'
+    ) {
+      return;
+    }
+    const session = sessionManagerRef?.get(event.sessionId);
+    if (!session?.cliConversationId) return;
+    if (event.type === 'tool:update') {
+      const tc = event.toolCall;
+      if (tc.kind !== 'subagent' && !/\bswarm\b/i.test(tc.name)) return;
+    } else if (event.type === 'session:patch') {
+      if (!event.patch.cliConversationId) return;
+      if (!nativeSwarmService.findSwarmDir(session.cliConversationId)) return;
+    } else if (event.type === 'turn:added') {
+      const lastTurn = event.turns[event.turns.length - 1];
+      const looksLikeSwarm = Boolean(lastTurn?.role === 'user' && /^\s*\/swarm\b/i.test(lastTurn.content));
+      if (!looksLikeSwarm && !nativeSwarmService.findSwarmDir(session.cliConversationId)) return;
+    }
+    nativeSwarmService.watchSession(session.id, session.cliConversationId);
+  };
+
+  const routeSwarmDirectiveToCoordinator = async (
+    sessionId: string,
+    directive: string,
+  ): Promise<'steered' | 'prompted'> => {
+    const session = sessionManagerRef?.get(sessionId);
+    if (!session || !sessionManagerRef) {
+      throw new HttpError(404, 'Session not found');
+    }
+    if (session.cliConversationId) {
+      nativeSwarmService.watchSession(session.id, session.cliConversationId);
+    }
+    if (session.status === 'running') {
+      await sessionManagerRef.steerPrompt(sessionId, directive);
+      return 'steered';
+    }
+    await sessionManagerRef.sendPrompt(sessionId, directive);
+    return 'prompted';
+  };
 
   const isOpenAiSessionModel = (modelId: string): boolean => {
     if (authMethod === 'openai-compatible' || isOpenAiModelId(modelId)) return true;
@@ -1057,7 +1295,16 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     },
     onModelContextWindow: recordObservedContextWindow,
     onTurnCanceled: (sessionId) => subagentService.cancelActiveForParent(sessionId),
-    onSessionDeleted: (sessionId) => subagentService.disposeParent(sessionId),
+    onSessionDeleted: async (sessionId) => {
+      const timer = swarmBroadcastTimers.get(sessionId);
+      if (timer) {
+        clearTimeout(timer);
+        swarmBroadcastTimers.delete(sessionId);
+      }
+      nativeSwarmService.unwatchSession(sessionId);
+      await subagentService.disposeParent(sessionId);
+      await subagentService.deletePersistedState(sessionId);
+    },
   });
   sessionManagerRef = sessionManager;
   await sessionManager.init();
@@ -2073,6 +2320,387 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           return;
         }
 
+        // ---- Unified Interactive Swarm Board (/swarm + /cswarm) ----
+        const swarmSnapshotMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/swarm$/);
+        if (swarmSnapshotMatch && method === 'GET') {
+          const sessionId = decodeURIComponent(swarmSnapshotMatch[1]);
+          const session = sessionManager.get(sessionId);
+          if (!session) {
+            await sendJson(res, 404, { error: 'Session not found' });
+            return;
+          }
+          if (session.cliConversationId) {
+            nativeSwarmService.watchSession(session.id, session.cliConversationId);
+          }
+          await sendJson(res, 200, buildSwarmSnapshot(sessionId));
+          return;
+        }
+
+        const swarmBoardMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/swarm\/board$/);
+        if (swarmBoardMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(swarmBoardMatch[1]);
+          if (!sessionManager.get(sessionId)) {
+            await sendJson(res, 404, { error: 'Session not found' });
+            return;
+          }
+          const body = await readJsonBody<{
+            source?: SwarmSource;
+            message?: string;
+            title?: string;
+            targetWorker?: string;
+          }>(req);
+          const source: SwarmSource = body.source === 'swarm' ? 'swarm' : 'cswarm';
+          const cleanMessage = typeof body.message === 'string' ? body.message.trim() : '';
+          const cleanTitle = typeof body.title === 'string' ? body.title.trim() : '';
+          const cleanTarget = typeof body.targetWorker === 'string' ? body.targetWorker.trim().replace(/^@+/, '') : '';
+          if (!cleanMessage && !cleanTitle) {
+            await sendJson(res, 400, { error: 'Either message or title is required.' });
+            return;
+          }
+          if (source === 'cswarm') {
+            if (cleanTitle) {
+              subagentService.setBoardTitleFromUi(sessionId, cleanTitle);
+            }
+            if (cleanMessage) {
+              const finalText = cleanTarget ? `@${cleanTarget} ${cleanMessage}` : cleanMessage;
+              subagentService.postBoardFromUi(sessionId, finalText, 'user');
+            }
+            const snapshot = buildSwarmSnapshot(sessionId);
+            broadcast({ type: 'swarm:updated', sessionId, snapshot });
+            const payload: SwarmActionResult = {
+              ok: true,
+              routedVia: 'bridge',
+              mode: 'direct',
+              snapshot,
+            };
+            await sendJson(res, 200, payload);
+            return;
+          }
+
+          // Native /swarm — strictly route through parent session coordinator (never mutate agy internal files)
+          const directive =
+            cleanTarget && cleanMessage
+              ? `[Swarm Board] On the swarm board, deliver this message to @${cleanTarget}: ${cleanMessage}`
+              : cleanTitle && !cleanMessage
+                ? `[Swarm Board] Set the swarm title to: ${cleanTitle}`
+                : `[Swarm Board] Post this message to the swarm board: ${cleanMessage}`;
+          const mode = await routeSwarmDirectiveToCoordinator(sessionId, directive);
+          const snapshot = buildSwarmSnapshot(sessionId);
+          const payload: SwarmActionResult = {
+            ok: true,
+            routedVia: 'coordinator',
+            mode,
+            snapshot,
+            note: mode === 'steered' ? 'Steered active coordinator.' : 'Sent directive to coordinator.',
+          };
+          await sendJson(res, 200, payload);
+          return;
+        }
+
+        const swarmKillAllMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/swarm\/kill-all$/);
+        if (swarmKillAllMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(swarmKillAllMatch[1]);
+          if (!sessionManager.get(sessionId)) {
+            await sendJson(res, 404, { error: 'Session not found' });
+            return;
+          }
+          const body = await readJsonBody<{ removeWorktree?: boolean; deleteBranch?: boolean }>(req);
+          await subagentService.killAllFromUi(sessionId, {
+            removeWorktree: body.removeWorktree === true,
+            deleteBranch: body.deleteBranch === true,
+          });
+          const snapshot = buildSwarmSnapshot(sessionId);
+          broadcast({ type: 'swarm:updated', sessionId, snapshot });
+          const payload: SwarmActionResult = {
+            ok: true,
+            routedVia: 'bridge',
+            mode: 'direct',
+            snapshot,
+          };
+          await sendJson(res, 200, payload);
+          return;
+        }
+
+        const swarmSpawnMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/swarm\/workers$/);
+        if (swarmSpawnMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(swarmSpawnMatch[1]);
+          if (!sessionManager.get(sessionId)) {
+            await sendJson(res, 404, { error: 'Session not found' });
+            return;
+          }
+          const body = await readJsonBody<{
+            source?: SwarmSource;
+            name?: string;
+            brief?: string;
+            preset?: string;
+            role?: string;
+            workspace?: 'inherit' | 'worktree' | 'share' | 'branch';
+            model?: string;
+          }>(req);
+          const source: SwarmSource = body.source === 'swarm' ? 'swarm' : 'cswarm';
+          const name = typeof body.name === 'string' ? body.name.trim() : '';
+          const brief = typeof body.brief === 'string' ? body.brief.trim() : '';
+          if (!name || !brief) {
+            await sendJson(res, 400, { error: 'Worker name and brief are required.' });
+            return;
+          }
+          if (source === 'cswarm') {
+            const ws: SubagentWorkspaceMode | undefined =
+              body.workspace === 'inherit' || body.workspace === 'worktree'
+                ? body.workspace
+                : undefined;
+            const worker = await subagentService.spawnWorkerFromUi(sessionId, {
+              name,
+              brief,
+              ...(typeof body.preset === 'string' && body.preset.trim()
+                ? { preset: body.preset.trim() }
+                : {}),
+              ...(typeof body.role === 'string' && body.role.trim()
+                ? { role: body.role.trim() }
+                : {}),
+              ...(ws ? { workspace: ws } : {}),
+            });
+            const snapshot = buildSwarmSnapshot(sessionId);
+            broadcast({ type: 'swarm:updated', sessionId, snapshot });
+            const payload: SwarmActionResult = {
+              ok: true,
+              routedVia: 'bridge',
+              mode: 'direct',
+              worker,
+              snapshot,
+            };
+            await sendJson(res, 201, payload);
+            return;
+          }
+
+          const ws =
+            body.workspace === 'share' || body.workspace === 'branch' || body.workspace === 'inherit'
+              ? body.workspace
+              : 'inherit';
+          const modelNote =
+            typeof body.model === 'string' && body.model.trim()
+              ? `, model: ${body.model.trim()}`
+              : '';
+          const directive = `[Swarm Board] Add a new worker named "${name}" (workspace: ${ws}${modelNote}) to the swarm with this brief:\n${brief}`;
+          const mode = await routeSwarmDirectiveToCoordinator(sessionId, directive);
+          const snapshot = buildSwarmSnapshot(sessionId);
+          const payload: SwarmActionResult = {
+            ok: true,
+            routedVia: 'coordinator',
+            mode,
+            snapshot,
+            note: mode === 'steered' ? 'Steered coordinator to spawn worker.' : 'Sent spawn directive to coordinator.',
+          };
+          await sendJson(res, 202, payload);
+          return;
+        }
+
+        const swarmWorkerMessageMatch = pathname.match(
+          /^\/api\/sessions\/([^/]+)\/swarm\/workers\/([^/]+)\/message$/,
+        );
+        if (swarmWorkerMessageMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(swarmWorkerMessageMatch[1]);
+          const workerId = decodeURIComponent(swarmWorkerMessageMatch[2]);
+          const session = sessionManager.get(sessionId);
+          if (!session) {
+            await sendJson(res, 404, { error: 'Session not found' });
+            return;
+          }
+          const body = await readJsonBody<{
+            source?: SwarmSource;
+            message?: string;
+            workerName?: string;
+          }>(req);
+          const source: SwarmSource = body.source === 'swarm' ? 'swarm' : 'cswarm';
+          const message = typeof body.message === 'string' ? body.message.trim() : '';
+          if (!message) {
+            await sendJson(res, 400, { error: 'Message is required.' });
+            return;
+          }
+          if (source === 'cswarm') {
+            const worker = await subagentService.messageWorkerFromUi(sessionId, workerId, message);
+            const snapshot = buildSwarmSnapshot(sessionId);
+            broadcast({ type: 'swarm:updated', sessionId, snapshot });
+            const payload: SwarmActionResult = {
+              ok: true,
+              routedVia: 'bridge',
+              mode: 'direct',
+              worker,
+              snapshot,
+            };
+            await sendJson(res, 200, payload);
+            return;
+          }
+
+          let targetName = typeof body.workerName === 'string' ? body.workerName.trim() : '';
+          if (!targetName && session.cliConversationId) {
+            const native = nativeSwarmService.getSwarmData(session.cliConversationId);
+            const match = native?.workers.find(
+              (w) => w.id === workerId || w.name === workerId || w.conversationId === workerId,
+            );
+            if (match) targetName = match.name;
+          }
+          targetName = (targetName || workerId).replace(/^@+/, '');
+          const directive = `[Swarm Board] On the swarm board, message @${targetName}: ${message}`;
+          const mode = await routeSwarmDirectiveToCoordinator(sessionId, directive);
+          const snapshot = buildSwarmSnapshot(sessionId);
+          const payload: SwarmActionResult = {
+            ok: true,
+            routedVia: 'coordinator',
+            mode,
+            snapshot,
+            note: `Routed message to @${targetName} via coordinator.`,
+          };
+          await sendJson(res, 200, payload);
+          return;
+        }
+
+        const swarmWorkerKillMatch = pathname.match(
+          /^\/api\/sessions\/([^/]+)\/swarm\/workers\/([^/]+)\/kill$/,
+        );
+        if (swarmWorkerKillMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(swarmWorkerKillMatch[1]);
+          const workerId = decodeURIComponent(swarmWorkerKillMatch[2]);
+          const session = sessionManager.get(sessionId);
+          if (!session) {
+            await sendJson(res, 404, { error: 'Session not found' });
+            return;
+          }
+          const body = await readJsonBody<{
+            source?: SwarmSource;
+            workerName?: string;
+            removeWorktree?: boolean;
+            deleteBranch?: boolean;
+          }>(req);
+          const source: SwarmSource = body.source === 'swarm' ? 'swarm' : 'cswarm';
+          if (source === 'cswarm') {
+            const killed = await subagentService.killWorkerFromUi(sessionId, workerId, {
+              removeWorktree: body.removeWorktree === true,
+              deleteBranch: body.deleteBranch === true,
+            });
+            if (!killed) {
+              await sendJson(res, 404, { error: 'Swarm worker not found' });
+              return;
+            }
+            const snapshot = buildSwarmSnapshot(sessionId);
+            broadcast({ type: 'swarm:updated', sessionId, snapshot });
+            const worker = snapshot.workers.find((w) => w.id === killed.id);
+            const payload: SwarmActionResult = {
+              ok: true,
+              routedVia: 'bridge',
+              mode: 'direct',
+              ...(worker ? { worker } : {}),
+              snapshot,
+            };
+            await sendJson(res, 200, payload);
+            return;
+          }
+
+          let targetName = typeof body.workerName === 'string' ? body.workerName.trim() : '';
+          if (!targetName && session.cliConversationId) {
+            const native = nativeSwarmService.getSwarmData(session.cliConversationId);
+            const match = native?.workers.find(
+              (w) => w.id === workerId || w.name === workerId || w.conversationId === workerId,
+            );
+            if (match) targetName = match.name;
+          }
+          targetName = (targetName || workerId).replace(/^@+/, '');
+          const directive = `[Swarm Board] Land any needed work from @${targetName} and kill worker ${targetName}.`;
+          const mode = await routeSwarmDirectiveToCoordinator(sessionId, directive);
+          const snapshot = buildSwarmSnapshot(sessionId);
+          const payload: SwarmActionResult = {
+            ok: true,
+            routedVia: 'coordinator',
+            mode,
+            snapshot,
+            note: `Requested coordinator to stop @${targetName}.`,
+          };
+          await sendJson(res, 200, payload);
+          return;
+        }
+
+        const swarmWorkerRespawnMatch = pathname.match(
+          /^\/api\/sessions\/([^/]+)\/swarm\/workers\/([^/]+)\/respawn$/,
+        );
+        if (swarmWorkerRespawnMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(swarmWorkerRespawnMatch[1]);
+          const workerId = decodeURIComponent(swarmWorkerRespawnMatch[2]);
+          if (!sessionManager.get(sessionId)) {
+            await sendJson(res, 404, { error: 'Session not found' });
+            return;
+          }
+          const body = await readJsonBody<{
+            preset?: string;
+            workspace?: SubagentWorkspaceMode;
+            brief?: string;
+          }>(req);
+          const worker = await subagentService.respawnWorkerFromUi(sessionId, workerId, {
+            ...(typeof body.preset === 'string' && body.preset.trim()
+              ? { preset: body.preset.trim() }
+              : {}),
+            ...(body.workspace === 'inherit' || body.workspace === 'worktree'
+              ? { workspace: body.workspace }
+              : {}),
+            ...(typeof body.brief === 'string' && body.brief.trim()
+              ? { brief: body.brief.trim() }
+              : {}),
+          });
+          const snapshot = buildSwarmSnapshot(sessionId);
+          broadcast({ type: 'swarm:updated', sessionId, snapshot });
+          const payload: SwarmActionResult = {
+            ok: true,
+            routedVia: 'bridge',
+            mode: 'direct',
+            worker,
+            snapshot,
+          };
+          await sendJson(res, 200, payload);
+          return;
+        }
+
+        const swarmWorkerDetailMatch = pathname.match(
+          /^\/api\/sessions\/([^/]+)\/swarm\/workers\/([^/]+)$/,
+        );
+        if (swarmWorkerDetailMatch && method === 'GET') {
+          const sessionId = decodeURIComponent(swarmWorkerDetailMatch[1]);
+          const workerId = decodeURIComponent(swarmWorkerDetailMatch[2]);
+          const session = sessionManager.get(sessionId);
+          if (!session) {
+            await sendJson(res, 404, { error: 'Session not found' });
+            return;
+          }
+          const sourceParam = url.searchParams.get('source');
+          const sessionRunning =
+            session.status === 'running' || session.status === 'waiting_permission';
+
+          let detail: SwarmWorkerDetail | undefined;
+          if (sourceParam === 'cswarm') {
+            detail = await subagentService.getSwarmWorkerDetail(sessionId, workerId);
+          } else if (sourceParam === 'swarm') {
+            if (session.cliConversationId) {
+              detail =
+                nativeSwarmService.getWorkerDetail(session.cliConversationId, workerId, {
+                  sessionRunning,
+                }) ?? undefined;
+            }
+          } else {
+            detail = await subagentService.getSwarmWorkerDetail(sessionId, workerId);
+            if (!detail && session.cliConversationId) {
+              detail =
+                nativeSwarmService.getWorkerDetail(session.cliConversationId, workerId, {
+                  sessionRunning,
+                }) ?? undefined;
+            }
+          }
+
+          if (!detail) {
+            await sendJson(res, 404, { error: 'Swarm worker not found' });
+          } else {
+            await sendJson(res, 200, detail);
+          }
+          return;
+        }
+
         const permMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/permissions\/([^/]+)$/);
         if (permMatch && method === 'POST') {
           const sessionId = decodeURIComponent(permMatch[1]);
@@ -2374,8 +3002,14 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     secretBridge,
     subagentBridge,
     subagentService,
+    nativeSwarmService,
     close: async () => {
       serverAbort.abort();
+      for (const timer of swarmBroadcastTimers.values()) {
+        clearTimeout(timer);
+      }
+      swarmBroadcastTimers.clear();
+      nativeSwarmService.dispose();
       updateService.dispose();
       authService.clearSessions();
       await subagentService.dispose();

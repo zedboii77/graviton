@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { ChevronRight, Settings } from 'lucide-react';
+import { ChevronRight, Network, Settings } from 'lucide-react';
 import {
   computeCacheHitRate,
   estimateSessionContextUsage,
@@ -34,6 +34,8 @@ export interface ContextInspectorProps {
   models: ModelDescriptor[];
   onToggleUiGuidance: (enabled: boolean) => void;
   onOpenSettings: () => void;
+  /** Jump to the Swarm Board side panel, optionally focused on one worker. */
+  onOpenSwarmBoard?: (workerId?: string) => void;
 }
 
 export const ContextInspector = memo(function ContextInspector({
@@ -42,6 +44,7 @@ export const ContextInspector = memo(function ContextInspector({
   models,
   onToggleUiGuidance,
   onOpenSettings,
+  onOpenSwarmBoard,
 }: ContextInspectorProps) {
   if (!session) {
     return (
@@ -166,20 +169,66 @@ export const ContextInspector = memo(function ContextInspector({
         <section className="ci-section">
           <h3 className="ci-heading">
             Subagents <span className="ci-count">{allSubagents.length}</span>
+            {onOpenSwarmBoard && (
+              <button
+                type="button"
+                className="ci-link"
+                style={{ margin: 0, marginLeft: 'auto', padding: '2px 6px', fontSize: 11.5 }}
+                title="Open the Swarm Board"
+                onClick={() => onOpenSwarmBoard()}
+              >
+                <Network size={11} />
+                <span>Open Swarm Board</span>
+              </button>
+            )}
           </h3>
           <ul className="ci-list">
-            {allSubagents.map((sa) => (
-              <li key={sa.id} className="ci-list-item">
-                <span className={`status-dot status-${sa.status === 'done' ? 'idle' : sa.status}`} />
-                <div className="ci-list-main">
+            {allSubagents.map((sa) => {
+              const clickable = Boolean(onOpenSwarmBoard);
+              const body = (
+                <>
                   <div className="ci-row-title">
                     {sa.role}
                     {sa.model && <span className="ci-mono-sub"> {sa.model}</span>}
+                    {clickable && (
+                      <Network
+                        size={11}
+                        style={{ marginLeft: 4, opacity: 0.55, verticalAlign: '-1px' }}
+                        aria-hidden="true"
+                      />
+                    )}
                   </div>
                   {sa.summary && <div className="ci-row-help">{sa.summary}</div>}
-                </div>
-              </li>
-            ))}
+                </>
+              );
+              return (
+                <li key={sa.id} className="ci-list-item">
+                  <span className={`status-dot status-${sa.status === 'done' ? 'idle' : sa.status}`} />
+                  {clickable ? (
+                    <button
+                      type="button"
+                      className="ci-list-main"
+                      style={{
+                        background: 'transparent',
+                        border: 'none',
+                        padding: 0,
+                        margin: 0,
+                        font: 'inherit',
+                        color: 'inherit',
+                        textAlign: 'left',
+                        cursor: 'pointer',
+                      }}
+                      title={`Open ${sa.role} in Swarm Board`}
+                      onClick={() => onOpenSwarmBoard?.(sa.id)}
+                    >
+                      {body}
+                    </button>
+                  ) : (
+                    <div className="ci-list-main">{body}</div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}

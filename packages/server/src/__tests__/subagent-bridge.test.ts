@@ -27,6 +27,7 @@ import {
 } from '../services/agy-profile.js';
 import type { OpenAiProviderConfig } from '../services/openai-bridge.js';
 import {
+  SubagentBridgeError,
   SubagentBridgeService,
   SubagentMcpBridge,
   WorktreeManager,
@@ -1109,6 +1110,647 @@ test('subagent_board(status) exposes defaultWorkspace/defaultEffort and presets 
     });
     const workers = spawned.workers as Array<{ workspaceMode: string }>;
     assert.equal(workers[0]?.workspaceMode, 'inherit');
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Unified Interactive Swarm Board (cswarm side)
+// ---------------------------------------------------------------------------
+
+function makeSwarmService(opts: {
+  dataDir: string;
+  driver: CliDriver;
+  cwd?: string;
+  cfg?: SubagentBridgeConfig;
+  oai?: OpenAiProviderConfig;
+  boardEvents?: Array<{ title?: string; entries: SubagentBoardEntry[] }>;
+}): SubagentBridgeService {
+  const cfg = opts.cfg ?? makeBridgeConfig({ defaultWorkspace: 'inherit' });
+  const oai = opts.oai ?? makeOpenAiConfig();
+  return new SubagentBridgeService({
+    dataDir: opts.dataDir,
+    getConfig: () => cfg,
+    getOpenAiConfig: () => oai,
+    getDriver: () => opts.driver,
+    setSessionTarget: () => {},
+    clearSessionTarget: () => {},
+    getParentSession: (id) => ({ id, cwd: opts.cwd ?? opts.dataDir, mode: 'auto', activeTurnId: 't1' }),
+    onSubagentUpdate: () => {},
+    onBoardUpdate: (_sid, title, entries) =>
+      opts.boardEvents?.push({ ...(title ? { title } : {}), entries: [...entries] }),
+    requestParentPermission: async () => ({ optionId: 'allow_once', kind: 'allow_once' }),
+  });
+}
+
+test('postBoardFromUi and setBoardTitleFromUi append sequenced posts, emit board updates, and validate input', async () => {
+  const tmp = await makeTempDir('graviton-swarm-board-');
+  const driver = new MockSubagentDriver(async (call) => {
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+  const boardEvents: Array<{ title?: string; entries: SubagentBoardEntry[] }> = [];
+  const service = makeSwarmService({ dataDir: tmp, driver, boardEvents });
+
+  try {
+    const first = service.postBoardFromUi('p-board', 'Please review the auth module.');
+    assert.equal(first.entry.author, 'user');
+    assert.equal(first.entry.kind, 'post');
+    assert.equal(first.entry.seq, 1);
+    assert.equal(first.entries.length, 1);
+    assert.equal(boardEvents.length, 1);
+    assert.equal(boardEvents[0]?.entries[0]?.seq, 1);
+
+    const second = service.postBoardFromUi('p-board', '@researcher please double-check.', 'coordinator');
+    assert.equal(second.entry.seq, 2);
+    assert.equal(second.entry.author, 'coordinator');
+    assert.equal(second.entries.length, 2);
+    assert.equal(boardEvents.length, 2);
+
+    // Title is trimmed & capped at 160 chars
+    const longTitle = `  ${'T'.repeat(400)}  `;
+    const titled = service.setBoardTitleFromUi('p-board', longTitle);
+    assert.equal(titled.title.length, 160);
+    assert.equal(titled.entries.length, 2);
+    assert.equal(boardEvents.length, 3);
+    assert.equal(boardEvents[2]?.title?.length, 160);
+
+    // Validation
+    assert.throws(() => service.postBoardFromUi('p-board', '   '), /must not be empty/i);
+    assert.throws(() => service.postBoardFromUi('p-board', 'x'.repeat(4_001)), /at most 4000/i);
+    assert.throws(() => service.setBoardTitleFromUi('p-board', '  '), /must not be empty/i);
+
+    // Unified view extracts @mentions and totals tokens
+    const data = service.getSwarmData('p-board');
+    assert.equal(data.title?.length, 160);
+    assert.equal(data.messages.length, 2);
+    assert.deepEqual(data.messages[1]?.mentions, ['researcher']);
+    assert.equal(data.cswarmAvailable, true);
+    assert.equal(data.cswarmProviderName, 'ZCoding');
+    assert.equal(data.cswarmDefaultModel, 'deepseek-v4.1-flash-sg');
+    assert.equal(data.cswarmDefaultWorkspace, 'inherit');
+    assert.deepEqual(
+      data.cswarmPresets.map((p) => p.id),
+      ['coder', 'researcher'],
+    );
+    assert.equal(data.totalTokens, 0);
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('spawnWorkerFromUi enforces Presets + Default only and records a compact brief board entry', async () => {
+  const tmp = await makeTempDir('graviton-swarm-spawn-');
+  const driver = new MockSubagentDriver(async (call) => {
+    call.callbacks.onTextDelta('ok');
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+  const boardEvents: Array<{ title?: string; entries: SubagentBoardEntry[] }> = [];
+  const service = makeSwarmService({ dataDir: tmp, driver, boardEvents });
+
+  try {
+    // Unknown preset rejected
+    await assert.rejects(
+      () =>
+        service.spawnWorkerFromUi('p-spawn', {
+          name: 'w1',
+          preset: 'ghost',
+          brief: 'do work',
+        }),
+      /Unknown preset 'ghost'/i,
+    );
+
+    // Arbitrary workspace modes rejected
+    await assert.rejects(
+      () =>
+        service.spawnWorkerFromUi('p-spawn', {
+          name: 'w1',
+          brief: 'do work',
+          workspace: 'share' as unknown as 'inherit',
+        }),
+      /workspace must be 'inherit' or 'worktree'/i,
+    );
+
+    // Missing name/brief rejected
+    await assert.rejects(
+      () => service.spawnWorkerFromUi('p-spawn', { name: '', brief: 'x' }),
+      /name is required/i,
+    );
+    await assert.rejects(
+      () => service.spawnWorkerFromUi('p-spawn', { name: 'w1', brief: '  ' }),
+      /brief is required/i,
+    );
+
+    // 404 for unknown parent session
+    const orphanService = new SubagentBridgeService({
+      dataDir: tmp,
+      getConfig: () => makeBridgeConfig({ defaultWorkspace: 'inherit' }),
+      getOpenAiConfig: () => makeOpenAiConfig(),
+      getDriver: () => driver,
+      setSessionTarget: () => {},
+      clearSessionTarget: () => {},
+      getParentSession: () => undefined,
+      onSubagentUpdate: () => {},
+      onBoardUpdate: () => {},
+      requestParentPermission: async () => ({ optionId: 'allow_once', kind: 'allow_once' }),
+    });
+    await assert.rejects(
+      () => orphanService.spawnWorkerFromUi('ghost-session', { name: 'w1', brief: 'x' }),
+      /Unknown session 'ghost-session'/i,
+    );
+    await orphanService.dispose();
+
+    const MARKER = 'SECRET_BRIEF_MARKER_XYZ';
+    const worker = await service.spawnWorkerFromUi('p-spawn', {
+      name: 'Researcher-One',
+      preset: 'researcher',
+      brief: `${MARKER} investigate caching`,
+      role: 'Cache Auditor',
+    });
+    assert.equal(worker.name, 'researcher-one');
+    assert.equal(worker.source, 'cswarm');
+    assert.equal(worker.presetId, 'researcher');
+    assert.equal(worker.role, 'Cache Auditor');
+    assert.equal(worker.workspaceMode, 'inherit');
+    assert.equal(worker.model, 'glm-5.3-flash');
+    assert.equal(worker.canKill, true);
+    assert.equal(worker.canMessage, false);
+    assert.equal(worker.canInspectDiff, false);
+    assert.ok(worker.brief?.includes(MARKER));
+
+    // Brief board entry recorded as kind 'brief' and broadcast
+    const data = service.getSwarmData('p-spawn');
+    const briefEntries = data.messages.filter((m) => m.kind === 'brief');
+    assert.equal(briefEntries.length, 1);
+    assert.equal(briefEntries[0]?.author, 'coordinator');
+    assert.equal(briefEntries[0]?.seq, 1);
+    assert.ok(briefEntries[0]?.text.startsWith('@researcher-one '));
+    assert.ok(briefEntries[0]?.text.includes(MARKER));
+    assert.deepEqual(briefEntries[0]?.mentions, ['researcher-one']);
+    assert.ok(boardEvents.some((e) => e.entries.some((entry) => entry.kind === 'brief')));
+
+    // Worker system prompt must NOT include the brief board entry (prompt stays compact)
+    await service.handleWait('p-spawn', { names: ['researcher-one'], mode: 'all' });
+    const systemPrompt = driver.calls[0]?.config.systemPromptAppend ?? '';
+    assert.ok(systemPrompt.includes('Cache Auditor'));
+    assert.equal(systemPrompt.includes(MARKER), false);
+    assert.equal(systemPrompt.includes('Shared swarm board'), false);
+
+    // A deliberate post IS still injected into subsequent worker prompts
+    service.postBoardFromUi('p-spawn', 'Prefer small commits.');
+    await service.spawnWorkerFromUi('p-spawn', {
+      name: 'researcher-two',
+      preset: 'researcher',
+      brief: 'second task',
+    });
+    const secondPrompt = driver.calls[1]?.config.systemPromptAppend ?? '';
+    assert.ok(secondPrompt.includes('Prefer small commits.'));
+    assert.equal(secondPrompt.includes(MARKER), false);
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('messageWorkerFromUi steers waiting workers, rejects running workers with 409, and 400/404 for killed or unknown', async () => {
+  const tmp = await makeTempDir('graviton-swarm-message-');
+  const gates = new Map<string, () => void>();
+  const driver = new MockSubagentDriver(async (call) => {
+    const slot = call.config.sessionId;
+    if (call.prompt.includes('SLOW')) {
+      await new Promise<void>((resolve) => {
+        gates.set(slot, resolve);
+        call.resolveTurn = resolve;
+      });
+    }
+    call.callbacks.onTextDelta(`Reply: ${call.prompt}`);
+    call.callbacks.onTurnComplete({ status: call.canceled ? 'canceled' : 'done' });
+  });
+  const service = makeSwarmService({ dataDir: tmp, driver });
+
+  try {
+    const spawned = await service.spawnWorkerFromUi('p-msg', {
+      name: 'fast',
+      preset: 'researcher',
+      brief: 'FAST task',
+    });
+    await service.handleWait('p-msg', { names: ['fast'], mode: 'all' });
+
+    const waiting = service.getSwarmData('p-msg').workers.find((w) => w.name === 'fast');
+    assert.equal(waiting?.status, 'waiting');
+    assert.equal(waiting?.canMessage, true);
+
+    const steered = await service.messageWorkerFromUi('p-msg', spawned.id, 'Follow-up please');
+    assert.equal(steered.name, 'fast');
+    await service.handleWait('p-msg', { names: ['fast'], mode: 'all' });
+    const fastCalls = driver.calls.filter((c) => c.config.sessionId === spawned.id);
+    assert.equal(fastCalls.length, 2);
+    assert.equal(fastCalls[1]?.prompt, 'Follow-up please');
+    assert.equal(fastCalls[1]?.config.systemPromptAppend, undefined);
+
+    // 409 while running
+    const slow = await service.spawnWorkerFromUi('p-msg', {
+      name: 'slow',
+      preset: 'researcher',
+      brief: 'SLOW task',
+    });
+    await assert.rejects(
+      () => service.messageWorkerFromUi('p-msg', 'slow', 'too early'),
+      (err: unknown) =>
+        err instanceof SubagentBridgeError && err.statusCode === 409 && /still running/i.test(err.message),
+    );
+    gates.get(slow.id)?.();
+    await service.handleWait('p-msg', { names: ['slow'], mode: 'all' });
+
+    // Empty message -> 400
+    await assert.rejects(
+      () => service.messageWorkerFromUi('p-msg', 'fast', '   '),
+      (err: unknown) => err instanceof SubagentBridgeError && err.statusCode === 400,
+    );
+
+    // Killed worker -> 400 (respawn required)
+    await service.killWorkerFromUi('p-msg', 'fast');
+    await assert.rejects(
+      () => service.messageWorkerFromUi('p-msg', 'fast', 'ping'),
+      (err: unknown) => err instanceof SubagentBridgeError && err.statusCode === 400,
+    );
+
+    // Unknown worker -> 404
+    await assert.rejects(
+      () => service.messageWorkerFromUi('p-msg', 'nope', 'ping'),
+      (err: unknown) => err instanceof SubagentBridgeError && err.statusCode === 404,
+    );
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('respawnWorkerFromUi reuses the saved brief, supports preset switching, and 409s while running', async () => {
+  const tmp = await makeTempDir('graviton-swarm-respawn-');
+  const gates = new Map<string, () => void>();
+  const driver = new MockSubagentDriver(async (call) => {
+    if (call.prompt.includes('HANG')) {
+      await new Promise<void>((resolve) => {
+        gates.set(call.config.sessionId, resolve);
+        call.resolveTurn = resolve;
+      });
+    }
+    call.callbacks.onTextDelta('done');
+    call.callbacks.onTurnComplete({ status: call.canceled ? 'canceled' : 'done' });
+  });
+  const cfg = makeBridgeConfig({
+    defaultWorkspace: 'inherit',
+    presets: [
+      {
+        id: 'researcher',
+        label: 'Researcher',
+        model: 'glm-5.3-flash',
+        effort: 'medium',
+        workspace: 'inherit',
+        systemPrompt: 'Explore read-only.',
+      },
+      {
+        id: 'writer',
+        label: 'Writer',
+        model: 'deepseek-v4.1-flash-sg',
+        effort: 'high',
+        workspace: 'inherit',
+        systemPrompt: 'Write docs.',
+      },
+    ],
+  });
+  const service = makeSwarmService({ dataDir: tmp, driver, cfg });
+
+  try {
+    const original = await service.spawnWorkerFromUi('p-rs', {
+      name: 'scribe',
+      preset: 'researcher',
+      brief: 'ORIGINAL BRIEF 42',
+    });
+    await service.handleWait('p-rs', { names: ['scribe'], mode: 'all' });
+
+    // Respawn with saved brief & preset
+    const respawned = await service.respawnWorkerFromUi('p-rs', 'scribe');
+    assert.notEqual(respawned.id, original.id);
+    assert.equal(respawned.name, 'scribe');
+    assert.equal(respawned.presetId, 'researcher');
+    assert.equal(respawned.brief, 'ORIGINAL BRIEF 42');
+    assert.equal(respawned.status, 'running');
+    const callsAfterFirst = driver.calls.filter((c) => c.prompt === 'ORIGINAL BRIEF 42');
+    assert.equal(callsAfterFirst.length, 2);
+    await service.handleWait('p-rs', { names: ['scribe'], mode: 'all' });
+
+    // Preset switching on respawn
+    const switched = await service.respawnWorkerFromUi('p-rs', 'scribe', { preset: 'writer' });
+    assert.equal(switched.presetId, 'writer');
+    assert.equal(switched.model, 'deepseek-v4.1-flash-sg');
+    assert.equal(switched.brief, 'ORIGINAL BRIEF 42');
+    await service.handleWait('p-rs', { names: ['scribe'], mode: 'all' });
+
+    // Brief override on respawn
+    const overridden = await service.respawnWorkerFromUi('p-rs', 'scribe', {
+      brief: 'NEW BRIEF 99',
+    });
+    assert.equal(overridden.brief, 'NEW BRIEF 99');
+    assert.ok(driver.calls.some((c) => c.prompt === 'NEW BRIEF 99'));
+    await service.handleWait('p-rs', { names: ['scribe'], mode: 'all' });
+
+    // Unknown preset on respawn rejected
+    await assert.rejects(
+      () => service.respawnWorkerFromUi('p-rs', 'scribe', { preset: 'ghost' }),
+      /Unknown preset 'ghost'/i,
+    );
+
+    // 409 while the worker is running
+    const running = await service.spawnWorkerFromUi('p-rs', {
+      name: 'hanger',
+      preset: 'researcher',
+      brief: 'HANG task',
+    });
+    await assert.rejects(
+      () => service.respawnWorkerFromUi('p-rs', running.id),
+      (err: unknown) => err instanceof SubagentBridgeError && err.statusCode === 409,
+    );
+    gates.get(running.id)?.();
+    await service.handleWait('p-rs', { names: ['hanger'], mode: 'all' });
+
+    // Unknown worker -> 404
+    await assert.rejects(
+      () => service.respawnWorkerFromUi('p-rs', 'ghost-worker'),
+      (err: unknown) => err instanceof SubagentBridgeError && err.statusCode === 404,
+    );
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('killAllFromUi stops every active worker and returns updated SwarmWorker entries', async () => {
+  const tmp = await makeTempDir('graviton-swarm-killall-');
+  const gates = new Map<string, () => void>();
+  const driver = new MockSubagentDriver(async (call) => {
+    await new Promise<void>((resolve) => {
+      gates.set(call.config.sessionId, resolve);
+      call.resolveTurn = resolve;
+    });
+    call.callbacks.onTurnComplete({ status: call.canceled ? 'canceled' : 'done' });
+  });
+  const service = makeSwarmService({ dataDir: tmp, driver });
+
+  try {
+    await service.spawnWorkerFromUi('p-kill', { name: 'a1', preset: 'researcher', brief: 'HANG a' });
+    await service.spawnWorkerFromUi('p-kill', { name: 'a2', preset: 'researcher', brief: 'HANG b' });
+
+    const before = service.getSwarmData('p-kill').workers;
+    assert.equal(before.filter((w) => w.status === 'running').length, 2);
+
+    const killed = await service.killAllFromUi('p-kill');
+    assert.equal(killed.length, 2);
+    assert.deepEqual(
+      killed.map((w) => w.name).sort(),
+      ['a1', 'a2'],
+    );
+    assert.equal(killed.every((w) => w.canKill === false), true);
+    assert.equal(killed.every((w) => w.status !== 'running'), true);
+
+    // Idempotent: a second call is a no-op
+    const again = await service.killAllFromUi('p-kill');
+    assert.equal(again.length, 2);
+
+    // Unknown session -> empty list
+    assert.deepEqual(await service.killAllFromUi('p-none'), []);
+
+    for (const gate of gates.values()) gate();
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('getSwarmWorkerDetail captures a real unified git diff for worktree workers', async () => {
+  const tmp = await makeTempDir('graviton-swarm-diff-');
+  const repoDir = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  await fs.mkdir(repoDir, { recursive: true });
+  await initGitRepo(repoDir);
+
+  const driver = new MockSubagentDriver(async (call) => {
+    await fs.writeFile(path.join(call.config.cwd, 'README.md'), '# Test Repo\nEdited by worker\n', 'utf8');
+    await fs.writeFile(path.join(call.config.cwd, 'worker-new.txt'), 'hello\n', 'utf8');
+    call.callbacks.onTextDelta('Edited files.');
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+  const service = makeSwarmService({ dataDir, driver, cwd: repoDir });
+
+  try {
+    const spawned = await service.spawnWorkerFromUi('p-diff', {
+      name: 'coder-1',
+      preset: 'coder',
+      brief: 'update readme',
+    });
+    assert.equal(spawned.workspaceMode, 'worktree');
+    assert.equal(spawned.hasWorktree, true);
+    assert.equal(spawned.canInspectDiff, true);
+    await service.handleWait('p-diff', { names: ['coder-1'], mode: 'all' });
+
+    const detail = await service.getSwarmWorkerDetail('p-diff', spawned.id);
+    assert.ok(detail);
+    assert.equal(detail.worker.id, spawned.id);
+    assert.equal(detail.turns.length, 1);
+    assert.ok(detail.gitSummary);
+    assert.ok(detail.gitSummary?.changedFiles.includes('README.md'));
+    assert.ok(detail.gitSummary?.changedFiles.includes('worker-new.txt'));
+
+    const diff = detail.gitSummary?.diff ?? '';
+    assert.ok(diff.includes('diff --git a/README.md b/README.md'));
+    assert.ok(diff.includes('+Edited by worker'));
+    assert.ok(diff.includes('Untracked files:'));
+    assert.ok(diff.includes('- worker-new.txt'));
+
+    // By name also resolves
+    const byName = await service.getSwarmWorkerDetail('p-diff', 'coder-1');
+    assert.equal(byName?.worker.name, 'coder-1');
+
+    // Unknown worker -> undefined
+    assert.equal(await service.getSwarmWorkerDetail('p-diff', 'ghost'), undefined);
+
+    // includeDiff=false (legacy path) never returns a diff
+    const summaryOnly = await service.worktrees.inspectGitSummary(
+      String(spawned.worktreePath),
+      spawned.worktreeBranch,
+      undefined,
+      false,
+    );
+    assert.equal(summaryOnly.diff, undefined);
+
+    // Direct WorktreeManager unified diff + clean truncation
+    const direct = await service.worktrees.inspectGitSummary(
+      String(spawned.worktreePath),
+      spawned.worktreeBranch,
+      undefined,
+      true,
+    );
+    assert.ok(direct.diff?.includes('+Edited by worker'));
+    assert.equal(direct.diff?.includes('... (diff truncated)'), false);
+
+    const huge = await service.worktrees.inspectGitSummary(
+      String(spawned.worktreePath),
+      spawned.worktreeBranch,
+      'HEAD',
+      true,
+    );
+    assert.ok((huge.diff?.length ?? 0) <= 64_000 + '\n... (diff truncated)'.length);
+
+    // Oversized tracked diffs are capped cleanly with a truncation marker
+    const wtPath = String(spawned.worktreePath);
+    const bigBody = Array.from({ length: 4_000 }, (_, i) => `line ${i} ${'x'.repeat(40)}`).join('\n');
+    await fs.writeFile(path.join(wtPath, 'README.md'), `# Test Repo\n${bigBody}\n`, 'utf8');
+    const truncated = await service.worktrees.inspectGitSummary(wtPath, spawned.worktreeBranch, 'HEAD', true);
+    assert.ok((truncated.diff?.length ?? 0) > 64_000);
+    assert.ok(truncated.diff?.endsWith('\n... (diff truncated)'));
+    assert.equal(truncated.diff?.slice(0, 64_000), (truncated.diff ?? '').slice(0, 64_000));
+    assert.equal((truncated.diff ?? '').length, 64_000 + '\n... (diff truncated)'.length);
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('swarm board state persists atomically to disk and rehydrates into a fresh service instance', async () => {
+  const tmp = await makeTempDir('graviton-swarm-persist-');
+  const dataDir = path.join(tmp, 'data');
+  const driver = new MockSubagentDriver(async (call) => {
+    call.callbacks.onTextDelta('persisted reply');
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+  const service = makeSwarmService({ dataDir, driver });
+
+  try {
+    service.setBoardTitleFromUi('session-persist', 'Persistent Swarm');
+    service.postBoardFromUi('session-persist', 'Remember this note.');
+    await service.spawnWorkerFromUi('session-persist', {
+      name: 'keeper',
+      preset: 'researcher',
+      brief: 'KEEP BRIEF 7',
+    });
+    await service.handleWait('session-persist', { names: ['keeper'], mode: 'all' });
+    const before = service.getSwarmData('session-persist');
+    assert.equal(before.workers.length, 1);
+    assert.equal(before.messages.length, 2);
+
+    await service.flushPersists();
+
+    // State file lives under <dataDir>/swarm and is valid JSON
+    const stateFile = path.join(dataDir, 'swarm', 'session-persist.json');
+    const raw = JSON.parse(await fs.readFile(stateFile, 'utf8')) as {
+      version: number;
+      title?: string;
+      boardSeq: number;
+      board: SubagentBoardEntry[];
+      workers: Array<{ name: string; brief: string; status: string; turns: unknown[] }>;
+    };
+    assert.equal(raw.version, 1);
+    assert.equal(raw.title, 'Persistent Swarm');
+    assert.equal(raw.boardSeq, 2);
+    assert.equal(raw.board.length, 2);
+    assert.equal(raw.workers[0]?.name, 'keeper');
+    assert.equal(raw.workers[0]?.brief, 'KEEP BRIEF 7');
+    assert.equal(raw.workers[0]?.turns.length, 1);
+    assert.equal(raw.workers[0]?.status, 'waiting');
+
+    // No stray tmp files
+    const files = await fs.readdir(path.join(dataDir, 'swarm'));
+    assert.deepEqual(
+      files.filter((f) => f.includes('.tmp.')),
+      [],
+    );
+
+    // disposeParent keeps persisted history (only deletePersistedState removes it)
+    await service.disposeParent('session-persist');
+    await assert.doesNotReject(() => fs.access(stateFile));
+
+    // Fresh service instance rehydrates title, board, and worker metadata
+    const driver2 = new MockSubagentDriver(async (call) => {
+      call.callbacks.onTurnComplete({ status: 'done' });
+    });
+    const revived = makeSwarmService({ dataDir, driver: driver2 });
+    try {
+      const data = revived.getSwarmData('session-persist');
+      assert.equal(data.title, 'Persistent Swarm');
+      assert.equal(data.messages.length, 2);
+      const restoredPost = data.messages.find((m) => m.kind === 'post');
+      assert.equal(restoredPost?.text, 'Remember this note.');
+      assert.equal(restoredPost?.seq, 1);
+      const restoredBrief = data.messages.find((m) => m.kind === 'brief');
+      assert.equal(restoredBrief?.text, '@keeper KEEP BRIEF 7');
+      assert.equal(restoredBrief?.seq, 2);
+      assert.equal(data.workers.length, 1);
+      const restored = data.workers[0]!;
+      assert.equal(restored.name, 'keeper');
+      assert.equal(restored.brief, 'KEEP BRIEF 7');
+      assert.equal(restored.status, 'stopped');
+      assert.equal(restored.canRespawn, true);
+      assert.equal(restored.canKill, false);
+      assert.equal(restored.canMessage, false);
+      assert.equal(restored.summary, 'persisted reply');
+
+      // Transcript survived rehydration
+      const detail = await revived.getSwarmWorkerDetail('session-persist', 'keeper');
+      assert.equal(detail?.turns.length, 1);
+      assert.equal(detail?.turns[0]?.prompt, 'KEEP BRIEF 7');
+
+      // Board seq continues monotonically after hydration
+      const nextPost = revived.postBoardFromUi('session-persist', 'After restart.');
+      assert.equal(nextPost.entry.seq, 3);
+
+      // Hydrated historical workers can be respawned
+      const respawned = await revived.respawnWorkerFromUi('session-persist', 'keeper');
+      assert.equal(respawned.name, 'keeper');
+      assert.equal(respawned.brief, 'KEEP BRIEF 7');
+      assert.equal(respawned.status, 'running');
+      await revived.handleWait('session-persist', { names: ['keeper'], mode: 'all' });
+
+      // deletePersistedState removes the file
+      await revived.deletePersistedState('session-persist');
+      await assert.rejects(() => fs.access(stateFile));
+    } finally {
+      await revived.dispose();
+    }
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('swarm state filenames are sanitized against path traversal', async () => {
+  const tmp = await makeTempDir('graviton-swarm-traversal-');
+  const dataDir = path.join(tmp, 'data');
+  const driver = new MockSubagentDriver(async (call) => {
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+  const service = makeSwarmService({ dataDir, driver });
+
+  try {
+    service.postBoardFromUi('../../etc/evil', 'traversal attempt');
+    await service.flushPersists();
+
+    const swarmDir = path.resolve(dataDir, 'swarm');
+    const files = await fs.readdir(swarmDir);
+    assert.equal(files.length, 1);
+    const statePath = path.resolve(swarmDir, files[0]!);
+    assert.ok(statePath.startsWith(`${swarmDir}${path.sep}`));
+    assert.equal(statePath.includes('..'), false);
+
+    // Hydration from the sanitized file works for the same (unsafe) session id
+    const revived = makeSwarmService({ dataDir, driver });
+    try {
+      assert.equal(revived.getSwarmData('../../etc/evil').messages.length, 1);
+    } finally {
+      await revived.dispose();
+    }
   } finally {
     await service.dispose();
     await fs.rm(tmp, { recursive: true, force: true });

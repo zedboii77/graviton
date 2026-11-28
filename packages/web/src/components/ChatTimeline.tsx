@@ -57,6 +57,7 @@ export interface ChatTimelineProps {
   onOpenFile: (path: string, line?: number) => void;
   onPickStarter?: (prompt: string) => void;
   onLoadToolDetails?: (sessionId: string, turnId: string, toolId: string) => Promise<ToolCallDetails | null>;
+  onOpenInSwarmBoard?: (workerId: string) => void;
 }
 
 const INITIAL_VISIBLE_TURNS = 24;
@@ -523,11 +524,13 @@ const ActivityFold = React.memo(function ActivityFold({
   turn,
   onOpenFile,
   onLoadToolDetails,
+  onOpenInSwarmBoard,
 }: {
   sessionId: string;
   turn: MessageTurn;
   onOpenFile: (path: string, line?: number) => void;
   onLoadToolDetails?: (sessionId: string, turnId: string, toolId: string) => Promise<ToolCallDetails | null>;
+  onOpenInSwarmBoard?: (workerId: string) => void;
 }) {
   const summary = useMemo(() => summarizeTurnActivity(turn), [turn]);
   // Always collapsed by default — never auto-expand.
@@ -686,6 +689,7 @@ const ActivityFold = React.memo(function ActivityFold({
                   sessionId={sessionId}
                   subagent={item.subagent}
                   onOpenFile={onOpenFile}
+                  onOpenInSwarmBoard={onOpenInSwarmBoard}
                 />
               );
             }
@@ -762,6 +766,7 @@ const TurnView = React.memo(function TurnView({
   onOpenImage,
   onOpenQuote,
   onLoadToolDetails,
+  onOpenInSwarmBoard,
 }: {
   sessionId: string;
   turn: MessageTurn;
@@ -775,6 +780,7 @@ const TurnView = React.memo(function TurnView({
   onOpenImage: (img: ImageAttachment) => void;
   onOpenQuote: (quote: QuoteContext) => void;
   onLoadToolDetails?: (sessionId: string, turnId: string, toolId: string) => Promise<ToolCallDetails | null>;
+  onOpenInSwarmBoard?: (workerId: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
@@ -919,6 +925,7 @@ const TurnView = React.memo(function TurnView({
           turn={turn}
           onOpenFile={onOpenFile}
           onLoadToolDetails={onLoadToolDetails}
+          onOpenInSwarmBoard={onOpenInSwarmBoard}
         />
       )}
       {hasActivity && turn.content && <div className="oc-turn-divider" />}
@@ -1080,6 +1087,7 @@ export const ChatTimeline = React.memo(function ChatTimeline({
   onOpenFile,
   onPickStarter,
   onLoadToolDetails,
+  onOpenInSwarmBoard,
 }: ChatTimelineProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const topSentinelRef = useRef<HTMLDivElement>(null);
@@ -1354,6 +1362,7 @@ export const ChatTimeline = React.memo(function ChatTimeline({
                   onOpenImage={setLightboxImage}
                   onOpenQuote={handleOpenQuote}
                   onLoadToolDetails={onLoadToolDetails}
+                  onOpenInSwarmBoard={onOpenInSwarmBoard}
                 />
               </ErrorBoundary>
             );

@@ -1363,6 +1363,40 @@
   color: var(--accent);
 }
 
+/* Live activity badges for the Swarm rail button (and mobile sheet tabs) */
+.oc-rail-badge {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  line-height: 1;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-ink);
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg-canvas);
+  pointer-events: none;
+}
+
+.oc-rail-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  box-shadow: 0 0 0 2px var(--bg-canvas);
+  pointer-events: none;
+}
+
 /* =========================
    Chat timeline
    ========================= */
@@ -4668,7 +4702,9 @@ label.option-row:hover {
     font-size: 14px;
   }
   .oc-sheet-tabs { display: flex; align-items: center; gap: 0; }
-  .oc-sheet-tabs .icon-btn { width: 36px; height: 40px; }
+  .oc-sheet-tabs .icon-btn { width: 36px; height: 40px; position: relative; }
+  .oc-sheet-tabs .oc-rail-badge { top: 4px; right: 4px; }
+  .oc-sheet-tabs .oc-rail-dot { top: 6px; right: 6px; }
   .oc-context-panel-actions .oc-panel-close { width: 40px; height: 40px; }
   .oc-context-panel-body { padding-bottom: env(safe-area-inset-bottom); }
   .inspector-body { padding: 12px 14px; overflow-x: hidden; }

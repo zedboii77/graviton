@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -21,6 +22,11 @@ import {
   type SubagentWorkerDetail,
   type SubagentWorkerTurn,
   type SubagentWorkspaceMode,
+  type SwarmBoardMessage,
+  type SwarmPresetOption,
+  type SwarmWorker,
+  type SwarmWorkerDetail,
+  type SwarmWorkerStatus,
   type TokenUsage,
   type ToolCallItem,
 } from '@graviton/shared';
@@ -46,6 +52,17 @@ export const SUBAGENT_MAX_PRESETS = 24;
 export const SUBAGENT_MAX_BOARD_ENTRIES = 60;
 export const SUBAGENT_MAX_RESPONSE_CHARS = 48_000;
 export const SUBAGENT_MAX_THINKING_CHARS = 24_000;
+/** Hard cap for a single unified `git diff` payload returned to the Swarm UI. */
+export const SUBAGENT_MAX_GIT_DIFF_CHARS = 64_000;
+/** Debounce window for atomic swarm state persistence (ms). */
+export const SWARM_PERSIST_DEBOUNCE_MS = 250;
+/** Turns kept per worker when persisting swarm state to disk. */
+export const SWARM_PERSISTED_TURNS = 12;
+const SWARM_STATE_VERSION = 1;
+const SWARM_TITLE_MAX_CHARS = 160;
+const SWARM_MESSAGE_MAX_CHARS = 4_000;
+const SWARM_BRIEF_MAX_CHARS = 1_200;
+const SWARM_PERSISTED_DIFF_MAX_CHARS = 8_000;
 
 export const SUBAGENT_WORKER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 export const SUBAGENT_PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -389,12 +406,13 @@ async function runGit(
   cwd: string,
   args: string[],
   timeoutMs = 20_000,
+  maxBuffer = 4 * 1024 * 1024,
 ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   try {
     const { stdout, stderr } = await execFileAsync('git', args, {
       cwd,
       timeout: timeoutMs,
-      maxBuffer: 4 * 1024 * 1024,
+      maxBuffer,
       env: safeGitEnv(),
     });
     return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '' };
@@ -413,6 +431,19 @@ function sanitizePathSlug(input: string, fallback = 'item'): string {
   return clean && clean !== '.' && clean !== '..' ? clean : fallback;
 }
 
+/**
+ * Collision-resistant, traversal-safe filename segment for a parent session ID.
+ * `../evil` -> `evil-<hash>` and never escapes the swarm state directory.
+ */
+function safeSegment(input: string, fallback = 'session'): string {
+  const raw = typeof input === 'string' ? input.trim() : '';
+  const clean = raw.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '').slice(0, 96);
+  if (!clean || clean === '.' || clean === '..') return fallback;
+  if (clean === raw) return clean;
+  const hash = createHash('sha1').update(raw).digest('hex').slice(0, 8);
+  return `${clean.slice(0, 80)}-${hash}`;
+}
+
 export interface CreatedWorktree {
   worktreePath: string;
   workerCwd: string;
@@ -426,6 +457,8 @@ export interface WorktreeGitSummary {
   branch?: string;
   changedFiles: string[];
   diffStat?: string;
+  /** Unified `git diff <baseCommit>` output (only populated when `includeDiff` is requested). */
+  diff?: string;
 }
 
 export class WorktreeManager {
@@ -521,6 +554,7 @@ export class WorktreeManager {
     worktreePath: string,
     branch?: string,
     baseCommit?: string,
+    includeDiff = false,
   ): Promise<WorktreeGitSummary> {
     try {
       await fs.access(worktreePath);
@@ -529,10 +563,13 @@ export class WorktreeManager {
     }
 
     const baseRef = baseCommit || 'HEAD';
-    const [statusRes, namesRes, statRes] = await Promise.all([
+    const [statusRes, namesRes, statRes, diffRes] = await Promise.all([
       runGit(worktreePath, ['status', '--porcelain']),
       runGit(worktreePath, ['diff', '--name-only', baseRef]),
       runGit(worktreePath, ['diff', '--stat', baseRef]),
+      includeDiff
+        ? runGit(worktreePath, ['diff', baseRef], 20_000, 2 * 1024 * 1024)
+        : Promise.resolve({ ok: false, stdout: '', stderr: '' }),
     ]);
 
     const changedSet = new Set<string>();
@@ -570,10 +607,30 @@ export class WorktreeManager {
     }
     const diffStat = diffStatParts.length > 0 ? diffStatParts.join('\n') : undefined;
 
+    let diff: string | undefined;
+    if (includeDiff) {
+      const rawDiff = diffRes.ok ? diffRes.stdout.trimEnd() : '';
+      const untrackedNote =
+        untracked.length > 0
+          ? `Untracked files:\n${untracked
+              .slice(0, 24)
+              .map((f) => `- ${f}`)
+              .join('\n')}${untracked.length > 24 ? `\n- … ${untracked.length - 24} more` : ''}`
+          : '';
+      const joined = [rawDiff, untrackedNote].filter((part) => part.length > 0).join('\n\n');
+      if (joined) {
+        diff =
+          joined.length > SUBAGENT_MAX_GIT_DIFF_CHARS
+            ? `${joined.slice(0, SUBAGENT_MAX_GIT_DIFF_CHARS)}\n... (diff truncated)`
+            : joined;
+      }
+    }
+
     return {
       ...(branch ? { branch } : {}),
       changedFiles: [...changedSet],
       ...(diffStat ? { diffStat } : {}),
+      ...(diff ? { diff } : {}),
     };
   }
 
@@ -676,6 +733,8 @@ interface ManagedWorker {
   presetId: string;
   providerName: string;
   model: string;
+  /** Original spawn brief, reused by `respawnWorkerFromUi` and persisted across restarts. */
+  brief: string;
   effort?: ReasoningEffort;
   systemPrompt?: string;
   workspaceMode: SubagentWorkspaceMode;
@@ -685,7 +744,8 @@ interface ManagedWorker {
   repoRoot?: string;
   baseCommit?: string;
   baseDirty?: boolean;
-  status: SubagentActivity['status'];
+  /** `stopped` is a UI-only state for workers restored from disk after a server restart. */
+  status: SubagentActivity['status'] | 'stopped';
   killed: boolean;
   waitingForPermission: boolean;
   currentStep?: string;
@@ -713,11 +773,52 @@ interface Waiter {
 interface ParentSwarmState {
   title?: string;
   board: SubagentBoardEntry[];
+  /** Monotonic sequence counter for board entries in this parent session. */
+  boardSeq: number;
   /** Currently active/latest worker by roster name. */
   byName: Map<string, ManagedWorker>;
   /** All workers ever created in this parent session (keyed by worker.id) so historical transcripts remain inspectable. */
   byId: Map<string, ManagedWorker>;
   waiters: Set<Waiter>;
+  /** True once persisted state for this parent has been loaded (or confirmed absent). */
+  hydrated: boolean;
+  /** Set while `disposeParent` is tearing down so per-worker kill flushes are suppressed. */
+  disposing?: boolean;
+  /** Pending debounced persistence timer. */
+  persistTimer?: NodeJS.Timeout;
+}
+
+/** Persisted worker metadata (compact, no live driver slots). */
+interface PersistedSwarmWorker {
+  id: string;
+  name: string;
+  role: string;
+  presetId: string;
+  model: string;
+  providerName: string;
+  effort?: ReasoningEffort;
+  workspaceMode: SubagentWorkspaceMode;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  baseCommit?: string;
+  brief: string;
+  status: SubagentActivity['status'];
+  summary?: string;
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
+  toolCallCount: number;
+  usage: TokenUsage;
+  gitSummary?: WorktreeGitSummary;
+  turns: SubagentWorkerTurn[];
+}
+
+interface PersistedSwarmState {
+  version: number;
+  title?: string;
+  boardSeq: number;
+  board: SubagentBoardEntry[];
+  workers: PersistedSwarmWorker[];
 }
 
 export interface ParentSessionSnapshot {
@@ -827,10 +928,17 @@ function appendBoundedString(current: string, chunk: string, maxChars: number): 
 
 export class SubagentBridgeService {
   readonly worktrees: WorktreeManager;
+  readonly swarmDir: string;
   private readonly parents = new Map<string, ParentSwarmState>();
+  /** Persisted-state files confirmed absent, so repeated hydration attempts stay cheap. */
+  private readonly missingStateFiles = new Set<string>();
+  /** Serialized write chains per parent session (keeps atomic tmp+rename ordering). */
+  private readonly persistChains = new Map<string, Promise<void>>();
+  private disposed = false;
 
   constructor(private readonly options: SubagentBridgeServiceOptions) {
     this.worktrees = new WorktreeManager(options.dataDir);
+    this.swarmDir = path.resolve(options.dataDir, 'swarm');
   }
 
   private getOrCreateParent(parentSessionId: string): ParentSwarmState {
@@ -838,13 +946,296 @@ export class SubagentBridgeService {
     if (!state) {
       state = {
         board: [],
+        boardSeq: 0,
         byName: new Map(),
         byId: new Map(),
         waiters: new Set(),
+        hydrated: false,
       };
       this.parents.set(parentSessionId, state);
+      this.hydrateParent(parentSessionId, state);
     }
     return state;
+  }
+
+  private statePath(parentSessionId: string): string {
+    return path.join(this.swarmDir, `${safeSegment(parentSessionId, 'session')}.json`);
+  }
+
+  /**
+   * Load persisted `/cswarm` board + worker metadata for a parent session.
+   * Synchronous so the many `listForSession` / `handleBoard` call sites stay sync.
+   */
+  private hydrateParent(parentSessionId: string, state: ParentSwarmState): void {
+    if (state.hydrated) return;
+    state.hydrated = true;
+    if (this.missingStateFiles.has(parentSessionId)) return;
+
+    const file = this.statePath(parentSessionId);
+    let raw: string;
+    try {
+      raw = readFileSync(file, 'utf8');
+    } catch {
+      this.missingStateFiles.add(parentSessionId);
+      return;
+    }
+
+    let parsed: Partial<PersistedSwarmState>;
+    try {
+      parsed = JSON.parse(raw) as Partial<PersistedSwarmState>;
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object') return;
+
+    if (typeof parsed.title === 'string' && parsed.title.trim()) {
+      state.title = parsed.title.trim().slice(0, SWARM_TITLE_MAX_CHARS);
+    }
+
+    const board = Array.isArray(parsed.board) ? parsed.board : [];
+    for (const entry of board.slice(-SUBAGENT_MAX_BOARD_ENTRIES)) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (typeof entry.message !== 'string' || !entry.message) continue;
+      state.board.push({
+        id: typeof entry.id === 'string' && entry.id ? entry.id : `brd-${randomUUID().slice(0, 8)}`,
+        author: typeof entry.author === 'string' && entry.author ? entry.author.slice(0, 64) : 'coordinator',
+        message: entry.message.slice(0, SWARM_MESSAGE_MAX_CHARS),
+        createdAt:
+          typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt)
+            ? entry.createdAt
+            : Date.now(),
+        ...(typeof entry.seq === 'number' ? { seq: entry.seq } : {}),
+        ...(entry.kind === 'brief' || entry.kind === 'post' || entry.kind === 'system'
+          ? { kind: entry.kind }
+          : {}),
+      });
+    }
+
+    let maxSeq =
+      typeof parsed.boardSeq === 'number' && Number.isFinite(parsed.boardSeq)
+        ? Math.max(0, Math.round(parsed.boardSeq))
+        : 0;
+    for (const entry of state.board) {
+      if (typeof entry.seq === 'number') maxSeq = Math.max(maxSeq, entry.seq);
+    }
+    state.boardSeq = maxSeq;
+
+    const workers = Array.isArray(parsed.workers) ? parsed.workers : [];
+    const parentCwd = this.options.getParentSession(parentSessionId)?.cwd ?? process.cwd();
+    for (const pw of workers) {
+      if (!pw || typeof pw !== 'object') continue;
+      if (typeof pw.id !== 'string' || !pw.id) continue;
+      if (typeof pw.name !== 'string' || !pw.name) continue;
+
+      const restoredStatus: ManagedWorker['status'] =
+        pw.status === 'running' || pw.status === 'waiting'
+          ? 'stopped'
+          : pw.status === 'done' || pw.status === 'error' || pw.status === 'canceled'
+            ? pw.status
+            : 'stopped';
+
+      const turns: SubagentWorkerTurn[] = Array.isArray(pw.turns)
+        ? pw.turns
+            .filter((t): t is SubagentWorkerTurn => Boolean(t) && typeof t === 'object')
+            .slice(-SWARM_PERSISTED_TURNS)
+            .map((t) => ({
+              prompt: typeof t.prompt === 'string' ? t.prompt : '',
+              response: typeof t.response === 'string' ? t.response : '',
+              ...(typeof t.thinking === 'string' ? { thinking: t.thinking } : {}),
+              toolCalls: Array.isArray(t.toolCalls) ? t.toolCalls : [],
+              startedAt: typeof t.startedAt === 'number' ? t.startedAt : Date.now(),
+              ...(typeof t.finishedAt === 'number' ? { finishedAt: t.finishedAt } : {}),
+              status:
+                t.status === 'running' || t.status === 'error' || t.status === 'canceled'
+                  ? t.status === 'running'
+                    ? 'canceled'
+                    : t.status
+                  : 'done',
+              ...(typeof t.error === 'string' ? { error: t.error } : {}),
+              ...(t.usage ? { usage: t.usage } : {}),
+            }))
+        : [];
+
+      const worker: ManagedWorker = {
+        id: pw.id,
+        slotId: pw.id,
+        parentSessionId,
+        parentCwd,
+        name: pw.name.toLowerCase(),
+        role: typeof pw.role === 'string' && pw.role ? pw.role : 'Worker',
+        presetId: typeof pw.presetId === 'string' && pw.presetId ? pw.presetId : 'default',
+        providerName: typeof pw.providerName === 'string' ? pw.providerName : '',
+        model: typeof pw.model === 'string' ? pw.model : '',
+        brief: typeof pw.brief === 'string' ? pw.brief : '',
+        ...(pw.effort ? { effort: pw.effort } : {}),
+        workspaceMode: normalizeWorkspace(pw.workspaceMode, 'worktree'),
+        workerCwd: typeof pw.worktreePath === 'string' && pw.worktreePath ? pw.worktreePath : parentCwd,
+        ...(typeof pw.worktreePath === 'string' ? { worktreePath: pw.worktreePath } : {}),
+        ...(typeof pw.worktreeBranch === 'string' ? { worktreeBranch: pw.worktreeBranch } : {}),
+        ...(typeof pw.baseCommit === 'string' ? { baseCommit: pw.baseCommit } : {}),
+        status: restoredStatus,
+        // No live driver slot exists after a restart — historical workers are inspect-only.
+        killed: true,
+        waitingForPermission: false,
+        summary: (typeof pw.summary === 'string' && pw.summary) || 'Session restarted',
+        ...(typeof pw.error === 'string' ? { error: pw.error } : {}),
+        startedAt: typeof pw.startedAt === 'number' ? pw.startedAt : Date.now(),
+        ...(typeof pw.finishedAt === 'number' ? { finishedAt: pw.finishedAt } : {}),
+        toolCallCount: typeof pw.toolCallCount === 'number' ? pw.toolCallCount : 0,
+        usage: pw.usage && typeof pw.usage === 'object' ? { ...emptyUsage(), ...pw.usage } : emptyUsage(),
+        turns,
+        lastCollectedTurn: turns.length,
+        ...(pw.gitSummary && typeof pw.gitSummary === 'object'
+          ? {
+              gitSummary: {
+                ...(typeof pw.gitSummary.branch === 'string' ? { branch: pw.gitSummary.branch } : {}),
+                changedFiles: Array.isArray(pw.gitSummary.changedFiles)
+                  ? pw.gitSummary.changedFiles
+                  : [],
+                ...(typeof pw.gitSummary.diffStat === 'string'
+                  ? { diffStat: pw.gitSummary.diffStat }
+                  : {}),
+                ...(typeof pw.gitSummary.diff === 'string' ? { diff: pw.gitSummary.diff } : {}),
+              },
+            }
+          : {}),
+        lastProgressEmitAt: 0,
+      };
+
+      state.byId.set(worker.id, worker);
+      state.byName.set(worker.name, worker);
+    }
+  }
+
+  /** Idempotent, memoized hydration hook for REST/UI entry points. */
+  ensureParentHydrated(parentSessionId: string): void {
+    if (!parentSessionId) return;
+    this.getOrCreateParent(parentSessionId);
+  }
+
+  private schedulePersist(parentSessionId: string): void {
+    if (this.disposed) return;
+    const parent = this.parents.get(parentSessionId);
+    if (!parent) return;
+    // Throttle (not trailing-only debounce): a pending timer is never pushed back, so a busy
+    // worker streaming progress still checkpoints within `SWARM_PERSIST_DEBOUNCE_MS`.
+    if (parent.persistTimer) return;
+    const timer = setTimeout(() => {
+      parent.persistTimer = undefined;
+      void this.persistParentNow(parentSessionId);
+    }, SWARM_PERSIST_DEBOUNCE_MS);
+    timer.unref?.();
+    parent.persistTimer = timer;
+  }
+
+  /** Serialize & atomically write the persisted swarm state for one parent session. */
+  private persistParentNow(parentSessionId: string): Promise<void> {
+    const prev = this.persistChains.get(parentSessionId) ?? Promise.resolve();
+    const next = prev
+      .then(() => this.writePersistedState(parentSessionId))
+      .catch(() => undefined);
+    this.persistChains.set(parentSessionId, next);
+    return next;
+  }
+
+  private async writePersistedState(parentSessionId: string): Promise<void> {
+    const parent = this.parents.get(parentSessionId);
+    if (!parent) return;
+
+    const workers: PersistedSwarmWorker[] = [...parent.byId.values()].map((w) => ({
+      id: w.id,
+      name: w.name,
+      role: w.role,
+      presetId: w.presetId,
+      model: w.model,
+      providerName: w.providerName,
+      ...(w.effort ? { effort: w.effort } : {}),
+      workspaceMode: w.workspaceMode,
+      ...(w.worktreePath ? { worktreePath: w.worktreePath } : {}),
+      ...(w.worktreeBranch ? { worktreeBranch: w.worktreeBranch } : {}),
+      ...(w.baseCommit ? { baseCommit: w.baseCommit } : {}),
+      brief: w.brief.slice(0, SWARM_MESSAGE_MAX_CHARS),
+      // `stopped` only exists in memory (restored-from-disk workers); persist it as `waiting`
+      // so a second restart still rehydrates it as `stopped`.
+      status: w.status === 'stopped' ? 'waiting' : w.status,
+      ...(w.summary ? { summary: w.summary.slice(0, 2_000) } : {}),
+      ...(w.error ? { error: w.error.slice(0, 2_000) } : {}),
+      startedAt: w.startedAt,
+      ...(w.finishedAt !== undefined ? { finishedAt: w.finishedAt } : {}),
+      toolCallCount: w.toolCallCount,
+      usage: { ...w.usage },
+      ...(w.gitSummary
+        ? {
+            gitSummary: {
+              ...(w.gitSummary.branch ? { branch: w.gitSummary.branch } : {}),
+              changedFiles: w.gitSummary.changedFiles.slice(0, 200),
+              ...(w.gitSummary.diffStat
+                ? { diffStat: w.gitSummary.diffStat.slice(0, 4_000) }
+                : {}),
+              ...(w.gitSummary.diff
+                ? { diff: w.gitSummary.diff.slice(0, SWARM_PERSISTED_DIFF_MAX_CHARS) }
+                : {}),
+            },
+          }
+        : {}),
+      turns: w.turns.slice(-SWARM_PERSISTED_TURNS).map((t) => ({
+        prompt: t.prompt.slice(0, 4_000),
+        response: t.response.slice(0, 8_000),
+        ...(t.thinking ? { thinking: t.thinking.slice(0, 2_000) } : {}),
+        toolCalls: t.toolCalls.slice(0, 40).map((tc) => ({ ...tc })),
+        startedAt: t.startedAt,
+        ...(t.finishedAt !== undefined ? { finishedAt: t.finishedAt } : {}),
+        status: t.status === 'running' ? 'canceled' : t.status,
+        ...(t.error ? { error: t.error.slice(0, 1_000) } : {}),
+        ...(t.usage ? { usage: { ...t.usage } } : {}),
+      })),
+    }));
+
+    const payload: PersistedSwarmState = {
+      version: SWARM_STATE_VERSION,
+      ...(parent.title ? { title: parent.title } : {}),
+      boardSeq: parent.boardSeq,
+      board: parent.board.slice(-SUBAGENT_MAX_BOARD_ENTRIES).map((e) => ({ ...e })),
+      workers,
+    };
+
+    const file = this.statePath(parentSessionId);
+    const tmp = `${file}.tmp.${randomBytes(4).toString('hex')}`;
+    await fs.mkdir(this.swarmDir, { recursive: true, mode: 0o700 }).catch(() => undefined);
+    try {
+      await fs.writeFile(tmp, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+      await fs.rename(tmp, file);
+    } catch {
+      await fs.rm(tmp, { force: true }).catch(() => undefined);
+    }
+  }
+
+  /** Cancel any pending debounce and persist immediately (used on kill/dispose). */
+  private async flushParentPersist(parentSessionId: string): Promise<void> {
+    const parent = this.parents.get(parentSessionId);
+    if (parent?.persistTimer) {
+      clearTimeout(parent.persistTimer);
+      parent.persistTimer = undefined;
+    }
+    await this.persistParentNow(parentSessionId);
+  }
+
+  /** Flush all pending debounced writes. */
+  async flushPersists(): Promise<void> {
+    const ids = [...this.parents.keys()];
+    await Promise.all(ids.map((id) => this.flushParentPersist(id)));
+    await Promise.all([...this.persistChains.values()]);
+  }
+
+  /** Remove persisted swarm history for a deleted session. */
+  async deletePersistedState(parentSessionId: string): Promise<void> {
+    const parent = this.parents.get(parentSessionId);
+    if (parent?.persistTimer) {
+      clearTimeout(parent.persistTimer);
+      parent.persistTimer = undefined;
+    }
+    this.missingStateFiles.add(parentSessionId);
+    await fs.rm(this.statePath(parentSessionId), { force: true }).catch(() => undefined);
   }
 
   getStatus(): SubagentBridgeStatus {
@@ -922,7 +1313,7 @@ export class SubagentBridgeService {
       role: w.role,
       model: w.model,
       conversationId: w.slotId,
-      status: w.status,
+      status: w.status === 'stopped' ? 'canceled' : w.status,
       ...(w.summary ? { summary: w.summary } : {}),
       startedAt: w.startedAt,
       ...(w.finishedAt !== undefined ? { finishedAt: w.finishedAt } : {}),
@@ -944,6 +1335,44 @@ export class SubagentBridgeService {
 
   private emitWorkerUpdate(w: ManagedWorker): void {
     this.options.onSubagentUpdate(w.parentSessionId, w.parentTurnId, this.toActivity(w));
+    this.schedulePersist(w.parentSessionId);
+  }
+
+  /** Append a board entry with a monotonic `seq` and bounded history. */
+  private pushBoardEntry(
+    parent: ParentSwarmState,
+    entry: {
+      author: string;
+      message: string;
+      kind: NonNullable<SubagentBoardEntry['kind']>;
+    },
+  ): SubagentBoardEntry {
+    const next: SubagentBoardEntry = {
+      id: `brd-${randomUUID().slice(0, 8)}`,
+      author: entry.author,
+      message: entry.message,
+      createdAt: Date.now(),
+      seq: ++parent.boardSeq,
+      kind: entry.kind,
+    };
+    parent.board.push(next);
+    if (parent.board.length > SUBAGENT_MAX_BOARD_ENTRIES) {
+      parent.board = parent.board.slice(-SUBAGENT_MAX_BOARD_ENTRIES);
+    }
+    return next;
+  }
+
+  /** Extract `@name` mentions from board text (deduped, lowercase). */
+  private static extractMentions(text: string): string[] {
+    const mentions: string[] = [];
+    const seen = new Set<string>();
+    for (const match of text.matchAll(/(?:^|[\s(])@([a-z0-9][a-z0-9_-]{0,23})\b/gi)) {
+      const name = match[1]!.toLowerCase();
+      if (seen.has(name)) continue;
+      seen.add(name);
+      mentions.push(name);
+    }
+    return mentions;
   }
 
   private wakeWaiters(parent: ParentSwarmState): void {
@@ -979,10 +1408,14 @@ export class SubagentBridgeService {
     }
 
     if (parent.title || parent.board.length > 0) {
-      const recent = parent.board.slice(-10);
+      // Only intentional coordinator/user notes belong in a worker system prompt: briefs and
+      // system entries are bookkeeping and would bloat the prompt.
+      const notes = parent.board
+        .filter((e) => e.kind !== 'brief' && e.kind !== 'system')
+        .slice(-10);
       const boardLines = [
         parent.title ? `Swarm title: ${parent.title}` : '',
-        ...recent.map((e) => `- [${e.author}] ${e.message}`),
+        ...notes.map((e) => `- [${e.author}] ${e.message}`),
       ].filter(Boolean);
       if (boardLines.length > 0) {
         parts.push(`Shared swarm board:\n${boardLines.join('\n')}`);
@@ -1493,6 +1926,7 @@ export class SubagentBridgeService {
           presetId: resolved.presetId,
           providerName: resolved.providerName,
           model: resolved.model,
+          brief: spec.brief,
           effort: resolved.effort,
           systemPrompt: resolved.systemPrompt,
           workspaceMode: resolved.workspace,
@@ -1530,7 +1964,16 @@ export class SubagentBridgeService {
       const brief = validated[i]!.spec.brief;
       parent.byName.set(worker.name, worker);
       parent.byId.set(worker.id, worker);
+      this.pushBoardEntry(parent, {
+        author: 'coordinator',
+        message: `@${worker.name} ${brief.slice(0, SWARM_BRIEF_MAX_CHARS)}`,
+        kind: 'brief',
+      });
       void this.launchWorkerTurn(parent, worker, brief, true);
+    }
+    if (createdWorkers.length > 0) {
+      this.options.onBoardUpdate(parentSessionId, parent.title, parent.board);
+      this.schedulePersist(parentSessionId);
     }
 
     const spawnedSummaries = createdWorkers.map((w) => ({
@@ -1762,17 +2205,13 @@ export class SubagentBridgeService {
       if (!message) {
         throw new SubagentBridgeError(400, "message is required when action is 'post'.");
       }
-      const entry: SubagentBoardEntry = {
-        id: `brd-${randomUUID().slice(0, 8)}`,
+      const entry = this.pushBoardEntry(parent, {
         author: 'coordinator',
-        message: message.slice(0, 4_000),
-        createdAt: Date.now(),
-      };
-      parent.board.push(entry);
-      if (parent.board.length > SUBAGENT_MAX_BOARD_ENTRIES) {
-        parent.board = parent.board.slice(-SUBAGENT_MAX_BOARD_ENTRIES);
-      }
+        message: message.slice(0, SWARM_MESSAGE_MAX_CHARS),
+        kind: 'post',
+      });
       this.options.onBoardUpdate(parentSessionId, parent.title, parent.board);
+      this.schedulePersist(parentSessionId);
       return { ok: true, entry, totalEntries: parent.board.length };
     }
 
@@ -1783,6 +2222,7 @@ export class SubagentBridgeService {
       }
       parent.title = title;
       this.options.onBoardUpdate(parentSessionId, parent.title, parent.board);
+      this.schedulePersist(parentSessionId);
       return { ok: true, title };
     }
 
@@ -1833,6 +2273,9 @@ export class SubagentBridgeService {
 
     this.emitWorkerUpdate(worker);
     this.wakeWaiters(parent);
+    // During `disposeParent` the snapshot is already persisted (with the pre-teardown statuses
+    // that map to `stopped` on rehydration), so per-worker flushes are suppressed.
+    if (!parent.disposing) await this.flushParentPersist(worker.parentSessionId);
 
     return {
       name: worker.name,
@@ -1878,11 +2321,26 @@ export class SubagentBridgeService {
 
   // --- REST & lifecycle helpers ---
 
+  /** Resolve a worker by id (exact) or roster name (case-insensitive). */
+  private findWorker(
+    parentSessionId: string,
+    workerIdOrName: string,
+  ): { parent: ParentSwarmState; worker: ManagedWorker } | undefined {
+    const parent = this.parents.get(parentSessionId);
+    if (!parent) return undefined;
+    const key = typeof workerIdOrName === 'string' ? workerIdOrName.trim() : '';
+    if (!key) return undefined;
+    const worker = parent.byId.get(key) ?? parent.byName.get(key.toLowerCase());
+    if (!worker) return undefined;
+    return { parent, worker };
+  }
+
   listForSession(parentSessionId: string): {
     title?: string;
     entries: SubagentBoardEntry[];
     workers: SubagentActivity[];
   } {
+    this.ensureParentHydrated(parentSessionId);
     const parent = this.parents.get(parentSessionId);
     if (!parent) {
       return { entries: [], workers: [] };
@@ -1898,11 +2356,10 @@ export class SubagentBridgeService {
     parentSessionId: string,
     workerIdOrName: string,
   ): Promise<SubagentWorkerDetail | undefined> {
-    const parent = this.parents.get(parentSessionId);
-    if (!parent) return undefined;
-    const worker =
-      parent.byId.get(workerIdOrName) ?? parent.byName.get(workerIdOrName.trim().toLowerCase());
-    if (!worker) return undefined;
+    this.ensureParentHydrated(parentSessionId);
+    const found = this.findWorker(parentSessionId, workerIdOrName);
+    if (!found) return undefined;
+    const { worker } = found;
 
     if (worker.workspaceMode === 'worktree' && worker.worktreePath) {
       worker.gitSummary = await this.worktrees
@@ -1925,18 +2382,377 @@ export class SubagentBridgeService {
     workerIdOrName: string,
     opts?: { removeWorktree?: boolean; deleteBranch?: boolean },
   ): Promise<SubagentActivity | undefined> {
-    const parent = this.parents.get(parentSessionId);
-    if (!parent) return undefined;
-    const worker =
-      parent.byId.get(workerIdOrName) ?? parent.byName.get(workerIdOrName.trim().toLowerCase());
-    if (!worker) return undefined;
+    this.ensureParentHydrated(parentSessionId);
+    const found = this.findWorker(parentSessionId, workerIdOrName);
+    if (!found) return undefined;
     await this.killSingleWorker(
-      parent,
-      worker,
+      found.parent,
+      found.worker,
       opts?.removeWorktree === true,
       opts?.deleteBranch === true,
     );
-    return this.toActivity(worker);
+    return this.toActivity(found.worker);
+  }
+
+  // --- Unified Interactive Swarm Board (cswarm side) ---
+
+  /** Map a managed worker into the unified `SwarmWorker` shape used by the Swarm UI. */
+  toSwarmWorker(w: ManagedWorker): SwarmWorker {
+    const status: SwarmWorkerStatus =
+      w.killed && w.status !== 'stopped' ? 'killed' : w.status;
+    const hasWorktree = w.workspaceMode === 'worktree' && Boolean(w.worktreePath);
+    return {
+      id: w.id,
+      source: 'cswarm',
+      name: w.name,
+      role: w.role,
+      status,
+      ...(w.model ? { model: w.model } : {}),
+      ...(w.providerName ? { providerName: w.providerName } : {}),
+      ...(w.presetId ? { presetId: w.presetId } : {}),
+      ...(w.effort ? { effort: w.effort } : {}),
+      workspaceMode: w.workspaceMode,
+      ...(w.worktreePath ? { worktreePath: w.worktreePath } : {}),
+      ...(w.worktreeBranch ? { worktreeBranch: w.worktreeBranch } : {}),
+      ...(w.currentStep ? { currentStep: w.currentStep } : {}),
+      ...(w.summary ? { summary: w.summary } : {}),
+      ...(w.error ? { error: w.error } : {}),
+      ...(w.brief ? { brief: w.brief.slice(0, SWARM_MESSAGE_MAX_CHARS) } : {}),
+      startedAt: w.startedAt,
+      ...(w.finishedAt !== undefined ? { finishedAt: w.finishedAt } : {}),
+      toolCallCount: w.toolCallCount,
+      turnCount: w.turns.length,
+      ...(w.usage.totalTokens > 0 ? { usage: { ...w.usage } } : {}),
+      canMessage: !w.killed && w.status === 'waiting',
+      canKill: !w.killed,
+      canRespawn:
+        w.killed ||
+        w.status === 'done' ||
+        w.status === 'error' ||
+        w.status === 'canceled' ||
+        w.status === 'stopped',
+      canInspectTranscript: true,
+      canInspectDiff: hasWorktree,
+      hasWorktree,
+    };
+  }
+
+  /** Board + roster payload consumed by the unified Swarm panel for `/cswarm`. */
+  getSwarmData(parentSessionId: string): {
+    title?: string;
+    workers: SwarmWorker[];
+    messages: SwarmBoardMessage[];
+    totalTokens: number;
+    cswarmAvailable: boolean;
+    cswarmProviderName?: string;
+    cswarmPresets: SwarmPresetOption[];
+    cswarmDefaultModel?: string;
+    cswarmDefaultWorkspace: SubagentWorkspaceMode;
+    updatedAt: number;
+  } {
+    this.ensureParentHydrated(parentSessionId);
+    const parent = this.parents.get(parentSessionId);
+    const cfg = this.options.getConfig();
+    const oai = this.options.getOpenAiConfig();
+    const available = this.isAvailableForSession(parentSessionId);
+    const providerName = oai.baseUrl ? getOpenAiProviderDisplayName(oai) : undefined;
+    const defaultModel = cfg.defaultModel || stripOpenAiModelPrefix(oai.model || '');
+    const workers = parent ? [...parent.byId.values()].map((w) => this.toSwarmWorker(w)) : [];
+    const messages: SwarmBoardMessage[] = parent
+      ? parent.board.map((e) => ({
+          id: e.id,
+          source: 'cswarm',
+          ...(e.seq !== undefined ? { seq: e.seq } : {}),
+          author: e.author,
+          text: e.message,
+          createdAt: e.createdAt,
+          ...(e.kind ? { kind: e.kind } : {}),
+          ...(e.kind === 'post' || e.kind === 'brief'
+            ? { mentions: SubagentBridgeService.extractMentions(e.message) }
+            : {}),
+        }))
+      : [];
+
+    return {
+      ...(parent?.title ? { title: parent.title } : {}),
+      workers,
+      messages,
+      totalTokens: workers.reduce((sum, w) => sum + (w.usage?.totalTokens ?? 0), 0),
+      cswarmAvailable: available,
+      ...(providerName ? { cswarmProviderName: providerName } : {}),
+      cswarmPresets: cfg.presets.map((p) => ({
+        id: p.id,
+        label: p.label,
+        model: p.model,
+        ...(p.effort ? { effort: p.effort } : {}),
+        workspace: p.workspace ?? cfg.defaultWorkspace,
+      })),
+      ...(defaultModel ? { cswarmDefaultModel: defaultModel } : {}),
+      cswarmDefaultWorkspace: cfg.defaultWorkspace,
+      updatedAt: Date.now(),
+    };
+  }
+
+  /** Unified worker detail including a real unified `git diff` for worktree workers. */
+  async getSwarmWorkerDetail(
+    parentSessionId: string,
+    workerIdOrName: string,
+  ): Promise<SwarmWorkerDetail | undefined> {
+    this.ensureParentHydrated(parentSessionId);
+    const found = this.findWorker(parentSessionId, workerIdOrName);
+    if (!found) return undefined;
+    const { worker } = found;
+
+    if (worker.workspaceMode === 'worktree' && worker.worktreePath) {
+      worker.gitSummary = await this.worktrees
+        .inspectGitSummary(worker.worktreePath, worker.worktreeBranch, worker.baseCommit, true)
+        .catch(() => worker.gitSummary);
+    }
+
+    return {
+      worker: this.toSwarmWorker(worker),
+      turns: worker.turns.map((t) => ({
+        ...t,
+        toolCalls: t.toolCalls.map((tc) => ({ ...tc })),
+      })),
+      ...(worker.gitSummary ? { gitSummary: { ...worker.gitSummary } } : {}),
+    };
+  }
+
+  /** Post a coordinator/user note from the Swarm UI board composer. */
+  postBoardFromUi(
+    parentSessionId: string,
+    message: string,
+    author = 'user',
+  ): { entry: SubagentBoardEntry; entries: SubagentBoardEntry[]; title?: string } {
+    this.ensureParentHydrated(parentSessionId);
+    const text = typeof message === 'string' ? message.trim() : '';
+    if (!text) {
+      throw new SubagentBridgeError(400, 'Board message must not be empty.');
+    }
+    if (text.length > SWARM_MESSAGE_MAX_CHARS) {
+      throw new SubagentBridgeError(
+        400,
+        `Board message must be at most ${SWARM_MESSAGE_MAX_CHARS} characters.`,
+      );
+    }
+    const parent = this.getOrCreateParent(parentSessionId);
+    const entry = this.pushBoardEntry(parent, {
+      author: (typeof author === 'string' && author.trim() ? author.trim() : 'user').slice(0, 64),
+      message: text,
+      kind: 'post',
+    });
+    this.options.onBoardUpdate(parentSessionId, parent.title, parent.board);
+    this.schedulePersist(parentSessionId);
+    return {
+      entry,
+      entries: [...parent.board],
+      ...(parent.title ? { title: parent.title } : {}),
+    };
+  }
+
+  /** Rename the swarm board from the UI header. */
+  setBoardTitleFromUi(
+    parentSessionId: string,
+    title: string,
+  ): { title: string; entries: SubagentBoardEntry[] } {
+    this.ensureParentHydrated(parentSessionId);
+    const clean = typeof title === 'string' ? title.trim().slice(0, SWARM_TITLE_MAX_CHARS) : '';
+    if (!clean) {
+      throw new SubagentBridgeError(400, 'Board title must not be empty.');
+    }
+    const parent = this.getOrCreateParent(parentSessionId);
+    parent.title = clean;
+    this.options.onBoardUpdate(parentSessionId, parent.title, parent.board);
+    this.schedulePersist(parentSessionId);
+    return { title: clean, entries: [...parent.board] };
+  }
+
+  /** Spawn a worker from the Swarm UI (Presets + Default only). */
+  async spawnWorkerFromUi(
+    parentSessionId: string,
+    input: {
+      name: string;
+      preset?: string;
+      role?: string;
+      brief: string;
+      workspace?: SubagentWorkspaceMode;
+    },
+  ): Promise<SwarmWorker> {
+    const parentSession = this.options.getParentSession(parentSessionId);
+    if (!parentSession) {
+      throw new SubagentBridgeError(404, `Unknown session '${parentSessionId}'.`);
+    }
+    const name = typeof input?.name === 'string' ? input.name.trim().toLowerCase() : '';
+    const brief = typeof input?.brief === 'string' ? input.brief.trim() : '';
+    if (!name) throw new SubagentBridgeError(400, 'Worker name is required.');
+    if (!brief) throw new SubagentBridgeError(400, 'Worker brief is required.');
+    if (input.workspace !== undefined) {
+      if (typeof input.workspace !== 'string' || !VALID_WORKSPACES.has(input.workspace)) {
+        throw new SubagentBridgeError(
+          400,
+          "workspace must be 'inherit' or 'worktree' for custom-provider workers.",
+        );
+      }
+    }
+    if (input.preset !== undefined && input.preset !== '') {
+      const slug = typeof input.preset === 'string' ? input.preset.trim().toLowerCase() : '';
+      const cfg = this.options.getConfig();
+      if (!cfg.presets.some((p) => p.id === slug)) {
+        throw new SubagentBridgeError(
+          400,
+          `Unknown preset '${input.preset}'. Only configured presets or the default model may be used.`,
+        );
+      }
+    }
+
+    this.ensureParentHydrated(parentSessionId);
+    await this.handleSpawn(parentSessionId, parentSession.cwd, {
+      workers: [
+        {
+          name,
+          ...(input.preset ? { preset: input.preset } : {}),
+          ...(input.role ? { role: input.role } : {}),
+          brief,
+          ...(input.workspace ? { workspace: input.workspace } : {}),
+        },
+      ],
+      wait: false,
+    });
+
+    const parent = this.parents.get(parentSessionId);
+    const worker = parent?.byName.get(name);
+    if (!worker) {
+      throw new SubagentBridgeError(500, `Worker '${name}' was not registered after spawn.`);
+    }
+    return this.toSwarmWorker(worker);
+  }
+
+  /** Send a follow-up message to an idle (waiting) worker from the Swarm UI. */
+  async messageWorkerFromUi(
+    parentSessionId: string,
+    workerIdOrName: string,
+    message: string,
+  ): Promise<SwarmWorker> {
+    const parentSession = this.options.getParentSession(parentSessionId);
+    if (!parentSession) {
+      throw new SubagentBridgeError(404, `Unknown session '${parentSessionId}'.`);
+    }
+    this.ensureParentHydrated(parentSessionId);
+    const found = this.findWorker(parentSessionId, workerIdOrName);
+    if (!found) {
+      throw new SubagentBridgeError(404, `Unknown worker '${workerIdOrName}'.`);
+    }
+    const { worker } = found;
+    const text = typeof message === 'string' ? message.trim() : '';
+    if (!text) throw new SubagentBridgeError(400, 'message is required.');
+    if (worker.killed) {
+      throw new SubagentBridgeError(
+        400,
+        `Worker '${worker.name}' is not running (${worker.status}). Respawn it before sending a message.`,
+      );
+    }
+    if (worker.activeTurnPromise || worker.status === 'running') {
+      throw new SubagentBridgeError(
+        409,
+        `Worker '${worker.name}' is still running. Wait for it to finish before messaging.`,
+      );
+    }
+    if (worker.status !== 'waiting') {
+      throw new SubagentBridgeError(
+        400,
+        `Worker '${worker.name}' is not waiting (${worker.status}). Respawn it to continue work.`,
+      );
+    }
+
+    await this.handleMessage(parentSessionId, {
+      name: worker.name,
+      message: text,
+      wait: false,
+    });
+    return this.toSwarmWorker(worker);
+  }
+
+  /** Respawn a finished/killed worker, reusing its saved brief unless overridden. */
+  async respawnWorkerFromUi(
+    parentSessionId: string,
+    workerIdOrName: string,
+    opts?: { preset?: string; workspace?: SubagentWorkspaceMode; brief?: string },
+  ): Promise<SwarmWorker> {
+    const parentSession = this.options.getParentSession(parentSessionId);
+    if (!parentSession) {
+      throw new SubagentBridgeError(404, `Unknown session '${parentSessionId}'.`);
+    }
+    this.ensureParentHydrated(parentSessionId);
+    const found = this.findWorker(parentSessionId, workerIdOrName);
+    if (!found) {
+      throw new SubagentBridgeError(404, `Unknown worker '${workerIdOrName}'.`);
+    }
+    const { parent, worker } = found;
+
+    if (worker.activeTurnPromise || (!worker.killed && worker.status === 'running')) {
+      throw new SubagentBridgeError(
+        409,
+        `Worker '${worker.name}' is still running. Kill it before respawning.`,
+      );
+    }
+
+    const brief = (opts?.brief ?? worker.brief ?? '').trim();
+    if (!brief) {
+      throw new SubagentBridgeError(
+        400,
+        `Worker '${worker.name}' has no saved brief; supply one to respawn it.`,
+      );
+    }
+    const preset = opts?.preset ?? (worker.presetId === 'default' ? undefined : worker.presetId);
+    const workspace = opts?.workspace ?? worker.workspaceMode;
+
+    // Kill the idle worker slot first (preserving its worktree & branch unless explicitly asked)
+    // so handleSpawn does not reject the reused roster name.
+    if (!worker.killed) {
+      await this.killSingleWorker(parent, worker, false, false);
+    }
+
+    await this.handleSpawn(parentSessionId, parentSession.cwd, {
+      workers: [
+        {
+          name: worker.name,
+          ...(preset ? { preset } : {}),
+          role: worker.role,
+          brief,
+          ...(workspace ? { workspace } : {}),
+        },
+      ],
+      wait: false,
+    });
+
+    const spawned = this.parents.get(parentSessionId)?.byName.get(worker.name);
+    if (!spawned) {
+      throw new SubagentBridgeError(500, `Worker '${worker.name}' was not registered after respawn.`);
+    }
+    return this.toSwarmWorker(spawned);
+  }
+
+  /** Stop every active worker in the parent session (Swarm UI "Kill all"). */
+  async killAllFromUi(
+    parentSessionId: string,
+    opts?: { removeWorktree?: boolean; deleteBranch?: boolean },
+  ): Promise<SwarmWorker[]> {
+    this.ensureParentHydrated(parentSessionId);
+    const parent = this.parents.get(parentSessionId);
+    if (!parent) return [];
+    const targets = [...parent.byName.values()].filter((w) => !w.killed);
+    await Promise.all(
+      targets.map((w) =>
+        this.killSingleWorker(
+          parent,
+          w,
+          opts?.removeWorktree === true,
+          opts?.deleteBranch === true,
+        ).catch(() => undefined),
+      ),
+    );
+    return [...parent.byId.values()].map((w) => this.toSwarmWorker(w));
   }
 
   async updateParentMode(parentSessionId: string, mode: ExecutionMode): Promise<void> {
@@ -1982,11 +2798,10 @@ export class SubagentBridgeService {
     );
   }
 
-  /** Called when a parent session is closed or deleted. */
+  /** Called when a parent session is closed or deleted. Keeps persisted swarm history. */
   async disposeParent(parentSessionId: string): Promise<void> {
     const parent = this.parents.get(parentSessionId);
     if (!parent) return;
-    this.parents.delete(parentSessionId);
 
     for (const waiter of [...parent.waiters]) {
       clearTimeout(waiter.timer);
@@ -1994,17 +2809,32 @@ export class SubagentBridgeService {
       waiter.resolve('canceled');
     }
 
+    // Snapshot the board/roster (with the live `waiting`/`running` statuses that rehydrate as
+    // `stopped`) BEFORE tearing down driver slots. The history file itself is only removed by
+    // `deletePersistedState`.
+    parent.disposing = true;
+    await this.flushParentPersist(parentSessionId);
+
     const autoCleanup = this.options.getConfig().autoCleanup;
     await Promise.all(
       [...parent.byName.values()].map((w) =>
         this.killSingleWorker(parent, w, autoCleanup, false).catch(() => undefined),
       ),
     );
+
+    this.parents.delete(parentSessionId);
+    if (parent.persistTimer) {
+      clearTimeout(parent.persistTimer);
+      parent.persistTimer = undefined;
+    }
   }
 
   async dispose(): Promise<void> {
+    await this.flushPersists();
+    this.disposed = true;
     const parentIds = [...this.parents.keys()];
     await Promise.all(parentIds.map((id) => this.disposeParent(id)));
+    await Promise.all([...this.persistChains.values()]);
   }
 }
 

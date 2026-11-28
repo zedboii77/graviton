@@ -29,6 +29,7 @@ import {
   type SessionStatus,
   type SessionSummary,
   type SkillDescriptor,
+  type SwarmSnapshot,
   type ThinkingBlock,
   type ToolCallDetails,
   type ToolCallItem,
@@ -40,6 +41,7 @@ import {
   FileCode2,
   Maximize2,
   Minimize2,
+  Network,
   NotebookPen,
   PieChart,
   Terminal,
@@ -76,6 +78,9 @@ const TerminalPanel = lazyWithRetry(() =>
 );
 const NotesPanel = lazyWithRetry(() =>
   import('./components/NotesPanel').then((m) => ({ default: m.NotesPanel })),
+);
+const SwarmBoardPanel = lazyWithRetry(() =>
+  import('./components/SwarmBoardPanel').then((m) => ({ default: m.SwarmBoardPanel })),
 );
 const ShortcutsModal = lazyWithRetry(() =>
   import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })),
@@ -143,6 +148,7 @@ function useIsMobile(): boolean {
 
 const SURFACE_TABS: Array<{ id: ContextSurfaceId; icon: typeof PieChart }> = [
   { id: 'context', icon: PieChart },
+  { id: 'swarm', icon: Network },
   { id: 'files', icon: FileCode2 },
   { id: 'terminal', icon: Terminal },
   { id: 'notes', icon: NotebookPen },
@@ -150,6 +156,7 @@ const SURFACE_TABS: Array<{ id: ContextSurfaceId; icon: typeof PieChart }> = [
 
 const SURFACE_LABELS: Record<ContextSurfaceId, string> = {
   context: 'Context',
+  swarm: 'Swarm',
   files: 'Files',
   terminal: 'Terminal',
   notes: 'Notes',
@@ -157,7 +164,7 @@ const SURFACE_LABELS: Record<ContextSurfaceId, string> = {
 
 const PANEL_OPEN_KEY = 'graviton-panel-open';
 const PANEL_SURFACE_KEY = 'graviton-panel-surface';
-const SURFACE_IDS: ContextSurfaceId[] = ['context', 'files', 'terminal', 'notes'];
+const SURFACE_IDS: ContextSurfaceId[] = ['context', 'swarm', 'files', 'terminal', 'notes'];
 
 function readStored(key: string): string | null {
   try {
@@ -401,6 +408,11 @@ export function App() {
   const [skills, setSkills] = useState<SkillDescriptor[]>([]);
   const [mcpServers, setMcpServers] = useState<McpServerDescriptor[]>([]);
 
+  // Interactive Swarm Board (side panel surface)
+  const [swarmBySession, setSwarmBySession] = useState<Record<string, SwarmSnapshot>>({});
+  const [swarmLoading, setSwarmLoading] = useState(false);
+  const [selectedSwarmWorkerId, setSelectedSwarmWorkerId] = useState<string | null>(null);
+
   const [externalDraft, setExternalDraft] = useState<{
     text: string;
     mode: 'replace' | 'append';
@@ -590,6 +602,18 @@ export function App() {
   const activeCwd = activeSession?.cwd ?? activeWorkspace?.path ?? '';
   const activeShell = shells.find((s) => s.id === activeShellId) ?? shells[0];
 
+  // Swarm Board derived state for the active session (rail badge + panel)
+  const activeSwarmSnapshot = activeSessionId ? swarmBySession[activeSessionId] ?? null : null;
+  const activeSwarmCount = activeSwarmSnapshot
+    ? activeSwarmSnapshot.runningCount
+    : (activeSession?.turns.flatMap((t) => t.subagents).filter((s) => s.status === 'running')
+        .length ?? 0);
+  const hasSwarmActivity = Boolean(
+    (activeSwarmSnapshot &&
+      (activeSwarmSnapshot.totalWorkers > 0 || activeSwarmSnapshot.messages.length > 0)) ||
+      activeSession?.turns.some((t) => t.subagents.length > 0),
+  );
+
   // Live refs for stable callbacks & optimistic/WS reconciliation
   const sessionsRef = useRef(sessionsById);
   sessionsRef.current = sessionsById;
@@ -597,6 +621,13 @@ export function App() {
   sessionSummariesRef.current = sessionSummaries;
   const activeSessionIdRef = useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
+  const rightSurfaceRef = useRef(rightSurface);
+  rightSurfaceRef.current = rightSurface;
+  const swarmBySessionRef = useRef(swarmBySession);
+  swarmBySessionRef.current = swarmBySession;
+  const swarmReqSeqRef = useRef<Record<string, number>>({});
+  const swarmFallbackAtRef = useRef<Record<string, number>>({});
+  const prevSwarmSessionRef = useRef<string | null>(null);
   const activeWorkspaceRef = useRef<WorkspaceProject | undefined>(activeWorkspace);
   activeWorkspaceRef.current = activeWorkspace;
   const activeCwdRef = useRef(activeCwd);
@@ -668,6 +699,32 @@ export function App() {
       setMcpServers(mcp);
     } catch {
       // ignore
+    }
+  }, []);
+
+  /**
+   * Load the unified Swarm Board snapshot for a session.
+   * Stale responses are dropped per session, so rapid session switches never clobber
+   * the active board with an older response.
+   */
+  const refreshSwarm = useCallback(async (sessionId: string, opts?: { silent?: boolean }) => {
+    if (!sessionId) return;
+    const seq = (swarmReqSeqRef.current[sessionId] ?? 0) + 1;
+    swarmReqSeqRef.current[sessionId] = seq;
+    const stillCurrent = () => swarmReqSeqRef.current[sessionId] === seq;
+    const isActive = () => activeSessionIdRef.current === sessionId;
+    if (!opts?.silent && isActive()) setSwarmLoading(true);
+    try {
+      const snapshot = await api.getSessionSwarm(sessionId);
+      if (!stillCurrent()) return;
+      const existing = swarmBySessionRef.current[sessionId];
+      // Never roll the board back to an older snapshot.
+      if (existing && snapshot.updatedAt > 0 && existing.updatedAt > snapshot.updatedAt) return;
+      setSwarmBySession((prev) => ({ ...prev, [sessionId]: snapshot }));
+    } catch {
+      // The board stays on its last snapshot; the panel offers a manual refresh.
+    } finally {
+      if (!opts?.silent && stillCurrent() && isActive()) setSwarmLoading(false);
     }
   }, []);
 
@@ -908,6 +965,39 @@ export function App() {
       cancelled = true;
     };
   }, [activeWorkspaceId, authState.authed, notesPanelOpen]);
+
+  // Swarm Board hydration: keep the rail badge accurate in the background, and load
+  // eagerly whenever the Swarm surface is open for the active session.
+  const swarmSurfaceOpen = rightSurface === 'swarm';
+  useEffect(() => {
+    const sessionId = activeSessionId;
+    if (!sessionId) {
+      prevSwarmSessionRef.current = null;
+      setSelectedSwarmWorkerId(null);
+      setSwarmLoading(false);
+      return;
+    }
+    const switched = prevSwarmSessionRef.current !== sessionId;
+    prevSwarmSessionRef.current = sessionId;
+    // Switching sessions drops the drilled-in worker selection; opening the board for the
+    // current session keeps whatever worker the caller asked to focus.
+    if (switched) setSelectedSwarmWorkerId(null);
+    if (swarmSurfaceOpen) {
+      // The panel is open: show its loading state and always take a fresh snapshot.
+      void refreshSwarm(sessionId);
+      return;
+    }
+    if (switched) setSwarmLoading(false);
+
+    // Background hydration keeps the rail badge truthful: on first open, and whenever the
+    // session already has subagents but no swarm snapshot yet.
+    const session = sessionsRef.current[sessionId];
+    const hasSubagents = Boolean(session?.turns.some((t) => t.subagents.length > 0));
+    const known = Boolean(swarmBySessionRef.current[sessionId]);
+    if (switched || (hasSubagents && !known)) {
+      void refreshSwarm(sessionId, { silent: true });
+    }
+  }, [activeSessionId, swarmSurfaceOpen, refreshSwarm]);
 
   const saveNoteNow = useCallback(
     async (contentOverride?: string) => {
@@ -1266,7 +1356,15 @@ export function App() {
         case 'session:deleted': {
           delete pendingOptimisticRef.current[evt.sessionId];
           delete lastServerUpdatedAtRef.current[evt.sessionId];
+          delete swarmReqSeqRef.current[evt.sessionId];
+          delete swarmFallbackAtRef.current[evt.sessionId];
           clearComposerDraft(evt.sessionId);
+          setSwarmBySession((prev) => {
+            if (!(evt.sessionId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[evt.sessionId];
+            return copy;
+          });
           setAttachmentsByKey((prev) => {
             if (!(evt.sessionId in prev)) return prev;
             const copy = { ...prev };
@@ -1399,9 +1497,35 @@ export function App() {
             });
             return changed ? { ...prev, [s.id]: { ...s, turns } } : prev;
           });
+          // The server emits `swarm:updated` alongside worker progress; only fall back to a
+          // throttled refresh when the board is open and no snapshot has arrived recently.
+          if (
+            evt.sessionId === activeSessionIdRef.current &&
+            rightSurfaceRef.current === 'swarm'
+          ) {
+            const last = swarmFallbackAtRef.current[evt.sessionId] ?? 0;
+            const now = Date.now();
+            if (now - last > 4000) {
+              swarmFallbackAtRef.current[evt.sessionId] = now;
+              void refreshSwarm(evt.sessionId, { silent: true });
+            }
+          }
           break;
         }
         case 'subagent:board': {
+          if (evt.sessionId === activeSessionIdRef.current) {
+            void refreshSwarm(evt.sessionId, { silent: true });
+          }
+          break;
+        }
+        case 'swarm:updated': {
+          if (evt.sessionId === activeSessionIdRef.current) setSwarmLoading(false);
+          setSwarmBySession((prev) => {
+            const cur = prev[evt.sessionId];
+            // Ignore out-of-order snapshots so a slow response never rolls the board back.
+            if (cur && cur.updatedAt > evt.snapshot.updatedAt) return prev;
+            return { ...prev, [evt.sessionId]: evt.snapshot };
+          });
           break;
         }
         case 'permission:requested': {
@@ -1509,6 +1633,7 @@ export function App() {
     flushDeltaBuffer,
     reconcileSessionFromServer,
     refreshQuota,
+    refreshSwarm,
   ]);
 
   useEffect(() => {
@@ -2424,6 +2549,18 @@ export function App() {
   );
   const handleOpenCommandPalette = useCallback(() => setPaletteOpen(true), []);
   const handleClosePalette = useCallback(() => setPaletteOpen(false), []);
+
+  /** Open the Swarm Board side panel, optionally drilling into one worker. */
+  const handleOpenSwarmBoard = useCallback(
+    (workerId?: string) => {
+      setActivePage('chat');
+      setRightSurface('swarm');
+      setSelectedSwarmWorkerId(workerId ?? null);
+      const id = activeSessionIdRef.current;
+      if (id) void refreshSwarm(id);
+    },
+    [refreshSwarm],
+  );
   const handleOpenShortcuts = useCallback(() => setShortcutsOpen(true), []);
   const handleCloseShortcuts = useCallback(() => setShortcutsOpen(false), []);
   const handleRefreshQuota = useCallback(() => void refreshQuota(true), [refreshQuota]);
@@ -2840,6 +2977,7 @@ export function App() {
                       onOpenFile={handleOpenFileTarget}
                       onPickStarter={handlePickStarter}
                       onLoadToolDetails={handleLoadToolDetails}
+                      onOpenInSwarmBoard={handleOpenSwarmBoard}
                     />
                   </ErrorBoundary>
 
@@ -2955,19 +3093,33 @@ export function App() {
                 <div className="oc-context-panel-head">
                   <span className="oc-context-panel-title">{SURFACE_LABELS[rightSurface]}</span>
                   <div className="oc-sheet-tabs" role="tablist" aria-label="Panel sections">
-                    {SURFACE_TABS.map(({ id, icon: Icon }) => (
-                      <button
-                        key={id}
-                        type="button"
-                        role="tab"
-                        aria-selected={rightSurface === id}
-                        aria-label={SURFACE_LABELS[id]}
-                        className={`icon-btn ${rightSurface === id ? 'active' : ''}`}
-                        onClick={() => setRightSurface(id)}
-                      >
-                        <Icon size={16} />
-                      </button>
-                    ))}
+                    {SURFACE_TABS.map(({ id, icon: Icon }) => {
+                      const showSwarmBadge = id === 'swarm' && activeSwarmCount > 0;
+                      const showSwarmDot = id === 'swarm' && !showSwarmBadge && hasSwarmActivity;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          role="tab"
+                          aria-selected={rightSurface === id}
+                          aria-label={
+                            showSwarmBadge
+                              ? `${SURFACE_LABELS[id]} (${activeSwarmCount} active)`
+                              : SURFACE_LABELS[id]
+                          }
+                          className={`icon-btn ${rightSurface === id ? 'active' : ''}`}
+                          onClick={() => setRightSurface(id)}
+                        >
+                          <Icon size={16} />
+                          {showSwarmBadge && (
+                            <span className="oc-rail-badge active" aria-hidden="true">
+                              {activeSwarmCount > 9 ? '9+' : activeSwarmCount}
+                            </span>
+                          )}
+                          {showSwarmDot && <span className="oc-rail-dot" aria-hidden="true" />}
+                        </button>
+                      );
+                    })}
                   </div>
                   <div className="oc-context-panel-actions">
                     <button
@@ -3006,7 +3158,39 @@ export function App() {
                         models={models}
                         onToggleUiGuidance={handleToggleUiGuidance}
                         onOpenSettings={handleOpenSettings}
+                        onOpenSwarmBoard={handleOpenSwarmBoard}
                       />
+                    )}
+
+                    {rightSurface === 'swarm' && (
+                      <Suspense fallback={null}>
+                        <SwarmBoardPanel
+                          sessionId={activeSessionId}
+                          snapshot={activeSwarmSnapshot}
+                          loading={swarmLoading}
+                          selectedWorkerId={selectedSwarmWorkerId}
+                          onSelectWorker={setSelectedSwarmWorkerId}
+                          onRefresh={() => {
+                            if (activeSessionId) void refreshSwarm(activeSessionId);
+                          }}
+                          onSnapshotUpdate={(snap) =>
+                            setSwarmBySession((prev) => ({ ...prev, [snap.sessionId]: snap }))
+                          }
+                          onOpenFile={handleOpenFileTarget}
+                          onPrefillComposer={(text) => {
+                            setActivePage('chat');
+                            if (isMobile) setRightSurface(null);
+                            setRightExpanded(false);
+                            setExternalDraft({
+                              text,
+                              mode: 'replace',
+                              nonce: externalDraftNonceRef.current++,
+                            });
+                          }}
+                          onOpenSubagentSettings={() => handleOpenSettings('subagents')}
+                          isExpanded={rightExpanded}
+                        />
+                      </Suspense>
                     )}
 
                     {rightSurface === 'files' && (
@@ -3103,6 +3287,8 @@ export function App() {
               onToggleSurface={toggleSurface}
               onOpenSettings={handleOpenSettings}
               onOpenShortcuts={handleOpenShortcuts}
+              activeSwarmCount={activeSwarmCount}
+              hasSwarmActivity={hasSwarmActivity}
             />
           )}
         </div>
@@ -3127,7 +3313,7 @@ export function App() {
               onSelectSession={(id) => void handleSelectSession(id)}
               onNewSession={() => void handleNewSession()}
               onNavigatePage={(page) => {
-                if (page === 'files' || page === 'terminal') {
+                if (page === 'swarm' || page === 'files' || page === 'terminal') {
                   setActivePage('chat');
                   setRightSurface(page);
                 } else {

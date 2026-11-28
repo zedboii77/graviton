@@ -9,6 +9,7 @@ import {
   Keyboard,
   MessageSquare,
   MessageSquareText,
+  Network,
   Palette,
   Pencil,
   Plus,
@@ -31,6 +32,7 @@ import { formatRelativeTime } from '../lib/format';
 
 export type CommandPalettePage =
   | 'chat'
+  | 'swarm'
   | 'files'
   | 'terminal'
   | 'archive'
@@ -330,6 +332,12 @@ export function CommandPalette({
         label: 'Go to chat',
         subtitle: 'Back to the conversation',
         icon: <MessageSquare size={16} strokeWidth={1.75} />,
+      },
+      {
+        page: 'swarm',
+        label: 'Go to swarm board',
+        subtitle: 'Coordinate /cswarm and /swarm workers',
+        icon: <Network size={16} strokeWidth={1.75} />,
       },
       {
         page: 'files',

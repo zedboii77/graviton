@@ -11,6 +11,7 @@ import {
   FileText,
   GitBranch,
   Loader2,
+  Network,
   RefreshCw,
   Search,
   Square,
@@ -119,12 +120,15 @@ export interface SubagentCardProps {
   sessionId: string;
   subagent: SubagentActivity;
   onOpenFile: (path: string, line?: number) => void;
+  /** Jump to this worker in the Swarm Board side panel. */
+  onOpenInSwarmBoard?: (workerId: string) => void;
 }
 
 export const SubagentCard = React.memo(function SubagentCard({
   sessionId,
   subagent: sa,
   onOpenFile,
+  onOpenInSwarmBoard,
 }: SubagentCardProps) {
   const [expanded, setExpanded] = useState(false);
   const [detail, setDetail] = useState<SubagentWorkerDetail | null>(null);
@@ -196,6 +200,17 @@ export const SubagentCard = React.memo(function SubagentCard({
               <XCircle size={12} className="text-warn" />
             ) : (
               <CheckCircle2 size={12} className="text-ok" />
+            )}
+            {onOpenInSwarmBoard && (
+              <button
+                type="button"
+                className="icon-btn xs"
+                title="Open in Swarm Board"
+                aria-label={`Open ${sa.role} in Swarm Board`}
+                onClick={() => onOpenInSwarmBoard(sa.id)}
+              >
+                <Network size={11} />
+              </button>
             )}
           </span>
         </div>
@@ -285,6 +300,20 @@ export const SubagentCard = React.memo(function SubagentCard({
             }}
           >
             <Square size={11} />
+          </button>
+        )}
+        {onOpenInSwarmBoard && (
+          <button
+            type="button"
+            className="icon-btn xs"
+            title="Open in Swarm Board"
+            aria-label={`Open ${sa.workerName || sa.role} in Swarm Board`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenInSwarmBoard(sa.id);
+            }}
+          >
+            <Network size={11} />
           </button>
         )}
       </div>

@@ -28,6 +28,11 @@ import type {
   SubagentBridgeConfig,
   SubagentBridgeStatus,
   SubagentWorkerDetail,
+  SubagentWorkspaceMode,
+  SwarmActionResult,
+  SwarmSnapshot,
+  SwarmSource,
+  SwarmWorkerDetail,
   ToolCallDetails,
   UpdateSettings,
   UpdatesStatus,
@@ -224,6 +229,98 @@ export const api = {
         body: JSON.stringify(opts ?? {}),
       },
     ),
+
+  // Unified Interactive Swarm Board (/swarm + /cswarm)
+  getSessionSwarm: (sessionId: string) =>
+    request<SwarmSnapshot>(`/api/sessions/${encodeURIComponent(sessionId)}/swarm`),
+  getSwarmWorkerDetail: (sessionId: string, workerId: string, source?: SwarmSource) =>
+    request<SwarmWorkerDetail>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/swarm/workers/${encodeURIComponent(workerId)}${
+        source ? `?source=${encodeURIComponent(source)}` : ''
+      }`,
+    ),
+  postSwarmBoard: (
+    sessionId: string,
+    payload: {
+      source: SwarmSource;
+      message?: string;
+      title?: string;
+      targetWorker?: string;
+    },
+  ) =>
+    request<SwarmActionResult>(`/api/sessions/${encodeURIComponent(sessionId)}/swarm/board`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  spawnSwarmWorker: (
+    sessionId: string,
+    payload: {
+      source: SwarmSource;
+      name: string;
+      brief: string;
+      preset?: string;
+      role?: string;
+      workspace?: 'inherit' | 'worktree' | 'share' | 'branch';
+      model?: string;
+    },
+  ) =>
+    request<SwarmActionResult>(`/api/sessions/${encodeURIComponent(sessionId)}/swarm/workers`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  messageSwarmWorker: (
+    sessionId: string,
+    workerId: string,
+    payload: { source: SwarmSource; message: string; workerName?: string },
+  ) =>
+    request<SwarmActionResult>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/swarm/workers/${encodeURIComponent(workerId)}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  killSwarmWorker: (
+    sessionId: string,
+    workerId: string,
+    payload: {
+      source: SwarmSource;
+      workerName?: string;
+      removeWorktree?: boolean;
+      deleteBranch?: boolean;
+    },
+  ) =>
+    request<SwarmActionResult>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/swarm/workers/${encodeURIComponent(workerId)}/kill`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  respawnSwarmWorker: (
+    sessionId: string,
+    workerId: string,
+    payload?: {
+      preset?: string;
+      workspace?: SubagentWorkspaceMode;
+      brief?: string;
+    },
+  ) =>
+    request<SwarmActionResult>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/swarm/workers/${encodeURIComponent(workerId)}/respawn`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      },
+    ),
+  killAllSwarmWorkers: (
+    sessionId: string,
+    payload?: { removeWorktree?: boolean; deleteBranch?: boolean },
+  ) =>
+    request<SwarmActionResult>(`/api/sessions/${encodeURIComponent(sessionId)}/swarm/kill-all`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
 
   listProfiles: () =>
     request<{ activeProfileId: string; profiles: AccountProfileSummary[] }>('/api/agy/profiles'),

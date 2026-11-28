@@ -249,6 +249,8 @@ export interface SubagentBoardEntry {
   author: string;
   message: string;
   createdAt: number;
+  seq?: number;
+  kind?: 'brief' | 'post' | 'system';
 }
 
 export interface SubagentActivity {
@@ -304,7 +306,171 @@ export interface SubagentWorkerDetail {
     branch?: string;
     changedFiles: string[];
     diffStat?: string;
+    diff?: string;
   };
+}
+
+// ---------------------------------------------------------------------------
+// Unified Interactive Swarm Board (/swarm native + /cswarm custom-provider)
+// ---------------------------------------------------------------------------
+
+export type SwarmSource = 'cswarm' | 'swarm';
+
+export type SwarmWorkerStatus =
+  | 'running'
+  | 'waiting'
+  | 'done'
+  | 'error'
+  | 'canceled'
+  | 'stopped'
+  | 'killed';
+
+export interface SwarmBoardMessage {
+  id: string;
+  source: SwarmSource;
+  seq?: number;
+  author: string;
+  text: string;
+  createdAt: number;
+  kind?: 'brief' | 'post' | 'system' | 'control';
+  channel?: string;
+  mentions?: string[];
+  control?: {
+    op: string;
+    channel?: string;
+    topic?: string;
+    members?: string[];
+  };
+}
+
+export interface SwarmPlanThread {
+  id: string;
+  title: string;
+  goal?: string;
+  tasks: string[];
+}
+
+export interface SwarmPlan {
+  goal?: {
+    title?: string;
+    line?: string;
+  };
+  tasks?: Record<string, string>;
+  threads?: SwarmPlanThread[];
+}
+
+export interface SwarmWorker {
+  id: string;
+  source: SwarmSource;
+  name: string;
+  role: string;
+  status: SwarmWorkerStatus;
+  model?: string;
+  providerName?: string;
+  presetId?: string;
+  effort?: ReasoningEffort;
+  workspaceMode?: 'inherit' | 'worktree' | 'share' | 'branch';
+  worktreePath?: string;
+  worktreeBranch?: string;
+  conversationId?: string;
+  currentStep?: string;
+  summary?: string;
+  error?: string;
+  task?: string;
+  brief?: string;
+  startedAt?: number;
+  finishedAt?: number;
+  toolCallCount?: number;
+  turnCount?: number;
+  postCount?: number;
+  usage?: TokenUsage;
+  /** Native swarm telemetry */
+  phase?: string;
+  wakeMode?: string;
+  lastReadSeq?: number;
+  channels?: string[];
+  /** Interactive capabilities */
+  canMessage: boolean;
+  canKill: boolean;
+  canRespawn: boolean;
+  canInspectTranscript: boolean;
+  canInspectDiff: boolean;
+  hasWorktree: boolean;
+}
+
+export interface SwarmChannelSummary {
+  name: string;
+  topic?: string;
+  messageCount: number;
+  archived?: boolean;
+}
+
+export interface SwarmPresetOption {
+  id: string;
+  label: string;
+  model: string;
+  effort?: ReasoningEffort;
+  workspace?: SubagentWorkspaceMode;
+}
+
+export interface SwarmSnapshot {
+  sessionId: string;
+  sources: SwarmSource[];
+  title?: string;
+  titles?: Partial<Record<SwarmSource, string>>;
+  runningCount: number;
+  waitingCount: number;
+  totalWorkers: number;
+  cswarmAvailable: boolean;
+  cswarmProviderName?: string;
+  cswarmPresets?: SwarmPresetOption[];
+  cswarmDefaultModel?: string;
+  cswarmDefaultWorkspace?: SubagentWorkspaceMode;
+  workers: SwarmWorker[];
+  messages: SwarmBoardMessage[];
+  channels: SwarmChannelSummary[];
+  plan?: SwarmPlan;
+  totalTokens: number;
+  updatedAt: number;
+}
+
+export interface SwarmTranscriptStep {
+  index: number;
+  type: string;
+  source?: string;
+  status?: string;
+  createdAt?: string;
+  model?: string;
+  thinking?: string;
+  content?: string;
+  toolCalls?: Array<{
+    name: string;
+    title?: string;
+    args?: string;
+    status?: string;
+  }>;
+  usage?: TokenUsage;
+}
+
+export interface SwarmWorkerDetail {
+  worker: SwarmWorker;
+  turns: SubagentWorkerTurn[];
+  gitSummary?: {
+    branch?: string;
+    changedFiles: string[];
+    diffStat?: string;
+    diff?: string;
+  };
+  recentSteps?: SwarmTranscriptStep[];
+}
+
+export interface SwarmActionResult {
+  ok: boolean;
+  routedVia?: 'bridge' | 'coordinator';
+  mode?: 'direct' | 'steered' | 'prompted';
+  worker?: SwarmWorker;
+  snapshot?: SwarmSnapshot;
+  note?: string;
 }
 
 export interface SubagentUsageRecord {
@@ -706,6 +872,7 @@ export type ServerEvent =
   | { type: 'tool:update'; sessionId: string; turnId: string; toolCall: ToolCallItem }
   | { type: 'subagent:update'; sessionId: string; turnId: string; subagent: SubagentActivity }
   | { type: 'subagent:board'; sessionId: string; title?: string; entries: SubagentBoardEntry[] }
+  | { type: 'swarm:updated'; sessionId: string; snapshot: SwarmSnapshot }
   | { type: 'permission:requested'; sessionId: string; permission: PermissionRequest }
   | { type: 'permission:resolved'; sessionId: string; permissionId: string; optionId: string }
   | { type: 'secret:requested'; request: PendingSecretRequest }

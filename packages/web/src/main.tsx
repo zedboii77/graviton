@@ -5,6 +5,7 @@ import './styles/app.css';
 import './styles/openui.css';
 import './styles/panels.css';
 import './styles/mobile-views.css';
+import './styles/swarm-board.css';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
