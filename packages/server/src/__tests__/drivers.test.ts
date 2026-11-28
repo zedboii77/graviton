@@ -14,7 +14,11 @@ import {
 } from '@graviton/shared';
 import { AcpCliDriver, mapAntigravitySessionMode } from '../drivers/acp-driver.js';
 import { PERSONAL_AUTH } from '../services/agy-profile.js';
-import { SessionManager } from '../services/session-manager.js';
+import {
+  SessionManager,
+  WORKSPACE_NOTES_MAX_CHARS,
+  formatWorkspaceNotesForSystemPrompt,
+} from '../services/session-manager.js';
 import type { CliDriver, DriverCallbacks, DriverSessionConfig } from '../drivers/types.js';
 
 async function createFakeAgyBinary(dir: string): Promise<string> {
@@ -519,6 +523,88 @@ rl.on('line', async (line) => {
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(captured[1].prompt, 'Second');
       assert.equal(captured[1].systemPromptAppend, undefined);
+    } finally {
+      await rm(tmpData, { recursive: true, force: true });
+    }
+  });
+
+  it('SessionManager automatically appends workspace project notes to systemPromptAppend for new sessions', async () => {
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'gc-sm-notes-'));
+    try {
+      const captured: Array<{ prompt: string; systemPromptAppend?: string }> = [];
+      const fakeDriver: CliDriver = {
+        async sendPrompt(
+          config: DriverSessionConfig,
+          prompt: string,
+          _attachments: string[] | undefined,
+          callbacks: DriverCallbacks,
+        ) {
+          captured.push({ prompt, systemPromptAppend: config.systemPromptAppend });
+          callbacks.onTurnComplete({ status: 'done', response: 'ok' });
+        },
+        async cancelTurn() {},
+        async closeSession() {},
+        async dispose() {},
+      };
+
+      const notesByWorkspace = new Map<string, string>([
+        ['ws-with-notes', '# Project Notes\n- Always run `npm run typecheck`.'],
+        ['ws-empty', '   \n\t  '],
+      ]);
+      const sm = new SessionManager(tmpData, () => fakeDriver, () => {}, {
+        getWorkspaceNote: async (workspaceId) => {
+          if (workspaceId === 'ws-throws') throw new Error('disk read failed');
+          return notesByWorkspace.get(workspaceId);
+        },
+      });
+      await sm.init();
+
+      // 1. Combined with visual-report guidance
+      const withUi = await sm.create({ workspaceId: 'ws-with-notes', cwd: tmpData });
+      await sm.sendPrompt(withUi.id, 'Hello');
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(captured[0].prompt, 'Hello');
+      assert.match(captured[0].systemPromptAppend ?? '', /openui-lang/);
+      assert.match(captured[0].systemPromptAppend ?? '', /<workspace_project_notes>/);
+      assert.match(captured[0].systemPromptAppend ?? '', /Always run `npm run typecheck`\./);
+
+      // 2. Still injected when visual-report guidance is disabled
+      const withoutUi = await sm.create({
+        workspaceId: 'ws-with-notes',
+        cwd: tmpData,
+        injectUiGuidance: false,
+      });
+      await sm.sendPrompt(withoutUi.id, 'No UI');
+      await new Promise((r) => setTimeout(r, 30));
+      assert.doesNotMatch(captured[1].systemPromptAppend ?? '', /openui-lang/);
+      assert.match(captured[1].systemPromptAppend ?? '', /<workspace_project_notes>/);
+
+      // 3. Whitespace-only notes add nothing
+      const empty = await sm.create({
+        workspaceId: 'ws-empty',
+        cwd: tmpData,
+        injectUiGuidance: false,
+      });
+      await sm.sendPrompt(empty.id, 'Empty');
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(captured[2].systemPromptAppend, undefined);
+
+      // 4. Note read failures are non-fatal
+      const failing = await sm.create({
+        workspaceId: 'ws-throws',
+        cwd: tmpData,
+        injectUiGuidance: false,
+      });
+      await sm.sendPrompt(failing.id, 'Resilient');
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(captured[3].prompt, 'Resilient');
+      assert.equal(captured[3].systemPromptAppend, undefined);
+
+      // 5. Oversized notes truncate cleanly
+      const oversized = formatWorkspaceNotesForSystemPrompt('x'.repeat(WORKSPACE_NOTES_MAX_CHARS + 500));
+      assert.ok(oversized);
+      assert.match(oversized, /truncated after 32,000 characters/);
+      assert.equal(formatWorkspaceNotesForSystemPrompt('   '), undefined);
     } finally {
       await rm(tmpData, { recursive: true, force: true });
     }

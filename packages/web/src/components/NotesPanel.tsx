@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Bot,
   Edit3,
   Eye,
   Paperclip,
@@ -71,6 +72,15 @@ export function NotesPanel({
             <span className="notes-status-dot" aria-hidden="true" />
             {statusText}
           </span>
+          {hasContent && (
+            <span
+              className="notes-agent-badge"
+              title="Saved project notes are automatically injected into the agent's system prompt for every new session in this workspace."
+            >
+              <Bot size={12} strokeWidth={1.75} aria-hidden="true" />
+              <span>Shared with new sessions</span>
+            </span>
+          )}
         </div>
 
         <div className="notes-panel-actions">
@@ -128,7 +138,7 @@ export function NotesPanel({
             value={content}
             onChange={(e) => onChangeContent(e.target.value)}
             onKeyDown={handleTextareaKeyDown}
-            placeholder={`# ${workspaceName || 'Workspace'} notes\n\n- [ ] Decisions, to-dos, context to reuse\n- [ ] Anything you want to attach to a prompt`}
+            placeholder={`# ${workspaceName || 'Workspace'} notes\n\n- Build/test commands, conventions, and standing decisions\n- Saved notes are automatically visible to the agent in every new session`}
             aria-label={`${workspaceName || 'Workspace'} notes editor`}
             spellCheck={false}
           />

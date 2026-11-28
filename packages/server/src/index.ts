@@ -967,6 +967,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       }
       return undefined;
     },
+    getWorkspaceNote: async (workspaceId) => (await notesService.getNote(workspaceId)).content,
     onModeChanged: syncTurboCliSettings,
     onModelContextWindow: recordObservedContextWindow,
   });

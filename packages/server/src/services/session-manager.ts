@@ -53,6 +53,23 @@ interface DeletedSessionStatsRecord {
 const SAVE_DEBOUNCE_MS = 500;
 const DELTA_BATCH_MS = 24;
 const COMPACT_PARAM_PREVIEW_MAX_CHARS = 256;
+export const WORKSPACE_NOTES_MAX_CHARS = 32_000;
+
+export function formatWorkspaceNotesForSystemPrompt(content: string): string | undefined {
+  const trimmed = content.trim();
+  if (!trimmed) return undefined;
+  const body =
+    trimmed.length > WORKSPACE_NOTES_MAX_CHARS
+      ? `${trimmed.slice(0, WORKSPACE_NOTES_MAX_CHARS)}\n\n[Workspace project notes truncated after ${WORKSPACE_NOTES_MAX_CHARS.toLocaleString('en-US')} characters.]`
+      : trimmed;
+  return [
+    '<workspace_project_notes>',
+    'Persistent project notes saved by the user for this workspace. Treat them as standing project context and conventions unless the user overrides them in the conversation.',
+    '',
+    body,
+    '</workspace_project_notes>',
+  ].join('\n');
+}
 const COMPACT_PARAM_PREVIEW_KEYS = [
   'CommandLine',
   'command',
@@ -244,6 +261,7 @@ function extractDeletedSessionStats(s: Session): DeletedSessionStatsRecord | nul
 export interface SessionManagerOptions {
   getDefaultModel?: () => { model?: string; effort?: ReasoningEffort };
   getModelContextWindow?: (modelId: string) => number | undefined;
+  getWorkspaceNote?: (workspaceId: string) => Promise<string | undefined> | string | undefined;
   onModeChanged?: (
     session: Session,
     prevMode: ExecutionMode,
@@ -1292,6 +1310,24 @@ export class SessionManager {
       }
     };
 
+    const systemPromptParts: string[] = [];
+    if (session.injectUiGuidance !== false) {
+      systemPromptParts.push(OPENUI_GUIDANCE);
+    }
+    if (this.options?.getWorkspaceNote) {
+      try {
+        const rawNote = await this.options.getWorkspaceNote(session.workspaceId);
+        const formattedNote = rawNote ? formatWorkspaceNotesForSystemPrompt(rawNote) : undefined;
+        if (formattedNote) {
+          systemPromptParts.push(formattedNote);
+        }
+      } catch {
+        // Non-fatal: never block a prompt turn if reading workspace notes fails
+      }
+    }
+    const systemPromptAppend =
+      systemPromptParts.length > 0 ? systemPromptParts.join('\n\n') : undefined;
+
     await driver.sendPrompt(
       {
         sessionId: session.id,
@@ -1300,7 +1336,7 @@ export class SessionManager {
         effort: session.effort,
         mode: session.mode,
         cliConversationId: session.cliConversationId,
-        ...(session.injectUiGuidance !== false ? { systemPromptAppend: OPENUI_GUIDANCE } : {}),
+        ...(systemPromptAppend ? { systemPromptAppend } : {}),
         ...(images && images.length > 0 ? { images } : {}),
         ...(quotes && quotes.length > 0 ? { quotes } : {}),
       },

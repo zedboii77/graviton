@@ -2170,6 +2170,18 @@ label.settings-row { cursor: pointer; }
 }
 .notes-status[data-state='saved'] .notes-status-dot { background: var(--ok); opacity: 0.9; }
 .notes-status[data-state='saving'] .notes-status-dot { background: var(--warn); opacity: 1; animation: gc-pulse 1s ease-in-out infinite; }
+.notes-agent-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
 @keyframes gc-pulse { 50% { opacity: 0.3; } }
 .notes-panel-actions { gap: 4px; }
 .notes-panel-actions .btn { border-color: transparent; color: var(--text-secondary); }
