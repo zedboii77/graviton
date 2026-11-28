@@ -495,7 +495,6 @@ function MessageCard({ message, workerByName, onSelectWorker, onOpenFile }: Mess
       <div className="swb-md">
         <MarkdownView content={message.text} compact onOpenFile={onOpenFile} />
       </div>
-      {mentionNames.length > 0 && message.text.length > 320 && mentions}
       {message.kind === 'control' && message.control && (
         <div className="swb-msg-control">
           <SlidersHorizontal size={10} />
@@ -506,7 +505,6 @@ function MessageCard({ message, workerByName, onSelectWorker, onOpenFile }: Mess
           )}
         </div>
       )}
-      {mentionNames.length > 0 && mentions}
     </div>
   );
 }
