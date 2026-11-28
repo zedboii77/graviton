@@ -29,8 +29,8 @@ const execFileAsync = promisify(execFile);
 const AGY_MANIFEST_BASE = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests';
 const DEFAULT_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const INITIAL_AUTO_CHECK_DELAY_MS = 60 * 1000; // 1 minute after startup
-const MANIFEST_TIMEOUT_MS = 8_000;
-const GIT_TIMEOUT_MS = 20_000;
+const MANIFEST_TIMEOUT_MS = 6_000;
+const GIT_TIMEOUT_MS = 12_000;
 const UPDATE_TIMEOUT_MS = 180_000;
 
 export interface CommandRunnerResult {
@@ -55,6 +55,8 @@ export interface UpdateServiceOptions {
   initialSettings?: Partial<UpdateSettings>;
   /** Override repository root (defaults to Graviton monorepo root). */
   repoRoot?: string;
+  /** Override running Graviton version (defaults to SERVER_VERSION; useful in tests). */
+  currentVersion?: string;
   /** Disable automatic background timers (useful in tests). */
   disableScheduler?: boolean;
   fetchImpl?: typeof fetch;
@@ -98,9 +100,22 @@ export function detectAgyManifestPlatform(
   return null;
 }
 
-function defaultRepoRoot(): string {
-  const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(__dirname, '../../..');
+export function defaultRepoRoot(fromDir: string = path.dirname(fileURLToPath(import.meta.url))): string {
+  // File lives at packages/server/{src,dist}/services/update-service.{ts,js} -> 4 levels up is repo root.
+  const direct = path.resolve(fromDir, '../../../..');
+  if (existsSync(path.join(direct, '.git')) && existsSync(path.join(direct, 'package.json'))) {
+    return direct;
+  }
+  let cursor = path.resolve(fromDir);
+  for (let i = 0; i < 6; i += 1) {
+    if (existsSync(path.join(cursor, '.git')) && existsSync(path.join(cursor, 'package.json'))) {
+      return cursor;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return direct;
 }
 
 function buildSafeEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -132,6 +147,7 @@ function parseSemverTag(raw: string | undefined): string | undefined {
 
 export class UpdateService {
   private readonly repoRoot: string;
+  private readonly runningVersion: string;
   private readonly fetchImpl: typeof fetch;
   private readonly runCmd: CommandRunner;
   private settings: UpdateSettings;
@@ -146,6 +162,7 @@ export class UpdateService {
 
   constructor(private readonly options: UpdateServiceOptions) {
     this.repoRoot = options.repoRoot ? path.resolve(options.repoRoot) : defaultRepoRoot();
+    this.runningVersion = options.currentVersion ?? SERVER_VERSION;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.runCmd = options.runCommand ?? defaultRunCommand;
     this.settings = {
@@ -159,7 +176,7 @@ export class UpdateService {
       updating: false,
     };
     this.gravitonState = {
-      currentVersion: SERVER_VERSION,
+      currentVersion: this.runningVersion,
       source: existsSync(path.join(this.repoRoot, '.git')) ? 'git' : 'package',
       updateAvailable: false,
       canUpdate: false,
@@ -243,7 +260,7 @@ export class UpdateService {
       },
       graviton: {
         ...this.gravitonState,
-        currentVersion: SERVER_VERSION,
+        currentVersion: this.runningVersion,
       },
     };
   }
@@ -336,13 +353,26 @@ export class UpdateService {
     }
   }
 
+  private async readDiskGravitonVersion(): Promise<string | undefined> {
+    try {
+      const raw = await fs.readFile(path.join(this.repoRoot, 'package.json'), 'utf8');
+      const parsed = JSON.parse(raw) as { version?: unknown };
+      if (typeof parsed.version === 'string' && parsed.version.trim()) {
+        return parseSemverTag(parsed.version) ?? parsed.version.trim();
+      }
+    } catch {
+      // Ignore unreadable package.json
+    }
+    return undefined;
+  }
+
   private async checkGraviton(opts?: { skipFetch?: boolean }): Promise<void> {
     const now = Date.now();
     const isGit = await this.isValidGravitonGitRepo();
     if (!isGit) {
       this.gravitonState = {
         ...this.gravitonState,
-        currentVersion: SERVER_VERSION,
+        currentVersion: this.runningVersion,
         source: 'package',
         updateAvailable: false,
         canUpdate: false,
@@ -357,26 +387,26 @@ export class UpdateService {
     const git = (args: string[]) => this.runCmd('git', args, { cwd: this.repoRoot, env, timeoutMs: GIT_TIMEOUT_MS });
 
     try {
-      const [branchRes, headRes, statusRes] = await Promise.all([
+      const [branchRes, headRes, statusRes, upstreamRes, diskVersion] = await Promise.all([
         git(['rev-parse', '--abbrev-ref', 'HEAD']),
         git(['rev-parse', '--short', 'HEAD']),
-        git(['status', '--porcelain']),
+        // Only tracked modifications block fast-forward pulls; untracked files do not.
+        git(['status', '--porcelain', '--untracked-files=no']),
+        git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']).catch(() => ({
+          stdout: '',
+          stderr: '',
+        })),
+        this.readDiskGravitonVersion(),
       ]);
       const branch = branchRes.stdout.trim() || undefined;
       const currentCommit = headRes.stdout.trim() || undefined;
       const dirty = statusRes.stdout.trim().length > 0;
-
-      let upstreamRef = '';
-      try {
-        upstreamRef = (await git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])).stdout.trim();
-      } catch {
-        upstreamRef = '';
-      }
+      const upstreamRef = upstreamRes.stdout.trim();
 
       if (!upstreamRef) {
         this.gravitonState = {
           ...this.gravitonState,
-          currentVersion: SERVER_VERSION,
+          currentVersion: this.runningVersion,
           source: 'git',
           branch,
           currentCommit,
@@ -391,13 +421,21 @@ export class UpdateService {
       }
 
       if (!opts?.skipFetch) {
-        await git(['fetch', '--quiet']);
+        const slashIdx = upstreamRef.indexOf('/');
+        if (slashIdx > 0) {
+          const remote = upstreamRef.slice(0, slashIdx);
+          const remoteBranch = upstreamRef.slice(slashIdx + 1);
+          await git(['fetch', '--quiet', '--no-tags', remote, remoteBranch]);
+        } else {
+          await git(['fetch', '--quiet', '--no-tags']);
+        }
       }
 
-      const [countsRes, latestCommitRes, latestSummaryRes] = await Promise.all([
+      const [countsRes, latestCommitRes, latestSummaryRes, pkgShowRes] = await Promise.all([
         git(['rev-list', '--left-right', '--count', 'HEAD...@{u}']),
         git(['rev-parse', '--short', '@{u}']),
         git(['log', '-1', '--format=%s', '@{u}']),
+        git(['show', '@{u}:package.json']).catch(() => ({ stdout: '', stderr: '' })),
       ]);
 
       const [aheadRaw, behindRaw] = countsRes.stdout.trim().split(/\s+/);
@@ -406,31 +444,50 @@ export class UpdateService {
       const latestCommit = latestCommitRes.stdout.trim() || undefined;
       const latestSummary = latestSummaryRes.stdout.trim().slice(0, 140) || undefined;
 
-      let latestVersion: string | undefined;
-      try {
-        const pkgShow = await git(['show', '@{u}:package.json']);
-        const parsedPkg = JSON.parse(pkgShow.stdout) as { version?: unknown };
-        if (typeof parsedPkg.version === 'string' && parsedPkg.version.trim()) {
-          latestVersion = parsedPkg.version.trim();
+      let upstreamVersion: string | undefined;
+      if (pkgShowRes.stdout.trim()) {
+        try {
+          const parsedPkg = JSON.parse(pkgShowRes.stdout) as { version?: unknown };
+          if (typeof parsedPkg.version === 'string' && parsedPkg.version.trim()) {
+            upstreamVersion = parseSemverTag(parsedPkg.version) ?? parsedPkg.version.trim();
+          }
+        } catch {
+          // Optional
         }
-      } catch {
-        // Optional
       }
 
-      const updateAvailable = behindCount > 0;
+      // Track SemVer release bumps only (not every intermediate commit).
+      // Pick the highest known version between upstream and the local checkout on disk
+      // (so a newly pulled/bumped version waiting for a service restart is also detected).
+      const runningTuple = parseSemver(this.runningVersion);
+      const upstreamTuple = parseSemver(upstreamVersion);
+      const diskTuple = parseSemver(diskVersion);
+
+      let latestVersion = upstreamVersion ?? diskVersion;
+      let latestTuple = upstreamTuple ?? diskTuple;
+      if (upstreamTuple && diskTuple && compareSemver(diskTuple, upstreamTuple) > 0) {
+        latestVersion = diskVersion;
+        latestTuple = diskTuple;
+      }
+
+      const updateAvailable = Boolean(
+        runningTuple && latestTuple && compareSemver(runningTuple, latestTuple) < 0,
+      );
+      const needsPull = behindCount > 0 && Boolean(upstreamTuple && runningTuple && compareSemver(runningTuple, upstreamTuple) < 0);
+
       let canUpdate = true;
       let cannotUpdateReason: string | undefined;
-      if (dirty) {
+      if (needsPull && dirty) {
         canUpdate = false;
         cannotUpdateReason = 'Working tree has uncommitted changes. Commit or stash them before updating.';
-      } else if (aheadCount > 0 && behindCount > 0) {
+      } else if (needsPull && aheadCount > 0) {
         canUpdate = false;
         cannotUpdateReason = 'Local branch has diverged from upstream (cannot fast-forward).';
       }
 
       this.gravitonState = {
         ...this.gravitonState,
-        currentVersion: SERVER_VERSION,
+        currentVersion: this.runningVersion,
         ...(latestVersion ? { latestVersion } : {}),
         source: 'git',
         branch,
@@ -449,7 +506,7 @@ export class UpdateService {
     } catch (err) {
       this.gravitonState = {
         ...this.gravitonState,
-        currentVersion: SERVER_VERSION,
+        currentVersion: this.runningVersion,
         source: 'git',
         lastCheckedAt: now,
         error: err instanceof Error ? err.message : String(err),
@@ -466,12 +523,12 @@ export class UpdateService {
       try {
         await Promise.all([this.checkAgy(), this.checkGraviton()]);
         this.lastCheckedAt = Date.now();
-        return this.getStatus();
       } finally {
         this.checking = false;
         this.checkPromise = null;
         this.emitStatus();
       }
+      return this.getStatus();
     })();
 
     return this.checkPromise;
@@ -561,21 +618,24 @@ export class UpdateService {
         return this.getStatus();
       }
 
-      const prevHead = (await runRepo('git', ['rev-parse', 'HEAD'], GIT_TIMEOUT_MS)).stdout.trim();
-      await runRepo('git', ['pull', '--ff-only'], GIT_TIMEOUT_MS);
+      const needsPull = (this.gravitonState.behindCount ?? 0) > 0;
+      if (needsPull) {
+        const prevHead = (await runRepo('git', ['rev-parse', 'HEAD'], GIT_TIMEOUT_MS)).stdout.trim();
+        await runRepo('git', ['pull', '--ff-only'], GIT_TIMEOUT_MS);
 
-      const changedFiles = (
-        await runRepo('git', ['diff', '--name-only', `${prevHead}..HEAD`], GIT_TIMEOUT_MS)
-      ).stdout
-        .split(/\r?\n/)
-        .map((f) => f.trim())
-        .filter(Boolean);
+        const changedFiles = (
+          await runRepo('git', ['diff', '--name-only', `${prevHead}..HEAD`], GIT_TIMEOUT_MS)
+        ).stdout
+          .split(/\r?\n/)
+          .map((f) => f.trim())
+          .filter(Boolean);
 
-      const depsChanged = changedFiles.some(
-        (f) => f === 'package.json' || f === 'package-lock.json' || f.endsWith('/package.json'),
-      );
-      if (depsChanged) {
-        await runRepo('npm', ['install', '--no-audit', '--no-fund'], UPDATE_TIMEOUT_MS);
+        const depsChanged = changedFiles.some(
+          (f) => f === 'package.json' || f === 'package-lock.json' || f.endsWith('/package.json'),
+        );
+        if (depsChanged) {
+          await runRepo('npm', ['install', '--no-audit', '--no-fund'], UPDATE_TIMEOUT_MS);
+        }
       }
 
       await runRepo('npm', ['run', 'build'], UPDATE_TIMEOUT_MS);
@@ -587,6 +647,7 @@ export class UpdateService {
 
       this.gravitonState = {
         ...this.gravitonState,
+        updateAvailable: false,
         updating: false,
         restarting: restarted,
         lastUpdatedAt: Date.now(),

@@ -453,6 +453,7 @@ export function SettingsModal({
   const [driverBusy, setDriverBusy] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [localUpdates, setLocalUpdates] = useState<UpdatesStatus | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateSettingsBusy, setUpdateSettingsBusy] = useState(false);
   const updates = externalUpdatesStatus ?? localUpdates;
 
@@ -918,6 +919,7 @@ export function SettingsModal({
 
   const handleCheckUpdates = async () => {
     setFeedback(null);
+    setCheckingUpdates(true);
     try {
       const next = await api.checkForUpdates();
       applyUpdates(next);
@@ -935,6 +937,8 @@ export function SettingsModal({
         kind: 'err',
         text: err instanceof Error ? err.message : 'Failed to check for updates',
       });
+    } finally {
+      setCheckingUpdates(false);
     }
   };
 
@@ -2847,14 +2851,15 @@ export function SettingsModal({
                       type="button"
                       className="btn btn-ghost xs"
                       disabled={
+                        checkingUpdates ||
                         Boolean(updates?.checking) ||
                         Boolean(updates?.agy.updating) ||
                         Boolean(updates?.graviton.updating)
                       }
                       onClick={() => void handleCheckUpdates()}
                     >
-                      <RefreshCw size={13} className={updates?.checking ? 'spin' : ''} />
-                      <span>{updates?.checking ? 'Checking…' : 'Check for updates'}</span>
+                      <RefreshCw size={13} className={checkingUpdates || updates?.checking ? 'spin' : ''} />
+                      <span>{checkingUpdates || updates?.checking ? 'Checking…' : 'Check for updates'}</span>
                     </button>
                   }
                 >
@@ -2915,34 +2920,27 @@ export function SettingsModal({
                         </span>
                       ) : updates?.graviton.updateAvailable ? (
                         <span className="settings-update-avail">
-                          {updates.graviton.latestVersion &&
-                          updates.graviton.latestVersion !== updates.graviton.currentVersion
-                            ? `v${updates.graviton.currentVersion} → v${updates.graviton.latestVersion} · `
-                            : ''}
-                          {updates.graviton.behindCount ?? 1} new commit
-                          {(updates.graviton.behindCount ?? 1) === 1 ? '' : 's'}
-                          {updates.graviton.latestCommit ? ` (${updates.graviton.latestCommit})` : ''}
-                          {updates.graviton.latestSummary ? ` · ${updates.graviton.latestSummary}` : ''}
+                          v{updates.graviton.currentVersion} → v
+                          {updates.graviton.latestVersion ?? '?'} available
+                          {(updates.graviton.behindCount ?? 0) === 0
+                            ? ' (ready on disk — rebuild & restart to apply)'
+                            : updates.graviton.latestSummary
+                              ? ` · ${updates.graviton.latestSummary}`
+                              : ''}
                           {!updates.graviton.canUpdate && updates.graviton.cannotUpdateReason
                             ? ` — ${updates.graviton.cannotUpdateReason}`
                             : ''}
                         </span>
+                      ) : updates?.graviton.lastCheckedAt &&
+                        updates.graviton.source !== 'git' &&
+                        updates.graviton.cannotUpdateReason ? (
+                        `v${updates.graviton.currentVersion} · ${updates.graviton.cannotUpdateReason}`
                       ) : updates?.graviton.lastCheckedAt ? (
-                        [
-                          `v${updates.graviton.currentVersion}`,
-                          updates.graviton.currentCommit ? `(${updates.graviton.currentCommit})` : '',
-                          updates.graviton.branch ? `on ${updates.graviton.branch}` : '',
-                          updates.graviton.aheadCount && updates.graviton.aheadCount > 0
-                            ? `· ${updates.graviton.aheadCount} ahead`
-                            : '· Up to date',
-                          updates.graviton.dirty ? '· Local changes' : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' ')
+                        `v${updates.graviton.currentVersion} · Up to date`
                       ) : (
                         updates?.graviton.currentVersion
                           ? `v${updates.graviton.currentVersion}`
-                          : 'Click Check for updates to compare against upstream.'
+                          : 'Click Check for updates to check for new releases.'
                       )
                     }
                   >
@@ -2953,6 +2951,7 @@ export function SettingsModal({
                         disabled={
                           !updates.graviton.canUpdate ||
                           updates.graviton.updating ||
+                          checkingUpdates ||
                           updates.checking
                         }
                         title={updates.graviton.cannotUpdateReason}
@@ -2964,7 +2963,11 @@ export function SettingsModal({
                           <Download size={13} />
                         )}
                         <span>
-                          {updates.graviton.updating ? 'Updating…' : 'Update & rebuild'}
+                          {updates.graviton.updating
+                            ? 'Updating…'
+                            : (updates.graviton.behindCount ?? 0) === 0
+                              ? `Apply v${updates.graviton.latestVersion ?? ''}`
+                              : `Update to v${updates.graviton.latestVersion ?? ''}`}
                         </span>
                       </button>
                     ) : (

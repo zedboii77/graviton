@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import type { UpdatesStatus } from '@graviton/shared';
 import {
   UpdateService,
+  defaultRepoRoot,
   detectAgyManifestPlatform,
   type CommandRunner,
 } from '../services/update-service.js';
@@ -51,7 +52,7 @@ describe('UpdateService (agy CLI & Graviton check + auto-update)', () => {
         if (sub === 'rev-parse --abbrev-ref HEAD') return { stdout: 'main\n', stderr: '' };
         if (sub === 'rev-parse --short HEAD') return { stdout: behind > 0 ? 'aaa1111\n' : 'bbb2222\n', stderr: '' };
         if (sub === 'rev-parse HEAD') return { stdout: 'aaa11110000\n', stderr: '' };
-        if (sub === 'status --porcelain') return { stdout: dirty ? ' M README.md\n' : '', stderr: '' };
+        if (sub.startsWith('status --porcelain')) return { stdout: dirty ? ' M README.md\n' : '', stderr: '' };
         if (sub.includes('@{u}') && args[0] === 'rev-parse' && args.includes('--symbolic-full-name')) {
           return { stdout: 'origin/main\n', stderr: '' };
         }
@@ -80,6 +81,7 @@ describe('UpdateService (agy CLI & Graviton check + auto-update)', () => {
 
     const svc = new UpdateService({
       repoRoot: tmp,
+      currentVersion: '0.1.0',
       disableScheduler: true,
       getAgyBin: () => 'agy',
       getAgyVersion: () => installedAgyVersion,
@@ -97,12 +99,14 @@ describe('UpdateService (agy CLI & Graviton check + auto-update)', () => {
     });
 
     try {
-      // 1. Check detects both updates
+      // 1. Check detects both updates and settles checking=false in returned snapshot
       const checked = await svc.checkNow();
+      assert.equal(checked.checking, false);
       assert.equal(checked.agy.currentVersion, '1.5.15');
       assert.equal(checked.agy.latestVersion, '1.5.18');
       assert.equal(checked.agy.updateAvailable, true);
       assert.equal(checked.graviton.updateAvailable, true);
+      assert.equal(checked.graviton.latestVersion, '0.1.1');
       assert.equal(checked.graviton.behindCount, 2);
       assert.equal(checked.graviton.canUpdate, true);
       assert.equal(checked.graviton.latestSummary, 'Add new awesome feature');
@@ -296,6 +300,106 @@ describe('UpdateService (agy CLI & Graviton check + auto-update)', () => {
       // Patch bump increments to 0.2.1
       await execFileAsync(process.execPath, [script, 'patch', '--root', tmp]);
       assert.equal(JSON.parse(await readFile(path.join(tmp, 'package.json'), 'utf8')).version, '0.2.1');
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves monorepo root accurately, ignores non-release commits, and detects newer version on disk', async () => {
+    assert.equal(defaultRepoRoot(), REPO_ROOT);
+
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'gc-upd-ver-'));
+    await mkdir(path.join(tmp, '.git'), { recursive: true });
+    await writeFile(path.join(tmp, 'package.json'), JSON.stringify({ name: 'graviton', version: '0.3.0' }), 'utf8');
+
+    let upstreamVersion = '0.3.0';
+    let behind = 3;
+    let restarted = false;
+    const ran: string[] = [];
+
+    const mockRun: CommandRunner = async (cmd, args) => {
+      ran.push(`${cmd} ${args.join(' ')}`);
+      if (cmd === 'git') {
+        const sub = args.join(' ');
+        if (sub === 'rev-parse --abbrev-ref HEAD') return { stdout: 'main\n', stderr: '' };
+        if (sub === 'rev-parse --short HEAD') return { stdout: 'aaa1111\n', stderr: '' };
+        if (sub.startsWith('status --porcelain')) return { stdout: '', stderr: '' };
+        if (sub.includes('@{u}') && args[0] === 'rev-parse' && args.includes('--symbolic-full-name')) {
+          return { stdout: 'origin/main\n', stderr: '' };
+        }
+        if (args[0] === 'fetch') return { stdout: '', stderr: '' };
+        if (args[0] === 'rev-list') return { stdout: `0\t${behind}\n`, stderr: '' };
+        if (sub === 'rev-parse --short @{u}') return { stdout: 'bbb2222\n', stderr: '' };
+        if (args[0] === 'log') return { stdout: 'Refactor internal helper\n', stderr: '' };
+        if (args[0] === 'show') {
+          return { stdout: JSON.stringify({ name: 'graviton', version: upstreamVersion }), stderr: '' };
+        }
+      }
+      if (cmd === 'npm' && args[0] === 'run' && args[1] === 'build') {
+        return { stdout: 'built ok\n', stderr: '' };
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`);
+    };
+
+    const mockFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ version: '1.5.19' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    try {
+      // 1. Upstream has 3 new commits, but package.json is still 0.3.0 -> NOT an update
+      const sameVerSvc = new UpdateService({
+        repoRoot: tmp,
+        currentVersion: '0.3.0',
+        disableScheduler: true,
+        getAgyBin: () => 'agy',
+        getAgyVersion: () => '1.5.19',
+        isAgyInstalled: () => true,
+        isBusy: () => false,
+        onAgyUpdated: async () => {},
+        fetchImpl: mockFetch,
+        runCommand: mockRun,
+      });
+      const sameCheck = await sameVerSvc.checkNow();
+      assert.equal(sameCheck.checking, false);
+      assert.equal(sameCheck.graviton.behindCount, 3);
+      assert.equal(sameCheck.graviton.updateAvailable, false);
+      assert.ok(ran.some((c) => c === 'git fetch --quiet --no-tags origin main'));
+      sameVerSvc.dispose();
+
+      // 2. Running server is 0.2.1 while disk/upstream is 0.3.0 (behindCount=0) -> updateAvailable=true, rebuilds & restarts without pull
+      behind = 0;
+      upstreamVersion = '0.3.0';
+      ran.length = 0;
+      const staleServerSvc = new UpdateService({
+        repoRoot: tmp,
+        currentVersion: '0.2.1',
+        disableScheduler: true,
+        getAgyBin: () => 'agy',
+        getAgyVersion: () => '1.5.19',
+        isAgyInstalled: () => true,
+        isBusy: () => false,
+        onAgyUpdated: async () => {},
+        fetchImpl: mockFetch,
+        runCommand: mockRun,
+        scheduleRestart: async () => {
+          restarted = true;
+          return true;
+        },
+      });
+      const staleCheck = await staleServerSvc.checkNow();
+      assert.equal(staleCheck.graviton.updateAvailable, true);
+      assert.equal(staleCheck.graviton.latestVersion, '0.3.0');
+      assert.equal(staleCheck.graviton.canUpdate, true);
+
+      const applied = await staleServerSvc.updateGraviton();
+      assert.equal(restarted, true);
+      assert.equal(applied.graviton.restarting, true);
+      assert.equal(applied.graviton.updateAvailable, false);
+      assert.equal(ran.some((c) => c.startsWith('git pull')), false);
+      assert.ok(ran.includes('npm run build'));
+      staleServerSvc.dispose();
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
