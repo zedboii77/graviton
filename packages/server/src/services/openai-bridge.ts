@@ -153,10 +153,15 @@ export function inferOpenAiModelMetadata(id: string): InferredOpenAiModelMeta {
     contextWindow = 131_072;
     tools = true;
     reasoning = /k2|thinking/i.test(lower);
-  } else if (lower.includes('glm') || lower.includes('minimax')) {
-    contextWindow = 128_000;
+  } else if (lower.includes('glm')) {
+    contextWindow = /glm-?(?:4[.-][6-9]|[5-9])/.test(lower) ? 200_000 : 128_000;
+    vision = vision || /glm-?\d+(?:[.-]\d+)?v\b/.test(lower);
     tools = true;
-    reasoning = /z1|m1|thinking|reason/i.test(lower);
+    reasoning = /z1|glm-?(?:4[.-][5-9]|[5-9])|thinking|reason/i.test(lower);
+  } else if (lower.includes('minimax')) {
+    contextWindow = /m2/.test(lower) ? 204_800 : 128_000;
+    tools = true;
+    reasoning = /(?:^|[/:-]|minimax-?)m[1-9]|thinking|reason/i.test(lower);
   } else if (lower === 'auto') {
     contextWindow = 200_000;
     vision = true;
@@ -571,20 +576,140 @@ export function extractGeminiSearchQuery(body: GeminiGenerateContentRequest): st
   return '';
 }
 
-function schemaAllowsNull(schema: unknown): boolean {
-  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return false;
+function resolveSchemaRef(
+  schema: unknown,
+  rootSchema?: Record<string, unknown>,
+  seen?: Set<string>,
+): Record<string, unknown> | undefined {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return undefined;
   const obj = schema as Record<string, unknown>;
+  if (typeof obj.$ref === 'string' && rootSchema && obj.$ref.startsWith('#/')) {
+    const ref = obj.$ref;
+    const visited = seen ?? new Set<string>();
+    if (visited.has(ref)) return obj;
+    visited.add(ref);
+    const parts = ref
+      .slice(2)
+      .split('/')
+      .map((p) => p.replace(/~1/g, '/').replace(/~0/g, '~'));
+    let cur: unknown = rootSchema;
+    for (const part of parts) {
+      if (!cur || typeof cur !== 'object' || Array.isArray(cur)) {
+        cur = undefined;
+        break;
+      }
+      cur = (cur as Record<string, unknown>)[part];
+    }
+    if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
+      return resolveSchemaRef(cur, rootSchema, visited);
+    }
+  }
+  return obj;
+}
+
+function schemaAllowsNull(
+  schema: unknown,
+  rootSchema?: Record<string, unknown>,
+  depth = 0,
+): boolean {
+  if (depth > 12) return false;
+  const obj = resolveSchemaRef(schema, rootSchema);
+  if (!obj) return false;
   if (obj.nullable === true) return true;
   if (typeof obj.type === 'string' && obj.type.toLowerCase() === 'null') return true;
   if (Array.isArray(obj.type) && obj.type.some((t) => typeof t === 'string' && t.toLowerCase() === 'null')) {
     return true;
   }
   for (const key of ['anyOf', 'oneOf'] as const) {
-    if (Array.isArray(obj[key]) && (obj[key] as unknown[]).some((item) => schemaAllowsNull(item))) {
+    if (
+      Array.isArray(obj[key]) &&
+      (obj[key] as unknown[]).some((item) => schemaAllowsNull(item, rootSchema, depth + 1))
+    ) {
       return true;
     }
   }
   return false;
+}
+
+function resolvePropertySchema(
+  schema: unknown,
+  propKey: string,
+  rootSchema?: Record<string, unknown>,
+  depth = 0,
+): Record<string, unknown> | undefined {
+  if (depth > 12) return undefined;
+  const obj = resolveSchemaRef(schema, rootSchema);
+  if (!obj) return undefined;
+
+  if (obj.properties && typeof obj.properties === 'object' && !Array.isArray(obj.properties)) {
+    const props = obj.properties as Record<string, unknown>;
+    if (propKey in props) {
+      return resolveSchemaRef(props[propKey], rootSchema);
+    }
+  }
+
+  for (const key of ['allOf', 'anyOf', 'oneOf'] as const) {
+    if (Array.isArray(obj[key])) {
+      for (const branch of obj[key] as unknown[]) {
+        const found = resolvePropertySchema(branch, propKey, rootSchema, depth + 1);
+        if (found) return found;
+      }
+    }
+  }
+
+  if (
+    obj.additionalProperties &&
+    typeof obj.additionalProperties === 'object' &&
+    !Array.isArray(obj.additionalProperties)
+  ) {
+    return resolveSchemaRef(obj.additionalProperties, rootSchema);
+  }
+
+  return undefined;
+}
+
+function resolveArrayItemSchema(
+  schema: unknown,
+  rootSchema?: Record<string, unknown>,
+  depth = 0,
+): Record<string, unknown> | undefined {
+  if (depth > 12) return undefined;
+  const obj = resolveSchemaRef(schema, rootSchema);
+  if (!obj) return undefined;
+
+  if (obj.items && typeof obj.items === 'object' && !Array.isArray(obj.items)) {
+    return resolveSchemaRef(obj.items, rootSchema);
+  }
+
+  for (const key of ['allOf', 'anyOf', 'oneOf'] as const) {
+    if (Array.isArray(obj[key])) {
+      for (const branch of obj[key] as unknown[]) {
+        const found = resolveArrayItemSchema(branch, rootSchema, depth + 1);
+        if (found) return found;
+      }
+    }
+  }
+
+  return undefined;
+}
+
+/** Extracts raw JSON/Gemini parameter schemas by tool name for recursive response sanitization. */
+export function extractToolSchemas(
+  tools: GeminiGenerateContentRequest['tools'],
+): Map<string, Record<string, unknown>> {
+  const map = new Map<string, Record<string, unknown>>();
+  if (!Array.isArray(tools)) return map;
+  for (const group of tools) {
+    if (!group || !Array.isArray(group.functionDeclarations)) continue;
+    for (const fn of group.functionDeclarations) {
+      if (!fn || typeof fn.name !== 'string' || !fn.name.trim()) continue;
+      const rawSchema = fn.parametersJsonSchema ?? fn.parameters;
+      if (rawSchema && typeof rawSchema === 'object' && !Array.isArray(rawSchema)) {
+        map.set(fn.name, rawSchema as Record<string, unknown>);
+      }
+    }
+  }
+  return map;
 }
 
 /** Records which top-level parameter keys explicitly accept `null` for each declared tool. */
@@ -605,7 +730,7 @@ export function extractToolNullableKeys(
           : undefined;
       if (props) {
         for (const [k, propSchema] of Object.entries(props)) {
-          if (schemaAllowsNull(propSchema)) nullableKeys.add(k);
+          if (schemaAllowsNull(propSchema, rawSchema)) nullableKeys.add(k);
         }
       }
       map.set(fn.name, nullableKeys);
@@ -632,6 +757,7 @@ export interface OpenAiMessage {
         | { type: 'text'; text: string }
         | { type: 'image_url'; image_url: { url: string } }
       >;
+  reasoning_content?: string;
   tool_calls?: Array<{
     id: string;
     type: 'function';
@@ -647,7 +773,7 @@ export interface OpenAiChatRequest {
   stream: boolean;
   stream_options?: { include_usage: boolean };
   tools?: OpenAiTool[];
-  tool_choice?: 'auto' | 'none' | 'required';
+  tool_choice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
   temperature?: number;
   top_p?: number;
   stop?: string[];
@@ -773,30 +899,76 @@ function mapEffortToOpenAi(effort?: ReasoningEffort): ReasoningEffort | undefine
   return undefined;
 }
 
+function formatBridgeModelIdentity(opts: {
+  model: string;
+  modelLabel?: string;
+  providerName?: string;
+}): string {
+  const label = opts.modelLabel?.trim();
+  const base = label && label !== opts.model ? `${label} (${opts.model})` : opts.model;
+  const provider = opts.providerName?.trim();
+  return provider ? `${base} via ${provider}` : base;
+}
+
+/**
+ * Rewrites `agy`'s placeholder `<USER_SETTINGS_CHANGE>` Model Selection label
+ * (e.g. `Gemini 3.1 Pro (Low)`) to the actual upstream OpenAI-compatible model.
+ */
+export function rewriteModelSettingsNotice(text: string, identity: string): string {
+  if (!identity || !text.includes('<USER_SETTINGS_CHANGE>')) return text;
+  return text.replace(
+    /<USER_SETTINGS_CHANGE>([\s\S]*?)<\/USER_SETTINGS_CHANGE>/g,
+    (_full, inner: string) => {
+      let updated = inner.replace(
+        /(changed setting [`'"]?Model Selection[`'"]?\s+from\s+.+?\s+to\s+)([^.\n<]+)/gi,
+        `$1${identity}`,
+      );
+      updated = updated.replace(
+        /(Model Selection\s*:\s*)([^.\n<]+)/gi,
+        `$1${identity}`,
+      );
+      return `<USER_SETTINGS_CHANGE>${updated}</USER_SETTINGS_CHANGE>`;
+    },
+  );
+}
+
 export function convertGeminiRequestToOpenAi(
   body: GeminiGenerateContentRequest,
   opts: {
     model: string;
+    modelLabel?: string;
+    providerName?: string;
     stream: boolean;
     effort?: ReasoningEffort;
     maxTokens?: number;
     sendReasoningEffort?: boolean;
     includeUsage?: boolean;
+    includeReasoningContent?: boolean;
+    omitTemperature?: boolean;
+    omitTopP?: boolean;
   },
 ): OpenAiChatRequest {
   const messages: OpenAiMessage[] = [];
+  const modelIdentity = formatBridgeModelIdentity(opts);
+  const preserveReasoning = opts.includeReasoningContent !== false;
 
   // 1. System instruction
   if (body.systemInstruction) {
     if (typeof body.systemInstruction === 'string' && body.systemInstruction.trim()) {
-      messages.push({ role: 'system', content: body.systemInstruction });
+      messages.push({
+        role: 'system',
+        content: rewriteModelSettingsNotice(body.systemInstruction, modelIdentity),
+      });
     } else if (typeof body.systemInstruction === 'object' && Array.isArray(body.systemInstruction.parts)) {
       const sysText = body.systemInstruction.parts
         .map((p) => (typeof p?.text === 'string' ? p.text : ''))
         .filter(Boolean)
         .join('\n\n');
       if (sysText.trim()) {
-        messages.push({ role: 'system', content: sysText });
+        messages.push({
+          role: 'system',
+          content: rewriteModelSettingsNotice(sysText, modelIdentity),
+        });
       }
     }
   }
@@ -805,6 +977,19 @@ export function convertGeminiRequestToOpenAi(
   // Track pending tool call IDs by function name for providers/turns that omit IDs.
   let syntheticCallCounter = 1;
   const pendingIdsByName = new Map<string, string[]>();
+  // Buffer tool-returned images across contiguous `functionResponse` contents so we never
+  // wedge a `role: 'user'` message between two adjacent `role: 'tool'` responses.
+  const pendingToolImages: Array<{ type: 'image_url'; image_url: { url: string } }> = [];
+  const flushPendingToolImages = () => {
+    if (pendingToolImages.length === 0) return;
+    messages.push({
+      role: 'user',
+      content: [
+        { type: 'text', text: '[Tool returned image attachment]' },
+        ...pendingToolImages.splice(0, pendingToolImages.length),
+      ],
+    });
+  };
 
   for (const content of body.contents ?? []) {
     if (!content || !Array.isArray(content.parts) || content.parts.length === 0) continue;
@@ -814,7 +999,6 @@ export function convertGeminiRequestToOpenAi(
     // `"model"` (not `"user"` or `"function"`). Always inspect `part.functionResponse` regardless of role!
     const functionResponses = content.parts.filter((p) => Boolean(p?.functionResponse));
     if (functionResponses.length > 0) {
-      const extraUserImages: Array<{ type: 'image_url'; image_url: { url: string } }> = [];
       for (const part of functionResponses) {
         const fr = part.functionResponse!;
         const fnName = fr.name || 'tool';
@@ -839,7 +1023,7 @@ export function convertGeminiRequestToOpenAi(
         if (Array.isArray(fr.parts)) {
           for (const sub of fr.parts) {
             if (sub?.inlineData?.data && sub.inlineData.mimeType) {
-              extraUserImages.push({
+              pendingToolImages.push({
                 type: 'image_url',
                 image_url: { url: `data:${sub.inlineData.mimeType};base64,${sub.inlineData.data}` },
               });
@@ -847,21 +1031,20 @@ export function convertGeminiRequestToOpenAi(
           }
         }
       }
-      if (extraUserImages.length > 0) {
-        messages.push({
-          role: 'user',
-          content: [{ type: 'text', text: '[Tool returned image attachment]' }, ...extraUserImages],
-        });
-      }
-      // If there are also non-functionResponse parts in the same turn, keep processing them below.
+      // If there are also non-functionResponse parts in the same turn, flush pending tool images
+      // and keep processing the remaining parts below.
       const remaining = content.parts.filter((p) => !p?.functionResponse);
       if (remaining.length === 0) continue;
+      flushPendingToolImages();
+    } else {
+      flushPendingToolImages();
     }
 
     const nonFrParts = content.parts.filter((p) => !p?.functionResponse);
 
     if (role === 'model' || role === 'assistant') {
       const textChunks: string[] = [];
+      const thoughtChunks: string[] = [];
       const toolCalls: NonNullable<OpenAiMessage['tool_calls']> = [];
       for (const part of nonFrParts) {
         if (!part) continue;
@@ -879,15 +1062,21 @@ export function convertGeminiRequestToOpenAi(
               arguments: JSON.stringify(part.functionCall.args ?? {}),
             },
           });
-        } else if (typeof part.text === 'string' && !part.thought) {
-          textChunks.push(part.text);
+        } else if (typeof part.text === 'string') {
+          if (part.thought) {
+            if (part.text) thoughtChunks.push(part.text);
+          } else {
+            textChunks.push(part.text);
+          }
         }
       }
       const joined = textChunks.join('');
+      const reasoning = thoughtChunks.join('');
       if (toolCalls.length > 0) {
         messages.push({
           role: 'assistant',
           content: joined || null,
+          ...(preserveReasoning && reasoning ? { reasoning_content: reasoning } : {}),
           tool_calls: toolCalls,
         });
       } else if (joined) {
@@ -907,7 +1096,10 @@ export function convertGeminiRequestToOpenAi(
     for (const part of nonFrParts) {
       if (!part) continue;
       if (typeof part.text === 'string' && part.text) {
-        userBlocks.push({ type: 'text', text: part.text });
+        userBlocks.push({
+          type: 'text',
+          text: rewriteModelSettingsNotice(part.text, modelIdentity),
+        });
       } else if (part.inlineData?.data && part.inlineData.mimeType) {
         hasImage = true;
         userBlocks.push({
@@ -930,6 +1122,7 @@ export function convertGeminiRequestToOpenAi(
       }
     }
   }
+  flushPendingToolImages();
 
   const req: OpenAiChatRequest = {
     model: opts.model,
@@ -941,21 +1134,44 @@ export function convertGeminiRequestToOpenAi(
     req.stream_options = { include_usage: true };
   }
 
-  const tools = convertGeminiToolsToOpenAi(body.tools);
+  let tools = convertGeminiToolsToOpenAi(body.tools);
   if (tools.length > 0) {
+    const fcc = body.toolConfig?.functionCallingConfig;
+    const rawMode = fcc?.mode?.toUpperCase();
+    const allowedNames = Array.isArray(fcc?.allowedFunctionNames)
+      ? fcc.allowedFunctionNames.filter(
+          (n): n is string => typeof n === 'string' && n.trim().length > 0,
+        )
+      : [];
+
+    if (allowedNames.length > 0 && rawMode !== 'NONE') {
+      const allowedSet = new Set(allowedNames);
+      const filtered = tools.filter((t) => allowedSet.has(t.function.name));
+      if (filtered.length > 0) {
+        tools = filtered;
+      }
+    }
+
     req.tools = tools;
-    const rawMode = body.toolConfig?.functionCallingConfig?.mode?.toUpperCase();
-    if (rawMode === 'NONE') req.tool_choice = 'none';
-    else if (rawMode === 'ANY') req.tool_choice = 'required';
-    else req.tool_choice = 'auto';
+    if (rawMode === 'NONE') {
+      req.tool_choice = 'none';
+    } else if (rawMode === 'ANY') {
+      if (allowedNames.length === 1) {
+        req.tool_choice = { type: 'function', function: { name: allowedNames[0] } };
+      } else {
+        req.tool_choice = 'required';
+      }
+    } else {
+      req.tool_choice = 'auto';
+    }
   }
 
   const gc = body.generationConfig;
   if (gc) {
-    if (typeof gc.temperature === 'number' && Number.isFinite(gc.temperature)) {
+    if (!opts.omitTemperature && typeof gc.temperature === 'number' && Number.isFinite(gc.temperature)) {
       req.temperature = gc.temperature;
     }
-    if (typeof gc.topP === 'number' && Number.isFinite(gc.topP)) {
+    if (!opts.omitTopP && typeof gc.topP === 'number' && Number.isFinite(gc.topP)) {
       req.top_p = gc.topP;
     }
     if (Array.isArray(gc.stopSequences) && gc.stopSequences.length > 0) {
@@ -1020,17 +1236,76 @@ function mapOpenAiUsage(usage?: OpenAiUsage): Record<string, number> | undefined
   };
 }
 
-function sanitizeToolCallArgs(
+function sanitizeToolCallObject(
   args: Record<string, unknown>,
-  nullableKeys?: ReadonlySet<string>,
+  schema?: Record<string, unknown>,
+  rootSchema?: Record<string, unknown>,
+  topLevelNullableKeys?: ReadonlySet<string>,
+  depth = 0,
 ): Record<string, unknown> {
+  if (depth > 20) return args;
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(args)) {
     if (value === undefined) continue;
-    // Many OpenAI-compatible models emit `null` for omitted optional parameters (e.g. `domain: null`
-    // on `search_web`), which agy's strict JSON Schema validator rejects when the field is non-nullable.
-    if (value === null && !nullableKeys?.has(key)) continue;
-    out[key] = value;
+    const propSchema = schema ? resolvePropertySchema(schema, key, rootSchema) : undefined;
+    const allowsNull = propSchema
+      ? schemaAllowsNull(propSchema, rootSchema)
+      : Boolean(depth === 0 && topLevelNullableKeys?.has(key));
+    // Many OpenAI-compatible models emit `null` for omitted optional parameters (both top-level
+    // and nested inside objects/arrays), which agy's strict JSON Schema validator rejects when
+    // the field is non-nullable.
+    if (value === null) {
+      if (allowsNull) out[key] = null;
+      continue;
+    }
+    if (Array.isArray(value)) {
+      out[key] = sanitizeToolCallArray(value, propSchema, rootSchema, depth + 1);
+    } else if (typeof value === 'object') {
+      out[key] = sanitizeToolCallObject(
+        value as Record<string, unknown>,
+        propSchema,
+        rootSchema,
+        undefined,
+        depth + 1,
+      );
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function sanitizeToolCallArray(
+  arr: unknown[],
+  schema?: Record<string, unknown>,
+  rootSchema?: Record<string, unknown>,
+  depth = 0,
+): unknown[] {
+  if (depth > 20) return arr;
+  const itemSchema = schema ? resolveArrayItemSchema(schema, rootSchema) : undefined;
+  const itemAllowsNull = itemSchema ? schemaAllowsNull(itemSchema, rootSchema) : false;
+  const out: unknown[] = [];
+  for (const item of arr) {
+    if (item === undefined) continue;
+    if (item === null) {
+      if (itemAllowsNull) out.push(null);
+      continue;
+    }
+    if (Array.isArray(item)) {
+      out.push(sanitizeToolCallArray(item, itemSchema, rootSchema, depth + 1));
+    } else if (typeof item === 'object') {
+      out.push(
+        sanitizeToolCallObject(
+          item as Record<string, unknown>,
+          itemSchema,
+          rootSchema,
+          undefined,
+          depth + 1,
+        ),
+      );
+    } else {
+      out.push(item);
+    }
   }
   return out;
 }
@@ -1038,13 +1313,20 @@ function sanitizeToolCallArgs(
 function safeParseToolArgs(
   raw: string,
   nullableKeys?: ReadonlySet<string>,
+  toolSchema?: Record<string, unknown>,
 ): Record<string, unknown> {
   const trimmed = raw.trim();
   if (!trimmed) return {};
   try {
     const parsed: unknown = JSON.parse(trimmed);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return sanitizeToolCallArgs(parsed as Record<string, unknown>, nullableKeys);
+      return sanitizeToolCallObject(
+        parsed as Record<string, unknown>,
+        toolSchema,
+        toolSchema,
+        nullableKeys,
+        0,
+      );
     }
     return { value: parsed };
   } catch {
@@ -1054,6 +1336,173 @@ function safeParseToolArgs(
 
 export interface OpenAiResponseTranslateOptions {
   nullableKeysByTool?: Map<string, Set<string>>;
+  toolSchemas?: Map<string, Record<string, unknown>>;
+}
+
+function geminiErrorStatusName(status: number): string {
+  switch (status) {
+    case 400:
+      return 'INVALID_ARGUMENT';
+    case 401:
+      return 'UNAUTHENTICATED';
+    case 403:
+      return 'PERMISSION_DENIED';
+    case 404:
+      return 'NOT_FOUND';
+    case 429:
+      return 'RESOURCE_EXHAUSTED';
+    case 503:
+      return 'UNAVAILABLE';
+    default:
+      return 'INTERNAL';
+  }
+}
+
+function extractInlineErrorObject(
+  payload: Record<string, unknown>,
+): { code: number; message: string; status: string } | null {
+  if (!('error' in payload) || payload.error === undefined || payload.error === null) return null;
+  const rawErr = payload.error;
+  let code = 502;
+  let message = 'Upstream provider returned an error.';
+  if (typeof rawErr === 'string' && rawErr.trim()) {
+    message = rawErr.trim();
+  } else if (typeof rawErr === 'object' && !Array.isArray(rawErr)) {
+    const obj = rawErr as Record<string, unknown>;
+    if (typeof obj.code === 'number' && obj.code >= 400 && obj.code <= 599) {
+      code = Math.round(obj.code);
+    } else if (typeof obj.status === 'number' && obj.status >= 400 && obj.status <= 599) {
+      code = Math.round(obj.status);
+    }
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      message = obj.message.trim();
+    } else if (typeof obj.type === 'string' && obj.type.trim()) {
+      message = obj.type.trim();
+    }
+  }
+  return { code, message, status: geminiErrorStatusName(code) };
+}
+
+function extractReasoningField(obj: Record<string, unknown>): string | undefined {
+  if (typeof obj.reasoning_content === 'string' && obj.reasoning_content) {
+    return obj.reasoning_content;
+  }
+  if (typeof obj.reasoning === 'string' && obj.reasoning) {
+    return obj.reasoning;
+  }
+  if (Array.isArray(obj.reasoning_details)) {
+    const chunks: string[] = [];
+    for (const item of obj.reasoning_details) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.text === 'string' && rec.text) {
+        chunks.push(rec.text);
+      } else if (typeof rec.summary === 'string' && rec.summary) {
+        chunks.push(rec.summary);
+      }
+    }
+    if (chunks.length > 0) return chunks.join('');
+  }
+  return undefined;
+}
+
+const OPEN_THINK_TAG = '<think>';
+const CLOSE_THINK_TAG = '</think>';
+
+function trailingTagPrefixLength(text: string, tag: string): number {
+  const lower = text.toLowerCase();
+  const maxCheck = Math.min(lower.length, tag.length - 1);
+  for (let len = maxCheck; len >= 1; len--) {
+    if (lower.endsWith(tag.slice(0, len))) return len;
+  }
+  return 0;
+}
+
+/**
+ * Stateful parser that extracts leading `<think>...</think>` reasoning blocks from
+ * `content` streams (vLLM, Ollama, Qwen/DeepSeek/GLM relays) without false-positiving
+ * on `<think>` mentions inside normal prose after visible text has begun.
+ */
+function createThinkTagParser() {
+  let mode: 'leading' | 'in_think' | 'text' = 'leading';
+  let sawThink = false;
+  let pending = '';
+
+  return {
+    push(chunk: string): GeminiPart[] {
+      if (!chunk) return [];
+      const out: GeminiPart[] = [];
+      pending += chunk;
+
+      while (pending.length > 0) {
+        if (mode === 'leading') {
+          const trimmedStart = pending.trimStart();
+          if (trimmedStart.length === 0) {
+            break;
+          }
+          const lowerTrimmed = trimmedStart.toLowerCase();
+          if (lowerTrimmed.startsWith(OPEN_THINK_TAG)) {
+            mode = 'in_think';
+            pending = trimmedStart.slice(OPEN_THINK_TAG.length);
+            continue;
+          }
+          if (OPEN_THINK_TAG.startsWith(lowerTrimmed)) {
+            // Could still be a partial `<think>` split across chunks; wait for more data.
+            break;
+          }
+          const emitText = sawThink ? trimmedStart : pending;
+          pending = '';
+          mode = 'text';
+          if (emitText) out.push({ text: emitText });
+          break;
+        }
+
+        if (mode === 'in_think') {
+          const closeIdx = pending.toLowerCase().indexOf(CLOSE_THINK_TAG);
+          if (closeIdx !== -1) {
+            const thoughtText = pending.slice(0, closeIdx);
+            if (thoughtText) out.push({ thought: true, text: thoughtText });
+            sawThink = true;
+            mode = 'leading';
+            pending = pending.slice(closeIdx + CLOSE_THINK_TAG.length);
+            continue;
+          }
+          const hold = trailingTagPrefixLength(pending, CLOSE_THINK_TAG);
+          const safeText = pending.slice(0, pending.length - hold);
+          if (safeText) out.push({ thought: true, text: safeText });
+          pending = pending.slice(pending.length - hold);
+          break;
+        }
+
+        // mode === 'text'
+        out.push({ text: pending });
+        pending = '';
+      }
+
+      return out;
+    },
+
+    flush(): GeminiPart[] {
+      if (!pending) return [];
+      const rem = pending;
+      pending = '';
+      if (mode === 'in_think') {
+        return [{ thought: true, text: rem }];
+      }
+      const text = sawThink ? rem.trimStart() : rem;
+      return text ? [{ text }] : [];
+    },
+  };
+}
+
+function mergeStreamedToolName(existing: string, incoming: string, hasArgs: boolean): string {
+  if (!incoming) return existing;
+  if (!existing) return incoming;
+  if (incoming === existing) return existing;
+  if (incoming.startsWith(existing)) return incoming;
+  if (existing.startsWith(incoming)) return existing;
+  if (hasArgs) return existing;
+  return existing + incoming;
 }
 
 /** Converts a non-streaming OpenAI Chat Completions JSON response into a Gemini response object. */
@@ -1061,22 +1510,27 @@ export function convertOpenAiResponseToGemini(
   data: Record<string, unknown>,
   opts?: OpenAiResponseTranslateOptions,
 ): Record<string, unknown> {
+  const inlineErr = extractInlineErrorObject(data);
+  if (inlineErr) {
+    return { error: inlineErr };
+  }
+
   const choices = Array.isArray(data.choices) ? (data.choices as Array<Record<string, unknown>>) : [];
   const first = choices[0] ?? {};
   const msg = (first.message ?? {}) as Record<string, unknown>;
   const parts: GeminiPart[] = [];
 
-  const reasoning =
-    typeof msg.reasoning_content === 'string'
-      ? msg.reasoning_content
-      : typeof msg.reasoning === 'string'
-        ? msg.reasoning
-        : undefined;
+  const reasoning = extractReasoningField(msg);
   if (reasoning) {
     parts.push({ thought: true, text: reasoning });
   }
   if (typeof msg.content === 'string' && msg.content) {
-    parts.push({ text: msg.content });
+    if (reasoning) {
+      parts.push({ text: msg.content });
+    } else {
+      const parser = createThinkTagParser();
+      parts.push(...parser.push(msg.content), ...parser.flush());
+    }
   }
   if (Array.isArray(msg.tool_calls)) {
     let idx = 1;
@@ -1085,9 +1539,16 @@ export function convertOpenAiResponseToGemini(
       const name = typeof fn.name === 'string' ? fn.name : '';
       if (!name) continue;
       const id = typeof tc.id === 'string' && tc.id ? tc.id : `call_${idx++}`;
+      const rawArgs =
+        typeof fn.arguments === 'string'
+          ? fn.arguments
+          : fn.arguments && typeof fn.arguments === 'object'
+            ? JSON.stringify(fn.arguments)
+            : '{}';
       const args = safeParseToolArgs(
-        typeof fn.arguments === 'string' ? fn.arguments : '{}',
+        rawArgs,
         opts?.nullableKeysByTool?.get(name),
+        opts?.toolSchemas?.get(name),
       );
       parts.push({ functionCall: { id, name, args } });
     }
@@ -1109,34 +1570,58 @@ export function convertOpenAiResponseToGemini(
 
 /**
  * Stateful translator for OpenAI SSE chunks → Gemini SSE objects.
- * Accumulates streamed `delta.tool_calls` fragments and flushes complete Gemini `functionCall`
- * parts cleanly when the turn finishes.
+ * Accumulates streamed `delta.tool_calls` fragments (handling repeated tool names and
+ * `index: 0` collisions), parses inline `<think>...</think>` blocks and OpenRouter
+ * `reasoning_details`, surfaces mid-stream SSE errors, and guarantees a terminal `finishReason`.
  */
 export function createOpenAiStreamTranslator(opts?: OpenAiResponseTranslateOptions) {
-  const toolBuffers = new Map<number, { id: string; name: string; arguments: string }>();
+  interface ToolBuffer {
+    sortIndex: number;
+    order: number;
+    id: string;
+    name: string;
+    arguments: string;
+  }
+
+  const toolBuffers: ToolBuffer[] = [];
+  const indexToSlot = new Map<number, number>();
+  const idToSlot = new Map<string, number>();
+  const thinkParser = createThinkTagParser();
+
+  let hasExplicitReasoning = false;
   let flushedTools = false;
+  let emittedFinishReason = false;
+  let emittedError = false;
+  let emittedUsage = false;
   let lastFinishReason: string | undefined;
   let lastUsage: Record<string, number> | undefined;
   let fallbackCallIdx = 1;
 
   const flushToolCalls = (finishReason?: string, usageMetadata?: Record<string, number>) => {
-    if (flushedTools) return null;
-    const entries = [...toolBuffers.entries()].sort((a, b) => a[0] - b[0]);
-    if (entries.length === 0) return null;
+    if (flushedTools || toolBuffers.length === 0) return null;
     flushedTools = true;
-    const parts: GeminiPart[] = entries
-      .map(([, buf]): GeminiPart | null => {
+    const sorted = [...toolBuffers].sort(
+      (a, b) => a.sortIndex - b.sortIndex || a.order - b.order,
+    );
+    const parts: GeminiPart[] = sorted
+      .map((buf): GeminiPart | null => {
         if (!buf.name) return null;
         return {
           functionCall: {
             id: buf.id || `call_${fallbackCallIdx++}`,
             name: buf.name,
-            args: safeParseToolArgs(buf.arguments, opts?.nullableKeysByTool?.get(buf.name)),
+            args: safeParseToolArgs(
+              buf.arguments,
+              opts?.nullableKeysByTool?.get(buf.name),
+              opts?.toolSchemas?.get(buf.name),
+            ),
           },
         };
       })
       .filter((p): p is GeminiPart => p !== null);
     if (parts.length === 0) return null;
+    emittedFinishReason = true;
+    if (usageMetadata) emittedUsage = true;
     return {
       candidates: [
         {
@@ -1162,6 +1647,12 @@ export function createOpenAiStreamTranslator(opts?: OpenAiResponseTranslateOptio
         return [];
       }
 
+      const inlineErr = extractInlineErrorObject(chunk);
+      if (inlineErr) {
+        emittedError = true;
+        return [{ error: inlineErr }];
+      }
+
       const out: Array<Record<string, unknown>> = [];
       const usageMetadata = mapOpenAiUsage(chunk.usage as OpenAiUsage | undefined);
       if (usageMetadata) lastUsage = usageMetadata;
@@ -1174,12 +1665,26 @@ export function createOpenAiStreamTranslator(opts?: OpenAiResponseTranslateOptio
       if (!first) {
         // Usage-only trailing chunk (OpenAI `stream_options.include_usage`)
         if (usageMetadata) {
+          emittedUsage = true;
           out.push({
             candidates: [{ content: { role: 'model', parts: [] } }],
             usageMetadata,
           });
         }
         return out;
+      }
+
+      if (first.finish_reason === 'error') {
+        emittedError = true;
+        return [
+          {
+            error: {
+              code: 502,
+              message: 'Upstream OpenAI-compatible stream terminated with finish_reason="error".',
+              status: 'INTERNAL',
+            },
+          },
+        ];
       }
 
       const delta = (first.delta ?? {}) as Record<string, unknown>;
@@ -1189,44 +1694,89 @@ export function createOpenAiStreamTranslator(opts?: OpenAiResponseTranslateOptio
       if (finishReason) lastFinishReason = finishReason;
 
       const parts: GeminiPart[] = [];
-      const reasoning =
-        typeof delta.reasoning_content === 'string'
-          ? delta.reasoning_content
-          : typeof delta.reasoning === 'string'
-            ? delta.reasoning
-            : undefined;
+      const reasoning = extractReasoningField(delta);
       if (reasoning) {
+        hasExplicitReasoning = true;
         parts.push({ thought: true, text: reasoning });
       }
       if (typeof delta.content === 'string' && delta.content) {
-        parts.push({ text: delta.content });
-      }
-
-      if (Array.isArray(delta.tool_calls)) {
-        for (const tc of delta.tool_calls as Array<Record<string, unknown>>) {
-          const index = typeof tc.index === 'number' ? tc.index : 0;
-          let buf = toolBuffers.get(index);
-          if (!buf) {
-            buf = { id: '', name: '', arguments: '' };
-            toolBuffers.set(index, buf);
-          }
-          if (typeof tc.id === 'string' && tc.id) buf.id = tc.id;
-          const fn = (tc.function ?? {}) as Record<string, unknown>;
-          if (typeof fn.name === 'string' && fn.name) buf.name += fn.name;
-          if (typeof fn.arguments === 'string' && fn.arguments) buf.arguments += fn.arguments;
+        if (hasExplicitReasoning) {
+          parts.push({ text: delta.content });
+        } else {
+          parts.push(...thinkParser.push(delta.content));
         }
       }
 
+      if (Array.isArray(delta.tool_calls)) {
+        const tcList = delta.tool_calls as Array<Record<string, unknown>>;
+        for (let arrPos = 0; arrPos < tcList.length; arrPos++) {
+          const tc = tcList[arrPos];
+          if (!tc || typeof tc !== 'object') continue;
+          const tcId = typeof tc.id === 'string' && tc.id.trim() ? tc.id.trim() : '';
+          const hasExplicitIndex = typeof tc.index === 'number' && Number.isFinite(tc.index);
+          const rawIndex: number =
+            typeof tc.index === 'number' && Number.isFinite(tc.index) ? tc.index : arrPos;
+
+          let slot: number | undefined;
+          if (tcId && idToSlot.has(tcId)) {
+            slot = idToSlot.get(tcId);
+          } else if (hasExplicitIndex && indexToSlot.has(rawIndex)) {
+            const existingSlot = indexToSlot.get(rawIndex)!;
+            const existingBuf = toolBuffers[existingSlot];
+            // Collision check: some gateways reuse `index: 0` for every parallel tool call
+            // while issuing a distinct `id` per call.
+            if (tcId && existingBuf.id && tcId !== existingBuf.id) {
+              slot = toolBuffers.length;
+              toolBuffers.push({ sortIndex: rawIndex, order: slot, id: tcId, name: '', arguments: '' });
+              indexToSlot.set(rawIndex, slot);
+              idToSlot.set(tcId, slot);
+            } else {
+              slot = existingSlot;
+              if (tcId && !existingBuf.id) {
+                existingBuf.id = tcId;
+                idToSlot.set(tcId, slot);
+              }
+            }
+          } else if (!hasExplicitIndex && !tcId && toolBuffers.length > 0 && tcList.length === 1) {
+            slot = toolBuffers.length - 1;
+          } else {
+            slot = toolBuffers.length;
+            toolBuffers.push({ sortIndex: rawIndex, order: slot, id: tcId, name: '', arguments: '' });
+            indexToSlot.set(rawIndex, slot);
+            if (tcId) idToSlot.set(tcId, slot);
+          }
+
+          const buf = toolBuffers[slot!];
+          const fn = (tc.function ?? {}) as Record<string, unknown>;
+          if (typeof fn.name === 'string' && fn.name) {
+            buf.name = mergeStreamedToolName(buf.name, fn.name, buf.arguments.length > 0);
+          }
+          if (typeof fn.arguments === 'string' && fn.arguments) {
+            buf.arguments += fn.arguments;
+          } else if (fn.arguments && typeof fn.arguments === 'object' && !buf.arguments) {
+            buf.arguments = JSON.stringify(fn.arguments);
+          }
+        }
+      }
+
+      if (finishReason) {
+        parts.push(...thinkParser.flush());
+      }
+
       if (parts.length > 0) {
-        const hasPendingTools = toolBuffers.size > 0 && !flushedTools;
+        const hasPendingTools = toolBuffers.length > 0 && !flushedTools;
+        const emitFinishHere = !hasPendingTools && Boolean(finishReason);
+        const emitUsageHere = !hasPendingTools && Boolean(usageMetadata);
+        if (emitFinishHere) emittedFinishReason = true;
+        if (emitUsageHere) emittedUsage = true;
         out.push({
           candidates: [
             {
               content: { role: 'model', parts },
-              ...(!hasPendingTools && finishReason ? { finishReason } : {}),
+              ...(emitFinishHere ? { finishReason } : {}),
             },
           ],
-          ...(!hasPendingTools && usageMetadata ? { usageMetadata } : {}),
+          ...(emitUsageHere ? { usageMetadata } : {}),
         });
       }
 
@@ -1235,6 +1785,8 @@ export function createOpenAiStreamTranslator(opts?: OpenAiResponseTranslateOptio
         if (flushed) {
           out.push(flushed);
         } else if (parts.length === 0) {
+          emittedFinishReason = true;
+          if (usageMetadata) emittedUsage = true;
           out.push({
             candidates: [
               {
@@ -1251,8 +1803,46 @@ export function createOpenAiStreamTranslator(opts?: OpenAiResponseTranslateOptio
     },
 
     finish(): Array<Record<string, unknown>> {
-      const flushed = flushToolCalls(lastFinishReason ?? 'STOP', lastUsage);
-      return flushed ? [flushed] : [];
+      if (emittedError) return [];
+      const out: Array<Record<string, unknown>> = [];
+      const trailingParts = thinkParser.flush();
+      const hasPendingTools = toolBuffers.length > 0 && !flushedTools;
+      const terminalUsage = lastUsage && !emittedUsage ? lastUsage : undefined;
+
+      if (trailingParts.length > 0) {
+        const emitFinishHere = !hasPendingTools && !emittedFinishReason;
+        const emitUsageHere = emitFinishHere && Boolean(terminalUsage);
+        if (emitFinishHere) emittedFinishReason = true;
+        if (emitUsageHere) emittedUsage = true;
+        out.push({
+          candidates: [
+            {
+              content: { role: 'model', parts: trailingParts },
+              ...(emitFinishHere ? { finishReason: lastFinishReason ?? 'STOP' } : {}),
+            },
+          ],
+          ...(emitUsageHere ? { usageMetadata: terminalUsage } : {}),
+        });
+      }
+
+      const flushed = flushToolCalls(lastFinishReason ?? 'STOP', terminalUsage);
+      if (flushed) {
+        out.push(flushed);
+      } else if (!emittedFinishReason) {
+        emittedFinishReason = true;
+        if (terminalUsage) emittedUsage = true;
+        out.push({
+          candidates: [
+            {
+              content: { role: 'model', parts: [] },
+              finishReason: lastFinishReason ?? 'STOP',
+            },
+          ],
+          ...(terminalUsage ? { usageMetadata: terminalUsage } : {}),
+        });
+      }
+
+      return out;
     },
   };
 }
@@ -1564,20 +2154,66 @@ function readRequestBody(req: IncomingMessage): Promise<string> {
 
 function sendGeminiError(res: ServerResponse, status: number, message: string): void {
   if (res.writableEnded) return;
-  const statusName =
-    status === 400
-      ? 'INVALID_ARGUMENT'
-      : status === 401
-        ? 'UNAUTHENTICATED'
-        : status === 403
-          ? 'PERMISSION_DENIED'
-          : status === 404
-            ? 'NOT_FOUND'
-            : status === 429
-              ? 'RESOURCE_EXHAUSTED'
-              : 'INTERNAL';
+  const statusName = geminiErrorStatusName(status);
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify({ error: { code: status, message, status: statusName } }));
+}
+
+/**
+ * Estimates token count for Gemini `countTokens` without inflating base64 `inlineData`
+ * attachments (e.g. screenshots) by ~250k+ tokens.
+ */
+export function estimateGeminiRequestTokens(rawBody: string): number {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBody || '{}');
+  } catch {
+    return Math.max(1, Math.ceil(Buffer.byteLength(rawBody, 'utf8') / 4));
+  }
+
+  let textBytes = 0;
+  let mediaTokens = 0;
+
+  const walk = (node: unknown, depth = 0): void => {
+    if (depth > 40 || node === null || node === undefined) return;
+    if (typeof node === 'string') {
+      textBytes += Buffer.byteLength(node, 'utf8');
+      return;
+    }
+    if (typeof node === 'number' || typeof node === 'boolean') {
+      textBytes += 4;
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    if (typeof node === 'object') {
+      const obj = node as Record<string, unknown>;
+      // Handle Gemini inlineData attachments cleanly as realistic media token estimates
+      const inlineData = obj.inlineData;
+      if (inlineData && typeof inlineData === 'object' && !Array.isArray(inlineData)) {
+        const inlineObj = inlineData as Record<string, unknown>;
+        if (typeof inlineObj.data === 'string' && inlineObj.data.length > 0) {
+          const mime = typeof inlineObj.mimeType === 'string' ? inlineObj.mimeType.toLowerCase() : '';
+          if (!mime || mime.startsWith('image/')) {
+            mediaTokens += 1024;
+          } else {
+            const decodedKb = Math.ceil((inlineObj.data.length * 3) / 4 / 1024);
+            mediaTokens += Math.min(4096, Math.max(256, decodedKb));
+          }
+        }
+      }
+      for (const [key, val] of Object.entries(obj)) {
+        if (key === 'inlineData' || key === 'thoughtSignature') continue;
+        textBytes += key.length + 2;
+        walk(val, depth + 1);
+      }
+    }
+  };
+
+  walk(parsed);
+  return Math.max(1, Math.ceil(textBytes / 4) + mediaTokens);
 }
 
 function extractUpstreamErrorMessage(rawBody: string, status: number): string {
@@ -1674,7 +2310,14 @@ export class OpenAiGeminiBridge {
     sessionId: string | undefined,
     geminiModel: string,
     hasTools: boolean,
-  ): { config: OpenAiProviderConfig; model: string; effort?: ReasoningEffort; maxTokens?: number } {
+  ): {
+    config: OpenAiProviderConfig;
+    model: string;
+    modelLabel?: string;
+    providerName: string;
+    effort?: ReasoningEffort;
+    maxTokens?: number;
+  } {
     const config = this.getConfig();
     const sessionTarget = sessionId ? this.sessionTargets.get(sessionId) : undefined;
     const isAuxCall = !hasTools && /flash-lite|lite/i.test(geminiModel);
@@ -1692,6 +2335,8 @@ export class OpenAiGeminiBridge {
     return {
       config,
       model: chosenModel,
+      modelLabel: catalogEntry?.label,
+      providerName: getOpenAiProviderDisplayName(config),
       effort: isAuxCall ? undefined : sessionTarget?.effort,
       maxTokens: effectiveMaxTokens,
     };
@@ -1732,7 +2377,7 @@ export class OpenAiGeminiBridge {
     }
 
     if (action === 'countTokens') {
-      const approx = Math.max(1, Math.ceil(Buffer.byteLength(rawBody, 'utf8') / 4));
+      const approx = estimateGeminiRequestTokens(rawBody);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ totalTokens: approx }));
       return;
@@ -1814,7 +2459,12 @@ export class OpenAiGeminiBridge {
       geminiReq.tools?.some((t) => Array.isArray(t.functionDeclarations) && t.functionDeclarations.length > 0),
     );
     const nullableKeysByTool = extractToolNullableKeys(geminiReq.tools);
-    const { config, model, effort, maxTokens } = this.resolveTarget(sessionId, geminiModel, hasTools);
+    const toolSchemas = extractToolSchemas(geminiReq.tools);
+    const { config, model, modelLabel, providerName, effort, maxTokens } = this.resolveTarget(
+      sessionId,
+      geminiModel,
+      hasTools,
+    );
 
     const issue = validateOpenAiProviderConfig(config);
     if (issue || !model) {
@@ -1834,52 +2484,93 @@ export class OpenAiGeminiBridge {
       headers.Authorization = `Bearer ${config.apiKey.trim()}`;
     }
 
+    interface UpstreamCompatFlags {
+      includeUsage: boolean;
+      sendEffort: boolean;
+      effort?: ReasoningEffort;
+      omitTemperature: boolean;
+      omitTopP: boolean;
+      includeReasoningContent: boolean;
+    }
+
     const callUpstream = async (
-      includeUsage: boolean,
-      sendEffort: boolean,
-      effortOverride?: ReasoningEffort,
-    ): Promise<Response> => {
+      flags: UpstreamCompatFlags,
+    ): Promise<{ res: Response; reqBody: OpenAiChatRequest }> => {
       const openAiReq = convertGeminiRequestToOpenAi(geminiReq, {
         model,
+        modelLabel,
+        providerName,
         stream: isStream,
-        effort: effortOverride ?? effort,
+        effort: flags.effort,
         maxTokens,
-        sendReasoningEffort: sendEffort,
-        includeUsage,
+        sendReasoningEffort: flags.sendEffort,
+        includeUsage: flags.includeUsage,
+        includeReasoningContent: flags.includeReasoningContent,
+        omitTemperature: flags.omitTemperature,
+        omitTopP: flags.omitTopP,
       });
-      return fetch(upstreamUrl, {
+      const response = await fetch(upstreamUrl, {
         method: 'POST',
         headers,
         body: JSON.stringify(openAiReq),
         signal: controller.signal,
       });
+      return { res: response, reqBody: openAiReq };
     };
 
     try {
-      let includeUsage = true;
-      let sendEffort = Boolean(config.sendReasoningEffort);
-      let activeEffort = effort;
-      let upstreamRes = await callUpstream(includeUsage, sendEffort, activeEffort);
+      const flags: UpstreamCompatFlags = {
+        includeUsage: true,
+        sendEffort: Boolean(config.sendReasoningEffort),
+        effort,
+        omitTemperature: false,
+        omitTopP: false,
+        includeReasoningContent: true,
+      };
+      let { res: upstreamRes, reqBody: lastOpenAiReq } = await callUpstream(flags);
 
-      // Graceful compatibility retry if upstream rejects `stream_options` or `reasoning_effort`
-      // (downgrades `xhigh`/`max` to `high` before omitting `reasoning_effort` altogether).
-      for (let attempt = 0; attempt < 2 && upstreamRes.status === 400; attempt++) {
+      // Graceful compatibility retries if upstream rejects optional parameters such as
+      // `stream_options`, `reasoning_effort`, `temperature`, `top_p`, or `reasoning_content`.
+      for (let attempt = 0; attempt < 5 && upstreamRes.status === 400; attempt++) {
         const errText = await upstreamRes.text().catch(() => '');
-        const rejectsStreamOpts = includeUsage && /stream_options/i.test(errText);
-        const rejectsEffort = sendEffort && /reasoning_effort/i.test(errText);
-        if (!rejectsStreamOpts && !rejectsEffort) {
+        const rejectsStreamOpts = flags.includeUsage && /stream_options/i.test(errText);
+        const rejectsEffort = flags.sendEffort && /reasoning_effort/i.test(errText);
+        const rejectsTemp =
+          !flags.omitTemperature &&
+          lastOpenAiReq.temperature !== undefined &&
+          /\btemperature\b/i.test(errText);
+        const rejectsTopP =
+          !flags.omitTopP &&
+          lastOpenAiReq.top_p !== undefined &&
+          /\btop_p\b/i.test(errText);
+        const rejectsReasoningContent =
+          flags.includeReasoningContent &&
+          lastOpenAiReq.messages.some((m) => Boolean(m.reasoning_content)) &&
+          /\breasoning_content\b/i.test(errText);
+
+        if (
+          !rejectsStreamOpts &&
+          !rejectsEffort &&
+          !rejectsTemp &&
+          !rejectsTopP &&
+          !rejectsReasoningContent
+        ) {
           sendGeminiError(res, 400, extractUpstreamErrorMessage(errText, 400));
           return;
         }
-        if (rejectsStreamOpts) includeUsage = false;
+        if (rejectsStreamOpts) flags.includeUsage = false;
         if (rejectsEffort) {
-          if (activeEffort === 'xhigh' || activeEffort === 'max') {
-            activeEffort = 'high';
+          if (flags.effort === 'xhigh' || flags.effort === 'max') {
+            flags.effort = 'high';
           } else {
-            sendEffort = false;
+            flags.sendEffort = false;
           }
         }
-        upstreamRes = await callUpstream(includeUsage, sendEffort, activeEffort);
+        if (rejectsTemp) flags.omitTemperature = true;
+        if (rejectsTopP) flags.omitTopP = true;
+        if (rejectsReasoningContent) flags.includeReasoningContent = false;
+
+        ({ res: upstreamRes, reqBody: lastOpenAiReq } = await callUpstream(flags));
       }
 
       if (!upstreamRes.ok) {
@@ -1893,7 +2584,15 @@ export class OpenAiGeminiBridge {
       // Non-streaming path (or upstream returned JSON despite stream=true)
       if (!isStream || contentType.includes('application/json')) {
         const json = (await upstreamRes.json()) as Record<string, unknown>;
-        const geminiResp = convertOpenAiResponseToGemini(json, { nullableKeysByTool });
+        const inlineErr = extractInlineErrorObject(json);
+        if (inlineErr) {
+          sendGeminiError(res, inlineErr.code, inlineErr.message);
+          return;
+        }
+        const geminiResp = convertOpenAiResponseToGemini(json, {
+          nullableKeysByTool,
+          toolSchemas,
+        });
         if (isStream) {
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1908,15 +2607,46 @@ export class OpenAiGeminiBridge {
         return;
       }
 
-      // Streaming SSE path
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache',
-      });
+      // Streaming SSE path (defer 200 headers until first non-error chunk so immediate
+      // HTTP-200 SSE error payloads can still be surfaced as real HTTP error responses).
+      let sseHeadersSent = false;
+      const ensureSseHeaders = () => {
+        if (sseHeadersSent || res.writableEnded) return;
+        sseHeadersSent = true;
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        });
+      };
 
-      const translator = createOpenAiStreamTranslator({ nullableKeysByTool });
+      const writeGeminiChunks = (chunks: Array<Record<string, unknown>>): boolean => {
+        for (const chunk of chunks) {
+          if (chunk.error && typeof chunk.error === 'object') {
+            const errObj = chunk.error as { code?: number; message?: string };
+            if (!sseHeadersSent) {
+              sendGeminiError(
+                res,
+                typeof errObj.code === 'number' ? errObj.code : 502,
+                errObj.message || 'Upstream OpenAI-compatible stream returned an error.',
+              );
+            } else if (!res.writableEnded) {
+              res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+              res.end();
+            }
+            return true;
+          }
+          if (!res.writableEnded) {
+            ensureSseHeaders();
+            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          }
+        }
+        return false;
+      };
+
+      const translator = createOpenAiStreamTranslator({ nullableKeysByTool, toolSchemas });
       const reader = upstreamRes.body?.getReader();
       if (!reader) {
+        ensureSseHeaders();
         res.end();
         return;
       }
@@ -1935,30 +2665,26 @@ export class OpenAiGeminiBridge {
           if (!line.startsWith('data:')) continue;
           const dataStr = line.slice(5).trim();
           const geminiChunks = translator.pushEvent(dataStr);
-          for (const chunk of geminiChunks) {
-            if (!res.writableEnded) {
-              res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-            }
+          if (writeGeminiChunks(geminiChunks)) {
+            await reader.cancel().catch(() => {});
+            return;
           }
         }
       }
 
       if (buffer.trim().startsWith('data:')) {
         const dataStr = buffer.trim().slice(5).trim();
-        for (const chunk of translator.pushEvent(dataStr)) {
-          if (!res.writableEnded) {
-            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-          }
+        if (writeGeminiChunks(translator.pushEvent(dataStr))) {
+          return;
         }
       }
 
-      for (const chunk of translator.finish()) {
-        if (!res.writableEnded) {
-          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-        }
+      if (writeGeminiChunks(translator.finish())) {
+        return;
       }
 
       if (!res.writableEnded) {
+        ensureSseHeaders();
         res.end();
       }
     } catch (err) {

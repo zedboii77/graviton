@@ -14,9 +14,14 @@ import {
   convertGeminiSchemaToJsonSchema,
   convertOpenAiResponseToGemini,
   createOpenAiStreamTranslator,
+  estimateGeminiRequestTokens,
+  extractToolNullableKeys,
+  extractToolSchemas,
   fetchOpenAiModelCatalog,
+  inferOpenAiModelMetadata,
   mergeFetchedOpenAiModels,
   normalizeOpenAiBaseUrl,
+  rewriteModelSettingsNotice,
   type OpenAiProviderConfig,
 } from '../services/openai-bridge.js';
 import { buildAgySpawnEnv, resolveAgyProfile } from '../services/agy-profile.js';
@@ -811,6 +816,517 @@ describe('OpenAI-compatible localhost Gemini bridge (Option B)', () => {
       await srv.close();
       await rm(tmp, { recursive: true, force: true });
       await new Promise<void>((r) => mockOpenAi.close(() => r()));
+    }
+  });
+
+  it('preserves reasoning_content on assistant tool_calls, rewrites USER_SETTINGS_CHANGE model identity, handles contiguous tool images and allowedFunctionNames, and infers GLM-5/MiniMax-M2 metadata', () => {
+    // 1. reasoning_content preserved on assistant tool_calls, omitted on plain assistant replies
+    const req = convertGeminiRequestToOpenAi(
+      {
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: '<USER_REQUEST>\nWho are you?\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.1 Pro (Low). No need to comment on this change.\n</USER_SETTINGS_CHANGE>',
+              },
+            ],
+          },
+          {
+            role: 'model',
+            parts: [
+              { thought: true, text: 'Let me inspect both files in parallel.' },
+              { functionCall: { id: 'c1', name: 'read_file', args: { Path: '/a.png' } } },
+              { functionCall: { id: 'c2', name: 'read_file', args: { Path: '/b.txt' } } },
+            ],
+          },
+          // Two contiguous functionResponse contents where the first returns an image
+          {
+            role: 'model',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'c1',
+                  name: 'read_file',
+                  response: { output: 'image loaded' },
+                  parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0=' } }],
+                },
+              },
+            ],
+          },
+          {
+            role: 'model',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'c2',
+                  name: 'read_file',
+                  response: { output: 'text loaded' },
+                },
+              },
+            ],
+          },
+          {
+            role: 'model',
+            parts: [
+              { thought: true, text: 'Final reasoning not needed on non-tool turn' },
+              { text: 'All done.' },
+            ],
+          },
+        ],
+        tools: [
+          {
+            functionDeclarations: [
+              { name: 'read_file', parameters: { type: 'OBJECT', properties: { Path: { type: 'STRING' } } } },
+              { name: 'finish', parameters: { type: 'OBJECT', properties: { summary: { type: 'STRING' } } } },
+            ],
+          },
+        ],
+        toolConfig: {
+          functionCallingConfig: {
+            mode: 'ANY',
+            allowedFunctionNames: ['finish'],
+          },
+        },
+      },
+      {
+        model: 'glm-5.3-flash',
+        providerName: 'ZCoding',
+        stream: true,
+      },
+    );
+
+    // Model identity rewrite inside <USER_SETTINGS_CHANGE>
+    assert.equal(typeof req.messages[0].content, 'string');
+    assert.match(req.messages[0].content as string, /from None to glm-5\.3-flash via ZCoding\./);
+    assert.doesNotMatch(req.messages[0].content as string, /Gemini 3\.1 Pro/);
+
+    // Plain user text outside <USER_SETTINGS_CHANGE> is untouched
+    assert.equal(
+      rewriteModelSettingsNotice('I like Gemini 3.1 Pro (Low).', 'glm-5.3-flash'),
+      'I like Gemini 3.1 Pro (Low).',
+    );
+
+    // reasoning_content attached to tool_calls assistant message
+    assert.equal(req.messages[1].role, 'assistant');
+    assert.equal(req.messages[1].reasoning_content, 'Let me inspect both files in parallel.');
+
+    // Contiguous tool responses precede the deferred tool-image user message (never wedged between tools)
+    assert.deepEqual(
+      req.messages.map((m) => m.role),
+      ['user', 'assistant', 'tool', 'tool', 'user', 'assistant'],
+    );
+    assert.equal(req.messages[2].tool_call_id, 'c1');
+    assert.equal(req.messages[3].tool_call_id, 'c2');
+    assert.ok(Array.isArray(req.messages[4].content));
+
+    // Final non-tool assistant message does not resend reasoning_content
+    assert.equal(req.messages[5].reasoning_content, undefined);
+    assert.equal(req.messages[5].content, 'All done.');
+
+    // allowedFunctionNames filters tools and forces specific function on mode: ANY
+    assert.deepEqual(
+      req.tools?.map((t) => t.function.name),
+      ['finish'],
+    );
+    assert.deepEqual(req.tool_choice, { type: 'function', function: { name: 'finish' } });
+
+    // 2. GLM-5 / GLM-4.5+ / MiniMax-M2 metadata inference
+    const glm5 = inferOpenAiModelMetadata('glm-5.3-flash');
+    assert.equal(glm5.capabilities.reasoning, true);
+    assert.equal(glm5.contextWindow, 200_000);
+    assert.deepEqual(glm5.efforts, ['low', 'medium', 'high']);
+
+    const glm45v = inferOpenAiModelMetadata('glm-4.5v');
+    assert.equal(glm45v.capabilities.reasoning, true);
+    assert.equal(glm45v.capabilities.vision, true);
+
+    const glm4 = inferOpenAiModelMetadata('glm-4-plus');
+    assert.equal(glm4.capabilities.reasoning, false);
+
+    const minimaxM2 = inferOpenAiModelMetadata('minimax/minimax-m2.5');
+    assert.equal(minimaxM2.capabilities.reasoning, true);
+    assert.equal(minimaxM2.contextWindow, 204_800);
+  });
+
+  it('hardens SSE tool_calls (duplicate names, index:0 collisions, missing finish_reason, inline errors), parses <think> tags & reasoning_details, and recursively strips non-nullable nulls', () => {
+    const tools = [
+      {
+        functionDeclarations: [
+          {
+            name: 'ask_question',
+            parametersJsonSchema: {
+              type: 'object',
+              $defs: {
+                Meta: {
+                  type: 'object',
+                  properties: {
+                    note: { type: ['string', 'null'] },
+                    tag: { type: 'string' },
+                  },
+                },
+              },
+              properties: {
+                meta: { $ref: '#/$defs/Meta' },
+                questions: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      question: { type: 'string' },
+                      is_multi_select: { type: 'boolean' },
+                      options: { type: 'array', items: { type: 'string' } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        ],
+      },
+    ];
+    const toolSchemas = extractToolSchemas(tools);
+    const nullableKeysByTool = extractToolNullableKeys(tools);
+
+    // 1. Streaming: repeated tool names, index:0 collision with new id, split <think> tags, recursive null stripping
+    const tr = createOpenAiStreamTranslator({ nullableKeysByTool, toolSchemas });
+    const events = [
+      JSON.stringify({ choices: [{ delta: { content: ' \n<th' } }] }),
+      JSON.stringify({ choices: [{ delta: { content: 'ink>Plan step 1' } }] }),
+      JSON.stringify({ choices: [{ delta: { content: '</th' } }] }),
+      JSON.stringify({ choices: [{ delta: { content: 'ink>\n\nUsing <think> in prose stays visible.' } }] }),
+      // Tool call 1 at index 0 with repeated name on subsequent chunk
+      JSON.stringify({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_a',
+                  function: {
+                    name: 'ask_question',
+                    arguments: '{"meta":{"note":null,"tag":null},',
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  function: {
+                    name: 'ask_question',
+                    arguments: '"questions":[{"question":"Pick","is_multi_select":null,"options":["A",null,"B"]}]}',
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      // Tool call 2 colliding on index: 0 with a brand-new id and token-split function name
+      JSON.stringify({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_b',
+                  function: { name: 'read_', arguments: '' },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  function: { name: 'file', arguments: '{"Pa' },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  function: { arguments: 'th":"/x.ts"}' },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      '[DONE]',
+    ];
+
+    const emitted = events.flatMap((e) => tr.pushEvent(e));
+    // Calling finish() again after [DONE] is idempotent
+    assert.deepEqual(tr.finish(), []);
+
+    const parts = emitted.flatMap(
+      (c) =>
+        ((c.candidates as Array<{ content?: { parts?: Array<Record<string, unknown>> } }> | undefined)?.[0]
+          ?.content?.parts ?? []),
+    );
+    assert.deepEqual(parts[0], { thought: true, text: 'Plan step 1' });
+    assert.deepEqual(parts[1], { text: 'Using <think> in prose stays visible.' });
+    assert.deepEqual(parts[2], {
+      functionCall: {
+        id: 'call_a',
+        name: 'ask_question',
+        args: {
+          meta: { note: null }, // nullable preserved, non-nullable `tag` stripped
+          questions: [{ question: 'Pick', options: ['A', 'B'] }], // nested null fields & null array element stripped
+        },
+      },
+    });
+    assert.deepEqual(parts[3], {
+      functionCall: {
+        id: 'call_b',
+        name: 'read_file',
+        args: { Path: '/x.ts' },
+      },
+    });
+
+    // 2. Stream ending with [DONE] without finish_reason emits terminal finishReason: 'STOP'
+    const noFinishTr = createOpenAiStreamTranslator();
+    const nf1 = noFinishTr.pushEvent(JSON.stringify({ choices: [{ delta: { content: 'Hello' } }] }));
+    const nf2 = noFinishTr.pushEvent('[DONE]');
+    assert.equal((nf1[0].candidates as Array<{ finishReason?: string }>)[0].finishReason, undefined);
+    assert.equal((nf2[0].candidates as Array<{ finishReason?: string }>)[0].finishReason, 'STOP');
+    assert.deepEqual(noFinishTr.finish(), []);
+
+    // 3. OpenRouter reasoning_details + non-streaming <think> parsing
+    const orResp = convertOpenAiResponseToGemini({
+      choices: [
+        {
+          finish_reason: 'stop',
+          message: {
+            reasoning_details: [
+              { type: 'reasoning.text', text: 'Step A. ' },
+              { type: 'reasoning.summary', summary: 'Step B.' },
+            ],
+            content: '<think> stays literal when explicit reasoning exists',
+          },
+        },
+      ],
+    });
+    assert.deepEqual((orResp.candidates as Array<{ content: { parts: unknown[] } }>)[0].content.parts, [
+      { thought: true, text: 'Step A. Step B.' },
+      { text: '<think> stays literal when explicit reasoning exists' },
+    ]);
+
+    const inlineThinkResp = convertOpenAiResponseToGemini({
+      choices: [
+        {
+          finish_reason: 'stop',
+          message: { content: '<think>hidden chain</think>\n\nVisible reply' },
+        },
+      ],
+    });
+    assert.deepEqual(
+      (inlineThinkResp.candidates as Array<{ content: { parts: unknown[] } }>)[0].content.parts,
+      [
+        { thought: true, text: 'hidden chain' },
+        { text: 'Visible reply' },
+      ],
+    );
+
+    // 4. Mid-stream SSE error payload produces a Gemini error object
+    const errTr = createOpenAiStreamTranslator();
+    const errChunks = errTr.pushEvent(
+      JSON.stringify({ error: { message: 'Upstream overloaded', code: 503 } }),
+    );
+    assert.deepEqual(errChunks, [
+      { error: { code: 503, message: 'Upstream overloaded', status: 'UNAVAILABLE' } },
+    ]);
+  });
+
+  it('prevents base64 inlineData inflation in countTokens, surfaces HTTP-200 SSE errors, and runs multi-step 400 compatibility retries', async () => {
+    // 1. Direct estimateGeminiRequestTokens sanity check with 1MB base64 screenshot
+    const bigBase64 = 'A'.repeat(1_200_000);
+    const bodyWithScreenshot = JSON.stringify({
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: 'Describe this screenshot.' },
+            { inlineData: { mimeType: 'image/png', data: bigBase64 } },
+          ],
+        },
+      ],
+    });
+    const est = estimateGeminiRequestTokens(bodyWithScreenshot);
+    assert.ok(est > 1000 && est < 3000, `Expected ~1050 tokens for screenshot, got ${est}`);
+
+    // 2. End-to-end bridge test: countTokens, 5-step 400 retry, and HTTP-200 SSE error surfacing
+    let mode: 'retry' | 'sse_error_first' | 'sse_error_mid' = 'retry';
+    const seenBodies: Array<Record<string, unknown>> = [];
+
+    const mockUpstream = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+      seenBodies.push(body);
+
+      if (mode === 'retry') {
+        if (body.stream_options) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Unsupported parameter: stream_options' } }));
+          return;
+        }
+        if (body.reasoning_effort === 'max') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Invalid reasoning_effort: max' } }));
+          return;
+        }
+        if (body.reasoning_effort === 'high') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'reasoning_effort not supported' } }));
+          return;
+        }
+        if (body.temperature !== undefined) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Unsupported parameter: temperature' } }));
+          return;
+        }
+        if (
+          Array.isArray(body.messages) &&
+          (body.messages as Array<Record<string, unknown>>).some((m) => 'reasoning_content' in m)
+        ) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Unknown field: reasoning_content' } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Recovered OK' } }] })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      if (mode === 'sse_error_first') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+        res.write(`data: ${JSON.stringify({ error: { code: 429, message: 'Rate limited upstream' } })}\n\n`);
+        res.end();
+        return;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Partial ' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ error: { code: 503, message: 'Stream died mid-turn' } })}\n\n`);
+      res.end();
+    });
+
+    await new Promise<void>((r) => mockUpstream.listen(0, '127.0.0.1', () => r()));
+    const port = (mockUpstream.address() as { port: number }).port;
+    const cfg: OpenAiProviderConfig = {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: 'strict-model',
+      models: ['strict-model'],
+      apiKey: 'k',
+      sendReasoningEffort: true,
+    };
+    const bridge = new OpenAiGeminiBridge(() => cfg);
+    await bridge.start();
+    bridge.setSessionTarget('s1', { model: 'strict-model', effort: 'max' });
+
+    try {
+      // A. countTokens endpoint does not inflate base64 screenshot
+      const ctRes = await fetch(
+        `${bridge.getBaseUrl('s1')}/v1beta/models/gemini-3.1-pro-preview:countTokens`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': bridge.token },
+          body: bodyWithScreenshot,
+        },
+      );
+      assert.equal(ctRes.status, 200);
+      const ctJson = (await ctRes.json()) as { totalTokens: number };
+      assert.ok(ctJson.totalTokens < 3000, `Expected <3000 totalTokens, got ${ctJson.totalTokens}`);
+
+      // B. Multi-step 400 retry recovers across stream_options -> effort max -> effort high -> temperature -> reasoning_content
+      const retryRes = await fetch(
+        `${bridge.getBaseUrl('s1')}/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': bridge.token },
+          body: JSON.stringify({
+            contents: [
+              { role: 'user', parts: [{ text: 'hi' }] },
+              {
+                role: 'model',
+                parts: [
+                  { thought: true, text: 'secret thought' },
+                  { functionCall: { id: 'c1', name: 'read_file', args: { Path: '/a' } } },
+                ],
+              },
+              {
+                role: 'model',
+                parts: [{ functionResponse: { id: 'c1', name: 'read_file', response: { output: 'ok' } } }],
+              },
+            ],
+            generationConfig: { temperature: 0.7 },
+          }),
+        },
+      );
+      assert.equal(retryRes.status, 200);
+      const retryText = await retryRes.text();
+      assert.match(retryText, /Recovered OK/);
+      assert.match(retryText, /"finishReason":"STOP"/);
+      assert.equal(seenBodies.length, 6);
+
+      // C. Immediate HTTP-200 SSE error is promoted to a real HTTP 429 Gemini error response
+      mode = 'sse_error_first';
+      const firstErrRes = await fetch(
+        `${bridge.getBaseUrl('s1')}/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': bridge.token },
+          body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
+        },
+      );
+      assert.equal(firstErrRes.status, 429);
+      const firstErrJson = (await firstErrRes.json()) as { error: { message: string; status: string } };
+      assert.match(firstErrJson.error.message, /Rate limited upstream/);
+      assert.equal(firstErrJson.error.status, 'RESOURCE_EXHAUSTED');
+
+      // D. Mid-stream HTTP-200 SSE error after text has started emits an SSE error frame
+      mode = 'sse_error_mid';
+      const midErrRes = await fetch(
+        `${bridge.getBaseUrl('s1')}/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': bridge.token },
+          body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
+        },
+      );
+      assert.equal(midErrRes.status, 200);
+      const midErrText = await midErrRes.text();
+      assert.match(midErrText, /Partial /);
+      assert.match(midErrText, /Stream died mid-turn/);
+    } finally {
+      await bridge.close();
+      await new Promise<void>((r) => mockUpstream.close(() => r()));
     }
   });
 });
