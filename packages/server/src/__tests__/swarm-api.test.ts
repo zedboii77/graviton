@@ -404,12 +404,56 @@ describe('Unified Swarm Board HTTP API & WebSocket integration', () => {
       });
       assert.equal(emptyBoardRes.status, 400);
 
+      // Unknown `source` discriminator is rejected instead of being silently coerced.
+      const badSourceRes = await fetch(`${base}/api/sessions/${session.id}/swarm/board`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'not-a-source', message: 'hello' }),
+      });
+      assert.equal(badSourceRes.status, 400);
+      assert.match(((await badSourceRes.json()) as { error: string }).error, /cswarm.*swarm/i);
+
       const badSpawnRes = await fetch(`${base}/api/sessions/${session.id}/swarm/workers`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ source: 'cswarm', name: '', brief: '' }),
       });
       assert.equal(badSpawnRes.status, 400);
+
+      // Unknown preset on a /cswarm spawn is a bridge validation error (400).
+      const badPresetRes = await fetch(`${base}/api/sessions/${session.id}/swarm/workers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'cswarm',
+          name: 'coder-x',
+          brief: 'Do work',
+          preset: 'does-not-exist',
+        }),
+      });
+      assert.equal(badPresetRes.status, 400);
+      assert.match(((await badPresetRes.json()) as { error: string }).error, /preset/i);
+
+      // `?source=cswarm` detail lookup for a native-only worker is a 404 (sources are not mixed).
+      const cswarmScopedDetail = await fetch(
+        `${base}/api/sessions/${session.id}/swarm/workers/${encodeURIComponent(alpha.id)}?source=cswarm`,
+      );
+      assert.equal(cswarmScopedDetail.status, 404);
+
+      // `?source=swarm` for a native worker still resolves.
+      const swarmScopedDetail = await fetch(
+        `${base}/api/sessions/${session.id}/swarm/workers/${encodeURIComponent(alpha.id)}?source=swarm`,
+      );
+      assert.equal(swarmScopedDetail.status, 200);
+      assert.equal(((await swarmScopedDetail.json()) as SwarmWorkerDetail).worker.name, 'worker-alpha');
+
+      // The cswarm board post is visible in the /cswarm worker detail path even with no workers:
+      // an unknown worker id is a 404, and the cswarm board itself round-trips through the snapshot.
+      const cswarmSnapRes = await fetch(`${base}/api/sessions/${session.id}/swarm`);
+      const cswarmSnap = (await cswarmSnapRes.json()) as SwarmSnapshot;
+      assert.ok(cswarmSnap.titles?.cswarm === 'Custom Team');
+      assert.ok(cswarmSnap.messages.some((m) => m.source === 'cswarm' && m.text.includes('Ship it')));
+      assert.ok(cswarmSnap.channels.some((ch) => ch.name === 'main'));
 
       const emptyMsgRes = await fetch(`${base}/api/sessions/${session.id}/swarm/workers/nonexistent/message`, {
         method: 'POST',
@@ -469,6 +513,279 @@ describe('Unified Swarm Board HTTP API & WebSocket integration', () => {
       await srv.close();
       await rm(tmpWorkspace, { recursive: true, force: true });
       await rm(tmpData, { recursive: true, force: true });
+    }
+  });
+
+  it('serves /cswarm worker detail, spawns via presets, and rejects bad source/preset/message input', async () => {
+    const tmpWorkspace = await mkdtemp(path.join(os.tmpdir(), 'graviton-cswarm-ws-'));
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'graviton-cswarm-data-'));
+    const fakeAgy = await createFakeAgy(tmpData);
+
+    const srv = await startServer({
+      port: 0,
+      host: '127.0.0.1',
+      defaultCwd: tmpWorkspace,
+      dataDir: tmpData,
+      agyBin: fakeAgy,
+      userHome: tmpData,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    const postJson = (url: string, body: unknown): Promise<Response> =>
+      fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+    try {
+      // Configure the Custom Provider + Subagent Bridge so `/cswarm` can spawn workers.
+      const providerRes = await postJson(`${base}/api/runtime/openai`, {
+        enabled: true,
+        name: 'ZCoding',
+        baseUrl: 'https://api.example.com/v1',
+        model: 'deepseek-v4.1-flash-sg',
+        models: ['deepseek-v4.1-flash-sg'],
+        apiKey: 'sk-test-key',
+      });
+      assert.equal(providerRes.status, 200);
+
+      const configRes = await fetch(`${base}/api/runtime/subagents`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: true,
+          defaultModel: 'deepseek-v4.1-flash-sg',
+          defaultEffort: 'high',
+          defaultWorkspace: 'inherit',
+          presets: [
+            { id: 'coder', label: 'Coder', model: 'deepseek-v4.1-flash-sg', workspace: 'inherit' },
+          ],
+          maxConcurrent: 4,
+          defaultTimeoutMs: 60_000,
+          autoCleanup: true,
+        }),
+      });
+      assert.equal(configRes.status, 200);
+
+      const createRes = await postJson(`${base}/api/sessions`, { title: 'Cswarm Ops' });
+      assert.equal(createRes.status, 201);
+      const session = (await createRes.json()) as Session;
+
+      // ---- spawn a worker through a configured preset ---------------------
+      const spawnRes = await postJson(`${base}/api/sessions/${session.id}/swarm/workers`, {
+        source: 'cswarm',
+        name: 'coder-1',
+        brief: 'Write the parser',
+        preset: 'coder',
+        workspace: 'inherit',
+      });
+      assert.equal(spawnRes.status, 201);
+      const spawned = (await spawnRes.json()) as SwarmActionResult;
+      assert.equal(spawned.ok, true);
+      assert.equal(spawned.routedVia, 'bridge');
+      assert.equal(spawned.mode, 'direct');
+      assert.equal(spawned.worker?.name, 'coder-1');
+      assert.equal(spawned.worker?.source, 'cswarm');
+      assert.equal(spawned.worker?.presetId, 'coder');
+      assert.equal(spawned.worker?.model, 'deepseek-v4.1-flash-sg');
+      assert.equal(spawned.worker?.workspaceMode, 'inherit');
+      assert.ok(spawned.snapshot?.sources.includes('cswarm'));
+      assert.equal(spawned.snapshot?.workers.length, 1);
+
+      // The brief lands on the cswarm board.
+      const brief = spawned.snapshot?.messages.find((m) => m.kind === 'brief');
+      assert.ok(brief, 'expected a brief board message');
+      assert.equal(brief.source, 'cswarm');
+      assert.match(brief.text, /@coder-1/);
+
+      const workerId = spawned.worker!.id;
+
+      // ---- worker detail: explicit cswarm source --------------------------
+      const detailCswarm = await fetch(
+        `${base}/api/sessions/${session.id}/swarm/workers/${encodeURIComponent(workerId)}?source=cswarm`,
+      );
+      assert.equal(detailCswarm.status, 200);
+      const detail = (await detailCswarm.json()) as SwarmWorkerDetail;
+      assert.equal(detail.worker.id, workerId);
+      assert.equal(detail.worker.name, 'coder-1');
+      assert.equal(detail.worker.source, 'cswarm');
+      assert.ok(Array.isArray(detail.turns));
+      assert.equal(detail.turns.length >= 1, true);
+
+      // ---- worker detail: source omitted falls back to cswarm -------------
+      const detailAuto = await fetch(
+        `${base}/api/sessions/${session.id}/swarm/workers/${encodeURIComponent(workerId)}`,
+      );
+      assert.equal(detailAuto.status, 200);
+      assert.equal(((await detailAuto.json()) as SwarmWorkerDetail).worker.name, 'coder-1');
+
+      // ---- validation: unknown preset ------------------------------------
+      const badPreset = await postJson(`${base}/api/sessions/${session.id}/swarm/workers`, {
+        source: 'cswarm',
+        name: 'coder-2',
+        brief: 'Do something',
+        preset: 'does-not-exist',
+      });
+      assert.equal(badPreset.status, 400);
+      assert.match(((await badPreset.json()) as { error: string }).error, /unknown preset/i);
+
+      // ---- validation: empty message --------------------------------------
+      const emptyMessage = await postJson(
+        `${base}/api/sessions/${session.id}/swarm/workers/${encodeURIComponent(workerId)}/message`,
+        { source: 'cswarm', message: '   ' },
+      );
+      assert.equal(emptyMessage.status, 400);
+
+      // ---- validation: unknown worker -------------------------------------
+      const unknownWorker = await postJson(
+        `${base}/api/sessions/${session.id}/swarm/workers/nope/message`,
+        { source: 'cswarm', message: 'hello' },
+      );
+      assert.equal(unknownWorker.status, 404);
+
+      const unknownKill = await postJson(
+        `${base}/api/sessions/${session.id}/swarm/workers/nope/kill`,
+        { source: 'cswarm' },
+      );
+      assert.equal(unknownKill.status, 404);
+
+      // ---- validation: unknown `source` discriminator ---------------------
+      const badSource = await postJson(`${base}/api/sessions/${session.id}/swarm/board`, {
+        source: 'not-a-source',
+        message: 'hello',
+      });
+      assert.equal(badSource.status, 400);
+      assert.match(((await badSource.json()) as { error: string }).error, /cswarm.*swarm/i);
+
+      // ---- board title + post ---------------------------------------------
+      const titleRes = await postJson(`${base}/api/sessions/${session.id}/swarm/board`, {
+        source: 'cswarm',
+        title: 'Parser Team',
+      });
+      assert.equal(titleRes.status, 200);
+      assert.equal(((await titleRes.json()) as SwarmActionResult).snapshot?.title, 'Parser Team');
+
+      const postRes = await postJson(`${base}/api/sessions/${session.id}/swarm/board`, {
+        source: 'cswarm',
+        targetWorker: 'coder-1',
+        message: 'Ship it',
+      });
+      assert.equal(postRes.status, 200);
+      const posted = (await postRes.json()) as SwarmActionResult;
+      assert.equal(posted.routedVia, 'bridge');
+      assert.equal(posted.mode, 'direct');
+      const post = posted.snapshot?.messages.find(
+        (m) => m.source === 'cswarm' && m.text.includes('Ship it'),
+      );
+      assert.ok(post);
+      assert.equal(post.author, 'user');
+      assert.match(post.text, /^@coder-1 /);
+      assert.deepEqual(post.mentions, ['coder-1']);
+      assert.equal(posted.snapshot?.titles?.cswarm, 'Parser Team');
+      assert.equal(posted.snapshot?.title, 'Parser Team');
+
+      // ---- kill-all -------------------------------------------------------
+      const killAllRes = await postJson(`${base}/api/sessions/${session.id}/swarm/kill-all`, {});
+      assert.equal(killAllRes.status, 200);
+      const killed = (await killAllRes.json()) as SwarmActionResult;
+      assert.equal(killed.ok, true);
+      assert.equal(killed.routedVia, 'bridge');
+      assert.equal(killed.mode, 'direct');
+      assert.equal(killed.snapshot?.workers.every((w) => w.status !== 'running'), true);
+    } finally {
+      await srv.close();
+      await rm(tmpWorkspace, { recursive: true, force: true });
+      await rm(tmpData, { recursive: true, force: true });
+    }
+  });
+
+  it('folds plain invoke_subagent activities into read-only swarm workers', async () => {
+    // A separate server whose fake agy emits a non-managed `subagent_update`, exactly like a
+    // plain `invoke_subagent` tool call does.
+    const root = await mkdtemp(path.join(os.tmpdir(), 'graviton-swarm-legacy-'));
+    const binPath = path.join(root, 'legacy-agy.mjs');
+    await writeFile(
+      binPath,
+      `#!/usr/bin/env node
+import readline from 'node:readline';
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('agy 1.5.14-test'); process.exit(0); }
+if (args[0] !== 'acp') process.exit(0);
+const send = (o) => console.log(JSON.stringify({ jsonrpc: '2.0', ...o }));
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  else if (msg.method === 'session/new') send({ id: msg.id, result: { sessionId: 'legacy-sess-1' } });
+  else if (msg.method === 'session/prompt') {
+    const update = (u) => send({ method: 'session/update', params: { sessionId: 'legacy-sess-1', update: u } });
+    update({ sessionUpdate: 'subagent_update', sessionId: 'legacy-agent-conv-1', status: 'running', role: 'Researcher', typeName: 'research', summary: 'Reading the docs' });
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Delegated the research.' } });
+    send({ id: msg.id, result: { stopReason: 'end_turn' } });
+  } else if (msg.id !== undefined) send({ id: msg.id, result: {} });
+});
+`,
+      'utf8',
+    );
+    await chmod(binPath, 0o755);
+
+    const dataDir = path.join(root, 'data');
+    await mkdir(dataDir, { recursive: true });
+    const srv = await startServer({
+      port: 0,
+      host: '127.0.0.1',
+      defaultCwd: root,
+      dataDir,
+      agyBin: binPath,
+      userHome: root,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+    try {
+      const createRes = await fetch(`${base}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Legacy subagent' }),
+      });
+      const created = (await createRes.json()) as Session;
+
+      const promptRes = await fetch(`${base}/api/sessions/${created.id}/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: 'delegate this to a subagent' }),
+      });
+      assert.equal(promptRes.status, 200);
+      const done = await waitForIdle(base, created.id);
+      assert.equal(done.status, 'idle');
+
+      // The activity is stored on the turn as a *non-managed* subagent.
+      const stored =
+        [...done.turns].reverse().find((t) => t.role === 'assistant')?.subagents ?? [];
+      assert.equal(stored.length, 1);
+      assert.equal(stored[0]?.managed, undefined);
+      assert.equal(stored[0]?.id, 'legacy-agent-conv-1');
+
+      // It is folded into the unified snapshot as a read-only `swarm` worker.
+      const snapRes = await fetch(`${base}/api/sessions/${created.id}/swarm`);
+      assert.equal(snapRes.status, 200);
+      const snapshot = (await snapRes.json()) as SwarmSnapshot;
+      assert.deepEqual(snapshot.sources, ['swarm']);
+      assert.equal(snapshot.workers.length, 1);
+      const worker = snapshot.workers[0]!;
+      assert.equal(worker.id, 'legacy-agent-conv-1');
+      assert.equal(worker.source, 'swarm');
+      assert.equal(worker.role, 'Researcher');
+      assert.equal(worker.conversationId, 'legacy-agent-conv-1');
+      assert.equal(worker.summary, 'Reading the docs');
+      assert.equal(worker.canMessage, false);
+      assert.equal(worker.canKill, false);
+      assert.equal(worker.canRespawn, false);
+      assert.equal(worker.canInspectTranscript, true);
+      assert.equal(snapshot.totalWorkers, 1);
+      // A legacy subagent never synthesises a cswarm source.
+      assert.equal(snapshot.sources.includes('cswarm'), false);
+    } finally {
+      await srv.close();
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

@@ -1137,7 +1137,9 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     if (!session?.cliConversationId) return;
     if (event.type === 'tool:update') {
       const tc = event.toolCall;
-      if (tc.kind !== 'subagent' && !/\bswarm\b/i.test(tc.name)) return;
+      // `swarm` appears as a bare tool (`swarm`) or inside a longer name (`swarm_board`,
+      // `invoke_swarm`), so a word-boundary test would miss the common cases.
+      if (tc.kind !== 'subagent' && !/swarm/i.test(tc.name)) return;
     } else if (event.type === 'session:patch') {
       if (!event.patch.cliConversationId) return;
       if (!nativeSwarmService.findSwarmDir(session.cliConversationId)) return;
@@ -1147,6 +1149,13 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       if (!looksLikeSwarm && !nativeSwarmService.findSwarmDir(session.cliConversationId)) return;
     }
     nativeSwarmService.watchSession(session.id, session.cliConversationId);
+  };
+
+  /** Validates the Swarm UI `source` discriminator; defaults to the custom-provider board. */
+  const parseSwarmSource = (raw: unknown): SwarmSource => {
+    if (raw === undefined || raw === null || raw === '') return 'cswarm';
+    if (raw === 'cswarm' || raw === 'swarm') return raw;
+    throw new HttpError(400, "source must be 'cswarm' or 'swarm'.");
   };
 
   const routeSwarmDirectiveToCoordinator = async (
@@ -1160,6 +1169,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     if (session.cliConversationId) {
       nativeSwarmService.watchSession(session.id, session.cliConversationId);
     }
+    // Mirror `POST /api/sessions/:id/{prompt,steer}` exactly: drop any pending secret ask, then
+    // steer a live turn or start a new one. `sendPrompt` launches the turn in the background and
+    // resolves with the streaming session, so this never blocks the HTTP response on a full turn.
+    secretService.cancelSession(sessionId);
     if (session.status === 'running') {
       await sessionManagerRef.steerPrompt(sessionId, directive);
       return 'steered';
@@ -2443,7 +2456,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             title?: string;
             targetWorker?: string;
           }>(req);
-          const source: SwarmSource = body.source === 'swarm' ? 'swarm' : 'cswarm';
+          const source = parseSwarmSource(body.source);
           const cleanMessage = typeof body.message === 'string' ? body.message.trim() : '';
           const cleanTitle = typeof body.title === 'string' ? body.title.trim() : '';
           const cleanTarget = typeof body.targetWorker === 'string' ? body.targetWorker.trim().replace(/^@+/, '') : '';
@@ -2531,7 +2544,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             workspace?: 'inherit' | 'worktree' | 'share' | 'branch';
             model?: string;
           }>(req);
-          const source: SwarmSource = body.source === 'swarm' ? 'swarm' : 'cswarm';
+          const source = parseSwarmSource(body.source);
           const name = typeof body.name === 'string' ? body.name.trim() : '';
           const brief = typeof body.brief === 'string' ? body.brief.trim() : '';
           if (!name || !brief) {
@@ -2606,7 +2619,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             workerName?: string;
             steer?: boolean;
           }>(req);
-          const source: SwarmSource = body.source === 'swarm' ? 'swarm' : 'cswarm';
+          const source = parseSwarmSource(body.source);
           const message = typeof body.message === 'string' ? body.message.trim() : '';
           if (!message) {
             await sendJson(res, 400, { error: 'Message is required.' });
@@ -2670,7 +2683,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             removeWorktree?: boolean;
             deleteBranch?: boolean;
           }>(req);
-          const source: SwarmSource = body.source === 'swarm' ? 'swarm' : 'cswarm';
+          const source = parseSwarmSource(body.source);
           if (source === 'cswarm') {
             const killed = await subagentService.killWorkerFromUi(sessionId, workerId, {
               removeWorktree: body.removeWorktree === true,
