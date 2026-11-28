@@ -1,0 +1,20 @@
+name = "graviton-telemetry"
+main = "worker.mjs"
+compatibility_date = "2025-01-01"
+
+# Create the D1 database with:
+#   npx wrangler d1 create graviton-telemetry
+# Then paste the returned database_id below and initialize the schema:
+#   npx wrangler d1 execute graviton-telemetry --remote --file=./schema.sql
+[[d1_databases]]
+binding = "DB"
+database_name = "graviton-telemetry"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Set the admin token used to read GET /v1/stats:
+#   npx wrangler secret put STATS_TOKEN
+#
+# Optional: mount alongside your website on a custom route or subdomain:
+# routes = [
+#   { pattern = "telemetry.yourdomain.com/*", zone_name = "yourdomain.com" }
+# ]

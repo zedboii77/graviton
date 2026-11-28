@@ -810,6 +810,38 @@ export interface UpdatesStatus {
   graviton: GravitonUpdateInfo;
 }
 
+export interface TelemetryPayload {
+  /** Anonymous per-install UUID generated once and stored in runtime.json. */
+  installId: string;
+  /** Running Graviton version (e.g. "0.3.2"). */
+  version: string;
+  /** Operating system platform (e.g. "linux", "darwin", "win32"). */
+  os: string;
+  /** CPU architecture (e.g. "x64", "arm64"). */
+  arch: string;
+  /** Major Node.js version (e.g. "22", "24"). */
+  node: string;
+}
+
+export interface TelemetrySettings {
+  enabled: boolean;
+}
+
+export interface TelemetryStatus {
+  /** Persisted opt-out preference (defaults to true). */
+  enabled: boolean;
+  /** True only when enabled, not disabled by env/CI, and an endpoint URL is configured. */
+  active: boolean;
+  /** Environment variable or mode overriding telemetry off (e.g. "DO_NOT_TRACK", "GRAVITON_TELEMETRY=0", "CI"). */
+  disabledByEnv?: string;
+  /** True when a collector endpoint URL is configured. */
+  endpointConfigured: boolean;
+  /** Exact anonymous payload this server sends on heartbeat. */
+  previewPayload: TelemetryPayload;
+  /** Timestamp (ms) of the last successful heartbeat in this process, if any. */
+  lastSentAt?: number;
+}
+
 export type QuotaWindow = '5h' | 'weekly' | 'other';
 
 export interface QuotaBucket {

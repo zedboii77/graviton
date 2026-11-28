@@ -33,6 +33,8 @@ import type {
   SwarmSnapshot,
   SwarmSource,
   SwarmWorkerDetail,
+  TelemetrySettings,
+  TelemetryStatus,
   ToolCallDetails,
   UpdateSettings,
   UpdatesStatus,
@@ -117,6 +119,12 @@ export const api = {
     request<UpdatesStatus>('/api/runtime/updates/apply', {
       method: 'POST',
       body: JSON.stringify({ target }),
+    }),
+  getTelemetryStatus: () => request<TelemetryStatus>('/api/runtime/telemetry'),
+  saveTelemetrySettings: (settings: TelemetrySettings) =>
+    request<TelemetryStatus>('/api/runtime/telemetry', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
     }),
   refreshRuntime: () =>
     request<RuntimeStatus>('/api/runtime/refresh', {

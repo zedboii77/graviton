@@ -656,6 +656,17 @@ label.settings-row { cursor: pointer; }
 }
 .install-cmd-row code { overflow-x: auto; white-space: nowrap; font-size: 12px; scrollbar-width: none; }
 .install-cmd-row code::-webkit-scrollbar { display: none; }
+.settings-telemetry-pre {
+  margin: 8px 0 2px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  overflow-x: auto;
+}
 
 /* Sign-in choices: compact 2-column selectable tiles */
 .settings-auth-grid {

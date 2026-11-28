@@ -38,6 +38,7 @@ import {
   type OpenAiProviderPublicConfig,
   type OpenAiWebSearchProvider,
   type RuntimeStatus,
+  type TelemetryStatus,
   type ToolPermissionPreset,
   type UpdatesStatus,
   type WorkspaceProject,
@@ -456,6 +457,8 @@ export function SettingsModal({
   const [localUpdates, setLocalUpdates] = useState<UpdatesStatus | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateSettingsBusy, setUpdateSettingsBusy] = useState(false);
+  const [telemetry, setTelemetry] = useState<TelemetryStatus | null>(null);
+  const [telemetryBusy, setTelemetryBusy] = useState(false);
   const updates = externalUpdatesStatus ?? localUpdates;
 
   const applyUpdates = (next: UpdatesStatus) => {
@@ -560,6 +563,12 @@ export function SettingsModal({
       .getUpdatesStatus()
       .then((st) => {
         if (alive) applyUpdates(st);
+      })
+      .catch(() => undefined);
+    api
+      .getTelemetryStatus()
+      .then((st) => {
+        if (alive) setTelemetry(st);
       })
       .catch(() => undefined);
     api
@@ -959,6 +968,22 @@ export function SettingsModal({
       });
     } finally {
       setUpdateSettingsBusy(false);
+    }
+  };
+
+  const handleToggleTelemetry = async (enabled: boolean) => {
+    setTelemetryBusy(true);
+    setFeedback(null);
+    try {
+      const next = await api.saveTelemetrySettings({ enabled });
+      setTelemetry(next);
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to save telemetry preference',
+      });
+    } finally {
+      setTelemetryBusy(false);
     }
   };
 
@@ -3045,6 +3070,54 @@ export function SettingsModal({
                       />
                     </div>
                   </label>
+                </SettingsGroup>
+
+                <SettingsGroup
+                  title="Privacy & telemetry"
+                  desc="Optional anonymous daily heartbeat to count active Graviton installations. Zero prompts, code, file paths, or credentials are ever sent."
+                >
+                  <label className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Send anonymous usage stats</div>
+                      <div className="settings-row-help">
+                        {telemetry?.disabledByEnv ? (
+                          <>
+                            Disabled by environment (<code>{telemetry.disabledByEnv}</code>).
+                          </>
+                        ) : telemetry && !telemetry.endpointConfigured ? (
+                          <>
+                            Sends a random install ID, Graviton version, OS, architecture, and Node major version once per day. Collector URL is currently unset (dormant until configured).
+                          </>
+                        ) : (
+                          <>
+                            Sends a random install ID, Graviton version, OS, architecture, and Node major version once per day. Also respects <code>DO_NOT_TRACK=1</code> and <code>GRAVITON_TELEMETRY=0</code>.
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        aria-label="Send anonymous usage stats"
+                        checked={telemetry ? telemetry.enabled && !telemetry.disabledByEnv : true}
+                        disabled={telemetryBusy || !telemetry || Boolean(telemetry.disabledByEnv)}
+                        onChange={(e) => void handleToggleTelemetry(e.target.checked)}
+                      />
+                    </div>
+                  </label>
+
+                  {telemetry?.previewPayload && (
+                    <details className="settings-more">
+                      <summary>
+                        <ChevronRight size={13} className="ci-chev" />
+                        <span>Preview exact payload</span>
+                      </summary>
+                      <pre className="settings-telemetry-pre">
+                        <code>{JSON.stringify(telemetry.previewPayload, null, 2)}</code>
+                      </pre>
+                    </details>
+                  )}
                 </SettingsGroup>
 
                 <SettingsGroup

@@ -57,6 +57,10 @@ export interface ServerConfig {
   staticDir?: string;
   /** Home directory whose ~/.gemini skills and rules are linked into the profile (tests override it). */
   userHome?: string;
+  /** Override telemetry collector endpoint URL (tests/custom deployments). */
+  telemetryEndpoint?: string;
+  /** Disable automatic telemetry heartbeat timers (useful in tests). */
+  disableTelemetryScheduler?: boolean;
 }
 
 /** Graviton's own agy profile (GEMINI_HOME), kept beside its other data. */
@@ -154,6 +158,8 @@ export function loadServerConfig(overrides?: Partial<ServerConfig>): ServerConfi
           : undefined
         : base.staticDir,
     userHome: overrides.userHome,
+    telemetryEndpoint: overrides.telemetryEndpoint,
+    disableTelemetryScheduler: overrides.disableTelemetryScheduler,
   };
 }
 

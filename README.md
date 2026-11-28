@@ -149,6 +149,8 @@ All options can be passed via CLI flags or environment variables:
 | `--ui-password <secret>` | `GRAVITON_PASSWORD` | *(none)* | Optional password gate for remote WebUI access |
 | `--ui-password-file <path>` | `GRAVITON_PASSWORD_FILE` | *(none)* | Read the WebUI password from a file instead of env/CLI |
 | *(env only)* | `GRAVITON_TRUST_PROXY` | `false` | Set `1` behind a reverse proxy to trust `X-Forwarded-*` headers |
+| *(env only)* | `GRAVITON_TELEMETRY` / `DO_NOT_TRACK` | enabled (`1`) | Set `GRAVITON_TELEMETRY=0` or `DO_NOT_TRACK=1` (or toggle off in **Settings → Runtime**) to disable anonymous daily version/OS heartbeats |
+| *(env only)* | `GRAVITON_TELEMETRY_URL` | *(unset)* | Optional collector endpoint override (`POST /v1/ping`) |
 
 ---
 

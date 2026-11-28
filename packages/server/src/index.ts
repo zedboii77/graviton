@@ -31,6 +31,7 @@ import {
   type SwarmSource,
   type SwarmWorker,
   type SwarmWorkerDetail,
+  type TelemetrySettings,
   type UpdateSettings,
 } from '@graviton/shared';
 import {
@@ -74,6 +75,11 @@ import {
 } from './services/web-search.js';
 import { ProfileRegistry, ProfileRegistryError } from './services/profile-registry.js';
 import { QuotaService } from './services/quota-service.js';
+import {
+  TelemetryService,
+  generateInstallId,
+  isValidInstallId,
+} from './services/telemetry-service.js';
 import { UpdateService } from './services/update-service.js';
 import { WorkspaceService } from './services/workspace-service.js';
 import { TerminalService } from './services/terminal-service.js';
@@ -251,6 +257,11 @@ interface PersistedRuntimeSettings {
   observedContextWindows?: Record<string, Record<string, number>>;
   /** Persisted auto-update preferences for Antigravity CLI and Graviton. */
   updates?: Partial<UpdateSettings>;
+  /** Anonymous opt-out telemetry preference and per-install UUID. */
+  telemetry?: {
+    enabled?: boolean;
+    installId?: string;
+  };
 }
 
 const SAFE_HEADER_NAME_RE = /^[A-Za-z0-9-]{1,64}$/;
@@ -393,6 +404,13 @@ async function loadRuntimeSettings(dataDir: string): Promise<PersistedRuntimeSet
       if (typeof u.autoUpdateGraviton === 'boolean') cleanUpdates.autoUpdateGraviton = u.autoUpdateGraviton;
       if (Object.keys(cleanUpdates).length > 0) out.updates = cleanUpdates;
     }
+    if (parsed.telemetry && typeof parsed.telemetry === 'object' && !Array.isArray(parsed.telemetry)) {
+      const t = parsed.telemetry as Record<string, unknown>;
+      const cleanTelemetry: NonNullable<PersistedRuntimeSettings['telemetry']> = {};
+      if (typeof t.enabled === 'boolean') cleanTelemetry.enabled = t.enabled;
+      if (isValidInstallId(t.installId)) cleanTelemetry.installId = t.installId.trim();
+      if (Object.keys(cleanTelemetry).length > 0) out.telemetry = cleanTelemetry;
+    }
     return out;
   } catch {
     return {};
@@ -510,6 +528,9 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     autoUpdateAgy: Boolean(persisted.updates?.autoUpdateAgy),
     autoUpdateGraviton: Boolean(persisted.updates?.autoUpdateGraviton),
   };
+  let telemetryEnabled = persisted.telemetry?.enabled !== false;
+  const telemetryInstallId = persisted.telemetry?.installId ?? generateInstallId();
+  const telemetryNeedsInitialSave = !persisted.telemetry?.installId;
   let subagentBridgeConfig: SubagentBridgeConfig = sanitizeSubagentBridgeConfig(
     persisted.subagentBridge,
   );
@@ -672,6 +693,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       ...(updateSettings.autoUpdateAgy || updateSettings.autoUpdateGraviton
         ? { updates: { ...updateSettings } }
         : {}),
+      telemetry: {
+        enabled: telemetryEnabled,
+        installId: telemetryInstallId,
+      },
     };
     const next = runtimePersistQueue.then(() => saveRuntimeSettings(config.dataDir, snapshot));
     runtimePersistQueue = next.catch(() => undefined);
@@ -1363,6 +1388,19 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     },
     initialSettings: updateSettings,
   });
+  if (telemetryNeedsInitialSave) {
+    void persistRuntimeSettings();
+  }
+  const telemetryService = new TelemetryService({
+    installId: telemetryInstallId,
+    enabled: telemetryEnabled,
+    endpoint: config.telemetryEndpoint,
+    disableScheduler: config.disableTelemetryScheduler,
+    onSettingsChanged: async (next) => {
+      telemetryEnabled = next.enabled;
+      await persistRuntimeSettings();
+    },
+  });
   resolveSecretProjectId = async (sessionId, cwd) => {
     const sess = sessionManager.get(sessionId);
     if (sess?.workspaceId) return sess.workspaceId;
@@ -1539,6 +1577,23 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
               updates: updateService.getStatus(),
             });
           }
+          return;
+        }
+
+        // ---- Telemetry (anonymous opt-out heartbeat) ----
+        if (pathname === '/api/runtime/telemetry' && method === 'GET') {
+          await sendJson(res, 200, telemetryService.getStatus());
+          return;
+        }
+
+        if (pathname === '/api/runtime/telemetry' && method === 'PUT') {
+          const body = await readJsonBody<Partial<TelemetrySettings>>(req);
+          if (typeof body.enabled !== 'boolean') {
+            await sendJson(res, 400, { error: 'enabled must be a boolean' });
+            return;
+          }
+          const next = await telemetryService.updateSettings({ enabled: body.enabled });
+          await sendJson(res, 200, next);
           return;
         }
 
@@ -3053,6 +3108,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       }
       swarmBroadcastTimers.clear();
       nativeSwarmService.dispose();
+      telemetryService.dispose();
       updateService.dispose();
       authService.clearSessions();
       await subagentService.dispose();
