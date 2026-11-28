@@ -212,7 +212,10 @@ function WorkerCard({
 
       <div className="swb-worker-chips">
         {modelChip && (
-          <span className="swb-chip" title={modelChip}>
+          <span
+            className={`swb-chip${worker.modelProvider === 'google' || /^google\b/i.test(worker.providerName || '') ? ' swb-chip-google' : ''}`}
+            title={modelChip}
+          >
             {modelChip}
           </span>
         )}
@@ -278,7 +281,7 @@ function WorkerCard({
             aria-expanded={msgOpen}
           >
             <MessageSquare size={11} />
-            <span>Message</span>
+            <span>{worker.source === 'cswarm' && worker.status === 'running' ? 'Steer' : 'Message'}</span>
           </button>
         )}
         {worker.canKill && (
@@ -320,7 +323,11 @@ function WorkerCard({
         <div className="swb-inline-box">
           <div className="swb-inline-box-top">
             <span className={`swb-mode swb-mode-${worker.source}`}>
-              {worker.source === 'cswarm' ? 'Direct' : 'Via Coordinator'}
+              {worker.source === 'cswarm'
+                ? worker.status === 'running'
+                  ? 'Steer · Direct'
+                  : 'Direct'
+                : 'Via Coordinator'}
             </span>
             <span className="swb-inline-hint">
               {worker.source === 'cswarm' ? '/cswarm' : '/swarm'} · @{worker.name}
@@ -331,7 +338,11 @@ function WorkerCard({
               className="swb-textarea swb-composer-input"
               rows={1}
               value={draft}
-              placeholder={`Message @${worker.name}…`}
+              placeholder={
+                worker.source === 'cswarm' && worker.status === 'running'
+                  ? `Steer running @${worker.name}…`
+                  : `Message @${worker.name}…`
+              }
               onChange={(e) => {
                 setDraft(e.target.value);
                 autoGrow(e.target);
@@ -368,7 +379,7 @@ function WorkerCard({
               <option value="">Default{defaultModel ? ` (${defaultModel})` : ''}</option>
               {presets.map((preset) => (
                 <option key={preset.id} value={preset.id}>
-                  {preset.label} · {preset.model}
+                  {preset.label} · {preset.provider === 'google' ? '[Google] ' : ''}{preset.model}
                 </option>
               ))}
             </select>
@@ -995,20 +1006,28 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
   const handleMessageWorker = useCallback(
     async (worker: SwarmWorker, text: string) => {
       if (!sessionId) return;
+      const shouldSteer = worker.source === 'cswarm' && worker.status === 'running';
       try {
         const res = await api.messageSwarmWorker(sessionId, worker.id, {
           source: worker.source,
           message: text,
           workerName: worker.name,
+          ...(shouldSteer ? { steer: true } : {}),
         });
         const route =
-          res.routedVia === 'coordinator' || res.mode === 'steered'
+          res.routedVia === 'coordinator'
             ? 'Via Coordinator'
-            : 'Direct';
+            : res.mode === 'steered'
+              ? 'Steered'
+              : 'Direct';
         setRoutes((prev) => ({ ...prev, [worker.id]: route }));
         if (res.snapshot) onSnapshotUpdate?.(res.snapshot);
         pushNotice(
-          route === 'Direct' ? `Sent to @${worker.name} · Direct` : `Routed via Coordinator to @${worker.name}`,
+          res.routedVia === 'coordinator'
+            ? `Routed via Coordinator to @${worker.name}`
+            : shouldSteer
+              ? `Steered @${worker.name} · Direct`
+              : `Sent to @${worker.name} · Direct`,
         );
         onRefresh();
       } catch (err) {
@@ -1088,14 +1107,20 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
     setSending(true);
     try {
       if (composerSource === 'cswarm' && composerTargetWorker) {
+        const shouldSteer = composerTargetWorker.status === 'running';
         const res = await api.messageSwarmWorker(sessionId, composerTargetWorker.id, {
           source: 'cswarm',
           message: text,
           workerName: composerTargetWorker.name,
+          ...(shouldSteer ? { steer: true } : {}),
         });
-        setRoutes((prev) => ({ ...prev, [composerTargetWorker.id]: 'Direct' }));
+        setRoutes((prev) => ({ ...prev, [composerTargetWorker.id]: shouldSteer ? 'Steered' : 'Direct' }));
         if (res.snapshot) onSnapshotUpdate?.(res.snapshot);
-        pushNotice(`Sent to @${composerTargetWorker.name} · Direct`);
+        pushNotice(
+          shouldSteer
+            ? `Steered @${composerTargetWorker.name} · Direct`
+            : `Sent to @${composerTargetWorker.name} · Direct`,
+        );
       } else {
         const res = await api.postSwarmBoard(sessionId, {
           source: composerSource,
@@ -1701,11 +1726,14 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
                       onChange={(e) => setSpawnPreset(e.target.value)}
                     >
                       <option value="">
-                        Default{snapshot?.cswarmDefaultModel ? ` (${snapshot.cswarmDefaultModel})` : ''}
+                        Default
+                        {snapshot?.cswarmDefaultModel
+                          ? ` (${snapshot.cswarmDefaultProvider === 'google' ? 'Google · ' : ''}${snapshot.cswarmDefaultModel})`
+                          : ''}
                       </option>
                       {presets.map((preset) => (
                         <option key={preset.id} value={preset.id}>
-                          {preset.label} · {preset.model}
+                          {preset.label} · {preset.provider === 'google' ? '[Google] ' : ''}{preset.model}
                         </option>
                       ))}
                     </select>

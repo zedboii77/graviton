@@ -2311,6 +2311,38 @@ label.settings-row { cursor: pointer; }
   color: var(--text-muted);
 }
 
+.subagent-field-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.subagent-provider-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.5;
+  vertical-align: middle;
+  margin-left: 6px;
+  background: var(--bg-code);
+  color: var(--text-secondary);
+}
+
+.subagent-field-label-row .subagent-provider-badge,
+.subagent-status-banner-title .subagent-provider-badge {
+  margin-left: 0;
+}
+
+.subagent-provider-badge.google {
+  background: color-mix(in srgb, var(--info, #4285f4) 16%, transparent);
+  color: var(--info, #4285f4);
+}
+
 .subagent-preset-prompt {
   display: flex;
   flex-direction: column;

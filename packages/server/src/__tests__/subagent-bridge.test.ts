@@ -27,12 +27,15 @@ import {
 } from '../services/agy-profile.js';
 import type { OpenAiProviderConfig } from '../services/openai-bridge.js';
 import {
+  SUBAGENT_MCP_SAFE_WAIT_MS,
   SubagentBridgeError,
   SubagentBridgeService,
   SubagentMcpBridge,
   WorktreeManager,
   isSubagentSlotId,
+  summarizeFinalResponse,
   validateSubagentBridgeConfig,
+  type PrimaryModelsInfo,
 } from '../services/subagent-bridge.js';
 import { SessionManager } from '../services/session-manager.js';
 import { writeFakeAgy } from './fake-agy.js';
@@ -713,7 +716,14 @@ test('Stdio subagent-mcp-shim exposes tools without raw model arg and forwards t
     const tools = (listed.result as { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }> }).tools;
     assert.deepEqual(
       tools.map((t) => t.name),
-      ['subagent_spawn', 'subagent_wait', 'subagent_message', 'subagent_board', 'subagent_kill'],
+      [
+        'subagent_spawn',
+        'subagent_wait',
+        'subagent_inspect',
+        'subagent_message',
+        'subagent_board',
+        'subagent_kill',
+      ],
     );
     const spawnSchema = tools[0]!.inputSchema as {
       properties: { workers: { items: { properties: Record<string, unknown> } } };
@@ -1276,7 +1286,8 @@ test('spawnWorkerFromUi enforces Presets + Default only and records a compact br
     assert.equal(worker.workspaceMode, 'inherit');
     assert.equal(worker.model, 'glm-5.3-flash');
     assert.equal(worker.canKill, true);
-    assert.equal(worker.canMessage, false);
+    // Running cswarm workers support direct steering via messageWorkerFromUi(..., { steer: true })
+    assert.equal(worker.canMessage, true);
     assert.equal(worker.canInspectDiff, false);
     assert.ok(worker.brief?.includes(MARKER));
 
@@ -1751,6 +1762,345 @@ test('swarm state filenames are sanitized against path traversal', async () => {
     } finally {
       await revived.dispose();
     }
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('summarizeFinalResponse prefers the final conclusion over opening preambles', () => {
+  const verbose = [
+    "I'll start by reading the key files to understand the existing structure.",
+    '',
+    '```ts',
+    'const ignored = true;',
+    '```',
+    '',
+    '---',
+    '',
+    '| File | Lines |',
+    '|---|---|',
+    '| foo.ts | +12 |',
+    '',
+    'All 24 tests pass and typecheck is green with 0 errors.',
+  ].join('\n');
+  assert.equal(
+    summarizeFinalResponse(verbose),
+    'All 24 tests pass and typecheck is green with 0 errors.',
+  );
+  assert.equal(summarizeFinalResponse('Single line result.'), 'Single line result.');
+});
+
+test('subagent_inspect, live token streaming, runningDetails on wait, and steer on running worker', async () => {
+  const tmp = await makeTempDir('graviton-swarm-steer-');
+  const dataDir = path.join(tmp, 'data');
+
+  let turnCount = 0;
+  let releaseFirstTurn: (() => void) | undefined;
+  const driver = new MockSubagentDriver(async (call) => {
+    turnCount += 1;
+    if (turnCount === 1) {
+      call.callbacks.onThinkingDelta?.('Analyzing codebase carefully…');
+      call.callbacks.onToolUpdate({
+        id: 'tc-1',
+        name: 'read_file',
+        title: 'Read index.ts',
+        kind: 'read',
+        status: 'done',
+        filePath: 'packages/server/src/index.ts',
+        startedAt: Date.now(),
+      });
+      call.callbacks.onTextDelta("I'll start by reading files.");
+      await new Promise<void>((resolve) => {
+        releaseFirstTurn = resolve;
+      });
+      call.callbacks.onTurnComplete({ status: 'canceled' });
+      return;
+    }
+    call.callbacks.onTextDelta("Let me apply the steered fix.\n\nSteered fix complete and verified.");
+    call.callbacks.onTurnComplete({
+      status: 'done',
+      usage: { inputTokens: 100, outputTokens: 40, thinkingTokens: 10, cacheReadTokens: 0, totalTokens: 150 },
+    });
+  });
+  const origCancel = driver.cancelTurn.bind(driver);
+  driver.cancelTurn = async (slotId: string) => {
+    await origCancel(slotId);
+    releaseFirstTurn?.();
+  };
+
+  const service = makeSwarmService({ dataDir, driver });
+  const mcpBridge = new SubagentMcpBridge(service);
+  await mcpBridge.start();
+
+  try {
+    assert.ok(SUBAGENT_MCP_SAFE_WAIT_MS <= 120_000, 'MCP safe wait cap stays well under 3m deadline');
+
+    const spawned = (await service.handleSpawn('parent-steer', tmp, {
+      workers: [{ name: 'w1', preset: 'researcher', brief: 'Inspect repo', workspace: 'inherit' }],
+      wait: false,
+    })) as { workers: Array<{ id: string }> };
+    const slotId = spawned.workers[0]!.id;
+
+    // Wait briefly for turn 1 to emit tool call
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Stream live usage delta while running
+    service.recordLiveUsageDelta(slotId, {
+      inputTokens: 500,
+      outputTokens: 60,
+      thinkingTokens: 20,
+      cacheReadTokens: 0,
+      totalTokens: 580,
+    });
+
+    // 1. Inspect via MCP loopback route while running
+    const inspectRes = await fetch(`${mcpBridge.getUrl()}/mcp/subagent/inspect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${mcpBridge.token}`,
+      },
+      body: JSON.stringify({ sessionId: 'parent-steer', cwd: tmp, input: { name: 'w1', maxTools: 5 } }),
+    });
+    assert.equal(inspectRes.status, 200);
+    const inspected = (await inspectRes.json()) as {
+      status: string;
+      tokens: number;
+      recentTools: Array<{ name: string; target?: string }>;
+      thinkingTail?: string;
+    };
+    assert.equal(inspected.status, 'running');
+    assert.equal(inspected.tokens, 580);
+    assert.equal(inspected.recentTools.length, 1);
+    assert.equal(inspected.recentTools[0]?.name, 'read_file');
+    assert.match(inspected.thinkingTail ?? '', /Analyzing codebase/);
+
+    // 2. Board status includes live tokens & recentTools while running
+    const boardStatus = service.handleBoard('parent-steer', { action: 'status' }) as {
+      workers: Array<{ name: string; tokens: number; recentTools?: unknown[] }>;
+    };
+    assert.equal(boardStatus.workers[0]?.tokens, 580);
+    assert.equal(boardStatus.workers[0]?.recentTools?.length, 1);
+
+    // 3. Steer running worker without killing it
+    const steered = (await service.handleMessage('parent-steer', {
+      name: 'w1',
+      message: 'Skip reading and ship the fix',
+      steer: true,
+      wait: true,
+    })) as { steered?: boolean; status: string; response: string };
+    assert.equal(steered.steered, true);
+    assert.equal(steered.status, 'waiting');
+    assert.match(steered.response, /Steered fix complete/);
+
+    // Final summary picks conclusion rather than opening preamble
+    const afterStatus = service.handleBoard('parent-steer', { action: 'status' }) as {
+      workers: Array<{ summary?: string; tokens: number }>;
+    };
+    assert.equal(afterStatus.workers[0]?.summary, 'Steered fix complete and verified.');
+    // Turn 1's 580 committed on cancel + Turn 2's 150 = 730 (no double-counting)
+    assert.equal(afterStatus.workers[0]?.tokens, 730);
+  } finally {
+    await mcpBridge.close();
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('worktrees auto-symlink gitignored node_modules without polluting changedFiles and clean up cleanly after killing a running worker', async () => {
+  const tmp = await makeTempDir('graviton-wt-nm-');
+  const repo = path.join(tmp, 'repo');
+  const dataDir = path.join(tmp, 'data');
+  await fs.mkdir(path.join(repo, 'node_modules', 'dummy-pkg'), { recursive: true });
+  await fs.writeFile(path.join(repo, '.gitignore'), 'node_modules/\n', 'utf8');
+  await fs.writeFile(path.join(repo, 'index.ts'), 'export const x = 1;\n', 'utf8');
+  await fs.writeFile(path.join(repo, 'node_modules', 'dummy-pkg', 'index.js'), 'module.exports = 1;\n', 'utf8');
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: repo });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+  await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+  await execFileAsync('git', ['add', '.gitignore', 'index.ts'], { cwd: repo });
+  await execFileAsync('git', ['commit', '-m', 'init'], { cwd: repo });
+
+  let releaseTurn: (() => void) | undefined;
+  const driver = new MockSubagentDriver(async (call) => {
+    await new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    call.callbacks.onTurnComplete({ status: 'canceled' });
+  });
+  const origCancel = driver.cancelTurn.bind(driver);
+  driver.cancelTurn = async (slotId: string) => {
+    await origCancel(slotId);
+    setTimeout(() => releaseTurn?.(), 30);
+  };
+
+  const service = makeSwarmService({ dataDir, driver, cwd: repo });
+  try {
+    const spawned = (await service.handleSpawn('parent-wt', repo, {
+      workers: [{ name: 'wt-coder', preset: 'coder', brief: 'Edit index.ts', workspace: 'worktree' }],
+      wait: false,
+    })) as { workers: Array<{ worktreePath?: string; worktreeBranch?: string }> };
+    const wtPath = spawned.workers[0]!.worktreePath!;
+    const branch = spawned.workers[0]!.worktreeBranch!;
+
+    // node_modules was auto-symlinked into the worktree
+    const nmStat = await fs.lstat(path.join(wtPath, 'node_modules'));
+    assert.equal(nmStat.isSymbolicLink(), true);
+
+    // changedFiles does NOT list the symlinked node_modules even though .gitignore had trailing slash
+    const summary = await service.worktrees.inspectGitSummary(wtPath, branch, 'HEAD', true);
+    assert.deepEqual(summary.changedFiles, []);
+
+    // Killing the still-running worker cleanly removes worktree AND branch
+    const killRes = (await service.handleKill('parent-wt', {
+      name: 'wt-coder',
+      removeWorktree: true,
+      deleteBranch: true,
+    })) as { killed: Array<{ removedWorktree: boolean; deletedBranch: boolean }> };
+    assert.equal(killRes.killed[0]?.removedWorktree, true);
+    assert.equal(killRes.killed[0]?.deletedBranch, true);
+    await assert.rejects(() => fs.lstat(wtPath));
+    const branchList = await execFileAsync('git', ['branch', '--list', branch], { cwd: repo });
+    assert.equal(branchList.stdout.trim(), '');
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('primary Google models are available in /cswarm, clearly marked as Google, and route directly to primary profile', async () => {
+  const tmp = await makeTempDir('graviton-google-subagent-');
+  const dataDir = path.join(tmp, 'data');
+
+  const primaryModels: PrimaryModelsInfo = {
+    ready: true,
+    label: 'Google',
+    models: [
+      {
+        id: 'gemini-4-neon',
+        label: 'Gemini 4 Neon',
+        family: 'Gemini 4',
+        description: 'Primary Google model',
+        provider: 'antigravity',
+        efforts: ['low', 'medium', 'high', 'xhigh'],
+        defaultEffort: 'high',
+        contextWindow: 1_000_000,
+      },
+      {
+        id: 'gemini-3-flash',
+        label: 'Gemini 3 Flash',
+        family: 'Gemini 3',
+        description: 'Primary Google flash model',
+        provider: 'antigravity',
+        efforts: ['low', 'medium', 'high'],
+        defaultEffort: 'medium',
+        contextWindow: 1_000_000,
+      },
+    ],
+  };
+
+  // Validate config works with ONLY Google models (Custom Provider disabled!)
+  const disabledOpenAi: OpenAiProviderConfig = {
+    enabled: false,
+    baseUrl: '',
+    apiKey: '',
+    model: '',
+    models: [],
+  };
+  const validated = validateSubagentBridgeConfig(
+    {
+      enabled: true,
+      defaultModel: 'gemini-3-flash',
+      defaultProvider: 'google',
+      defaultWorkspace: 'inherit',
+      presets: [
+        {
+          id: 'architect',
+          label: 'Architect',
+          model: 'gemini-4-neon',
+          provider: 'google',
+          effort: 'xhigh',
+          workspace: 'inherit',
+        },
+      ],
+    },
+    disabledOpenAi,
+    primaryModels,
+  );
+  assert.equal(validated.defaultProvider, 'google');
+  assert.equal(validated.presets[0]?.provider, 'google');
+
+  // Rejects unlisted Google model
+  assert.throws(
+    () =>
+      validateSubagentBridgeConfig(
+        {
+          enabled: true,
+          defaultModel: 'gemini-does-not-exist',
+          defaultProvider: 'google',
+        },
+        disabledOpenAi,
+        primaryModels,
+      ),
+    (err: unknown) => err instanceof SubagentBridgeError && err.statusCode === 400,
+  );
+
+  const openAiTargetsSet: string[] = [];
+  const driverModelsSeen: string[] = [];
+  const driver = new MockSubagentDriver(async (call) => {
+    driverModelsSeen.push(call.config.model);
+    call.callbacks.onContextUsage?.({ used: 4200, size: 1_000_000 });
+    call.callbacks.onTextDelta('Google primary worker finished cleanly.');
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+
+  const service = new SubagentBridgeService({
+    dataDir,
+    getConfig: () => validated,
+    getOpenAiConfig: () => disabledOpenAi,
+    getPrimaryModels: () => primaryModels,
+    getDriver: () => driver,
+    setSessionTarget: (sid) => openAiTargetsSet.push(sid),
+    clearSessionTarget: () => {},
+    getParentSession: (id) => ({ id, cwd: tmp, mode: 'auto' }),
+    onSubagentUpdate: () => {},
+    onBoardUpdate: () => {},
+    requestParentPermission: async () => ({ optionId: 'allow', kind: 'allow_once' }),
+  });
+
+  try {
+    assert.equal(service.isAvailableForSession('parent-g'), true);
+    const status = service.getStatus();
+    assert.equal(status.providerReady, true);
+    assert.equal(status.googleReady, true);
+    assert.equal(status.customProviderReady, false);
+    assert.ok(
+      status.availableModels.some((m) => m.id === 'gemini-4-neon' && m.provider === 'google' && m.providerLabel === 'Google'),
+    );
+
+    const guidance = service.getCoordinatorGuidance('parent-g') ?? '';
+    assert.match(guidance, /\[Google\]/);
+    assert.match(guidance, /subagent_inspect/);
+
+    const spawned = (await service.handleSpawn('parent-g', tmp, {
+      workers: [{ name: 'arch', preset: 'architect', brief: 'Design API' }],
+      wait: true,
+    })) as { workers: Array<{ provider: string; model: string }>; results: Array<{ status: string; usage: { totalTokens: number } }> };
+
+    // Routed directly to primary Google model (no `openai:` prefix, no OpenAI bridge target set!)
+    assert.deepEqual(driverModelsSeen, ['gemini-4-neon']);
+    assert.deepEqual(openAiTargetsSet, []);
+    assert.equal(spawned.workers[0]?.provider, 'Google');
+    assert.equal(spawned.results[0]?.status, 'waiting');
+    // Live onContextUsage floor persisted when onTurnComplete omitted explicit usage
+    assert.equal(spawned.results[0]?.usage.totalTokens, 4200);
+
+    const swarmData = service.getSwarmData('parent-g');
+    assert.equal(swarmData.cswarmDefaultProvider, 'google');
+    assert.equal(swarmData.cswarmPresets[0]?.provider, 'google');
+    assert.equal(swarmData.workers[0]?.modelProvider, 'google');
+    assert.equal(swarmData.workers[0]?.providerName, 'Google');
   } finally {
     await service.dispose();
     await fs.rm(tmp, { recursive: true, force: true });

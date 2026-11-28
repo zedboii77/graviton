@@ -271,7 +271,7 @@ export const api = {
   messageSwarmWorker: (
     sessionId: string,
     workerId: string,
-    payload: { source: SwarmSource; message: string; workerName?: string },
+    payload: { source: SwarmSource; message: string; workerName?: string; steer?: boolean },
   ) =>
     request<SwarmActionResult>(
       `/api/sessions/${encodeURIComponent(sessionId)}/swarm/workers/${encodeURIComponent(workerId)}/message`,

@@ -537,7 +537,12 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     },
   });
 
-  const openaiBridge = new OpenAiGeminiBridge(getOpenAiConfig);
+  let subagentServiceRef: SubagentBridgeService | undefined;
+  const openaiBridge = new OpenAiGeminiBridge(getOpenAiConfig, {
+    onSessionUsage: (slotId, usage) => {
+      subagentServiceRef?.recordLiveUsageDelta(slotId, usage);
+    },
+  });
   await openaiBridge.start();
 
   const getAuth = (): AgyAuthConfig => ({
@@ -842,10 +847,35 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   let driver!: CliDriver;
   const getDriver = (): CliDriver => driver;
 
+  const getSubagentPrimaryModels = () => {
+    const primaryModels = runtime.availableModels.filter((m) => m.provider !== 'openai-compatible');
+    const ready =
+      authMethod !== 'openai-compatible' &&
+      runtime.agyInstalled &&
+      !runtime.authRequired &&
+      primaryModels.length > 0;
+    const issue = !runtime.agyInstalled
+      ? 'Antigravity CLI is not installed.'
+      : authMethod === 'openai-compatible'
+        ? 'Primary auth method is set to OpenAI-compatible.'
+        : runtime.authRequired
+          ? 'Sign in with your Google account in Settings → Account to use Google models.'
+          : primaryModels.length === 0
+            ? 'No primary Google models discovered yet.'
+            : undefined;
+    return {
+      ready,
+      label: 'Google',
+      ...(issue ? { issue } : {}),
+      models: primaryModels,
+    };
+  };
+
   const subagentService = new SubagentBridgeService({
     dataDir: config.dataDir,
     getConfig: () => subagentBridgeConfig,
     getOpenAiConfig,
+    getPrimaryModels: getSubagentPrimaryModels,
     getDriver,
     setSessionTarget: (sessionId, target) => openaiBridge.setSessionTarget(sessionId, target),
     clearSessionTarget: (sessionId) => openaiBridge.clearSessionTarget(sessionId),
@@ -882,6 +912,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       sessionManagerRef?.recordSubagentUsage(parentSessionId, record);
     },
   });
+  subagentServiceRef = subagentService;
   const subagentBridge = new SubagentMcpBridge(subagentService);
   await subagentBridge.start();
   void subagentService.worktrees.pruneOrphans().catch(() => undefined);
@@ -1040,6 +1071,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       ...(cswarm.cswarmProviderName ? { cswarmProviderName: cswarm.cswarmProviderName } : {}),
       cswarmPresets: cswarm.cswarmPresets,
       ...(cswarm.cswarmDefaultModel ? { cswarmDefaultModel: cswarm.cswarmDefaultModel } : {}),
+      ...(cswarm.cswarmDefaultProvider ? { cswarmDefaultProvider: cswarm.cswarmDefaultProvider } : {}),
+      ...(cswarm.cswarmDefaultProviderName
+        ? { cswarmDefaultProviderName: cswarm.cswarmDefaultProviderName }
+        : {}),
       cswarmDefaultWorkspace: cswarm.cswarmDefaultWorkspace,
       workers,
       messages,
@@ -1793,7 +1828,11 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         if (pathname === '/api/runtime/subagents' && method === 'PUT') {
           const body = await readJsonBody<Record<string, unknown>>(req);
           const prevAvailable = subagentService.isAvailableForSession('__probe__');
-          const validated = validateSubagentBridgeConfig(body, getOpenAiConfig());
+          const validated = validateSubagentBridgeConfig(
+            body,
+            getOpenAiConfig(),
+            getSubagentPrimaryModels(),
+          );
           subagentBridgeConfig = validated;
           await persistRuntimeSettings();
           runtime = attachProfileMeta(runtime);
@@ -2510,6 +2549,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             source?: SwarmSource;
             message?: string;
             workerName?: string;
+            steer?: boolean;
           }>(req);
           const source: SwarmSource = body.source === 'swarm' ? 'swarm' : 'cswarm';
           const message = typeof body.message === 'string' ? body.message.trim() : '';
@@ -2518,13 +2558,16 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             return;
           }
           if (source === 'cswarm') {
-            const worker = await subagentService.messageWorkerFromUi(sessionId, workerId, message);
+            const steer = body.steer === true;
+            const worker = await subagentService.messageWorkerFromUi(sessionId, workerId, message, {
+              steer,
+            });
             const snapshot = buildSwarmSnapshot(sessionId);
             broadcast({ type: 'swarm:updated', sessionId, snapshot });
             const payload: SwarmActionResult = {
               ok: true,
               routedVia: 'bridge',
-              mode: 'direct',
+              mode: steer ? 'steered' : 'direct',
               worker,
               snapshot,
             };

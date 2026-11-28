@@ -384,16 +384,21 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
   const sendMessage = useCallback(async () => {
     const text = draft.trim();
     if (!text || sending) return;
+    const shouldSteer = worker.source === 'cswarm' && worker.status === 'running';
     setSending(true);
     try {
       const res = await api.messageSwarmWorker(sessionId, worker.id, {
         source: worker.source,
         message: text,
         workerName: worker.name,
+        ...(shouldSteer ? { steer: true } : {}),
       });
       setDraft('');
       const routed = res.routedVia === 'coordinator' ? ' · via Coordinator' : '';
-      onNotice?.(`Sent to @${worker.name}${routed}`, 'ok');
+      onNotice?.(
+        shouldSteer ? `Steered @${worker.name}` : `Sent to @${worker.name}${routed}`,
+        'ok',
+      );
       applyResult(res.snapshot);
       void fetchDetail({ silent: true });
     } catch (err) {
@@ -401,7 +406,7 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
     } finally {
       setSending(false);
     }
-  }, [applyResult, draft, fetchDetail, onNotice, sending, sessionId, worker.id, worker.name, worker.source]);
+  }, [applyResult, draft, fetchDetail, onNotice, sending, sessionId, worker.id, worker.name, worker.source, worker.status]);
 
   const changedFiles = detail?.gitSummary?.changedFiles ?? [];
   const hasChanges = Boolean(
@@ -461,7 +466,13 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
           <span className={`swb-src swb-src-${worker.source}`}>
             {worker.source === 'swarm' ? 'swarm · native' : 'cswarm'}
           </span>
-          {modelChip && <span className="swb-chip">{modelChip}</span>}
+          {modelChip && (
+            <span
+              className={`swb-chip${worker.modelProvider === 'google' || /^google\b/i.test(worker.providerName || '') ? ' swb-chip-google' : ''}`}
+            >
+              {modelChip}
+            </span>
+          )}
           {worker.workspaceMode && <span className="swb-chip swb-chip-quiet">{worker.workspaceMode}</span>}
           {branch && (
             <span className="swb-chip swb-chip-branch" title={worker.worktreePath || branch}>
@@ -554,7 +565,7 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
                 <option value="">Default{defaultModel ? ` (${defaultModel})` : ''}</option>
                 {(presets ?? []).map((preset) => (
                   <option key={preset.id} value={preset.id}>
-                    {preset.label} · {preset.model}
+                    {preset.label} · {preset.provider === 'google' ? '[Google] ' : ''}{preset.model}
                   </option>
                 ))}
               </select>
@@ -724,7 +735,11 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
         <div className="swb-insp-composer">
           <div className="swb-composer-top">
             <span className={`swb-mode swb-mode-${worker.source}`}>
-              {worker.source === 'cswarm' ? 'Direct' : 'Via Coordinator'}
+              {worker.source === 'cswarm'
+                ? worker.status === 'running'
+                  ? 'Steer · Direct'
+                  : 'Direct'
+                : 'Via Coordinator'}
             </span>
             <span className="swb-mode-hint">
               {worker.source === 'cswarm' ? '/cswarm' : '/swarm'} · @{worker.name}
@@ -735,7 +750,11 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
               className="swb-textarea swb-composer-input"
               rows={1}
               value={draft}
-              placeholder={`Message @${worker.name}…`}
+              placeholder={
+                worker.source === 'cswarm' && worker.status === 'running'
+                  ? `Steer running @${worker.name}…`
+                  : `Message @${worker.name}…`
+              }
               onChange={(e) => {
                 setDraft(e.target.value);
                 autoGrow(e.target);

@@ -197,14 +197,18 @@ export interface ToolCallDetails {
 
 export type SubagentWorkspaceMode = 'inherit' | 'worktree';
 
+export type SubagentModelProvider = 'google' | 'openai-compatible';
+
 export interface SubagentPreset {
   /** Short slug used by coordinator in tool calls, e.g. "coder", "researcher", "reviewer". */
   id: string;
   /** Human-readable label shown in Settings & UI badges. */
   label: string;
-  /** Custom provider model ID from openaiProvider.modelCatalog (no "openai:" prefix). */
+  /** Model ID (primary Google model ID or Custom Provider model ID without "openai:" prefix). */
   model: string;
-  /** Optional reasoning effort forwarded to OpenAiGeminiBridge. */
+  /** Explicit model backend ('google' for primary Google account/Gemini, 'openai-compatible' for custom provider). */
+  provider?: SubagentModelProvider;
+  /** Optional reasoning effort forwarded to the model backend. */
   effort?: ReasoningEffort;
   /** Optional workspace override for this preset; omit to inherit `defaultWorkspace`. */
   workspace?: SubagentWorkspaceMode;
@@ -215,8 +219,10 @@ export interface SubagentPreset {
 export interface SubagentBridgeConfig {
   /** Master toggle to attach graviton-subagents MCP + coordinator guidance. */
   enabled: boolean;
-  /** Default custom model used when coordinator omits `preset`. */
+  /** Default worker model used when coordinator omits `preset`. */
   defaultModel: string;
+  /** Explicit provider for `defaultModel` ('google' or 'openai-compatible'). */
+  defaultProvider?: SubagentModelProvider;
   /** Default reasoning effort for `defaultModel`. */
   defaultEffort?: ReasoningEffort;
   /** Default workspace isolation when coordinator omits `workspace`. */
@@ -236,9 +242,16 @@ export interface SubagentBridgeStatus {
   providerReady: boolean;
   providerName?: string;
   providerIssue?: string;
+  /** True when the primary Google/Gemini account models are available for subagent presets. */
+  googleReady?: boolean;
+  googleProviderLabel?: string;
+  /** True when the custom OpenAI-compatible provider is configured and ready. */
+  customProviderReady?: boolean;
   availableModels: Array<{
     id: string;
     label: string;
+    provider?: SubagentModelProvider;
+    providerLabel?: string;
     efforts: ReasoningEffort[];
     defaultEffort: ReasoningEffort;
   }>;
@@ -270,7 +283,9 @@ export interface SubagentActivity {
   managed?: boolean;
   /** Roster name, e.g. "coder-1". */
   workerName?: string;
-  /** Custom provider display name, e.g. "ZCoding". */
+  /** Model backend provider ('google' | 'openai-compatible'). */
+  modelProvider?: SubagentModelProvider;
+  /** Provider display name, e.g. "Google" or "ZCoding". */
   providerName?: string;
   /** Matched preset ID, e.g. "coder", or "default". */
   presetId?: string;
@@ -366,6 +381,7 @@ export interface SwarmWorker {
   role: string;
   status: SwarmWorkerStatus;
   model?: string;
+  modelProvider?: SubagentModelProvider;
   providerName?: string;
   presetId?: string;
   effort?: ReasoningEffort;
@@ -409,6 +425,8 @@ export interface SwarmPresetOption {
   id: string;
   label: string;
   model: string;
+  provider?: SubagentModelProvider;
+  providerName?: string;
   effort?: ReasoningEffort;
   workspace?: SubagentWorkspaceMode;
 }
@@ -425,6 +443,8 @@ export interface SwarmSnapshot {
   cswarmProviderName?: string;
   cswarmPresets?: SwarmPresetOption[];
   cswarmDefaultModel?: string;
+  cswarmDefaultProvider?: SubagentModelProvider;
+  cswarmDefaultProviderName?: string;
   cswarmDefaultWorkspace?: SubagentWorkspaceMode;
   workers: SwarmWorker[];
   messages: SwarmBoardMessage[];

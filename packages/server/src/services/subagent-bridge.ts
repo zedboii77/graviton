@@ -10,6 +10,7 @@ import {
   stripOpenAiModelPrefix,
   toOpenAiModelId,
   type ExecutionMode,
+  type ModelDescriptor,
   type PermissionOption,
   type PermissionRequest,
   type ReasoningEffort,
@@ -17,6 +18,7 @@ import {
   type SubagentBoardEntry,
   type SubagentBridgeConfig,
   type SubagentBridgeStatus,
+  type SubagentModelProvider,
   type SubagentPreset,
   type SubagentUsageRecord,
   type SubagentWorkerDetail,
@@ -48,6 +50,8 @@ export const SUBAGENT_DEFAULT_CONCURRENT = 4;
 export const SUBAGENT_MIN_TIMEOUT_MS = 5_000;
 export const SUBAGENT_MAX_TIMEOUT_MS = 1_800_000;
 export const SUBAGENT_DEFAULT_TIMEOUT_MS = 300_000;
+/** Per-call wait ceiling safely below the 3-minute MCP client tool deadline. */
+export const SUBAGENT_MCP_SAFE_WAIT_MS = 110_000;
 export const SUBAGENT_MAX_PRESETS = 24;
 export const SUBAGENT_MAX_BOARD_ENTRIES = 60;
 export const SUBAGENT_MAX_RESPONSE_CHARS = 48_000;
@@ -77,6 +81,23 @@ const VALID_EFFORTS: ReadonlySet<ReasoningEffort> = new Set([
   'max',
 ]);
 const VALID_WORKSPACES: ReadonlySet<SubagentWorkspaceMode> = new Set(['inherit', 'worktree']);
+const VALID_MODEL_PROVIDERS: ReadonlySet<SubagentModelProvider> = new Set([
+  'google',
+  'openai-compatible',
+]);
+
+export interface PrimaryModelsInfo {
+  ready: boolean;
+  label: string;
+  issue?: string;
+  models: ModelDescriptor[];
+}
+
+function normalizeModelProvider(raw: unknown): SubagentModelProvider | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toLowerCase() as SubagentModelProvider;
+  return VALID_MODEL_PROVIDERS.has(clean) ? clean : undefined;
+}
 
 export const DEFAULT_SUBAGENT_BRIDGE_CONFIG: SubagentBridgeConfig = {
   enabled: false,
@@ -132,6 +153,7 @@ export function sanitizeSubagentBridgeConfig(raw: unknown): SubagentBridgeConfig
   const obj = raw as Record<string, unknown>;
   const enabled = obj.enabled === true;
   const defaultModel = cleanModelId(obj.defaultModel);
+  const defaultProvider = normalizeModelProvider(obj.defaultProvider);
   const defaultEffort = normalizeEffort(obj.defaultEffort);
   const defaultWorkspace = normalizeWorkspace(obj.defaultWorkspace, 'worktree');
   const maxConcurrent =
@@ -168,6 +190,7 @@ export function sanitizeSubagentBridgeConfig(raw: unknown): SubagentBridgeConfig
           ? p.label.trim().slice(0, 64)
           : id;
       const effort = normalizeEffort(p.effort);
+      const provider = normalizeModelProvider(p.provider);
       const workspace =
         typeof p.workspace === 'string' &&
         VALID_WORKSPACES.has(p.workspace.trim().toLowerCase() as SubagentWorkspaceMode)
@@ -181,6 +204,7 @@ export function sanitizeSubagentBridgeConfig(raw: unknown): SubagentBridgeConfig
         id,
         label,
         model,
+        ...(provider ? { provider } : {}),
         ...(effort ? { effort } : {}),
         ...(workspace ? { workspace } : {}),
         ...(systemPrompt ? { systemPrompt } : {}),
@@ -192,6 +216,7 @@ export function sanitizeSubagentBridgeConfig(raw: unknown): SubagentBridgeConfig
   return {
     enabled,
     defaultModel,
+    ...(defaultProvider ? { defaultProvider } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),
     defaultWorkspace,
     presets,
@@ -205,6 +230,7 @@ export function sanitizeSubagentBridgeConfig(raw: unknown): SubagentBridgeConfig
 export function validateSubagentBridgeConfig(
   raw: unknown,
   openAiConfig?: OpenAiProviderConfig,
+  primaryModels?: PrimaryModelsInfo,
 ): SubagentBridgeConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new SubagentBridgeError(400, 'Subagent configuration must be a JSON object.');
@@ -213,6 +239,16 @@ export function validateSubagentBridgeConfig(
 
   const enabled = obj.enabled === true;
   const defaultModel = cleanModelId(obj.defaultModel);
+  let defaultProvider: SubagentModelProvider | undefined;
+  if (obj.defaultProvider !== undefined && obj.defaultProvider !== '') {
+    defaultProvider = normalizeModelProvider(obj.defaultProvider);
+    if (!defaultProvider) {
+      throw new SubagentBridgeError(
+        400,
+        `Invalid defaultProvider '${String(obj.defaultProvider)}'. Must be 'google' or 'openai-compatible'.`,
+      );
+    }
+  }
   const defaultEffort = obj.defaultEffort !== undefined && obj.defaultEffort !== ''
     ? normalizeEffort(obj.defaultEffort)
     : undefined;
@@ -268,6 +304,57 @@ export function validateSubagentBridgeConfig(
   const catalog = openAiConfig ? normalizeOpenAiModelCatalog(openAiConfig) : [];
   const catalogIds = new Set(catalog.map((m) => m.id));
   if (openAiConfig?.model) catalogIds.add(stripOpenAiModelPrefix(openAiConfig.model));
+  const googleIds = new Set(
+    (primaryModels?.models ?? [])
+      .filter((m) => m.provider !== 'openai-compatible')
+      .map((m) => m.id),
+  );
+  const googleReady = Boolean(primaryModels?.ready && googleIds.size > 0);
+  const customReady = Boolean(
+    openAiConfig && isOpenAiProviderEnabled(openAiConfig) && validateOpenAiProviderConfig(openAiConfig) === null,
+  );
+  const hasAnyCatalog = catalogIds.size > 0 || googleIds.size > 0;
+
+  const validateModelRef = (
+    model: string,
+    explicitProvider: SubagentModelProvider | undefined,
+    contextLabel: string,
+  ): SubagentModelProvider | undefined => {
+    if (!enabled) return explicitProvider;
+    if (explicitProvider === 'google') {
+      if (!googleReady) {
+        throw new SubagentBridgeError(
+          400,
+          `${contextLabel} uses Google model '${model}', but primary Google sign-in is not ready.`,
+        );
+      }
+      if (!googleIds.has(model)) {
+        throw new SubagentBridgeError(
+          400,
+          `${contextLabel} Google model '${model}' is not in the available primary Google models.`,
+        );
+      }
+      return 'google';
+    }
+    if (explicitProvider === 'openai-compatible') {
+      if (catalogIds.size > 0 && !catalogIds.has(model)) {
+        throw new SubagentBridgeError(
+          400,
+          `${contextLabel} model '${model}' is not in the configured Custom Provider catalog.`,
+        );
+      }
+      return 'openai-compatible';
+    }
+    if (catalogIds.has(model)) return 'openai-compatible';
+    if (googleReady && googleIds.has(model)) return 'google';
+    if (hasAnyCatalog) {
+      throw new SubagentBridgeError(
+        400,
+        `${contextLabel} model '${model}' is not in the configured Custom Provider catalog${googleReady ? ' or primary Google models' : ''}.`,
+      );
+    }
+    return undefined;
+  };
 
   const presets: SubagentPreset[] = [];
   const seenIds = new Set<string>();
@@ -308,12 +395,22 @@ export function validateSubagentBridgeConfig(
       if (!model) {
         throw new SubagentBridgeError(400, `presets[${i}].model is required.`);
       }
-      if (enabled && catalogIds.size > 0 && !catalogIds.has(model)) {
-        throw new SubagentBridgeError(
-          400,
-          `Preset '${id}' model '${model}' is not in the configured Custom Provider catalog.`,
-        );
+
+      let explicitPresetProvider: SubagentModelProvider | undefined;
+      if (p.provider !== undefined && p.provider !== '') {
+        explicitPresetProvider = normalizeModelProvider(p.provider);
+        if (!explicitPresetProvider) {
+          throw new SubagentBridgeError(
+            400,
+            `presets[${i}].provider '${String(p.provider)}' must be 'google' or 'openai-compatible'.`,
+          );
+        }
       }
+      const resolvedPresetProvider = validateModelRef(
+        model,
+        explicitPresetProvider,
+        `Preset '${id}'`,
+      );
 
       let effort: ReasoningEffort | undefined;
       if (p.effort !== undefined && p.effort !== '') {
@@ -349,6 +446,7 @@ export function validateSubagentBridgeConfig(
         id,
         label,
         model,
+        ...(resolvedPresetProvider ? { provider: resolvedPresetProvider } : {}),
         ...(effort ? { effort } : {}),
         ...(workspace ? { workspace } : {}),
         ...(systemPrompt ? { systemPrompt } : {}),
@@ -357,27 +455,32 @@ export function validateSubagentBridgeConfig(
   }
 
   let effectiveDefaultModel = defaultModel;
+  let effectiveDefaultProvider = defaultProvider;
   if (enabled) {
-    if (!effectiveDefaultModel && openAiConfig?.model) {
+    if (!effectiveDefaultModel && customReady && openAiConfig?.model) {
       effectiveDefaultModel = stripOpenAiModelPrefix(openAiConfig.model);
+      effectiveDefaultProvider = 'openai-compatible';
+    } else if (!effectiveDefaultModel && googleReady && primaryModels?.models[0]) {
+      effectiveDefaultModel = primaryModels.models[0].id;
+      effectiveDefaultProvider = 'google';
     }
     if (!effectiveDefaultModel) {
       throw new SubagentBridgeError(
         400,
-        'Choose a default custom model before enabling the Subagent Bridge.',
+        'Choose a default worker model before enabling the Subagent Bridge.',
       );
     }
-    if (catalogIds.size > 0 && !catalogIds.has(effectiveDefaultModel)) {
-      throw new SubagentBridgeError(
-        400,
-        `defaultModel '${effectiveDefaultModel}' is not in the configured Custom Provider catalog.`,
-      );
-    }
+    effectiveDefaultProvider = validateModelRef(
+      effectiveDefaultModel,
+      effectiveDefaultProvider,
+      'defaultModel',
+    );
   }
 
   return {
     enabled,
     defaultModel: effectiveDefaultModel,
+    ...(effectiveDefaultProvider ? { defaultProvider: effectiveDefaultProvider } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),
     defaultWorkspace,
     presets,
@@ -534,6 +637,25 @@ export class WorktreeManager {
       );
     }
 
+    // Automatically symlink top-level `node_modules` when present and gitignored in the parent repo,
+    // so Node/TypeScript/test runners work inside isolated worktrees out of the box.
+    try {
+      const parentNodeModules = path.join(repoRoot, 'node_modules');
+      const wtNodeModules = path.join(worktreePath, 'node_modules');
+      const [parentStat, wtStat] = await Promise.all([
+        fs.lstat(parentNodeModules).catch(() => null),
+        fs.lstat(wtNodeModules).catch(() => null),
+      ]);
+      if (parentStat && !wtStat) {
+        const ignored = await runGit(repoRoot, ['check-ignore', '-q', 'node_modules']);
+        if (ignored.ok) {
+          await fs.symlink(parentNodeModules, wtNodeModules, 'dir');
+        }
+      }
+    } catch {
+      // Non-fatal: worktree still works without auto-symlinked node_modules
+    }
+
     const relCwd = path.relative(repoRoot, path.resolve(parentCwd));
     const workerCwd =
       relCwd && !relCwd.startsWith('..') && !path.isAbsolute(relCwd)
@@ -582,6 +704,16 @@ export class WorktreeManager {
       }
     }
 
+    // Detect auto-symlinked `node_modules` so `.gitignore`'s trailing-slash `node_modules/` pattern
+    // never pollutes `changedFiles` / `diffStat` with an untracked symlink entry.
+    let skipSymlinkedNodeModules = false;
+    try {
+      const nmStat = await fs.lstat(path.join(worktreePath, 'node_modules'));
+      if (nmStat.isSymbolicLink()) skipSymlinkedNodeModules = true;
+    } catch {
+      // no node_modules entry
+    }
+
     if (statusRes.ok) {
       for (const line of statusRes.stdout.split(/\r?\n/)) {
         if (line.length < 4) continue;
@@ -591,6 +723,7 @@ export class WorktreeManager {
         if (renameIdx >= 0) file = file.slice(renameIdx + 4).trim();
         if (file.startsWith('"') && file.endsWith('"')) file = file.slice(1, -1);
         if (!file) continue;
+        if (code === '??' && file === 'node_modules' && skipSymlinkedNodeModules) continue;
         changedSet.add(file);
         if (code === '??') untracked.push(file);
       }
@@ -641,28 +774,49 @@ export class WorktreeManager {
     deleteBranch = false,
   ): Promise<{ removedWorktree: boolean; deletedBranch: boolean }> {
     const safePath = this.assertInsideRoot(worktreePath);
-    let removedWorktree = false;
+    const pathExists = async (target: string): Promise<boolean> => {
+      try {
+        await fs.lstat(target);
+        return true;
+      } catch {
+        return false;
+      }
+    };
 
-    if (repoRoot) {
-      const rem = await runGit(repoRoot, ['worktree', 'remove', '--force', safePath]);
-      if (rem.ok) removedWorktree = true;
+    // Retry cleanup briefly in case a just-terminated worker subprocess is still releasing handles.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (repoRoot) {
+        await runGit(repoRoot, ['worktree', 'remove', '--force', safePath]);
+      }
+      if (await pathExists(safePath)) {
+        await fs.rm(safePath, { recursive: true, force: true }).catch(() => undefined);
+      }
+      if (repoRoot) {
+        await runGit(repoRoot, ['worktree', 'prune']);
+      }
+      if (!(await pathExists(safePath))) break;
+      await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
     }
 
-    try {
-      await fs.rm(safePath, { recursive: true, force: true });
-      removedWorktree = true;
-    } catch {
-      // Ignore if already removed
-    }
-
-    if (repoRoot) {
-      await runGit(repoRoot, ['worktree', 'prune']);
-    }
+    const removedWorktree = !(await pathExists(safePath));
 
     let deletedBranch = false;
     if (deleteBranch && repoRoot && branch) {
-      const del = await runGit(repoRoot, ['branch', '-D', branch]);
-      deletedBranch = del.ok;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const del = await runGit(repoRoot, ['branch', '-D', branch]);
+        if (del.ok) {
+          deletedBranch = true;
+          break;
+        }
+        // Check if branch is already gone; otherwise prune & retry once.
+        const exists = await runGit(repoRoot, ['rev-parse', '--verify', `refs/heads/${branch}`]);
+        if (!exists.ok) {
+          deletedBranch = true;
+          break;
+        }
+        await runGit(repoRoot, ['worktree', 'prune']);
+        await new Promise((r) => setTimeout(r, 150));
+      }
     }
 
     // Best-effort cleanup of empty parent folder
@@ -731,6 +885,7 @@ interface ManagedWorker {
   name: string;
   role: string;
   presetId: string;
+  modelProvider: SubagentModelProvider;
   providerName: string;
   model: string;
   /** Original spawn brief, reused by `respawnWorkerFromUi` and persisted across restarts. */
@@ -747,6 +902,7 @@ interface ManagedWorker {
   /** `stopped` is a UI-only state for workers restored from disk after a server restart. */
   status: SubagentActivity['status'] | 'stopped';
   killed: boolean;
+  steering?: boolean;
   waitingForPermission: boolean;
   currentStep?: string;
   summary?: string;
@@ -754,7 +910,10 @@ interface ManagedWorker {
   startedAt: number;
   finishedAt?: number;
   toolCallCount: number;
+  /** Committed usage from completed turns. */
   usage: TokenUsage;
+  /** Live in-flight token usage accumulated during the currently running turn (zeroed on turn complete). */
+  liveUsage: TokenUsage;
   turns: SubagentWorkerTurn[];
   /** Number of turns already returned to the coordinator via `subagent_wait`. */
   lastCollectedTurn: number;
@@ -795,6 +954,7 @@ interface PersistedSwarmWorker {
   role: string;
   presetId: string;
   model: string;
+  modelProvider?: SubagentModelProvider;
   providerName: string;
   effort?: ReasoningEffort;
   workspaceMode: SubagentWorkspaceMode;
@@ -832,6 +992,8 @@ export interface SubagentBridgeServiceOptions {
   dataDir: string;
   getConfig: () => SubagentBridgeConfig;
   getOpenAiConfig: () => OpenAiProviderConfig;
+  /** Optional primary Google/Gemini model catalog provider (enables Google models in /cswarm presets). */
+  getPrimaryModels?: () => PrimaryModelsInfo;
   getDriver: () => CliDriver;
   setSessionTarget: (sessionId: string, target: { model: string; effort?: ReasoningEffort }) => void;
   clearSessionTarget: (sessionId: string) => void;
@@ -885,6 +1047,86 @@ function summarizeTextLine(text: string | undefined, maxLen = 140): string | und
   return undefined;
 }
 
+const PREAMBLE_LINE_RE =
+  /^(?:i['’]ll\s+(?:start|begin|read|check|inspect|look|explore|now)|let\s+me\s+(?:start|read|check|inspect|look|first)|starting\s+by|first,?\s+i['’]ll|now\s+let\s+me)/i;
+
+/**
+ * Extracts a concise summary from the *conclusion* of a worker's response (skipping fenced code
+ * blocks, markdown rules/tables, and opening preambles like "I'll start by reading...").
+ */
+export function summarizeFinalResponse(text: string | undefined, maxLen = 160): string | undefined {
+  if (!text) return undefined;
+  const withoutCode = text.replace(/```[\s\S]*?```/g, '\n');
+  const lines = withoutCode.split(/\r?\n/);
+
+  const candidates: string[] = [];
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    // Skip markdown horizontal rules, table dividers, and raw pipe-only table rows
+    if (/^[-*_]{3,}$/.test(trimmed)) continue;
+    if (/^\|[\s:|-]+\|$/.test(trimmed)) continue;
+    const clean = trimmed
+      .replace(/^#+\s*/, '')
+      .replace(/^>\s*(?:\[![A-Z]+\]\s*)?/, '')
+      .replace(/^[-*•]\s+/, '')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/[*_`]+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean || clean.length < 4) continue;
+    candidates.push(clean);
+  }
+
+  // Scan from the end backwards for a substantive concluding line (skipping short headings/table rows)
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const line = candidates[i]!;
+    if (PREAMBLE_LINE_RE.test(line)) continue;
+    if (line.startsWith('|') && line.endsWith('|')) continue;
+    if (line.length < 12 && i > 0) continue;
+    return line.length > maxLen ? `${line.slice(0, maxLen - 1)}…` : line;
+  }
+
+  if (candidates.length > 0) {
+    const last = candidates[candidates.length - 1]!;
+    return last.length > maxLen ? `${last.slice(0, maxLen - 1)}…` : last;
+  }
+  return summarizeTextLine(text, maxLen);
+}
+
+interface RecentToolPreview {
+  name: string;
+  title: string;
+  kind: ToolCallItem['kind'];
+  status: ToolCallItem['status'];
+  target?: string;
+  error?: string;
+}
+
+function summarizeRecentTools(worker: ManagedWorker, limit = 3): RecentToolPreview[] {
+  const turn = worker.turns[worker.turns.length - 1];
+  if (!turn || turn.toolCalls.length === 0) return [];
+  return turn.toolCalls.slice(-limit).map((tc) => {
+    const target =
+      tc.filePath ||
+      (typeof tc.parameters?.CommandLine === 'string'
+        ? tc.parameters.CommandLine.trim().slice(0, 80)
+        : typeof tc.parameters?.command === 'string'
+          ? tc.parameters.command.trim().slice(0, 80)
+          : typeof tc.parameters?.Query === 'string'
+            ? tc.parameters.Query.trim().slice(0, 60)
+            : undefined);
+    return {
+      name: tc.name,
+      title: tc.title || tc.name,
+      kind: tc.kind,
+      status: tc.status,
+      ...(target ? { target } : {}),
+      ...(tc.error?.message ? { error: tc.error.message.slice(0, 140) } : {}),
+    };
+  });
+}
+
 function describeToolStep(tool: ToolCallItem): string {
   const params = tool.parameters;
   const cmd =
@@ -930,6 +1172,8 @@ export class SubagentBridgeService {
   readonly worktrees: WorktreeManager;
   readonly swarmDir: string;
   private readonly parents = new Map<string, ParentSwarmState>();
+  /** Fast lookup from worker `slotId` (`sub:...`) to active worker for live usage streaming. */
+  private readonly bySlotId = new Map<string, ManagedWorker>();
   /** Persisted-state files confirmed absent, so repeated hydration attempts stay cheap. */
   private readonly missingStateFiles = new Set<string>();
   /** Serialized write chains per parent session (keeps atomic tmp+rename ordering). */
@@ -1064,6 +1308,11 @@ export class SubagentBridgeService {
         name: pw.name.toLowerCase(),
         role: typeof pw.role === 'string' && pw.role ? pw.role : 'Worker',
         presetId: typeof pw.presetId === 'string' && pw.presetId ? pw.presetId : 'default',
+        modelProvider:
+          normalizeModelProvider(pw.modelProvider) ??
+          (typeof pw.providerName === 'string' && /^google\b/i.test(pw.providerName)
+            ? 'google'
+            : 'openai-compatible'),
         providerName: typeof pw.providerName === 'string' ? pw.providerName : '',
         model: typeof pw.model === 'string' ? pw.model : '',
         brief: typeof pw.brief === 'string' ? pw.brief : '',
@@ -1083,6 +1332,7 @@ export class SubagentBridgeService {
         ...(typeof pw.finishedAt === 'number' ? { finishedAt: pw.finishedAt } : {}),
         toolCallCount: typeof pw.toolCallCount === 'number' ? pw.toolCallCount : 0,
         usage: pw.usage && typeof pw.usage === 'object' ? { ...emptyUsage(), ...pw.usage } : emptyUsage(),
+        liveUsage: emptyUsage(),
         turns,
         lastCollectedTurn: turns.length,
         ...(pw.gitSummary && typeof pw.gitSummary === 'object'
@@ -1148,6 +1398,7 @@ export class SubagentBridgeService {
       role: w.role,
       presetId: w.presetId,
       model: w.model,
+      modelProvider: w.modelProvider,
       providerName: w.providerName,
       ...(w.effort ? { effort: w.effort } : {}),
       workspaceMode: w.workspaceMode,
@@ -1163,7 +1414,7 @@ export class SubagentBridgeService {
       startedAt: w.startedAt,
       ...(w.finishedAt !== undefined ? { finishedAt: w.finishedAt } : {}),
       toolCallCount: w.toolCallCount,
-      usage: { ...w.usage },
+      usage: this.effectiveUsage(w),
       ...(w.gitSummary
         ? {
             gitSummary: {
@@ -1238,27 +1489,103 @@ export class SubagentBridgeService {
     await fs.rm(this.statePath(parentSessionId), { force: true }).catch(() => undefined);
   }
 
+  private getPrimaryModelsInfo(): PrimaryModelsInfo {
+    const info = this.options.getPrimaryModels?.();
+    if (!info) {
+      return { ready: false, label: 'Google', models: [] };
+    }
+    return {
+      ready: Boolean(info.ready),
+      label: info.label || 'Google',
+      ...(info.issue ? { issue: info.issue } : {}),
+      models: info.models.filter((m) => m.provider !== 'openai-compatible'),
+    };
+  }
+
+  private effectiveUsage(w: ManagedWorker): TokenUsage {
+    if (w.activeTurnPromise && w.liveUsage.totalTokens > 0) {
+      return addUsage(w.usage, w.liveUsage);
+    }
+    return { ...w.usage };
+  }
+
+  /** Called by OpenAiGeminiBridge after each streaming/non-streaming LLM step so live tokens tick up while running. */
+  recordLiveUsageDelta(slotId: string, delta: TokenUsage): void {
+    const worker = this.bySlotId.get(slotId);
+    if (!worker || worker.killed || !worker.activeTurnPromise) return;
+    worker.liveUsage = addUsage(worker.liveUsage, delta);
+    const activeTurn = worker.turns[worker.turns.length - 1];
+    if (activeTurn && activeTurn.status === 'running') {
+      activeTurn.usage = { ...worker.liveUsage };
+    }
+    const now = Date.now();
+    if (now - worker.lastProgressEmitAt > 400) {
+      worker.lastProgressEmitAt = now;
+      this.emitWorkerUpdate(worker);
+    }
+  }
+
+  private resolveModelProviderForConfig(
+    model: string,
+    explicitProvider: SubagentModelProvider | undefined,
+    catalogMap: Map<string, ReturnType<typeof normalizeOpenAiModelCatalog>[number]>,
+    googleMap: Map<string, ModelDescriptor>,
+  ): SubagentModelProvider {
+    if (explicitProvider === 'google' || explicitProvider === 'openai-compatible') {
+      return explicitProvider;
+    }
+    if (catalogMap.has(model)) return 'openai-compatible';
+    if (googleMap.has(model)) return 'google';
+    return 'openai-compatible';
+  }
+
   getStatus(): SubagentBridgeStatus {
     const config = this.options.getConfig();
     const oai = this.options.getOpenAiConfig();
-    const providerIssue = !isOpenAiProviderEnabled(oai)
-      ? 'Enable and configure a Custom Provider first.'
+    const customIssue = !isOpenAiProviderEnabled(oai)
+      ? 'Enable and configure a Custom Provider in Settings → Custom Provider.'
       : validateOpenAiProviderConfig(oai) ?? undefined;
-    const providerReady = !providerIssue;
-    const catalog = normalizeOpenAiModelCatalog(oai);
-    const availableModels = catalog.map((m) => ({
+    const customProviderReady = !customIssue;
+    const primary = this.getPrimaryModelsInfo();
+    const googleReady = primary.ready && primary.models.length > 0;
+    const providerReady = customProviderReady || googleReady;
+
+    const customProviderName = oai.baseUrl ? getOpenAiProviderDisplayName(oai) : undefined;
+    const catalog = customProviderReady || oai.baseUrl ? normalizeOpenAiModelCatalog(oai) : [];
+
+    const googleEntries = googleReady
+      ? primary.models.map((m) => ({
+          id: m.id,
+          label: m.label || m.id,
+          provider: 'google' as const,
+          providerLabel: primary.label,
+          efforts: (m.efforts && m.efforts.length > 0 ? m.efforts : ['low', 'medium', 'high']) as ReasoningEffort[],
+          defaultEffort: (m.defaultEffort ?? 'medium') as ReasoningEffort,
+        }))
+      : [];
+
+    const customEntries = catalog.map((m) => ({
       id: m.id,
       label: m.label || m.id,
+      provider: 'openai-compatible' as const,
+      providerLabel: customProviderName || 'Custom Provider',
       efforts: (m.efforts && m.efforts.length > 0 ? m.efforts : ['low', 'medium', 'high']) as ReasoningEffort[],
       defaultEffort: (m.defaultEffort ?? 'medium') as ReasoningEffort,
     }));
-    const providerName = oai.baseUrl ? getOpenAiProviderDisplayName(oai) : undefined;
+
+    const providerIssue = providerReady
+      ? undefined
+      : customIssue || primary.issue || 'Sign in with Google or enable a Custom Provider first.';
+
     return {
       config,
       providerReady,
-      ...(providerName ? { providerName } : {}),
+      ...(customProviderName ? { providerName: customProviderName } : {}),
       ...(providerIssue ? { providerIssue } : {}),
-      availableModels,
+      googleReady,
+      googleProviderLabel: primary.label,
+      customProviderReady,
+      availableModels: [...googleEntries, ...customEntries],
     };
   }
 
@@ -1268,45 +1595,78 @@ export class SubagentBridgeService {
     const cfg = this.options.getConfig();
     if (!cfg.enabled) return false;
     const oai = this.options.getOpenAiConfig();
-    if (!isOpenAiProviderEnabled(oai) || validateOpenAiProviderConfig(oai) !== null) {
+    const customReady =
+      isOpenAiProviderEnabled(oai) && validateOpenAiProviderConfig(oai) === null;
+    const primary = this.getPrimaryModelsInfo();
+    const googleReady = primary.ready && primary.models.length > 0;
+    if (!customReady && !googleReady) {
       return false;
     }
-    return Boolean(cfg.defaultModel || oai.model || cfg.presets.length > 0);
+    return Boolean(cfg.defaultModel || (customReady && oai.model) || cfg.presets.length > 0 || googleReady);
   }
 
   getCoordinatorGuidance(sessionId: string): string | undefined {
     if (!this.isAvailableForSession(sessionId)) return undefined;
     const cfg = this.options.getConfig();
     const oai = this.options.getOpenAiConfig();
-    const providerName = getOpenAiProviderDisplayName(oai);
-    const defaultModel = cfg.defaultModel || stripOpenAiModelPrefix(oai.model || '');
+    const customReady =
+      isOpenAiProviderEnabled(oai) && validateOpenAiProviderConfig(oai) === null;
+    const customProviderName = customReady ? getOpenAiProviderDisplayName(oai) : undefined;
+    const primary = this.getPrimaryModelsInfo();
+    const catalogMap = new Map(normalizeOpenAiModelCatalog(oai).map((m) => [m.id, m]));
+    const googleMap = new Map(primary.models.map((m) => [m.id, m]));
+
+    const labelForProvider = (provider: SubagentModelProvider) =>
+      provider === 'google' ? primary.label : customProviderName || 'Custom Provider';
+
+    const defaultModel =
+      cfg.defaultModel ||
+      (customReady ? stripOpenAiModelPrefix(oai.model || '') : primary.models[0]?.id || '');
+    const defaultProvider = this.resolveModelProviderForConfig(
+      defaultModel,
+      cfg.defaultProvider,
+      catalogMap,
+      googleMap,
+    );
+
+    const providerSummaryParts: string[] = [];
+    if (customProviderName) providerSummaryParts.push(`Custom Provider: **${customProviderName}**`);
+    if (primary.ready && primary.models.length > 0) providerSummaryParts.push(`Primary: **${primary.label}**`);
+
     const presetLines =
       cfg.presets.length > 0
         ? cfg.presets
-            .map(
-              (p) =>
-                `- \`${p.id}\` (${p.label}): model \`${p.model}\`${p.effort ? `, effort \`${p.effort}\`` : ''}, workspace \`${p.workspace ?? cfg.defaultWorkspace}\`${p.workspace ? '' : ' (default)'}`,
-            )
+            .map((p) => {
+              const prov = this.resolveModelProviderForConfig(
+                p.model,
+                p.provider,
+                catalogMap,
+                googleMap,
+              );
+              return `- \`${p.id}\` (${p.label}): [${labelForProvider(prov)}] model \`${p.model}\`${p.effort ? `, effort \`${p.effort}\`` : ''}, workspace \`${p.workspace ?? cfg.defaultWorkspace}\`${p.workspace ? '' : ' (default)'}`;
+            })
             .join('\n')
         : '- (No named presets configured — omit `preset` to use the default model.)';
 
     return [
       '<graviton_custom_swarm>',
-      `Graviton's custom swarm (\`/cswarm\`) is enabled via the \`graviton-subagents\` MCP server (Custom Provider: **${providerName}**, max concurrent workers: ${cfg.maxConcurrent}).`,
-      'Available tools: `subagent_spawn`, `subagent_wait`, `subagent_message`, `subagent_board`, `subagent_kill`.',
-      `Default worker model (when \`preset\` is omitted): \`${defaultModel}\`${cfg.defaultEffort ? ` (effort \`${cfg.defaultEffort}\`)` : ''}, default workspace \`${cfg.defaultWorkspace}\`.`,
+      `Graviton's custom swarm (\`/cswarm\`) is enabled via the \`graviton-subagents\` MCP server (${providerSummaryParts.join(' · ')}, max concurrent workers: ${cfg.maxConcurrent}).`,
+      'Available tools: `subagent_spawn`, `subagent_wait`, `subagent_inspect`, `subagent_message`, `subagent_board`, `subagent_kill`.',
+      `Default worker model (when \`preset\` is omitted): [${labelForProvider(defaultProvider)}] \`${defaultModel}\`${cfg.defaultEffort ? ` (effort \`${cfg.defaultEffort}\`)` : ''}, default workspace \`${cfg.defaultWorkspace}\`.`,
       'Configured presets (Presets + Default only — arbitrary model IDs are rejected):',
       presetLines,
       'Rules:',
       '- When the user invokes `/cswarm` or asks to delegate work to custom-provider subagents, ALWAYS use the `graviton-subagents` MCP tools (never built-in `invoke_subagent` or `swarm`).',
-      '- Only pass configured preset IDs (or omit `preset` for default). Spawn independent workers in one parallel `subagent_spawn` call (or use `tasks[]` to shard), then collect results with `subagent_wait` (`mode: "any"` or `"all"`).',
-      '- Use `workspace: "worktree"` for parallel code-editing workers so each gets an isolated git branch; use `workspace: "inherit"` for read-only research/review. Inspect diffs and merge/cherry-pick before calling `subagent_kill(name, removeWorktree: true, deleteBranch: true)`.',
+      '- Only pass configured preset IDs (or omit `preset` for default). Spawn independent workers in one parallel `subagent_spawn` call (or use `tasks[]` to shard), then collect results with `subagent_wait` (`mode: "any"` or `"all"`). Single waits safely chunk at <=110s and return live `runningDetails`.',
+      '- Use `subagent_inspect(name)` to peek at a running worker\'s recent tool calls/progress, or `subagent_message(name, message, steer: true)` to cancel and redirect a stuck running worker without losing its session or worktree.',
+      '- Use `workspace: "worktree"` for parallel code-editing workers so each gets an isolated git branch (gitignored `node_modules` is auto-linked); use `workspace: "inherit"` for read-only research/review. Inspect diffs and merge/cherry-pick before calling `subagent_kill(name, removeWorktree: true, deleteBranch: true)`.',
       '- Keep workers alive across follow-ups with `subagent_message` while they are `waiting`, and use `subagent_board(action: "status")` to inspect authoritative live defaults, presets, and roster state (especially if Subagent Settings changed mid-session).',
       '</graviton_custom_swarm>',
     ].join('\n');
   }
 
   private toActivity(w: ManagedWorker): SubagentActivity {
+    const usage = this.effectiveUsage(w);
     return {
       id: w.id,
       typeName: 'graviton-custom-worker',
@@ -1319,6 +1679,7 @@ export class SubagentBridgeService {
       ...(w.finishedAt !== undefined ? { finishedAt: w.finishedAt } : {}),
       managed: true,
       workerName: w.name,
+      modelProvider: w.modelProvider,
       providerName: w.providerName,
       presetId: w.presetId,
       ...(w.effort ? { effort: w.effort } : {}),
@@ -1327,7 +1688,7 @@ export class SubagentBridgeService {
       ...(w.worktreeBranch ? { worktreeBranch: w.worktreeBranch } : {}),
       ...(w.currentStep ? { currentStep: w.currentStep } : {}),
       toolCallCount: w.toolCallCount,
-      ...(w.usage.totalTokens > 0 ? { usage: { ...w.usage } } : {}),
+      ...(usage.totalTokens > 0 ? { usage } : {}),
       ...(w.error ? { error: w.error } : {}),
       hasTranscript: true,
     };
@@ -1436,6 +1797,7 @@ export class SubagentBridgeService {
     presetId: string;
     role: string;
     model: string;
+    modelProvider: SubagentModelProvider;
     effort?: ReasoningEffort;
     workspace: SubagentWorkspaceMode;
     systemPrompt?: string;
@@ -1446,16 +1808,43 @@ export class SubagentBridgeService {
     if (!cfg.enabled) {
       throw new SubagentBridgeError(400, 'Custom Subagent Bridge is disabled in Settings → Subagents.');
     }
-    const providerIssue = !isOpenAiProviderEnabled(oai)
+    const customIssue = !isOpenAiProviderEnabled(oai)
       ? 'Custom Provider is not enabled in Settings → Custom Provider.'
       : validateOpenAiProviderConfig(oai);
-    if (providerIssue) {
-      throw new SubagentBridgeError(400, providerIssue);
+    const customReady = !customIssue;
+    const primary = this.getPrimaryModelsInfo();
+    const googleReady = primary.ready && primary.models.length > 0;
+
+    if (!customReady && !googleReady) {
+      throw new SubagentBridgeError(
+        400,
+        customIssue || primary.issue || 'Neither Google sign-in nor Custom Provider is ready.',
+      );
     }
 
-    const providerName = getOpenAiProviderDisplayName(oai);
+    const customProviderName = oai.baseUrl ? getOpenAiProviderDisplayName(oai) : 'Custom Provider';
     const catalog = normalizeOpenAiModelCatalog(oai);
     const catalogMap = new Map(catalog.map((m) => [m.id, m]));
+    const googleMap = new Map(primary.models.map((m) => [m.id, m]));
+
+    const assertProviderReady = (model: string, modelProvider: SubagentModelProvider): string => {
+      if (modelProvider === 'google') {
+        if (!googleReady) {
+          throw new SubagentBridgeError(
+            400,
+            `Model '${model}' uses Google, but primary Google sign-in is not ready.`,
+          );
+        }
+        return primary.label;
+      }
+      if (!customReady) {
+        throw new SubagentBridgeError(
+          400,
+          customIssue || `Model '${model}' requires an enabled Custom Provider.`,
+        );
+      }
+      return customProviderName;
+    };
 
     let workspaceOverride: SubagentWorkspaceMode | undefined;
     if (workspaceInput !== undefined) {
@@ -1486,31 +1875,55 @@ export class SubagentBridgeService {
             : `Unknown preset '${presetInput}'. No presets are configured; omit preset to use the default model.`,
         );
       }
-      const catalogEntry = catalogMap.get(preset.model);
+      const modelProvider = this.resolveModelProviderForConfig(
+        preset.model,
+        preset.provider,
+        catalogMap,
+        googleMap,
+      );
+      const providerName = assertProviderReady(preset.model, modelProvider);
+      const defaultEff =
+        modelProvider === 'google'
+          ? googleMap.get(preset.model)?.defaultEffort
+          : catalogMap.get(preset.model)?.defaultEffort;
       return {
         presetId: preset.id,
         role: roleOverride || preset.label,
         model: preset.model,
-        effort: preset.effort ?? catalogEntry?.defaultEffort ?? cfg.defaultEffort ?? 'medium',
+        modelProvider,
+        effort: preset.effort ?? defaultEff ?? cfg.defaultEffort ?? 'medium',
         workspace: workspaceOverride ?? preset.workspace ?? cfg.defaultWorkspace,
         systemPrompt: preset.systemPrompt,
         providerName,
       };
     }
 
-    const defaultModel = cfg.defaultModel || stripOpenAiModelPrefix(oai.model || '');
+    const defaultModel =
+      cfg.defaultModel ||
+      (customReady ? stripOpenAiModelPrefix(oai.model || '') : primary.models[0]?.id || '');
     if (!defaultModel) {
       throw new SubagentBridgeError(
         400,
-        'No default custom model configured in Settings → Subagents.',
+        'No default worker model configured in Settings → Subagents.',
       );
     }
-    const catalogEntry = catalogMap.get(defaultModel);
+    const modelProvider = this.resolveModelProviderForConfig(
+      defaultModel,
+      cfg.defaultProvider,
+      catalogMap,
+      googleMap,
+    );
+    const providerName = assertProviderReady(defaultModel, modelProvider);
+    const defaultEff =
+      modelProvider === 'google'
+        ? googleMap.get(defaultModel)?.defaultEffort
+        : catalogMap.get(defaultModel)?.defaultEffort;
     return {
       presetId: 'default',
       role: roleOverride || 'Worker',
       model: defaultModel,
-      effort: cfg.defaultEffort ?? catalogEntry?.defaultEffort ?? 'medium',
+      modelProvider,
+      effort: cfg.defaultEffort ?? defaultEff ?? 'medium',
       workspace: workspaceOverride ?? cfg.defaultWorkspace,
       providerName,
     };
@@ -1540,8 +1953,10 @@ export class SubagentBridgeService {
     worker.finishedAt = undefined;
     worker.error = undefined;
     worker.waitingForPermission = false;
+    worker.liveUsage = emptyUsage();
     worker.currentStep = isFirstTurn ? 'Starting worker…' : 'Processing follow-up…';
     worker.lastProgressEmitAt = Date.now();
+    this.bySlotId.set(worker.slotId, worker);
     this.emitWorkerUpdate(worker);
 
     const driver = this.options.getDriver();
@@ -1549,18 +1964,26 @@ export class SubagentBridgeService {
       ? this.buildWorkerSystemPrompt(worker, parent)
       : undefined;
 
-    this.options.setSessionTarget(worker.slotId, {
-      model: worker.model,
-      ...(worker.effort ? { effort: worker.effort } : {}),
-    });
+    const usesGooglePrimary = worker.modelProvider === 'google';
+    if (!usesGooglePrimary) {
+      this.options.setSessionTarget(worker.slotId, {
+        model: worker.model,
+        ...(worker.effort ? { effort: worker.effort } : {}),
+      });
+    } else {
+      this.options.clearSessionTarget(worker.slotId);
+    }
 
-    const turnPromise = (async () => {
+    const driverModelId = usesGooglePrimary ? worker.model : toOpenAiModelId(worker.model);
+
+    let turnPromise!: Promise<void>;
+    turnPromise = (async () => {
       try {
         await driver.sendPrompt(
           {
             sessionId: worker.slotId,
             cwd: worker.workerCwd,
-            model: toOpenAiModelId(worker.model),
+            model: driverModelId,
             effort: worker.effort ?? 'medium',
             mode: parentMode,
             ...(systemPromptAppend ? { systemPromptAppend } : {}),
@@ -1588,6 +2011,27 @@ export class SubagentBridgeService {
                 worker.currentStep = 'Reasoning…';
                 worker.lastProgressEmitAt = now;
                 this.emitWorkerUpdate(worker);
+              }
+            },
+            onContextUsage: (ctx) => {
+              // Primary Google workers (and OpenAI gateways without stream_options usage) emit
+              // ACP `usage_update` context counts; mirror as live totalTokens floor while running.
+              if (worker.killed || worker.status !== 'running') return;
+              if (ctx.used > worker.liveUsage.totalTokens) {
+                const diff = ctx.used - worker.liveUsage.totalTokens;
+                worker.liveUsage = {
+                  ...worker.liveUsage,
+                  inputTokens: worker.liveUsage.inputTokens + diff,
+                  totalTokens: ctx.used,
+                };
+                if (turn.status === 'running') {
+                  turn.usage = { ...worker.liveUsage };
+                }
+                const now = Date.now();
+                if (now - worker.lastProgressEmitAt > 600) {
+                  worker.lastProgressEmitAt = now;
+                  this.emitWorkerUpdate(worker);
+                }
               }
             },
             onToolUpdate: (tool) => {
@@ -1644,18 +2088,25 @@ export class SubagentBridgeService {
               }
               turn.status = result.status;
               turn.error = result.error;
-              turn.usage = result.usage;
+              const finalUsage =
+                result.usage && result.usage.totalTokens > 0
+                  ? result.usage
+                  : worker.liveUsage.totalTokens > 0
+                    ? { ...worker.liveUsage }
+                    : result.usage;
+              turn.usage = finalUsage;
               turn.finishedAt = Date.now();
+              worker.liveUsage = emptyUsage();
 
-              if (result.usage) {
-                worker.usage = addUsage(worker.usage, result.usage);
+              if (finalUsage && finalUsage.totalTokens > 0) {
+                worker.usage = addUsage(worker.usage, finalUsage);
                 this.options.onWorkerUsage?.(worker.parentSessionId, {
                   model: worker.model,
-                  inputTokens: result.usage.inputTokens,
-                  outputTokens: result.usage.outputTokens,
-                  thinkingTokens: result.usage.thinkingTokens,
-                  cacheReadTokens: result.usage.cacheReadTokens,
-                  totalTokens: result.usage.totalTokens,
+                  inputTokens: finalUsage.inputTokens,
+                  outputTokens: finalUsage.outputTokens,
+                  thinkingTokens: finalUsage.thinkingTokens,
+                  cacheReadTokens: finalUsage.cacheReadTokens,
+                  totalTokens: finalUsage.totalTokens,
                   toolCalls: turn.toolCalls.length,
                   timestamp: turn.finishedAt,
                 });
@@ -1671,21 +2122,29 @@ export class SubagentBridgeService {
         }
       } finally {
         if (turn.status === 'running') {
-          turn.status = worker.killed ? 'canceled' : 'done';
+          turn.status = worker.killed || worker.steering ? 'canceled' : 'done';
           turn.finishedAt = Date.now();
         }
-        if (worker.workspaceMode === 'worktree' && worker.worktreePath && !worker.killed) {
+        // Commit any uncollected live usage if turn ended abnormally without onTurnComplete
+        if (worker.liveUsage.totalTokens > 0) {
+          worker.usage = addUsage(worker.usage, worker.liveUsage);
+          if (!turn.usage || turn.usage.totalTokens === 0) {
+            turn.usage = { ...worker.liveUsage };
+          }
+          worker.liveUsage = emptyUsage();
+        }
+        if (worker.workspaceMode === 'worktree' && worker.worktreePath && !worker.killed && !worker.steering) {
           worker.gitSummary = await this.worktrees
             .inspectGitSummary(worker.worktreePath, worker.worktreeBranch, worker.baseCommit)
             .catch(() => worker.gitSummary);
         }
 
-        if (!worker.killed) {
+        if (!worker.killed && !worker.steering) {
           worker.currentStep = undefined;
           if (turn.status === 'done') {
             worker.status = 'waiting';
             worker.summary =
-              summarizeTextLine(turn.response) ??
+              summarizeFinalResponse(turn.response) ??
               (worker.gitSummary?.changedFiles.length
                 ? `Changed ${worker.gitSummary.changedFiles.length} file${worker.gitSummary.changedFiles.length === 1 ? '' : 's'}`
                 : 'Turn completed (waiting for follow-up)');
@@ -1702,8 +2161,12 @@ export class SubagentBridgeService {
           this.emitWorkerUpdate(worker);
         }
 
-        worker.activeTurnPromise = undefined;
-        this.wakeWaiters(parent);
+        if (worker.activeTurnPromise === turnPromise) {
+          worker.activeTurnPromise = undefined;
+        }
+        if (!worker.steering) {
+          this.wakeWaiters(parent);
+        }
       }
     })();
 
@@ -1924,6 +2387,7 @@ export class SubagentBridgeService {
           name: spec.name,
           role: resolved.role,
           presetId: resolved.presetId,
+          modelProvider: resolved.modelProvider,
           providerName: resolved.providerName,
           model: resolved.model,
           brief: spec.brief,
@@ -1942,6 +2406,7 @@ export class SubagentBridgeService {
           startedAt: Date.now(),
           toolCallCount: 0,
           usage: emptyUsage(),
+          liveUsage: emptyUsage(),
           turns: [],
           lastCollectedTurn: 0,
           lastProgressEmitAt: 0,
@@ -2015,10 +2480,11 @@ export class SubagentBridgeService {
     if (!mode) {
       throw new SubagentBridgeError(400, "mode must be 'all' or 'any'.");
     }
-    const timeoutMs = this.resolveTimeoutMs(rawInput.timeoutMs);
+    const requestedTimeoutMs = this.resolveTimeoutMs(rawInput.timeoutMs);
+    const effectiveTimeoutMs = Math.min(requestedTimeoutMs, SUBAGENT_MCP_SAFE_WAIT_MS);
 
     if (!parent || parent.byName.size === 0) {
-      return { results: [], stillRunning: [], timedOut: false };
+      return { results: [], stillRunning: [], runningDetails: [], timedOut: false };
     }
 
     let targets: ManagedWorker[];
@@ -2061,7 +2527,7 @@ export class SubagentBridgeService {
           timer: setTimeout(() => {
             parent.waiters.delete(waiter);
             resolve('timeout');
-          }, timeoutMs),
+          }, effectiveTimeoutMs),
         };
         waiter.timer.unref?.();
         parent.waiters.add(waiter);
@@ -2073,15 +2539,95 @@ export class SubagentBridgeService {
       w.lastCollectedTurn = w.turns.length;
     }
     const results = settledTargets.map((w) => this.formatWorkerTurnResult(w));
-    const stillRunning = [...parent.byName.values()]
-      .filter((w) => Boolean(w.activeTurnPromise))
-      .map((w) => w.name);
+    const runningWorkers = [...parent.byName.values()].filter((w) => Boolean(w.activeTurnPromise));
+    const stillRunning = runningWorkers.map((w) => w.name);
+    const runningDetails = runningWorkers.map((w) => {
+      const activeTurn = w.turns[w.turns.length - 1];
+      return {
+        name: w.name,
+        status: w.status,
+        provider: w.providerName,
+        model: w.model,
+        ...(w.currentStep ? { currentStep: w.currentStep } : {}),
+        toolCallCount: w.toolCallCount,
+        tokens: this.effectiveUsage(w).totalTokens,
+        durationMs: activeTurn ? Math.max(0, Date.now() - activeTurn.startedAt) : 0,
+        recentTools: summarizeRecentTools(w, 3),
+      };
+    });
 
     return {
       results,
       stillRunning,
+      ...(runningDetails.length > 0 ? { runningDetails } : {}),
       timedOut: reason === 'timeout',
+      ...(reason === 'timeout' && effectiveTimeoutMs < requestedTimeoutMs
+        ? { cappedTimeoutMs: effectiveTimeoutMs }
+        : {}),
       ...(reason === 'canceled' ? { canceled: true } : {}),
+    };
+  }
+
+  /** Peek at a running or settled worker's recent tool calls, live tokens, response/thinking tail, and git changes. */
+  async handleInspect(
+    parentSessionId: string,
+    rawInput: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const rawName = typeof rawInput.name === 'string' ? rawInput.name.trim() : '';
+    if (!rawName) {
+      throw new SubagentBridgeError(400, 'name is required.');
+    }
+    const maxToolsRaw = typeof rawInput.maxTools === 'number' && Number.isFinite(rawInput.maxTools)
+      ? Math.round(rawInput.maxTools)
+      : 8;
+    const maxTools = Math.max(1, Math.min(20, maxToolsRaw));
+
+    this.ensureParentHydrated(parentSessionId);
+    const found = this.findWorker(parentSessionId, rawName);
+    if (!found) {
+      throw new SubagentBridgeError(404, `Unknown worker '${rawName}'.`);
+    }
+    const { worker } = found;
+
+    if (worker.workspaceMode === 'worktree' && worker.worktreePath && !worker.killed) {
+      worker.gitSummary = await this.worktrees
+        .inspectGitSummary(worker.worktreePath, worker.worktreeBranch, worker.baseCommit)
+        .catch(() => worker.gitSummary);
+    }
+
+    const lastTurn = worker.turns[worker.turns.length - 1];
+    const durationMs = lastTurn
+      ? Math.max(0, (lastTurn.finishedAt ?? Date.now()) - lastTurn.startedAt)
+      : 0;
+    const usage = this.effectiveUsage(worker);
+    const responseTail = lastTurn?.response ? lastTurn.response.slice(-2_000) : '';
+    const thinkingTail = lastTurn?.thinking ? lastTurn.thinking.slice(-1_200) : '';
+
+    return {
+      name: worker.name,
+      id: worker.id,
+      preset: worker.presetId,
+      role: worker.role,
+      provider: worker.providerName,
+      modelProvider: worker.modelProvider,
+      model: worker.model,
+      ...(worker.effort ? { effort: worker.effort } : {}),
+      status: worker.status,
+      workspaceMode: worker.workspaceMode,
+      ...(worker.worktreeBranch ? { branch: worker.worktreeBranch } : {}),
+      ...(worker.currentStep ? { currentStep: worker.currentStep } : {}),
+      ...(worker.summary ? { summary: worker.summary } : {}),
+      ...(worker.error ? { error: worker.error } : {}),
+      durationMs,
+      toolCallCount: worker.toolCallCount,
+      turnCount: worker.turns.length,
+      tokens: usage.totalTokens,
+      usage,
+      recentTools: summarizeRecentTools(worker, maxTools),
+      changedFiles: worker.gitSummary?.changedFiles ?? [],
+      ...(worker.gitSummary?.diffStat ? { diffStat: worker.gitSummary.diffStat } : {}),
+      ...(responseTail ? { responseTail } : {}),
+      ...(thinkingTail ? { thinkingTail } : {}),
     };
   }
 
@@ -2091,6 +2637,7 @@ export class SubagentBridgeService {
   ): Promise<Record<string, unknown>> {
     const name = typeof rawInput.name === 'string' ? rawInput.name.trim().toLowerCase() : '';
     const message = typeof rawInput.message === 'string' ? rawInput.message.trim() : '';
+    const steer = rawInput.steer === true;
     if (!name || !message) {
       throw new SubagentBridgeError(400, 'name and message are required.');
     }
@@ -2103,20 +2650,46 @@ export class SubagentBridgeService {
     if (worker.killed) {
       throw new SubagentBridgeError(409, `Worker '${name}' has been killed and cannot receive messages.`);
     }
-    if (worker.activeTurnPromise) {
+
+    const wasRunning = Boolean(worker.activeTurnPromise);
+    if (wasRunning && !steer) {
       throw new SubagentBridgeError(
         409,
-        `Worker '${name}' is still running. Call subagent_wait before sending another message.`,
+        `Worker '${name}' is still running. Call subagent_wait first, or pass steer: true to cancel and redirect its active turn.`,
       );
     }
 
     const cfg = this.options.getConfig();
-    const runningCount = [...parent.byName.values()].filter((w) => Boolean(w.activeTurnPromise)).length;
-    if (runningCount + 1 > cfg.maxConcurrent) {
+    const otherRunningCount = [...parent.byName.values()].filter(
+      (w) => w.id !== worker.id && Boolean(w.activeTurnPromise),
+    ).length;
+    if (otherRunningCount + 1 > cfg.maxConcurrent) {
       throw new SubagentBridgeError(
         429,
-        `Concurrency limit exceeded: ${runningCount} worker(s) running (maxConcurrent=${cfg.maxConcurrent}).`,
+        `Concurrency limit exceeded: ${otherRunningCount} worker(s) running (maxConcurrent=${cfg.maxConcurrent}).`,
       );
+    }
+
+    if (wasRunning && steer) {
+      const prevTurn = worker.activeTurnPromise;
+      worker.steering = true;
+      worker.currentStep = 'Steering worker…';
+      this.emitWorkerUpdate(worker);
+      try {
+        const driver = this.options.getDriver();
+        await driver.cancelTurn(worker.slotId).catch(() => undefined);
+        if (prevTurn) {
+          await Promise.race([
+            prevTurn.catch(() => undefined),
+            new Promise((r) => setTimeout(r, 5_000)),
+          ]);
+        }
+      } finally {
+        worker.steering = false;
+      }
+      if (worker.killed) {
+        throw new SubagentBridgeError(409, `Worker '${name}' was killed while steering.`);
+      }
     }
 
     const shouldWait = rawInput.wait !== false;
@@ -2129,6 +2702,7 @@ export class SubagentBridgeService {
         name: worker.name,
         id: worker.id,
         status: worker.status,
+        ...(wasRunning && steer ? { steered: true } : {}),
       };
     }
 
@@ -2139,8 +2713,8 @@ export class SubagentBridgeService {
     });
     const first = Array.isArray(waitRes.results) ? waitRes.results[0] : undefined;
     return first
-      ? { ...(first as Record<string, unknown>), timedOut: waitRes.timedOut }
-      : { name: worker.name, status: worker.status, ...waitRes };
+      ? { ...(first as Record<string, unknown>), timedOut: waitRes.timedOut, ...(wasRunning && steer ? { steered: true } : {}) }
+      : { name: worker.name, status: worker.status, ...waitRes, ...(wasRunning && steer ? { steered: true } : {}) };
   }
 
   handleBoard(
@@ -2153,39 +2727,70 @@ export class SubagentBridgeService {
     const oai = this.options.getOpenAiConfig();
 
     if (action === 'status') {
-      const workers = [...parent.byName.values()].map((w) => ({
-        name: w.name,
-        id: w.id,
-        preset: w.presetId,
-        role: w.role,
-        provider: w.providerName,
-        model: w.model,
-        ...(w.effort ? { effort: w.effort } : {}),
-        status: w.status,
-        workspaceMode: w.workspaceMode,
-        ...(w.worktreeBranch ? { branch: w.worktreeBranch } : {}),
-        ...(w.currentStep ? { currentStep: w.currentStep } : {}),
-        ...(w.summary ? { summary: w.summary } : {}),
-        toolCallCount: w.toolCallCount,
-        tokens: w.usage.totalTokens,
-        turns: w.turns.length,
-        killed: w.killed,
-      }));
+      const primary = this.getPrimaryModelsInfo();
+      const customProviderName = oai.baseUrl ? getOpenAiProviderDisplayName(oai) : undefined;
+      const catalogMap = new Map(normalizeOpenAiModelCatalog(oai).map((m) => [m.id, m]));
+      const googleMap = new Map(primary.models.map((m) => [m.id, m]));
+      const defaultModel =
+        cfg.defaultModel ||
+        (isOpenAiProviderEnabled(oai) ? stripOpenAiModelPrefix(oai.model || '') : primary.models[0]?.id || '');
+      const defaultProvider = this.resolveModelProviderForConfig(
+        defaultModel,
+        cfg.defaultProvider,
+        catalogMap,
+        googleMap,
+      );
+
+      const workers = [...parent.byName.values()].map((w) => {
+        const lastTurn = w.turns[w.turns.length - 1];
+        const durationMs = lastTurn
+          ? Math.max(0, (lastTurn.finishedAt ?? Date.now()) - lastTurn.startedAt)
+          : 0;
+        const recentTools = summarizeRecentTools(w, 3);
+        return {
+          name: w.name,
+          id: w.id,
+          preset: w.presetId,
+          role: w.role,
+          provider: w.providerName,
+          modelProvider: w.modelProvider,
+          model: w.model,
+          ...(w.effort ? { effort: w.effort } : {}),
+          status: w.status,
+          workspaceMode: w.workspaceMode,
+          ...(w.worktreeBranch ? { branch: w.worktreeBranch } : {}),
+          ...(w.currentStep ? { currentStep: w.currentStep } : {}),
+          ...(w.summary ? { summary: w.summary } : {}),
+          toolCallCount: w.toolCallCount,
+          tokens: this.effectiveUsage(w).totalTokens,
+          durationMs,
+          ...(recentTools.length > 0 ? { recentTools } : {}),
+          turns: w.turns.length,
+          killed: w.killed,
+        };
+      });
       const runningCount = workers.filter((w) => w.status === 'running').length;
       return {
         ...(parent.title ? { title: parent.title } : {}),
-        provider: oai.baseUrl ? getOpenAiProviderDisplayName(oai) : undefined,
-        defaultModel: cfg.defaultModel || stripOpenAiModelPrefix(oai.model || ''),
+        provider: customProviderName,
+        ...(primary.ready && primary.models.length > 0 ? { googleReady: true, googleProvider: primary.label } : {}),
+        defaultModel,
+        defaultProvider,
         ...(cfg.defaultEffort ? { defaultEffort: cfg.defaultEffort } : {}),
         defaultWorkspace: cfg.defaultWorkspace,
-        presets: cfg.presets.map((p) => ({
-          id: p.id,
-          label: p.label,
-          model: p.model,
-          ...(p.effort ? { effort: p.effort } : {}),
-          workspace: p.workspace ?? cfg.defaultWorkspace,
-          ...(p.workspace ? {} : { usesDefaultWorkspace: true }),
-        })),
+        presets: cfg.presets.map((p) => {
+          const prov = this.resolveModelProviderForConfig(p.model, p.provider, catalogMap, googleMap);
+          return {
+            id: p.id,
+            label: p.label,
+            model: p.model,
+            provider: prov,
+            providerName: prov === 'google' ? primary.label : customProviderName || 'Custom Provider',
+            ...(p.effort ? { effort: p.effort } : {}),
+            workspace: p.workspace ?? cfg.defaultWorkspace,
+            ...(p.workspace ? {} : { usesDefaultWorkspace: true }),
+          };
+        }),
         maxConcurrent: cfg.maxConcurrent,
         runningCount,
         workers,
@@ -2241,7 +2846,8 @@ export class SubagentBridgeService {
     removedWorktree: boolean;
     deletedBranch: boolean;
   }> {
-    const wasRunning = Boolean(worker.activeTurnPromise);
+    const pendingTurn = worker.activeTurnPromise;
+    const wasRunning = Boolean(pendingTurn);
     worker.killed = true;
     worker.currentStep = undefined;
     worker.status = wasRunning ? 'canceled' : worker.status === 'error' ? 'error' : 'done';
@@ -2256,7 +2862,17 @@ export class SubagentBridgeService {
     }
     await driver.closeSession(worker.slotId).catch(() => undefined);
     this.options.clearSessionTarget(worker.slotId);
+    this.bySlotId.delete(worker.slotId);
     worker.activeTurnPromise = undefined;
+
+    // Wait briefly for the canceled turn's async teardown to release any file handles inside the worktree
+    // before running `git worktree remove` and `git branch -D`.
+    if (pendingTurn && removeWorktree) {
+      await Promise.race([
+        pendingTurn.catch(() => undefined),
+        new Promise((r) => setTimeout(r, 2_500)),
+      ]);
+    }
 
     let removedWorktree = false;
     let deletedBranch = false;
@@ -2401,6 +3017,7 @@ export class SubagentBridgeService {
     const status: SwarmWorkerStatus =
       w.killed && w.status !== 'stopped' ? 'killed' : w.status;
     const hasWorktree = w.workspaceMode === 'worktree' && Boolean(w.worktreePath);
+    const usage = this.effectiveUsage(w);
     return {
       id: w.id,
       source: 'cswarm',
@@ -2408,6 +3025,7 @@ export class SubagentBridgeService {
       role: w.role,
       status,
       ...(w.model ? { model: w.model } : {}),
+      modelProvider: w.modelProvider,
       ...(w.providerName ? { providerName: w.providerName } : {}),
       ...(w.presetId ? { presetId: w.presetId } : {}),
       ...(w.effort ? { effort: w.effort } : {}),
@@ -2422,8 +3040,8 @@ export class SubagentBridgeService {
       ...(w.finishedAt !== undefined ? { finishedAt: w.finishedAt } : {}),
       toolCallCount: w.toolCallCount,
       turnCount: w.turns.length,
-      ...(w.usage.totalTokens > 0 ? { usage: { ...w.usage } } : {}),
-      canMessage: !w.killed && w.status === 'waiting',
+      ...(usage.totalTokens > 0 ? { usage } : {}),
+      canMessage: !w.killed && (w.status === 'waiting' || w.status === 'running'),
       canKill: !w.killed,
       canRespawn:
         w.killed ||
@@ -2447,6 +3065,8 @@ export class SubagentBridgeService {
     cswarmProviderName?: string;
     cswarmPresets: SwarmPresetOption[];
     cswarmDefaultModel?: string;
+    cswarmDefaultProvider?: SubagentModelProvider;
+    cswarmDefaultProviderName?: string;
     cswarmDefaultWorkspace: SubagentWorkspaceMode;
     updatedAt: number;
   } {
@@ -2454,9 +3074,23 @@ export class SubagentBridgeService {
     const parent = this.parents.get(parentSessionId);
     const cfg = this.options.getConfig();
     const oai = this.options.getOpenAiConfig();
+    const primary = this.getPrimaryModelsInfo();
     const available = this.isAvailableForSession(parentSessionId);
-    const providerName = oai.baseUrl ? getOpenAiProviderDisplayName(oai) : undefined;
-    const defaultModel = cfg.defaultModel || stripOpenAiModelPrefix(oai.model || '');
+    const customProviderName = oai.baseUrl ? getOpenAiProviderDisplayName(oai) : undefined;
+    const catalogMap = new Map(normalizeOpenAiModelCatalog(oai).map((m) => [m.id, m]));
+    const googleMap = new Map(primary.models.map((m) => [m.id, m]));
+
+    const defaultModel =
+      cfg.defaultModel ||
+      (isOpenAiProviderEnabled(oai) ? stripOpenAiModelPrefix(oai.model || '') : primary.models[0]?.id || '');
+    const defaultProvider = defaultModel
+      ? this.resolveModelProviderForConfig(defaultModel, cfg.defaultProvider, catalogMap, googleMap)
+      : undefined;
+    const defaultProviderName =
+      defaultProvider === 'google'
+        ? primary.label
+        : customProviderName || 'Custom Provider';
+
     const workers = parent ? [...parent.byId.values()].map((w) => this.toSwarmWorker(w)) : [];
     const messages: SwarmBoardMessage[] = parent
       ? parent.board.map((e) => ({
@@ -2473,21 +3107,33 @@ export class SubagentBridgeService {
         }))
       : [];
 
+    const providerLabel =
+      customProviderName && primary.ready && primary.models.length > 0
+        ? `${customProviderName} + ${primary.label}`
+        : customProviderName || (primary.ready ? primary.label : undefined);
+
     return {
       ...(parent?.title ? { title: parent.title } : {}),
       workers,
       messages,
       totalTokens: workers.reduce((sum, w) => sum + (w.usage?.totalTokens ?? 0), 0),
       cswarmAvailable: available,
-      ...(providerName ? { cswarmProviderName: providerName } : {}),
-      cswarmPresets: cfg.presets.map((p) => ({
-        id: p.id,
-        label: p.label,
-        model: p.model,
-        ...(p.effort ? { effort: p.effort } : {}),
-        workspace: p.workspace ?? cfg.defaultWorkspace,
-      })),
+      ...(providerLabel ? { cswarmProviderName: providerLabel } : {}),
+      cswarmPresets: cfg.presets.map((p) => {
+        const prov = this.resolveModelProviderForConfig(p.model, p.provider, catalogMap, googleMap);
+        return {
+          id: p.id,
+          label: p.label,
+          model: p.model,
+          provider: prov,
+          providerName: prov === 'google' ? primary.label : customProviderName || 'Custom Provider',
+          ...(p.effort ? { effort: p.effort } : {}),
+          workspace: p.workspace ?? cfg.defaultWorkspace,
+        };
+      }),
       ...(defaultModel ? { cswarmDefaultModel: defaultModel } : {}),
+      ...(defaultProvider ? { cswarmDefaultProvider: defaultProvider } : {}),
+      ...(defaultModel ? { cswarmDefaultProviderName: defaultProviderName } : {}),
       cswarmDefaultWorkspace: cfg.defaultWorkspace,
       updatedAt: Date.now(),
     };
@@ -2628,11 +3274,12 @@ export class SubagentBridgeService {
     return this.toSwarmWorker(worker);
   }
 
-  /** Send a follow-up message to an idle (waiting) worker from the Swarm UI. */
+  /** Send a follow-up message (or steer a running worker when `opts.steer` is true) from the Swarm UI. */
   async messageWorkerFromUi(
     parentSessionId: string,
     workerIdOrName: string,
     message: string,
+    opts?: { steer?: boolean },
   ): Promise<SwarmWorker> {
     const parentSession = this.options.getParentSession(parentSessionId);
     if (!parentSession) {
@@ -2652,13 +3299,14 @@ export class SubagentBridgeService {
         `Worker '${worker.name}' is not running (${worker.status}). Respawn it before sending a message.`,
       );
     }
-    if (worker.activeTurnPromise || worker.status === 'running') {
+    const isRunning = Boolean(worker.activeTurnPromise || worker.status === 'running');
+    if (isRunning && opts?.steer !== true) {
       throw new SubagentBridgeError(
         409,
-        `Worker '${worker.name}' is still running. Wait for it to finish before messaging.`,
+        `Worker '${worker.name}' is still running. Wait for it to finish or steer it.`,
       );
     }
-    if (worker.status !== 'waiting') {
+    if (!isRunning && worker.status !== 'waiting') {
       throw new SubagentBridgeError(
         400,
         `Worker '${worker.name}' is not waiting (${worker.status}). Respawn it to continue work.`,
@@ -2668,6 +3316,7 @@ export class SubagentBridgeService {
     await this.handleMessage(parentSessionId, {
       name: worker.name,
       message: text,
+      steer: opts?.steer === true,
       wait: false,
     });
     return this.toSwarmWorker(worker);
@@ -2961,6 +3610,8 @@ export class SubagentMcpBridge {
         this.sendJson(res, 200, await this.service.handleSpawn(sessionId, cwd, input));
       } else if (req.url === '/mcp/subagent/wait') {
         this.sendJson(res, 200, await this.service.handleWait(sessionId, input));
+      } else if (req.url === '/mcp/subagent/inspect') {
+        this.sendJson(res, 200, await this.service.handleInspect(sessionId, input));
       } else if (req.url === '/mcp/subagent/message') {
         this.sendJson(res, 200, await this.service.handleMessage(sessionId, input));
       } else if (req.url === '/mcp/subagent/board') {

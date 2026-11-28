@@ -2074,3 +2074,10 @@
     max-width: 128px;
   }
 }
+
+/* Google primary model badge parity across Swarm Board & inline cards */
+.swb-chip-google,
+.sw-chip-google {
+  background: color-mix(in srgb, var(--info, #4285f4) 15%, transparent);
+  color: var(--info, #4285f4);
+}

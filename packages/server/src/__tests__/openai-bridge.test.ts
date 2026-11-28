@@ -1329,4 +1329,94 @@ describe('OpenAI-compatible localhost Gemini bridge (Option B)', () => {
       await new Promise<void>((r) => mockUpstream.close(() => r()));
     }
   });
+
+  it('deduplicates tool call IDs, suppresses duplicate finishReason/post-finish empty candidates, and reports live onSessionUsage', async () => {
+    // 1. Translator hardening: duplicate tool call IDs + duplicate finish_reason + trailing usage chunk
+    const tr = createOpenAiStreamTranslator();
+    const c1 = tr.pushEvent(
+      JSON.stringify({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                { index: 0, id: 'dup_id', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } },
+                { index: 1, id: 'dup_id', function: { name: 'read_file', arguments: '{"path":"b.ts"}' } },
+              ],
+            },
+            finish_reason: 'tool_calls',
+          },
+        ],
+      }),
+    );
+    assert.equal(c1.length, 1);
+    const parts = (c1[0]!.candidates as Array<{ content: { parts: Array<{ functionCall?: { id: string } }> } }>)[0]!
+      .content.parts;
+    assert.equal(parts.length, 2);
+    assert.notEqual(parts[0]!.functionCall?.id, parts[1]!.functionCall?.id);
+
+    // Duplicate finish_reason chunk after tool_calls must not emit a second finishReason candidate
+    const dupFinish = tr.pushEvent(
+      JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+    );
+    assert.equal(dupFinish.length, 0);
+
+    // Trailing usage-only chunk after finishReason must NOT emit a synthetic empty candidate
+    const trailingUsage = tr.pushEvent(
+      JSON.stringify({
+        choices: [],
+        usage: { prompt_tokens: 200, completion_tokens: 30, total_tokens: 230 },
+      }),
+    );
+    assert.equal(trailingUsage.length, 1);
+    assert.equal('candidates' in trailingUsage[0]!, false);
+    assert.equal((trailingUsage[0]!.usageMetadata as Record<string, number>).totalTokenCount, 230);
+
+    // 2. OpenAiGeminiBridge emits live onSessionUsage per completed stream
+    const mockUpstream = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'Done' }, finish_reason: 'stop' }] })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 25, total_tokens: 145 } })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    await new Promise<void>((r) => mockUpstream.listen(0, '127.0.0.1', () => r()));
+    const upstreamPort = (mockUpstream.address() as { port: number }).port;
+
+    const observedUsage: Array<{ sessionId: string; totalTokens: number }> = [];
+    const bridge = new OpenAiGeminiBridge(
+      () => ({
+        enabled: true,
+        baseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+        apiKey: 'k',
+        model: 'demo-model',
+        models: ['demo-model'],
+      }),
+      {
+        onSessionUsage: (sessionId, usage) => {
+          observedUsage.push({ sessionId, totalTokens: usage.totalTokens });
+        },
+      },
+    );
+    await bridge.start();
+    try {
+      const res = await fetch(
+        `${bridge.getBaseUrl('sub:parent:w1:abc')}/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': bridge.token },
+          body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
+        },
+      );
+      assert.equal(res.status, 200);
+      await res.text();
+      assert.deepEqual(observedUsage, [{ sessionId: 'sub:parent:w1:abc', totalTokens: 145 }]);
+    } finally {
+      await bridge.close();
+      await new Promise<void>((r) => mockUpstream.close(() => r()));
+    }
+  });
 });

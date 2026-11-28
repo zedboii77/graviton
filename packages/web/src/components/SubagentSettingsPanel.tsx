@@ -15,6 +15,7 @@ import type {
   RuntimeStatus,
   SubagentBridgeConfig,
   SubagentBridgeStatus,
+  SubagentModelProvider,
   SubagentPreset,
   SubagentWorkspaceMode,
 } from '@graviton/shared';
@@ -23,6 +24,25 @@ import { api } from '../lib/api';
 const PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const RESERVED_IDS = new Set(['default', 'all']);
 const ALL_EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+type AvailableSubagentModel = SubagentBridgeStatus['availableModels'][number];
+
+function encodeModelChoice(provider: SubagentModelProvider | undefined, modelId: string): string {
+  if (!modelId) return '';
+  return `${provider ?? 'openai-compatible'}::${modelId}`;
+}
+
+function decodeModelChoice(raw: string): { provider?: SubagentModelProvider; model: string } {
+  if (!raw) return { model: '' };
+  const idx = raw.indexOf('::');
+  if (idx < 0) return { model: raw };
+  const prov = raw.slice(0, idx);
+  const model = raw.slice(idx + 2);
+  if (prov === 'google' || prov === 'openai-compatible') {
+    return { provider: prov, model };
+  }
+  return { model };
+}
 
 const DEFAULT_CONFIG: SubagentBridgeConfig = {
   enabled: false,
@@ -76,23 +96,60 @@ export function SubagentSettingsPanel({
 
   useEffect(() => {
     void loadConfig();
-  }, [loadConfig, runtime?.openaiProvider?.baseUrl, runtime?.openaiProvider?.enabled, runtime?.openaiProvider?.models?.length]);
+  }, [
+    loadConfig,
+    runtime?.authMethod,
+    runtime?.authRequired,
+    runtime?.availableModels?.length,
+    runtime?.openaiProvider?.baseUrl,
+    runtime?.openaiProvider?.enabled,
+    runtime?.openaiProvider?.models?.length,
+  ]);
 
   const availableModels = useMemo(() => status?.availableModels ?? [], [status]);
+  const googleModels = useMemo(
+    () => availableModels.filter((m) => m.provider === 'google'),
+    [availableModels],
+  );
+  const customModels = useMemo(
+    () => availableModels.filter((m) => m.provider !== 'google'),
+    [availableModels],
+  );
 
-  const modelMap = useMemo(() => {
-    const map = new Map<
-      string,
-      { id: string; label: string; efforts: ReasoningEffort[]; defaultEffort: ReasoningEffort }
-    >();
+  const modelByKey = useMemo(() => {
+    const map = new Map<string, AvailableSubagentModel>();
     for (const m of availableModels) {
-      map.set(m.id, m);
+      map.set(encodeModelChoice(m.provider ?? 'openai-compatible', m.id), m);
     }
     return map;
   }, [availableModels]);
 
-  const effortsForModel = (modelId: string): ReasoningEffort[] => {
-    const found = modelMap.get(modelId);
+  const resolveModelMeta = useCallback(
+    (modelId: string, provider?: SubagentModelProvider): AvailableSubagentModel | undefined => {
+      if (!modelId) return undefined;
+      if (provider) {
+        return modelByKey.get(encodeModelChoice(provider, modelId));
+      }
+      return (
+        modelByKey.get(encodeModelChoice('openai-compatible', modelId)) ??
+        modelByKey.get(encodeModelChoice('google', modelId))
+      );
+    },
+    [modelByKey],
+  );
+
+  const resolveSelectedKey = useCallback(
+    (modelId: string, provider?: SubagentModelProvider): string => {
+      if (!modelId) return '';
+      const meta = resolveModelMeta(modelId, provider);
+      if (meta) return encodeModelChoice(meta.provider ?? 'openai-compatible', meta.id);
+      return encodeModelChoice(provider ?? 'openai-compatible', modelId);
+    },
+    [resolveModelMeta],
+  );
+
+  const effortsForModel = (modelId: string, provider?: SubagentModelProvider): ReasoningEffort[] => {
+    const found = resolveModelMeta(modelId, provider);
     return found && found.efforts.length > 0 ? found.efforts : ALL_EFFORTS;
   };
 
@@ -103,7 +160,7 @@ export function SubagentSettingsPanel({
 
   const validationError = useMemo(() => {
     if (draft.enabled && !draft.defaultModel.trim()) {
-      return 'Select a default custom model before enabling /cswarm.';
+      return 'Select a default worker model before enabling /cswarm.';
     }
     const seen = new Set<string>();
     for (let i = 0; i < draft.presets.length; i += 1) {
@@ -123,7 +180,7 @@ export function SubagentSettingsPanel({
         return `Preset "${id}": label is required.`;
       }
       if (!p.model.trim()) {
-        return `Preset "${id}": choose a custom model.`;
+        return `Preset "${id}": choose a worker model.`;
       }
     }
     if (draft.maxConcurrent < 1 || draft.maxConcurrent > 8) {
@@ -132,8 +189,14 @@ export function SubagentSettingsPanel({
     return null;
   }, [draft]);
 
+  const preferredFirstModel = useMemo(
+    () => customModels[0] ?? googleModels[0] ?? availableModels[0],
+    [customModels, googleModels, availableModels],
+  );
+
   const handleAddPreset = () => {
-    const fallbackModel = draft.defaultModel || availableModels[0]?.id || '';
+    const fallbackModel = draft.defaultModel || preferredFirstModel?.id || '';
+    const fallbackMeta = resolveModelMeta(fallbackModel, draft.defaultProvider);
     const existingIds = new Set(draft.presets.map((p) => p.id.trim().toLowerCase()));
     let candidate = 'worker';
     let n = 1;
@@ -144,31 +207,35 @@ export function SubagentSettingsPanel({
       id: candidate,
       label: candidate.replace(/^\w/, (c) => c.toUpperCase()),
       model: fallbackModel,
-      effort: modelMap.get(fallbackModel)?.defaultEffort ?? 'medium',
+      ...(fallbackMeta?.provider ? { provider: fallbackMeta.provider } : {}),
+      effort: fallbackMeta?.defaultEffort ?? 'medium',
       systemPrompt: '',
     };
     setDraft((prev) => ({ ...prev, presets: [...prev.presets, entry] }));
   };
 
   const handleLoadStarterPresets = () => {
-    const first = draft.defaultModel || availableModels[0]?.id || '';
-    const second = availableModels[1]?.id || first;
-    const third = availableModels[2]?.id || second;
+    const ordered = [...customModels, ...googleModels];
+    const first = resolveModelMeta(draft.defaultModel, draft.defaultProvider) ?? ordered[0];
+    const second = ordered[1] ?? first;
+    const third = ordered[2] ?? second;
     if (!first) return;
     const starters: SubagentPreset[] = [
       {
         id: 'coder',
         label: 'Coder',
-        model: first,
-        effort: modelMap.get(first)?.efforts.includes('high') ? 'high' : modelMap.get(first)?.defaultEffort ?? 'medium',
+        model: first.id,
+        ...(first.provider ? { provider: first.provider } : {}),
+        effort: first.efforts.includes('high') ? 'high' : first.defaultEffort ?? 'medium',
         systemPrompt:
           'Implement assigned changes cleanly, run relevant tests, and report changed files and verification output.',
       },
       {
         id: 'researcher',
         label: 'Researcher',
-        model: second,
-        effort: modelMap.get(second)?.defaultEffort ?? 'medium',
+        model: second.id,
+        ...(second.provider ? { provider: second.provider } : {}),
+        effort: second.defaultEffort ?? 'medium',
         workspace: 'inherit',
         systemPrompt:
           'Explore the codebase read-only and return concise, file-linked findings without modifying files.',
@@ -176,8 +243,9 @@ export function SubagentSettingsPanel({
       {
         id: 'reviewer',
         label: 'Reviewer',
-        model: third,
-        effort: modelMap.get(third)?.efforts.includes('high') ? 'high' : modelMap.get(third)?.defaultEffort ?? 'medium',
+        model: third.id,
+        ...(third.provider ? { provider: third.provider } : {}),
+        effort: third.efforts.includes('high') ? 'high' : third.defaultEffort ?? 'medium',
         workspace: 'inherit',
         systemPrompt:
           'Audit diffs for correctness, edge cases, regressions, and security issues.',
@@ -185,7 +253,8 @@ export function SubagentSettingsPanel({
     ];
     setDraft((prev) => ({
       ...prev,
-      defaultModel: prev.defaultModel || first,
+      defaultModel: prev.defaultModel || first.id,
+      defaultProvider: prev.defaultModel ? prev.defaultProvider : first.provider,
       presets: starters,
     }));
   };
@@ -213,17 +282,28 @@ export function SubagentSettingsPanel({
     setSaving(true);
     onFeedback(null);
     try {
+      const defaultMeta = resolveModelMeta(draft.defaultModel.trim(), draft.defaultProvider);
       const cleaned: SubagentBridgeConfig = {
         ...draft,
         defaultModel: draft.defaultModel.trim(),
-        presets: draft.presets.map((p) => ({
-          id: p.id.trim().toLowerCase(),
-          label: p.label.trim(),
-          model: p.model.trim(),
-          ...(p.effort ? { effort: p.effort } : {}),
-          ...(p.workspace ? { workspace: p.workspace } : {}),
-          ...(p.systemPrompt?.trim() ? { systemPrompt: p.systemPrompt.trim() } : {}),
-        })),
+        ...(defaultMeta?.provider
+          ? { defaultProvider: defaultMeta.provider }
+          : draft.defaultProvider
+            ? { defaultProvider: draft.defaultProvider }
+            : {}),
+        presets: draft.presets.map((p) => {
+          const pMeta = resolveModelMeta(p.model.trim(), p.provider);
+          const pProvider = pMeta?.provider ?? p.provider;
+          return {
+            id: p.id.trim().toLowerCase(),
+            label: p.label.trim(),
+            model: p.model.trim(),
+            ...(pProvider ? { provider: pProvider } : {}),
+            ...(p.effort ? { effort: p.effort } : {}),
+            ...(p.workspace ? { workspace: p.workspace } : {}),
+            ...(p.systemPrompt?.trim() ? { systemPrompt: p.systemPrompt.trim() } : {}),
+          };
+        }),
       };
       const res = await api.saveSubagentConfig(cleaned);
       setStatus(res);
@@ -247,7 +327,45 @@ export function SubagentSettingsPanel({
   };
 
   const timeoutMinutes = Math.max(1, Math.round((draft.defaultTimeoutMs || 300_000) / 60_000));
-  const defaultModelEfforts = effortsForModel(draft.defaultModel);
+  const defaultMeta = resolveModelMeta(draft.defaultModel, draft.defaultProvider);
+  const defaultIsGoogle =
+    (defaultMeta?.provider ?? draft.defaultProvider) === 'google';
+  const defaultModelEfforts = effortsForModel(draft.defaultModel, draft.defaultProvider);
+  const customProviderLabel = status?.providerName || 'Custom Provider';
+  const googleProviderLabel = status?.googleProviderLabel || 'Google';
+
+  const renderModelOptions = (selectedModel: string, selectedProvider?: SubagentModelProvider) => {
+    const selectedKey = resolveSelectedKey(selectedModel, selectedProvider);
+    const missingFromCatalog = Boolean(selectedModel) && !modelByKey.has(selectedKey);
+    return (
+      <>
+        <option value="">Select a model…</option>
+        {missingFromCatalog && (
+          <option value={selectedKey}>
+            {selectedProvider === 'google' ? `Google · ${selectedModel}` : `${selectedModel} (custom)`}
+          </option>
+        )}
+        {googleModels.length > 0 && (
+          <optgroup label={`${googleProviderLabel} (Primary)`}>
+            {googleModels.map((m) => (
+              <option key={`g-${m.id}`} value={encodeModelChoice('google', m.id)}>
+                Google · {m.label !== m.id ? `${m.label} (${m.id})` : m.id}
+              </option>
+            ))}
+          </optgroup>
+        )}
+        {customModels.length > 0 && (
+          <optgroup label={`Custom Provider (${customProviderLabel})`}>
+            {customModels.map((m) => (
+              <option key={`c-${m.id}`} value={encodeModelChoice('openai-compatible', m.id)}>
+                {m.label !== m.id ? `${m.label} (${m.id})` : m.id}
+              </option>
+            ))}
+          </optgroup>
+        )}
+      </>
+    );
+  };
 
   return (
     <form className="settings-section" onSubmit={(e) => void handleSubmit(e)}>
@@ -255,8 +373,9 @@ export function SubagentSettingsPanel({
         <div className="settings-page-head-text">
           <h3>Subagents (/cswarm)</h3>
           <p>
-            Let your primary coordinator model spawn parallel <code>agy</code> workers backed by your
-            Custom Provider models with isolated git worktrees.
+            Let your coordinator spawn parallel <code>agy</code> workers backed by your Primary{' '}
+            <strong>Google</strong> models and/or <strong>Custom Provider</strong> models with
+            isolated git worktrees.
           </p>
         </div>
         <div className="settings-page-head-action">
@@ -274,22 +393,29 @@ export function SubagentSettingsPanel({
             {status?.providerReady ? (
               <>
                 <Check size={14} className="text-ok" />
-                <span>
-                  Custom Provider ready: <strong>{status.providerName || 'Custom Provider'}</strong>
-                </span>
-                <span className="badge">{availableModels.length} models</span>
+                <span>Subagent models ready</span>
+                {status.googleReady && googleModels.length > 0 && (
+                  <span className="subagent-provider-badge google">
+                    {googleProviderLabel} · {googleModels.length}
+                  </span>
+                )}
+                {status.customProviderReady && customModels.length > 0 && (
+                  <span className="badge">
+                    {customProviderLabel} · {customModels.length}
+                  </span>
+                )}
               </>
             ) : (
               <>
                 <AlertTriangle size={14} className="text-warn" />
-                <span>{loading ? 'Checking Custom Provider…' : status?.providerIssue || 'Custom Provider not ready'}</span>
+                <span>{loading ? 'Checking available providers…' : status?.providerIssue || 'No subagent model provider ready'}</span>
               </>
             )}
           </div>
           <p className="subagent-status-banner-desc">
             {status?.providerReady
-              ? 'Workers run full agy sessions routed through Graviton’s localhost bridge; upstream API keys stay in server memory.'
-              : 'Configure and enable an OpenAI-compatible Custom Provider first so /cswarm workers can route to its models.'}
+              ? 'Workers run full agy sessions — Google models use your primary sign-in, while Custom Provider models route through Graviton’s localhost bridge (API keys stay in server memory).'
+              : 'Sign in with your Google account or configure an OpenAI-compatible Custom Provider so /cswarm workers have models to run.'}
           </p>
         </div>
         <button type="button" className="btn btn-ghost sm" onClick={onOpenProviders}>
@@ -329,7 +455,13 @@ export function SubagentSettingsPanel({
                     ...prev,
                     enabled: nextEnabled,
                     defaultModel:
-                      prev.defaultModel || (nextEnabled ? availableModels[0]?.id || '' : ''),
+                      prev.defaultModel || (nextEnabled ? preferredFirstModel?.id || '' : ''),
+                    defaultProvider:
+                      prev.defaultModel
+                        ? prev.defaultProvider
+                        : nextEnabled
+                          ? preferredFirstModel?.provider
+                          : prev.defaultProvider,
                   }));
                 }}
               />
@@ -338,7 +470,12 @@ export function SubagentSettingsPanel({
 
           <div className="settings-row">
             <div className="settings-row-text">
-              <div className="settings-row-label">Default custom model</div>
+              <div className="settings-row-label">
+                <span>Default worker model</span>
+                {defaultIsGoogle && (
+                  <span className="subagent-provider-badge google">Google</span>
+                )}
+              </div>
               <div className="settings-row-help">
                 Used whenever the coordinator spawns a worker without specifying a preset.
               </div>
@@ -346,14 +483,15 @@ export function SubagentSettingsPanel({
             <div className="settings-row-control">
               <select
                 className="field-select"
-                aria-label="Default custom model"
-                value={draft.defaultModel}
+                aria-label="Default worker model"
+                value={resolveSelectedKey(draft.defaultModel, draft.defaultProvider)}
                 onChange={(e) => {
-                  const nextModel = e.target.value;
-                  const meta = modelMap.get(nextModel);
+                  const { provider, model } = decodeModelChoice(e.target.value);
+                  const meta = resolveModelMeta(model, provider);
                   setDraft((prev) => ({
                     ...prev,
-                    defaultModel: nextModel,
+                    defaultModel: model,
+                    defaultProvider: meta?.provider ?? provider,
                     defaultEffort:
                       prev.defaultEffort && meta?.efforts.includes(prev.defaultEffort)
                         ? prev.defaultEffort
@@ -361,15 +499,7 @@ export function SubagentSettingsPanel({
                   }));
                 }}
               >
-                <option value="">Select a model…</option>
-                {draft.defaultModel && !modelMap.has(draft.defaultModel) && (
-                  <option value={draft.defaultModel}>{draft.defaultModel} (custom)</option>
-                )}
-                {availableModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label !== m.id ? `${m.label} (${m.id})` : m.id}
-                  </option>
-                ))}
+                {renderModelOptions(draft.defaultModel, draft.defaultProvider)}
               </select>
             </div>
           </div>
@@ -468,7 +598,9 @@ export function SubagentSettingsPanel({
           ) : (
             <div className="subagent-preset-list">
               {draft.presets.map((preset, idx) => {
-                const effs = effortsForModel(preset.model);
+                const effs = effortsForModel(preset.model, preset.provider);
+                const presetMeta = resolveModelMeta(preset.model, preset.provider);
+                const presetIsGoogle = (presetMeta?.provider ?? preset.provider) === 'google';
                 return (
                   <div key={idx} className="subagent-preset-card">
                     <div className="subagent-preset-grid">
@@ -498,15 +630,21 @@ export function SubagentSettingsPanel({
                         />
                       </label>
                       <label className="subagent-preset-field subagent-preset-field-wide">
-                        <span>Custom model</span>
+                        <span className="subagent-field-label-row">
+                          <span>Worker model</span>
+                          {presetIsGoogle && (
+                            <span className="subagent-provider-badge google">Google</span>
+                          )}
+                        </span>
                         <select
                           className="field-select"
-                          value={preset.model}
+                          value={resolveSelectedKey(preset.model, preset.provider)}
                           onChange={(e) => {
-                            const nextModel = e.target.value;
-                            const meta = modelMap.get(nextModel);
+                            const { provider, model } = decodeModelChoice(e.target.value);
+                            const meta = resolveModelMeta(model, provider);
                             updatePreset(idx, {
-                              model: nextModel,
+                              model,
+                              provider: meta?.provider ?? provider,
                               effort:
                                 preset.effort && meta?.efforts.includes(preset.effort)
                                   ? preset.effort
@@ -514,15 +652,7 @@ export function SubagentSettingsPanel({
                             });
                           }}
                         >
-                          <option value="">Select model…</option>
-                          {preset.model && !modelMap.has(preset.model) && (
-                            <option value={preset.model}>{preset.model} (custom)</option>
-                          )}
-                          {availableModels.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.label !== m.id ? `${m.label} (${m.id})` : m.id}
-                            </option>
-                          ))}
+                          {renderModelOptions(preset.model, preset.provider)}
                         </select>
                       </label>
                       <label className="subagent-preset-field">

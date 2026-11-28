@@ -83,7 +83,7 @@ const TOOLS = [
     name: 'subagent_wait',
     description:
       'Wait until any (mode: "any") or all (mode: "all") target workers complete their active turn. ' +
-      'Returns per-worker results, responses, git changedFiles/diffStat, token usage, and stillRunning names.',
+      'Single calls automatically chunk at <=110s to stay safely under MCP tool-call timeouts and return runningDetails (currentStep, toolCallCount, tokens, recentTools) alongside stillRunning names.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -102,26 +102,55 @@ const TOOLS = [
           type: 'integer',
           minimum: 5000,
           maximum: 1800000,
-          description: 'Maximum milliseconds to wait before returning partial progress.',
+          description: 'Maximum milliseconds to wait before returning partial progress (capped at 110s per MCP call).',
         },
       },
       additionalProperties: false,
     },
   },
   {
-    name: 'subagent_message',
+    name: 'subagent_inspect',
     description:
-      'Send a follow-up prompt to an existing waiting worker, preserving its full conversation history and worktree state.',
+      'Peek into a running or settled worker to inspect its recent tool calls, current step, live token usage, changed files, and latest response/reasoning tail without interrupting it.',
     inputSchema: {
       type: 'object',
       properties: {
         name: {
           type: 'string',
-          description: 'Roster name of the waiting worker.',
+          description: 'Roster name (or worker ID) of the worker to inspect.',
+        },
+        maxTools: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 20,
+          default: 8,
+          description: 'Maximum number of recent tool calls to include (default 8).',
+        },
+      },
+      required: ['name'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'subagent_message',
+    description:
+      'Send a follow-up prompt to an existing waiting worker, preserving its full conversation history and worktree state. ' +
+      'Set steer: true to cancel a currently running worker turn and immediately redirect it on the same session/worktree.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Roster name of the worker.',
         },
         message: {
           type: 'string',
-          description: 'Follow-up instruction or feedback for the worker.',
+          description: 'Follow-up instruction or steering guidance for the worker.',
+        },
+        steer: {
+          type: 'boolean',
+          default: false,
+          description: 'When true and the worker is currently running, cancel its active turn and redirect it with this message.',
         },
         wait: {
           type: 'boolean',
@@ -311,6 +340,7 @@ async function handleMessage(msg) {
     let action;
     if (toolName === 'subagent_spawn') action = 'spawn';
     else if (toolName === 'subagent_wait') action = 'wait';
+    else if (toolName === 'subagent_inspect') action = 'inspect';
     else if (toolName === 'subagent_message') action = 'message';
     else if (toolName === 'subagent_board') action = 'board';
     else if (toolName === 'subagent_kill') action = 'kill';

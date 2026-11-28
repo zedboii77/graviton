@@ -23,6 +23,7 @@ import {
   type OpenAiModelConfig,
   type OpenAiProviderPublicConfig,
   type ReasoningEffort,
+  type TokenUsage,
 } from '@graviton/shared';
 import {
   buildGeminiWebSearchResponse,
@@ -1533,12 +1534,18 @@ export function convertOpenAiResponseToGemini(
     }
   }
   if (Array.isArray(msg.tool_calls)) {
+    const batchPrefix = randomBytes(4).toString('hex');
+    const seenIds = new Set<string>();
     let idx = 1;
     for (const tc of msg.tool_calls as Array<Record<string, unknown>>) {
       const fn = (tc.function ?? {}) as Record<string, unknown>;
       const name = typeof fn.name === 'string' ? fn.name : '';
       if (!name) continue;
-      const id = typeof tc.id === 'string' && tc.id ? tc.id : `call_${idx++}`;
+      let id = typeof tc.id === 'string' && tc.id.trim() ? tc.id.trim() : `call_${batchPrefix}_${idx++}`;
+      if (seenIds.has(id)) {
+        id = `${id}_${batchPrefix}_${idx++}`;
+      }
+      seenIds.add(id);
       const rawArgs =
         typeof fn.arguments === 'string'
           ? fn.arguments
@@ -1596,6 +1603,7 @@ export function createOpenAiStreamTranslator(opts?: OpenAiResponseTranslateOptio
   let lastFinishReason: string | undefined;
   let lastUsage: Record<string, number> | undefined;
   let fallbackCallIdx = 1;
+  const callIdPrefix = randomBytes(4).toString('hex');
 
   const flushToolCalls = (finishReason?: string, usageMetadata?: Record<string, number>) => {
     if (flushedTools || toolBuffers.length === 0) return null;
@@ -1603,12 +1611,18 @@ export function createOpenAiStreamTranslator(opts?: OpenAiResponseTranslateOptio
     const sorted = [...toolBuffers].sort(
       (a, b) => a.sortIndex - b.sortIndex || a.order - b.order,
     );
+    const seenIds = new Set<string>();
     const parts: GeminiPart[] = sorted
       .map((buf): GeminiPart | null => {
         if (!buf.name) return null;
+        let id = buf.id ? buf.id : `call_${callIdPrefix}_${fallbackCallIdx++}`;
+        if (seenIds.has(id)) {
+          id = `${id}_${callIdPrefix}_${fallbackCallIdx++}`;
+        }
+        seenIds.add(id);
         return {
           functionCall: {
-            id: buf.id || `call_${fallbackCallIdx++}`,
+            id,
             name: buf.name,
             args: safeParseToolArgs(
               buf.arguments,
@@ -1663,13 +1677,19 @@ export function createOpenAiStreamTranslator(opts?: OpenAiResponseTranslateOptio
       const first = choices[0];
 
       if (!first) {
-        // Usage-only trailing chunk (OpenAI `stream_options.include_usage`)
+        // Usage-only trailing chunk (OpenAI `stream_options.include_usage`).
+        // Avoid emitting a synthetic empty candidate after a terminal finishReason (especially after tool_calls)
+        // so agy's step executor never interprets it as an unexpected extra planner response.
         if (usageMetadata) {
           emittedUsage = true;
-          out.push({
-            candidates: [{ content: { role: 'model', parts: [] } }],
-            usageMetadata,
-          });
+          out.push(
+            emittedFinishReason
+              ? { usageMetadata }
+              : {
+                  candidates: [{ content: { role: 'model', parts: [] } }],
+                  usageMetadata,
+                },
+          );
         }
         return out;
       }
@@ -1719,7 +1739,16 @@ export function createOpenAiStreamTranslator(opts?: OpenAiResponseTranslateOptio
 
           let slot: number | undefined;
           if (tcId && idToSlot.has(tcId)) {
-            slot = idToSlot.get(tcId);
+            const matchedSlot = idToSlot.get(tcId)!;
+            if (!hasExplicitIndex || toolBuffers[matchedSlot]!.sortIndex === rawIndex) {
+              slot = matchedSlot;
+            } else {
+              // Gateway reused the same `id` across distinct `index` entries; allocate a new slot
+              // so `flushToolCalls` deduplicates its ID instead of merging arguments.
+              slot = toolBuffers.length;
+              toolBuffers.push({ sortIndex: rawIndex, order: slot, id: tcId, name: '', arguments: '' });
+              indexToSlot.set(rawIndex, slot);
+            }
           } else if (hasExplicitIndex && indexToSlot.has(rawIndex)) {
             const existingSlot = indexToSlot.get(rawIndex)!;
             const existingBuf = toolBuffers[existingSlot];
@@ -1763,7 +1792,7 @@ export function createOpenAiStreamTranslator(opts?: OpenAiResponseTranslateOptio
         parts.push(...thinkParser.flush());
       }
 
-      if (parts.length > 0) {
+      if (parts.length > 0 && !emittedFinishReason) {
         const hasPendingTools = toolBuffers.length > 0 && !flushedTools;
         const emitFinishHere = !hasPendingTools && Boolean(finishReason);
         const emitUsageHere = !hasPendingTools && Boolean(usageMetadata);
@@ -1780,7 +1809,7 @@ export function createOpenAiStreamTranslator(opts?: OpenAiResponseTranslateOptio
         });
       }
 
-      if (finishReason) {
+      if (finishReason && !emittedFinishReason) {
         const flushed = flushToolCalls(finishReason, usageMetadata);
         if (flushed) {
           out.push(flushed);
@@ -2234,9 +2263,31 @@ function extractUpstreamErrorMessage(rawBody: string, status: number): string {
   return clean || `Upstream OpenAI-compatible provider returned HTTP ${status}`;
 }
 
+function usageMetadataToTokenUsage(meta: unknown): TokenUsage | undefined {
+  if (!meta || typeof meta !== 'object') return undefined;
+  const u = meta as Record<string, unknown>;
+  const promptTokens = typeof u.promptTokenCount === 'number' && Number.isFinite(u.promptTokenCount) ? Math.max(0, Math.round(u.promptTokenCount)) : 0;
+  const cacheReadTokens = typeof u.cachedContentTokenCount === 'number' && Number.isFinite(u.cachedContentTokenCount) ? Math.max(0, Math.round(u.cachedContentTokenCount)) : 0;
+  const inputTokens = Math.max(0, promptTokens - cacheReadTokens);
+  const outputTokens = typeof u.candidatesTokenCount === 'number' && Number.isFinite(u.candidatesTokenCount) ? Math.max(0, Math.round(u.candidatesTokenCount)) : 0;
+  const thinkingTokens = typeof u.thoughtsTokenCount === 'number' && Number.isFinite(u.thoughtsTokenCount) ? Math.max(0, Math.round(u.thoughtsTokenCount)) : 0;
+  const rawTotal = typeof u.totalTokenCount === 'number' && Number.isFinite(u.totalTokenCount) ? Math.max(0, Math.round(u.totalTokenCount)) : 0;
+  const totalTokens = rawTotal > 0 ? rawTotal : promptTokens + outputTokens + thinkingTokens;
+  if (totalTokens <= 0 && inputTokens <= 0 && outputTokens <= 0 && thinkingTokens <= 0) return undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    thinkingTokens,
+    cacheReadTokens,
+    totalTokens,
+  };
+}
+
 export interface OpenAiGeminiBridgeOptions {
   /** Optional custom web search runner (defaults to `executeWebSearch`; injectable for tests). */
   runWebSearch?: (query: string, opts: WebSearchRunOptions) => Promise<WebSearchResponse>;
+  /** Optional live per-step token usage callback keyed by bridge session slot ID. */
+  onSessionUsage?: (sessionId: string, usage: TokenUsage) => void;
 }
 
 export class OpenAiGeminiBridge {
@@ -2244,6 +2295,7 @@ export class OpenAiGeminiBridge {
   private readonly server: http.Server;
   private readonly sessionTargets = new Map<string, SessionModelTarget>();
   private readonly runWebSearch: (query: string, opts: WebSearchRunOptions) => Promise<WebSearchResponse>;
+  private readonly onSessionUsage?: (sessionId: string, usage: TokenUsage) => void;
   private port = 0;
   private started = false;
 
@@ -2253,6 +2305,7 @@ export class OpenAiGeminiBridge {
   ) {
     this.token = randomBytes(32).toString('hex');
     this.runWebSearch = options?.runWebSearch ?? executeWebSearch;
+    this.onSessionUsage = options?.onSessionUsage;
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
@@ -2593,6 +2646,10 @@ export class OpenAiGeminiBridge {
           nullableKeysByTool,
           toolSchemas,
         });
+        if (sessionId && this.onSessionUsage) {
+          const stepUsage = usageMetadataToTokenUsage(geminiResp.usageMetadata);
+          if (stepUsage) this.onSessionUsage(sessionId, stepUsage);
+        }
         if (isStream) {
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
@@ -2619,8 +2676,18 @@ export class OpenAiGeminiBridge {
         });
       };
 
+      let latestStreamUsage: TokenUsage | undefined;
+      const emitStreamUsageOnce = () => {
+        if (!sessionId || !this.onSessionUsage || !latestStreamUsage) return;
+        const payload = latestStreamUsage;
+        latestStreamUsage = undefined;
+        this.onSessionUsage(sessionId, payload);
+      };
+
       const writeGeminiChunks = (chunks: Array<Record<string, unknown>>): boolean => {
         for (const chunk of chunks) {
+          const parsedUsage = usageMetadataToTokenUsage(chunk.usageMetadata);
+          if (parsedUsage) latestStreamUsage = parsedUsage;
           if (chunk.error && typeof chunk.error === 'object') {
             const errObj = chunk.error as { code?: number; message?: string };
             if (!sseHeadersSent) {
@@ -2680,8 +2747,10 @@ export class OpenAiGeminiBridge {
       }
 
       if (writeGeminiChunks(translator.finish())) {
+        emitStreamUsageOnce();
         return;
       }
+      emitStreamUsageOnce();
 
       if (!res.writableEnded) {
         ensureSseHeaders();

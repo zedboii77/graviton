@@ -249,7 +249,13 @@ export const SubagentCard = React.memo(function SubagentCard({
 
           <span className="oc-act-label sw-worker-name">{workerTitle}</span>
 
-          {modelChip && <span className="sw-chip sw-chip-model">{modelChip}</span>}
+          {modelChip && (
+            <span
+              className={`sw-chip sw-chip-model${sa.modelProvider === 'google' || /^google\b/i.test(sa.providerName || '') ? ' sw-chip-google' : ''}`}
+            >
+              {modelChip}
+            </span>
+          )}
 
           {sa.workspaceMode === 'worktree' && sa.worktreeBranch && (
             <span className="sw-chip sw-chip-branch" title={sa.worktreePath || sa.worktreeBranch}>
