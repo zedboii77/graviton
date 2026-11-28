@@ -740,6 +740,20 @@ export function App() {
             pt.finishedAt === nt.finishedAt &&
             pt.plan === nt.plan &&
             pt.subagents.length === nt.subagents.length &&
+            pt.subagents.every((psa, idx) => {
+              const nsa = nt.subagents[idx];
+              return (
+                Boolean(nsa) &&
+                psa.id === nsa.id &&
+                psa.status === nsa.status &&
+                psa.currentStep === nsa.currentStep &&
+                psa.summary === nsa.summary &&
+                psa.toolCallCount === nsa.toolCallCount &&
+                psa.finishedAt === nsa.finishedAt &&
+                psa.worktreeBranch === nsa.worktreeBranch &&
+                psa.usage?.totalTokens === nsa.usage?.totalTokens
+              );
+            }) &&
             mergedToolCalls === pt.toolCalls
           ) {
             return pt;
@@ -1385,6 +1399,9 @@ export function App() {
             });
             return changed ? { ...prev, [s.id]: { ...s, turns } } : prev;
           });
+          break;
+        }
+        case 'subagent:board': {
           break;
         }
         case 'permission:requested': {
@@ -3166,6 +3183,7 @@ export function App() {
               initialTab={settingsTab}
               onClose={handleCloseSettings}
               runtime={runtime}
+              onRuntimeChange={setRuntime}
               updatesStatus={updatesStatus}
               onUpdatesStatusChange={setUpdatesStatus}
               cliSettings={cliSettings}

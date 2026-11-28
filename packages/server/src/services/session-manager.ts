@@ -9,12 +9,15 @@ import {
   type MessageSearchHit,
   type MessageTurn,
   type PermissionOption,
+  type PermissionRequest,
   type QueuedPrompt,
   type QuoteContext,
   type ReasoningEffort,
   type ServerEvent,
   type Session,
   type SessionSummary,
+  type SubagentActivity,
+  type SubagentUsageRecord,
   type ThinkingBlock,
   type TokenUsage,
   type ToolCallDetails,
@@ -233,16 +236,31 @@ function extractDeletedSessionStats(s: Session): DeletedSessionStatsRecord | nul
     totalTokens: s.cumulativeUsage?.totalTokens ?? 0,
   };
 
-  // Skip recording completely empty sessions (no prompts, tool calls, or token usage)
-  if (turns === 0 && toolCalls === 0 && usage.totalTokens === 0) {
-    return null;
-  }
-
   const remainder = usage.totalTokens - turnTokenSum;
   if (remainder > 0) {
     ensureModel(s.model).tokens += remainder;
     const fallbackDate = new Date(s.updatedAt || s.createdAt).toISOString().slice(0, 10);
     ensureDay(fallbackDate).tokens += remainder;
+  }
+
+  for (const sub of s.subagentUsage ?? []) {
+    toolCalls += sub.toolCalls;
+    usage.inputTokens += sub.inputTokens;
+    usage.outputTokens += sub.outputTokens;
+    usage.thinkingTokens += sub.thinkingTokens;
+    usage.cacheReadTokens += sub.cacheReadTokens;
+    usage.totalTokens += sub.totalTokens;
+    const mEntry = ensureModel(sub.model);
+    mEntry.turns += 1;
+    mEntry.tokens += sub.totalTokens;
+    const dateKey = new Date(sub.timestamp).toISOString().slice(0, 10);
+    const dEntry = ensureDay(dateKey);
+    dEntry.tokens += sub.totalTokens;
+  }
+
+  // Skip recording completely empty sessions (no prompts, tool calls, or token usage)
+  if (turns === 0 && toolCalls === 0 && usage.totalTokens === 0) {
+    return null;
   }
 
   return {
@@ -262,12 +280,15 @@ export interface SessionManagerOptions {
   getDefaultModel?: () => { model?: string; effort?: ReasoningEffort };
   getModelContextWindow?: (modelId: string) => number | undefined;
   getWorkspaceNote?: (workspaceId: string) => Promise<string | undefined> | string | undefined;
+  getSubagentGuidance?: (session: Session) => string | undefined;
   onModeChanged?: (
     session: Session,
     prevMode: ExecutionMode,
     nextMode: ExecutionMode,
   ) => Promise<void> | void;
   onModelContextWindow?: (modelId: string, contextWindow: number) => void;
+  onTurnCanceled?: (sessionId: string) => Promise<void> | void;
+  onSessionDeleted?: (sessionId: string) => Promise<void> | void;
 }
 
 export class SessionManager {
@@ -907,6 +928,27 @@ export class SessionManager {
       if (remainder > 0) {
         sessionModelEntry.tokens += remainder;
       }
+
+      for (const sub of s.subagentUsage ?? []) {
+        inputTokens += sub.inputTokens;
+        outputTokens += sub.outputTokens;
+        thinkingTokens += sub.thinkingTokens;
+        cacheReadTokens += sub.cacheReadTokens;
+        totalTokens += sub.totalTokens;
+        totalToolCalls += sub.toolCalls;
+        wsEntry.tokens += sub.totalTokens;
+
+        const mEntry = ensureModel(sub.model);
+        mEntry.sessionIds.add(s.id);
+        mEntry.turns += 1;
+        mEntry.tokens += sub.totalTokens;
+
+        const dateKey = new Date(sub.timestamp).toISOString().slice(0, 10);
+        const dayEntry = dayMap.get(dateKey);
+        if (dayEntry) {
+          dayEntry.tokens += sub.totalTokens;
+        }
+      }
     }
 
     for (const r of deletedFiltered) {
@@ -985,6 +1027,7 @@ export class SessionManager {
   async delete(sessionId: string): Promise<boolean> {
     const session = this.sessions.get(sessionId);
     if (!session) return false;
+    await Promise.resolve(this.options?.onSessionDeleted?.(sessionId)).catch(() => undefined);
     await this.getDriver().closeSession(sessionId);
     this.clearSessionDeltas(sessionId);
 
@@ -1325,6 +1368,10 @@ export class SessionManager {
         // Non-fatal: never block a prompt turn if reading workspace notes fails
       }
     }
+    const subagentGuidance = this.options?.getSubagentGuidance?.(session);
+    if (subagentGuidance) {
+      systemPromptParts.push(subagentGuidance);
+    }
     const systemPromptAppend =
       systemPromptParts.length > 0 ? systemPromptParts.join('\n\n') : undefined;
 
@@ -1473,21 +1520,7 @@ export class SessionManager {
         },
         onPermissionRequest: (request) => {
           this.flushDelta(session.id, assistantTurn.id);
-          session.status = 'waiting_permission';
-          session.pendingPermissions.push(request);
-          this.emitPatch(session, {
-            status: session.status,
-            pendingPermissions: session.pendingPermissions,
-          });
-          this.broadcast({
-            type: 'permission:requested',
-            sessionId: session.id,
-            permission: request,
-          });
-
-          return new Promise((resolve, reject) => {
-            this.pendingPermissions.set(request.id, { resolve, reject });
-          });
+          return this.requestPermission(session.id, request);
         },
         onTurnComplete: (result) => {
           closeThinkingBlock();
@@ -1584,6 +1617,94 @@ export class SessionManager {
     );
   }
 
+  getActiveAssistantTurnId(sessionId: string): string | undefined {
+    const session = this.sessions.get(sessionId);
+    if (!session) return undefined;
+    for (let i = session.turns.length - 1; i >= 0; i -= 1) {
+      const t = session.turns[i];
+      if (t && t.role === 'assistant' && t.status === 'streaming') return t.id;
+    }
+    for (let i = session.turns.length - 1; i >= 0; i -= 1) {
+      const t = session.turns[i];
+      if (t && t.role === 'assistant') return t.id;
+    }
+    return undefined;
+  }
+
+  upsertSubagentActivity(
+    sessionId: string,
+    subagent: SubagentActivity,
+    turnId?: string,
+  ): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    const targetTurnId = turnId ?? this.getActiveAssistantTurnId(sessionId);
+    const turn = targetTurnId
+      ? session.turns.find((t) => t.id === targetTurnId)
+      : undefined;
+    if (!turn) return;
+
+    const idx = turn.subagents.findIndex((s) => s.id === subagent.id);
+    let normalized = subagent;
+    if (idx >= 0) {
+      normalized = { ...subagent, startedAt: turn.subagents[idx]!.startedAt };
+      turn.subagents[idx] = normalized;
+    } else {
+      this.flushDelta(session.id, turn.id);
+      turn.subagents.push(normalized);
+    }
+
+    if (
+      normalized.status === 'waiting' ||
+      normalized.status === 'done' ||
+      normalized.status === 'error' ||
+      normalized.status === 'canceled'
+    ) {
+      this.scheduleSave(session.id);
+    }
+
+    this.broadcast({
+      type: 'subagent:update',
+      sessionId: session.id,
+      turnId: turn.id,
+      subagent: normalized,
+    });
+  }
+
+  recordSubagentUsage(sessionId: string, record: SubagentUsageRecord): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    if (!session.subagentUsage) session.subagentUsage = [];
+    session.subagentUsage.push(record);
+    this.scheduleSave(session.id);
+  }
+
+  requestPermission(
+    sessionId: string,
+    request: PermissionRequest,
+  ): Promise<{ optionId: string; kind: PermissionOption['kind'] }> {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return Promise.reject(new Error(`Session ${sessionId} not found`));
+    }
+    this.flushSessionDeltas(sessionId);
+    session.status = 'waiting_permission';
+    session.pendingPermissions.push(request);
+    this.emitPatch(session, {
+      status: session.status,
+      pendingPermissions: session.pendingPermissions,
+    });
+    this.broadcast({
+      type: 'permission:requested',
+      sessionId: session.id,
+      permission: request,
+    });
+
+    return new Promise((resolve, reject) => {
+      this.pendingPermissions.set(request.id, { resolve, reject });
+    });
+  }
+
   resolvePermission(sessionId: string, permissionId: string, optionId: string): boolean {
     const session = this.sessions.get(sessionId);
     if (!session) return false;
@@ -1631,6 +1752,7 @@ export class SessionManager {
     }
 
     this.flushSessionDeltas(sessionId);
+    await Promise.resolve(this.options?.onTurnCanceled?.(sessionId)).catch(() => undefined);
     await this.getDriver().cancelTurn(sessionId);
     session.status = 'idle';
     this.emitPatch(session, {

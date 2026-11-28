@@ -23,6 +23,11 @@ import type {
   Session,
   SessionSummary,
   SkillDescriptor,
+  SubagentActivity,
+  SubagentBoardEntry,
+  SubagentBridgeConfig,
+  SubagentBridgeStatus,
+  SubagentWorkerDetail,
   ToolCallDetails,
   UpdateSettings,
   UpdatesStatus,
@@ -189,6 +194,34 @@ export const api = {
       {
         method: 'POST',
         body: JSON.stringify({ ...(payload ?? {}), detailed: true }),
+      },
+    ),
+
+  // Custom-provider Subagent Bridge (/cswarm)
+  getSubagentConfig: () => request<SubagentBridgeStatus>('/api/runtime/subagents'),
+  saveSubagentConfig: (config: SubagentBridgeConfig) =>
+    request<SubagentBridgeStatus & { runtime: RuntimeStatus }>('/api/runtime/subagents', {
+      method: 'PUT',
+      body: JSON.stringify(config),
+    }),
+  listSessionSubagents: (sessionId: string) =>
+    request<{ title?: string; entries: SubagentBoardEntry[]; workers: SubagentActivity[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/subagents`,
+    ),
+  getSubagentWorkerDetail: (sessionId: string, workerId: string) =>
+    request<SubagentWorkerDetail>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(workerId)}`,
+    ),
+  killSubagentWorker: (
+    sessionId: string,
+    workerId: string,
+    opts?: { removeWorktree?: boolean; deleteBranch?: boolean },
+  ) =>
+    request<{ ok: boolean; worker: SubagentActivity }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(workerId)}/kill`,
+      {
+        method: 'POST',
+        body: JSON.stringify(opts ?? {}),
       },
     ),
 

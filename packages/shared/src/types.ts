@@ -195,6 +195,62 @@ export interface ToolCallDetails {
   error?: { type: string; message: string };
 }
 
+export type SubagentWorkspaceMode = 'inherit' | 'worktree';
+
+export interface SubagentPreset {
+  /** Short slug used by coordinator in tool calls, e.g. "coder", "researcher", "reviewer". */
+  id: string;
+  /** Human-readable label shown in Settings & UI badges. */
+  label: string;
+  /** Custom provider model ID from openaiProvider.modelCatalog (no "openai:" prefix). */
+  model: string;
+  /** Optional reasoning effort forwarded to OpenAiGeminiBridge. */
+  effort?: ReasoningEffort;
+  /** Default workspace mode when coordinator spawns this preset. */
+  workspace: SubagentWorkspaceMode;
+  /** Optional standing instructions appended to this worker's system prompt. */
+  systemPrompt?: string;
+}
+
+export interface SubagentBridgeConfig {
+  /** Master toggle to attach graviton-subagents MCP + coordinator guidance. */
+  enabled: boolean;
+  /** Default custom model used when coordinator omits `preset`. */
+  defaultModel: string;
+  /** Default reasoning effort for `defaultModel`. */
+  defaultEffort?: ReasoningEffort;
+  /** Default workspace isolation when coordinator omits `workspace`. */
+  defaultWorkspace: SubagentWorkspaceMode;
+  /** Named specialist role presets (strictly enforced: Presets + Default only). */
+  presets: SubagentPreset[];
+  /** Max concurrently running workers per parent session (default: 4, range: 1–8). */
+  maxConcurrent: number;
+  /** Default timeout for `subagent_wait` in ms (default: 300_000 = 5 min, max: 1_800_000). */
+  defaultTimeoutMs: number;
+  /** Automatically close idle workers & remove worktrees when parent session closes. */
+  autoCleanup: boolean;
+}
+
+export interface SubagentBridgeStatus {
+  config: SubagentBridgeConfig;
+  providerReady: boolean;
+  providerName?: string;
+  providerIssue?: string;
+  availableModels: Array<{
+    id: string;
+    label: string;
+    efforts: ReasoningEffort[];
+    defaultEffort: ReasoningEffort;
+  }>;
+}
+
+export interface SubagentBoardEntry {
+  id: string;
+  author: string;
+  message: string;
+  createdAt: number;
+}
+
 export interface SubagentActivity {
   id: string;
   typeName: string;
@@ -206,6 +262,60 @@ export interface SubagentActivity {
   logUri?: string;
   startedAt: number;
   finishedAt?: number;
+
+  // --- Custom-provider bridge metadata (optional) ---
+  /** True when managed by Graviton's SubagentBridgeService. */
+  managed?: boolean;
+  /** Roster name, e.g. "coder-1". */
+  workerName?: string;
+  /** Custom provider display name, e.g. "ZCoding". */
+  providerName?: string;
+  /** Matched preset ID, e.g. "coder", or "default". */
+  presetId?: string;
+  /** Reasoning effort applied to this worker. */
+  effort?: ReasoningEffort;
+  workspaceMode?: SubagentWorkspaceMode;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  /** Live human-readable current action, e.g. "Running npm test". */
+  currentStep?: string;
+  toolCallCount?: number;
+  usage?: TokenUsage;
+  error?: string;
+  hasTranscript?: boolean;
+}
+
+export interface SubagentWorkerTurn {
+  prompt: string;
+  response: string;
+  thinking?: string;
+  toolCalls: ToolCallItem[];
+  startedAt: number;
+  finishedAt?: number;
+  status: 'running' | 'done' | 'error' | 'canceled';
+  error?: string;
+  usage?: TokenUsage;
+}
+
+export interface SubagentWorkerDetail {
+  worker: SubagentActivity;
+  turns: SubagentWorkerTurn[];
+  gitSummary?: {
+    branch?: string;
+    changedFiles: string[];
+    diffStat?: string;
+  };
+}
+
+export interface SubagentUsageRecord {
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
+  toolCalls: number;
+  timestamp: number;
 }
 
 export interface PermissionOption {
@@ -343,6 +453,8 @@ export interface Session {
   /** Live context-window occupancy reported by ACP `usage_update`. */
   contextUsage?: ContextUsage;
   cumulativeUsage: TokenUsage;
+  /** Per-turn usage records attributed to managed custom-provider subagent workers. */
+  subagentUsage?: SubagentUsageRecord[];
   numTurns: number;
   parentSessionId?: string;
   createdAt: number;
@@ -422,6 +534,8 @@ export interface RuntimeStatus {
   gcpLocation?: string;
   /** Non-secret OpenAI-compatible provider settings when using the localhost Gemini→OpenAI bridge. */
   openaiProvider?: OpenAiProviderPublicConfig;
+  /** Custom-provider subagent bridge (/cswarm) settings. */
+  subagentBridge?: SubagentBridgeConfig;
   /** Why the configured sign-in method cannot start yet (missing key, project, ...). */
   authConfigIssue?: string;
   /** Isolated agy profile directory owned by Graviton for the active profile. */
@@ -591,6 +705,7 @@ export type ServerEvent =
     }
   | { type: 'tool:update'; sessionId: string; turnId: string; toolCall: ToolCallItem }
   | { type: 'subagent:update'; sessionId: string; turnId: string; subagent: SubagentActivity }
+  | { type: 'subagent:board'; sessionId: string; title?: string; entries: SubagentBoardEntry[] }
   | { type: 'permission:requested'; sessionId: string; permission: PermissionRequest }
   | { type: 'permission:resolved'; sessionId: string; permissionId: string; optionId: string }
   | { type: 'secret:requested'; request: PendingSecretRequest }

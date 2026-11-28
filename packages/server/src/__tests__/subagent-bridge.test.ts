@@ -1,0 +1,932 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import type {
+  ExecutionMode,
+  PermissionOption,
+  PermissionRequest,
+  ReasoningEffort,
+  SubagentActivity,
+  SubagentBoardEntry,
+  SubagentBridgeConfig,
+  SubagentUsageRecord,
+} from '@graviton/shared';
+import type { CliDriver, DriverCallbacks, DriverSessionConfig } from '../drivers/types.js';
+import { startServer } from '../index.js';
+import {
+  prepareAgyProfile,
+  resolveAgyProfile,
+  writeProfileSettings,
+  type AgyAuthConfig,
+} from '../services/agy-profile.js';
+import type { OpenAiProviderConfig } from '../services/openai-bridge.js';
+import {
+  SubagentBridgeService,
+  SubagentMcpBridge,
+  WorktreeManager,
+  isSubagentSlotId,
+  validateSubagentBridgeConfig,
+} from '../services/subagent-bridge.js';
+import { SessionManager } from '../services/session-manager.js';
+import { writeFakeAgy } from './fake-agy.js';
+
+const execFileAsync = promisify(execFile);
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SHIM_PATH = path.resolve(HERE, '../../subagent-mcp-shim.mjs');
+
+async function makeTempDir(prefix: string): Promise<string> {
+  return fs.mkdtemp(path.join(os.tmpdir(), prefix));
+}
+
+async function initGitRepo(dir: string): Promise<void> {
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: dir });
+  await fs.writeFile(path.join(dir, 'README.md'), '# Test Repo\n', 'utf8');
+  await execFileAsync('git', ['add', 'README.md'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'Initial commit'], { cwd: dir });
+}
+
+interface MockPromptCall {
+  config: DriverSessionConfig;
+  prompt: string;
+  callbacks: DriverCallbacks;
+  canceled: boolean;
+  resolveTurn?: () => void;
+}
+
+class MockSubagentDriver implements CliDriver {
+  readonly calls: MockPromptCall[] = [];
+  readonly closedSessions: string[] = [];
+  readonly canceledSessions: string[] = [];
+  readonly updatedConfigs: Array<{
+    sessionId: string;
+    patch: { model?: string; effort?: ReasoningEffort; mode?: ExecutionMode };
+  }> = [];
+
+  constructor(
+    private readonly handler: (call: MockPromptCall) => Promise<void>,
+  ) {}
+
+  async sendPrompt(
+    config: DriverSessionConfig,
+    prompt: string,
+    _attachments: string[] | undefined,
+    callbacks: DriverCallbacks,
+  ): Promise<void> {
+    const call: MockPromptCall = { config, prompt, callbacks, canceled: false };
+    this.calls.push(call);
+    await this.handler(call);
+  }
+
+  async cancelTurn(sessionId: string): Promise<void> {
+    this.canceledSessions.push(sessionId);
+    for (const c of this.calls) {
+      if (c.config.sessionId === sessionId) {
+        c.canceled = true;
+        c.resolveTurn?.();
+      }
+    }
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    this.closedSessions.push(sessionId);
+  }
+
+  async updateSessionConfig(
+    sessionId: string,
+    patch: { model?: string; effort?: ReasoningEffort; mode?: ExecutionMode },
+  ): Promise<void> {
+    this.updatedConfigs.push({ sessionId, patch });
+  }
+
+  async dispose(): Promise<void> {
+    // noop
+  }
+}
+
+function makeOpenAiConfig(): OpenAiProviderConfig {
+  return {
+    enabled: true,
+    name: 'ZCoding',
+    baseUrl: 'https://api.example.com/v1',
+    model: 'deepseek-v4.1-flash-sg',
+    models: ['deepseek-v4.1-flash-sg', 'glm-5.3-flash', 'hy4flash-free'],
+    modelCatalog: [
+      {
+        id: 'deepseek-v4.1-flash-sg',
+        label: 'DeepSeek V4.1 Flash',
+        visible: true,
+        efforts: ['low', 'medium', 'high', 'max'],
+        defaultEffort: 'high',
+      },
+      {
+        id: 'glm-5.3-flash',
+        label: 'GLM 5.3 Flash',
+        visible: true,
+        efforts: ['low', 'medium', 'high'],
+        defaultEffort: 'medium',
+      },
+      {
+        id: 'hy4flash-free',
+        label: 'HY4 Flash',
+        visible: true,
+        efforts: ['medium', 'high'],
+        defaultEffort: 'high',
+      },
+    ],
+    apiKey: 'sk-test-secret-never-leaks',
+  };
+}
+
+function makeBridgeConfig(overrides?: Partial<SubagentBridgeConfig>): SubagentBridgeConfig {
+  return {
+    enabled: true,
+    defaultModel: 'deepseek-v4.1-flash-sg',
+    defaultEffort: 'high',
+    defaultWorkspace: 'worktree',
+    presets: [
+      {
+        id: 'coder',
+        label: 'Coder',
+        model: 'deepseek-v4.1-flash-sg',
+        effort: 'max',
+        workspace: 'worktree',
+        systemPrompt: 'Implement cleanly and run tests.',
+      },
+      {
+        id: 'researcher',
+        label: 'Researcher',
+        model: 'glm-5.3-flash',
+        effort: 'medium',
+        workspace: 'inherit',
+        systemPrompt: 'Explore read-only.',
+      },
+    ],
+    maxConcurrent: 4,
+    defaultTimeoutMs: 60_000,
+    autoCleanup: true,
+    ...overrides,
+  };
+}
+
+async function postBridge(
+  url: string,
+  token: string | undefined,
+  route: string,
+  body: Record<string, unknown>,
+): Promise<{ status: number; data: Record<string, unknown> }> {
+  const res = await fetch(`${url}${route}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+  const data = (await res.json()) as Record<string, unknown>;
+  return { status: res.status, data };
+}
+
+test('SubagentMcpBridge enforces Bearer auth, method checks, and recursion guard', async () => {
+  const tmp = await makeTempDir('graviton-sub-auth-');
+  const driver = new MockSubagentDriver(async (call) => {
+    call.callbacks.onTextDelta('done');
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+  const cfg = makeBridgeConfig();
+  const oai = makeOpenAiConfig();
+  const service = new SubagentBridgeService({
+    dataDir: tmp,
+    getConfig: () => cfg,
+    getOpenAiConfig: () => oai,
+    getDriver: () => driver,
+    setSessionTarget: () => {},
+    clearSessionTarget: () => {},
+    getParentSession: (id) => ({ id, cwd: tmp, mode: 'auto', activeTurnId: 'turn-1' }),
+    onSubagentUpdate: () => {},
+    onBoardUpdate: () => {},
+    requestParentPermission: async () => ({ optionId: 'allow_once', kind: 'allow_once' }),
+  });
+  const bridge = new SubagentMcpBridge(service);
+  await bridge.start();
+  try {
+    // Missing token -> 401
+    const noAuth = await postBridge(bridge.getUrl(), undefined, '/mcp/subagent/board', {
+      sessionId: 'parent-1',
+      input: { action: 'status' },
+    });
+    assert.equal(noAuth.status, 401);
+
+    // Wrong token -> 401
+    const badAuth = await postBridge(bridge.getUrl(), 'wrong-token', '/mcp/subagent/board', {
+      sessionId: 'parent-1',
+      input: { action: 'status' },
+    });
+    assert.equal(badAuth.status, 401);
+
+    // GET -> 405
+    const getRes = await fetch(`${bridge.getUrl()}/mcp/subagent/board`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${bridge.token}` },
+    });
+    assert.equal(getRes.status, 405);
+
+    // Recursion guard: sub: session rejected with 403 and isAvailableForSession is false
+    assert.equal(isSubagentSlotId('sub:parent-1:coder:abcd'), true);
+    assert.equal(service.isAvailableForSession('sub:parent-1:coder:abcd'), false);
+    assert.equal(service.getCoordinatorGuidance('sub:parent-1:coder:abcd'), undefined);
+    assert.equal(service.isAvailableForSession('parent-1'), true);
+    assert.ok(service.getCoordinatorGuidance('parent-1')?.includes('graviton-subagents'));
+
+    const nested = await postBridge(bridge.getUrl(), bridge.token, '/mcp/subagent/spawn', {
+      sessionId: 'sub:parent-1:coder:abcd',
+      cwd: tmp,
+      input: { workers: [{ name: 'child', brief: 'nope' }] },
+    });
+    assert.equal(nested.status, 403);
+  } finally {
+    await service.dispose();
+    await bridge.close();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Strict Presets + Default only policy rejects unknown presets and raw model overrides', async () => {
+  const tmp = await makeTempDir('graviton-sub-policy-');
+  const driver = new MockSubagentDriver(async (call) => {
+    call.callbacks.onTextDelta('ok');
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+  const cfg = makeBridgeConfig({ defaultWorkspace: 'inherit' });
+  const oai = makeOpenAiConfig();
+  const targets = new Map<string, { model: string; effort?: ReasoningEffort }>();
+  const service = new SubagentBridgeService({
+    dataDir: tmp,
+    getConfig: () => cfg,
+    getOpenAiConfig: () => oai,
+    getDriver: () => driver,
+    setSessionTarget: (sid, t) => targets.set(sid, t),
+    clearSessionTarget: (sid) => targets.delete(sid),
+    getParentSession: (id) => ({ id, cwd: tmp, mode: 'auto', activeTurnId: 'turn-1' }),
+    onSubagentUpdate: () => {},
+    onBoardUpdate: () => {},
+    requestParentPermission: async () => ({ optionId: 'allow_once', kind: 'allow_once' }),
+  });
+
+  try {
+    // Raw `model` property rejected
+    await assert.rejects(
+      () =>
+        service.handleSpawn('p1', tmp, {
+          workers: [{ name: 'w1', model: 'arbitrary-model', brief: 'do work' }],
+        }),
+      /Presets \+ Default only/i,
+    );
+
+    // Unknown preset ID rejected with list of valid presets
+    await assert.rejects(
+      () =>
+        service.handleSpawn('p1', tmp, {
+          workers: [{ name: 'w1', preset: 'nonexistent', brief: 'do work' }],
+        }),
+      /Valid presets: coder, researcher/i,
+    );
+
+    // Omitting preset uses defaultModel
+    const defRes = await service.handleSpawn('p1', tmp, {
+      workers: [{ name: 'default-w', brief: 'use default' }],
+      wait: true,
+    });
+    const workers = defRes.workers as Array<{ model: string; preset: string }>;
+    assert.equal(workers[0]?.preset, 'default');
+    assert.equal(workers[0]?.model, 'deepseek-v4.1-flash-sg');
+
+    // Valid preset uses preset model + effort
+    const presetRes = await service.handleSpawn('p1', tmp, {
+      workers: [{ name: 'res-1', preset: 'researcher', brief: 'explore' }],
+      wait: true,
+    });
+    const pWorkers = presetRes.workers as Array<{ model: string; preset: string; effort: string }>;
+    assert.equal(pWorkers[0]?.preset, 'researcher');
+    assert.equal(pWorkers[0]?.model, 'glm-5.3-flash');
+    assert.equal(pWorkers[0]?.effort, 'medium');
+    assert.equal(driver.calls[1]?.config.model, 'openai:glm-5.3-flash');
+    assert.ok(!driver.calls[1]?.config.systemPromptAppend?.includes('openui-lang'));
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Parallel spawn (with sharding), wait(any/all), multi-turn message continuity, and board', async () => {
+  const tmp = await makeTempDir('graviton-sub-parallel-');
+  const gates = new Map<string, () => void>();
+  const driver = new MockSubagentDriver(async (call) => {
+    const slot = call.config.sessionId;
+    if (call.prompt.includes('SLOW')) {
+      await new Promise<void>((resolve) => {
+        gates.set(slot, resolve);
+        call.resolveTurn = resolve;
+      });
+    }
+    const reply = `Reply for ${slot}: ${call.prompt}`;
+    call.callbacks.onTextDelta(reply);
+    call.callbacks.onTurnComplete({
+      status: call.canceled ? 'canceled' : 'done',
+      usage: { inputTokens: 100, outputTokens: 50, thinkingTokens: 0, cacheReadTokens: 0, totalTokens: 150 },
+    });
+  });
+
+  const cfg = makeBridgeConfig({ defaultWorkspace: 'inherit' });
+  const oai = makeOpenAiConfig();
+  const boardEvents: Array<{ title?: string; entries: SubagentBoardEntry[] }> = [];
+  const usageRecords: SubagentUsageRecord[] = [];
+  const service = new SubagentBridgeService({
+    dataDir: tmp,
+    getConfig: () => cfg,
+    getOpenAiConfig: () => oai,
+    getDriver: () => driver,
+    setSessionTarget: () => {},
+    clearSessionTarget: () => {},
+    getParentSession: (id) => ({ id, cwd: tmp, mode: 'auto', activeTurnId: 'turn-1' }),
+    onSubagentUpdate: () => {},
+    onBoardUpdate: (_sid, title, entries) => boardEvents.push({ title, entries: [...entries] }),
+    requestParentPermission: async () => ({ optionId: 'allow_once', kind: 'allow_once' }),
+    onWorkerUsage: (_sid, rec) => usageRecords.push(rec),
+  });
+
+  try {
+    // Board title + post
+    service.handleBoard('p1', { action: 'title', title: 'Parallel Refactor' });
+    service.handleBoard('p1', { action: 'post', message: 'Use TypeScript strict mode.' });
+    assert.equal(boardEvents.length, 2);
+    const readRes = service.handleBoard('p1', { action: 'read' });
+    assert.equal(readRes.title, 'Parallel Refactor');
+    assert.equal((readRes.entries as SubagentBoardEntry[]).length, 1);
+
+    // Parallel spawn: 1 fast + 1 slow + 2 sharded tasks
+    const spawnRes = await service.handleSpawn('p1', tmp, {
+      workers: [
+        { name: 'fast', preset: 'researcher', brief: 'FAST task' },
+        { name: 'slow', preset: 'researcher', brief: 'SLOW task' },
+        { name: 'shard', preset: 'researcher', brief: 'Audit file', tasks: ['a.ts', 'b.ts'] },
+      ],
+    });
+    const spawned = spawnRes.workers as Array<{ name: string; id: string }>;
+    assert.deepEqual(
+      spawned.map((w) => w.name),
+      ['fast', 'slow', 'shard-1', 'shard-2'],
+    );
+
+    // Board note was injected into workers' initial systemPromptAppend
+    assert.ok(driver.calls[0]?.config.systemPromptAppend?.includes('Use TypeScript strict mode.'));
+
+    // wait(mode: "any") returns once fast/shards finish while slow is still running
+    const anyRes = await service.handleWait('p1', { names: ['fast', 'slow'], mode: 'any' });
+    assert.equal(anyRes.timedOut, false);
+    const anyResults = anyRes.results as Array<{ name: string; status: string }>;
+    assert.ok(anyResults.some((r) => r.name === 'fast' && r.status === 'waiting'));
+    assert.deepEqual(anyRes.stillRunning, ['slow']);
+
+    // Release slow worker and wait(mode: "all")
+    const slowId = spawned.find((w) => w.name === 'slow')!.id;
+    gates.get(slowId)?.();
+    const allRes = await service.handleWait('p1', { mode: 'all' });
+    assert.deepEqual(allRes.stillRunning, []);
+
+    // Multi-turn continuity via subagent_message reuses exact same slotId
+    const fastId = spawned.find((w) => w.name === 'fast')!.id;
+    const msgRes = await service.handleMessage('p1', {
+      name: 'fast',
+      message: 'Follow-up turn 2',
+      wait: true,
+    });
+    assert.equal(msgRes.status, 'waiting');
+    assert.equal(msgRes.turnCount, 2);
+    assert.ok(String(msgRes.response).includes('Follow-up turn 2'));
+    const fastCalls = driver.calls.filter((c) => c.config.sessionId === fastId);
+    assert.equal(fastCalls.length, 2);
+    assert.equal(fastCalls[1]?.config.systemPromptAppend, undefined);
+
+    // Worker usage attributed cleanly
+    assert.equal(usageRecords.length, 5);
+    assert.equal(usageRecords[0]?.model, 'glm-5.3-flash');
+    assert.equal(usageRecords[0]?.totalTokens, 150);
+
+    // Worker detail transcript contains both turns
+    const detail = await service.getWorkerDetail('p1', fastId);
+    assert.equal(detail?.turns.length, 2);
+    assert.equal(detail?.turns[1]?.prompt, 'Follow-up turn 2');
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Concurrent prepareAgyProfile and writeProfileSettings mutex prevents settings.json corruption', async () => {
+  const tmp = await makeTempDir('graviton-profile-mutex-');
+  const profileDir = path.join(tmp, 'agy-openai-profile');
+  const profile = resolveAgyProfile(profileDir);
+  const auth: AgyAuthConfig = {
+    authMethod: 'openai-compatible',
+    apiKey: '',
+    gcpProject: '',
+    gcpLocation: '',
+    openai: makeOpenAiConfig(),
+  };
+
+  try {
+    await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        prepareAgyProfile({ profile, auth, userHome: tmp }).then(() =>
+          writeProfileSettings(profile.settingsPath, auth, { customMarker: idx }),
+        ),
+      ),
+    );
+
+    const raw = await fs.readFile(profile.settingsPath, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    assert.deepEqual(parsed.auth, { type: 'gemini-api-key' });
+    assert.equal(typeof parsed.customMarker, 'number');
+
+    // No leftover temp files
+    const files = await fs.readdir(path.dirname(profile.settingsPath));
+    assert.deepEqual(files.filter((f) => f.includes('.tmp.')), []);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Git worktrees isolate edits, detect dirty base, capture diffStat, clean up, and reject non-git dirs', async () => {
+  const tmp = await makeTempDir('graviton-worktree-');
+  const repoDir = path.join(tmp, 'repo');
+  const nonGitDir = path.join(tmp, 'plain');
+  const dataDir = path.join(tmp, 'data');
+  await fs.mkdir(repoDir, { recursive: true });
+  await fs.mkdir(nonGitDir, { recursive: true });
+  await initGitRepo(repoDir);
+
+  // Dirty parent working tree to verify baseDirty warning
+  await fs.writeFile(path.join(repoDir, 'uncommitted.txt'), 'dirty\n', 'utf8');
+
+  const driver = new MockSubagentDriver(async (call) => {
+    // Worker modifies a file inside its isolated worktree cwd
+    await fs.writeFile(path.join(call.config.cwd, 'README.md'), '# Test Repo\nEdited by worker\n', 'utf8');
+    await fs.writeFile(path.join(call.config.cwd, 'worker-new.txt'), 'hello\n', 'utf8');
+    call.callbacks.onTextDelta('Edited files in worktree.');
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+
+  const cfg = makeBridgeConfig();
+  const oai = makeOpenAiConfig();
+  const service = new SubagentBridgeService({
+    dataDir,
+    getConfig: () => cfg,
+    getOpenAiConfig: () => oai,
+    getDriver: () => driver,
+    setSessionTarget: () => {},
+    clearSessionTarget: () => {},
+    getParentSession: (id) => ({
+      id,
+      cwd: id === 'non-git' ? nonGitDir : repoDir,
+      mode: 'auto',
+      activeTurnId: 't1',
+    }),
+    onSubagentUpdate: () => {},
+    onBoardUpdate: () => {},
+    requestParentPermission: async () => ({ optionId: 'allow_once', kind: 'allow_once' }),
+  });
+
+  try {
+    // Non-git directory rejects workspace: 'worktree' with actionable hint
+    await assert.rejects(
+      () =>
+        service.handleSpawn('non-git', nonGitDir, {
+          workers: [{ name: 'w1', preset: 'coder', brief: 'edit' }],
+        }),
+      /not a git repository.*inherit/i,
+    );
+
+    // Git repo creates isolated worktree + branch
+    const spawnRes = await service.handleSpawn('git-sess', repoDir, {
+      workers: [{ name: 'coder-1', preset: 'coder', brief: 'update readme' }],
+      wait: true,
+    });
+    const spawned = (spawnRes.workers as Array<Record<string, unknown>>)[0]!;
+    assert.equal(spawned.baseDirty, true);
+    const branch = String(spawned.worktreeBranch);
+    const wtPath = String(spawned.worktreePath);
+    assert.match(branch, /^graviton\/sub-coder-1-[a-f0-9]{6}$/);
+
+    // Main repo README was NOT modified
+    const mainReadme = await fs.readFile(path.join(repoDir, 'README.md'), 'utf8');
+    assert.equal(mainReadme, '# Test Repo\n');
+
+    // Wait results contain changedFiles & diffStat
+    const result = (spawnRes.results as Array<Record<string, unknown>>)[0]!;
+    const changed = result.changedFiles as string[];
+    assert.ok(changed.includes('README.md'));
+    assert.ok(changed.includes('worker-new.txt'));
+    assert.ok(String(result.diffStat).includes('README.md'));
+
+    // Kill with removeWorktree + deleteBranch cleans both
+    const killRes = await service.handleKill('git-sess', {
+      name: 'coder-1',
+      removeWorktree: true,
+      deleteBranch: true,
+    });
+    const killed = (killRes.killed as Array<Record<string, unknown>>)[0]!;
+    assert.equal(killed.removedWorktree, true);
+    assert.equal(killed.deletedBranch, true);
+    await assert.rejects(() => fs.access(wtPath));
+
+    const branches = await execFileAsync('git', ['branch', '--list', branch], { cwd: repoDir });
+    assert.equal(branches.stdout.trim(), '');
+
+    // Orphan pruning removes leftover worktree directory on startup
+    const wtMgr = new WorktreeManager(dataDir);
+    const orphan = await wtMgr.createWorktree('stale-sess', repoDir, 'orphan-1');
+    const pruned = await wtMgr.pruneOrphans();
+    assert.equal(pruned, 1);
+    await assert.rejects(() => fs.access(orphan.worktreePath));
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Worker permissions forward to parent queue with [worker · model] tag and parent cancel unblocks wait', async () => {
+  const tmp = await makeTempDir('graviton-sub-perm-');
+  const activities: SubagentActivity[] = [];
+  const forwardedPerms: PermissionRequest[] = [];
+  let resolvePerm!: (d: { optionId: string; kind: PermissionOption['kind'] }) => void;
+
+  const driver = new MockSubagentDriver(async (call) => {
+    if (call.prompt.includes('NEED_PERM')) {
+      const decision = await call.callbacks.onPermissionRequest({
+        id: 'perm-worker-1',
+        sessionId: call.config.sessionId,
+        toolName: 'bash',
+        title: 'Run tests',
+        description: 'Antigravity CLI wants to run a command',
+        command: 'npm test',
+        options: [
+          { optionId: 'allow_once', label: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', label: 'Deny', kind: 'reject_once' },
+        ],
+        createdAt: Date.now(),
+      });
+      call.callbacks.onTextDelta(`Decision: ${decision.optionId}`);
+      call.callbacks.onTurnComplete({ status: 'done' });
+      return;
+    }
+
+    // Hang until canceled
+    await new Promise<void>((resolve) => {
+      call.resolveTurn = resolve;
+    });
+    call.callbacks.onTurnComplete({ status: 'canceled' });
+  });
+
+  const cfg = makeBridgeConfig({ defaultWorkspace: 'inherit' });
+  const oai = makeOpenAiConfig();
+  const service = new SubagentBridgeService({
+    dataDir: tmp,
+    getConfig: () => cfg,
+    getOpenAiConfig: () => oai,
+    getDriver: () => driver,
+    setSessionTarget: () => {},
+    clearSessionTarget: () => {},
+    getParentSession: (id) => ({ id, cwd: tmp, mode: 'default', activeTurnId: 't1' }),
+    onSubagentUpdate: (_sid, _tid, act) => activities.push(act),
+    onBoardUpdate: () => {},
+    requestParentPermission: async (_parentId, req) => {
+      forwardedPerms.push(req);
+      return new Promise((resolve) => {
+        resolvePerm = resolve;
+      });
+    },
+  });
+
+  try {
+    // 1. Permission forwarding
+    const spawnPerm = service.handleSpawn('parent-p', tmp, {
+      workers: [{ name: 'tester', preset: 'researcher', brief: 'NEED_PERM' }],
+      wait: true,
+    });
+
+    // Wait for permission card to arrive
+    for (let i = 0; i < 40 && forwardedPerms.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(forwardedPerms.length, 1);
+    assert.equal(forwardedPerms[0]?.sessionId, 'parent-p');
+    assert.equal(forwardedPerms[0]?.title, '[tester · glm-5.3-flash] Run tests');
+    assert.ok(activities.some((a) => a.status === 'waiting' && a.currentStep?.includes('permission')));
+
+    // Approve permission -> worker completes
+    resolvePerm({ optionId: 'allow_once', kind: 'allow_once' });
+    const permOutcome = await spawnPerm;
+    const permRes = (permOutcome.results as Array<Record<string, unknown>>)[0]!;
+    assert.equal(permRes.response, 'Decision: allow_once');
+
+    // 2. Parent cancellation immediately unblocks subagent_wait
+    await service.handleSpawn('parent-p', tmp, {
+      workers: [{ name: 'longrun', preset: 'researcher', brief: 'HANG' }],
+    });
+    const waitPromise = service.handleWait('parent-p', { names: ['longrun'], timeoutMs: 30_000 });
+    await new Promise((r) => setTimeout(r, 30));
+    await service.cancelActiveForParent('parent-p');
+
+    const canceledRes = await waitPromise;
+    assert.equal(canceledRes.canceled, true);
+    assert.deepEqual(canceledRes.stillRunning, []);
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Stdio subagent-mcp-shim exposes tools without raw model arg and forwards tool calls', async () => {
+  const tmp = await makeTempDir('graviton-sub-shim-');
+  const driver = new MockSubagentDriver(async (call) => {
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+  const cfg = makeBridgeConfig({ defaultWorkspace: 'inherit' });
+  const oai = makeOpenAiConfig();
+  const service = new SubagentBridgeService({
+    dataDir: tmp,
+    getConfig: () => cfg,
+    getOpenAiConfig: () => oai,
+    getDriver: () => driver,
+    setSessionTarget: () => {},
+    clearSessionTarget: () => {},
+    getParentSession: (id) => ({ id, cwd: tmp, mode: 'auto' }),
+    onSubagentUpdate: () => {},
+    onBoardUpdate: () => {},
+    requestParentPermission: async () => ({ optionId: 'allow_once', kind: 'allow_once' }),
+  });
+  const bridge = new SubagentMcpBridge(service);
+  await bridge.start();
+
+  const child = spawn(process.execPath, [SHIM_PATH], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      GRAVITON_SUBAGENT_BRIDGE_URL: bridge.getUrl(),
+      GRAVITON_SUBAGENT_BRIDGE_TOKEN: bridge.token,
+      GRAVITON_SESSION_ID: 'shim-sess',
+      GRAVITON_SESSION_CWD: tmp,
+    },
+  });
+
+  const rl = readline.createInterface({ input: child.stdout });
+  const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+  rl.on('line', (line) => {
+    const parsed = JSON.parse(line) as Record<string, unknown>;
+    const id = parsed.id as number | undefined;
+    if (id !== undefined && pending.has(id)) {
+      pending.get(id)!(parsed);
+      pending.delete(id);
+    }
+  });
+
+  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolve) => {
+      pending.set(id, resolve);
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) })}\n`);
+    });
+
+  try {
+    const init = await rpc(1, 'initialize', { protocolVersion: '2025-11-25' });
+    assert.equal((init.result as { serverInfo: { name: string } }).serverInfo.name, 'graviton-subagents');
+
+    const listed = await rpc(2, 'tools/list');
+    const tools = (listed.result as { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }> }).tools;
+    assert.deepEqual(
+      tools.map((t) => t.name),
+      ['subagent_spawn', 'subagent_wait', 'subagent_message', 'subagent_board', 'subagent_kill'],
+    );
+    const spawnSchema = tools[0]!.inputSchema as {
+      properties: { workers: { items: { properties: Record<string, unknown> } } };
+    };
+    assert.equal('model' in spawnSchema.properties.workers.items.properties, false);
+
+    const statusCall = await rpc(3, 'tools/call', {
+      name: 'subagent_board',
+      arguments: { action: 'status' },
+    });
+    const result = statusCall.result as { isError: boolean; content: Array<{ text: string }> };
+    assert.equal(result.isError, false);
+    const parsedPayload = JSON.parse(result.content[0]!.text) as Record<string, unknown>;
+    assert.equal(parsedPayload.defaultModel, 'deepseek-v4.1-flash-sg');
+    assert.equal(parsedPayload.maxConcurrent, 4);
+  } finally {
+    child.kill('SIGTERM');
+    await service.dispose();
+    await bridge.close();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('REST /api/runtime/subagents persists across server restart with zero secrets in runtime.json', async () => {
+  const tmp = await makeTempDir('graviton-sub-rest-');
+  const fakeAgy = await writeFakeAgy(tmp);
+  const dataDir = path.join(tmp, 'data');
+
+  let srv = await startServer({
+    port: 0,
+    host: '127.0.0.1',
+    defaultCwd: tmp,
+    agyBin: fakeAgy,
+    dataDir,
+    userHome: tmp,
+  });
+
+  const base = () => `http://127.0.0.1:${srv.port}`;
+
+  try {
+    // Configure Custom Provider first
+    const oaiRes = await fetch(`${base()}/api/runtime/openai`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        enabled: true,
+        name: 'ZCoding',
+        baseUrl: 'https://api.example.com/v1',
+        model: 'deepseek-v4.1-flash-sg',
+        models: ['deepseek-v4.1-flash-sg', 'glm-5.3-flash'],
+        apiKey: 'sk-super-secret-key',
+      }),
+    });
+    assert.equal(oaiRes.status, 200);
+
+    // Reject invalid config (duplicate preset ID)
+    const badPut = await fetch(`${base()}/api/runtime/subagents`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        enabled: true,
+        defaultModel: 'deepseek-v4.1-flash-sg',
+        presets: [
+          { id: 'coder', label: 'Coder 1', model: 'deepseek-v4.1-flash-sg', workspace: 'worktree' },
+          { id: 'coder', label: 'Coder 2', model: 'glm-5.3-flash', workspace: 'inherit' },
+        ],
+      }),
+    });
+    assert.equal(badPut.status, 400);
+
+    // Save valid config
+    const putRes = await fetch(`${base()}/api/runtime/subagents`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        enabled: true,
+        defaultModel: 'deepseek-v4.1-flash-sg',
+        defaultEffort: 'high',
+        defaultWorkspace: 'worktree',
+        presets: [
+          {
+            id: 'coder',
+            label: 'Coder',
+            model: 'deepseek-v4.1-flash-sg',
+            effort: 'max',
+            workspace: 'worktree',
+            systemPrompt: 'Write clean code.',
+          },
+          {
+            id: 'researcher',
+            label: 'Researcher',
+            model: 'glm-5.3-flash',
+            effort: 'medium',
+            workspace: 'inherit',
+          },
+        ],
+        maxConcurrent: 6,
+        defaultTimeoutMs: 180_000,
+        autoCleanup: true,
+      }),
+    });
+    assert.equal(putRes.status, 200);
+    const saved = (await putRes.json()) as {
+      config: SubagentBridgeConfig;
+      providerReady: boolean;
+      providerName: string;
+    };
+    assert.equal(saved.providerReady, true);
+    assert.equal(saved.providerName, 'ZCoding');
+    assert.equal(saved.config.maxConcurrent, 6);
+    assert.equal(saved.config.presets.length, 2);
+
+    // Verify runtime.json has subagentBridge and ZERO secrets
+    const runtimeJson = await fs.readFile(path.join(dataDir, 'runtime.json'), 'utf8');
+    assert.ok(runtimeJson.includes('deepseek-v4.1-flash-sg'));
+    assert.equal(runtimeJson.includes('sk-super-secret-key'), false);
+
+    // Restart server and verify persistence round-trip
+    await srv.close();
+    srv = await startServer({
+      port: 0,
+      host: '127.0.0.1',
+      defaultCwd: tmp,
+      agyBin: fakeAgy,
+      dataDir,
+      userHome: tmp,
+    });
+
+    const getRes = await fetch(`${base()}/api/runtime/subagents`);
+    assert.equal(getRes.status, 200);
+    const loaded = (await getRes.json()) as { config: SubagentBridgeConfig; providerReady: boolean };
+    assert.equal(loaded.providerReady, true);
+    assert.equal(loaded.config.enabled, true);
+    assert.equal(loaded.config.defaultModel, 'deepseek-v4.1-flash-sg');
+    assert.equal(loaded.config.maxConcurrent, 6);
+    assert.equal(loaded.config.presets.length, 2);
+
+    // Session subagents REST routes return empty list for new session and 404 for unknown worker
+    const sessRes = await fetch(`${base()}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Swarm Test' }),
+    });
+    const session = (await sessRes.json()) as { id: string };
+    const listRes = await fetch(`${base()}/api/sessions/${session.id}/subagents`);
+    assert.equal(listRes.status, 200);
+    const listData = (await listRes.json()) as { workers: unknown[]; entries: unknown[] };
+    assert.deepEqual(listData.workers, []);
+
+    const missingDetail = await fetch(`${base()}/api/sessions/${session.id}/subagents/nope`);
+    assert.equal(missingDetail.status, 404);
+  } finally {
+    await srv.close();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('validateSubagentBridgeConfig rejects models outside configured Custom Provider catalog when enabled', () => {
+  const oai = makeOpenAiConfig();
+  assert.throws(
+    () =>
+      validateSubagentBridgeConfig(
+        {
+          enabled: true,
+          defaultModel: 'unlisted-model-xyz',
+          presets: [],
+        },
+        oai,
+      ),
+    /not in the configured Custom Provider catalog/i,
+  );
+});
+
+test('SessionManager attributes subagent worker tokens by worker model ID before and after session deletion', async () => {
+  const tmp = await makeTempDir('graviton-sub-stats-');
+  const driver = new MockSubagentDriver(async (call) => {
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+  const sm = new SessionManager(tmp, () => driver, () => {});
+  await sm.init();
+  try {
+    const sess = await sm.create({
+      workspaceId: 'ws-1',
+      cwd: tmp,
+      model: 'gemini-4-neon-xhigh',
+    });
+    sm.recordSubagentUsage(sess.id, {
+      model: 'deepseek-v4.1-flash-sg',
+      inputTokens: 800,
+      outputTokens: 400,
+      thinkingTokens: 100,
+      cacheReadTokens: 200,
+      totalTokens: 1500,
+      toolCalls: 3,
+      timestamp: Date.now(),
+    });
+
+    const statsBefore = sm.getStats('ws-1');
+    assert.equal(statsBefore.totalTokens, 1500);
+    assert.equal(statsBefore.totalToolCalls, 3);
+    const workerEntry = statsBefore.byModel.find((m) => m.model === 'deepseek-v4.1-flash-sg');
+    assert.ok(workerEntry);
+    assert.equal(workerEntry.tokens, 1500);
+    assert.equal(workerEntry.turns, 1);
+
+    await sm.delete(sess.id);
+    const statsAfter = sm.getStats('ws-1');
+    assert.equal(statsAfter.totalTokens, 1500);
+    assert.equal(statsAfter.totalToolCalls, 3);
+    const archivedEntry = statsAfter.byModel.find((m) => m.model === 'deepseek-v4.1-flash-sg');
+    assert.ok(archivedEntry);
+    assert.equal(archivedEntry.tokens, 1500);
+  } finally {
+    await sm.flush();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});

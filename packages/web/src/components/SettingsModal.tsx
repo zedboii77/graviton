@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  Bot,
   Check,
   ChevronRight,
   Code2,
@@ -45,11 +46,13 @@ import { api } from '../lib/api';
 import type { FontSizeScale, UiDensity, UiPreferences } from '../lib/ui-prefs';
 import { GoogleSignIn } from './GoogleSignIn';
 import { OpenAiModelManager } from './OpenAiModelManager';
+import { SubagentSettingsPanel } from './SubagentSettingsPanel';
 
 export type SettingsTab =
   | 'account'
   | 'providers'
   | 'cli'
+  | 'subagents'
   | 'workspaces'
   | 'customization'
   | 'runtime';
@@ -79,6 +82,7 @@ export interface SettingsModalProps {
   initialTab?: SettingsTab;
   onClose: () => void;
   runtime: RuntimeStatus | null;
+  onRuntimeChange?: (runtime: RuntimeStatus) => void;
   updatesStatus?: UpdatesStatus | null;
   onUpdatesStatusChange?: (status: UpdatesStatus) => void;
   cliSettings: AntigravityCliSettings;
@@ -263,6 +267,7 @@ const NAV_GROUPS: Array<{
     heading: 'Agent & Workspace',
     items: [
       { id: 'cli', label: 'Agent & Tools', icon: <SlidersHorizontal size={15} strokeWidth={1.8} /> },
+      { id: 'subagents', label: 'Subagents', icon: <Bot size={15} strokeWidth={1.8} /> },
       { id: 'workspaces', label: 'Workspaces', icon: <FolderOpen size={15} strokeWidth={1.8} /> },
     ],
   },
@@ -408,6 +413,7 @@ export function SettingsModal({
   initialTab,
   onClose,
   runtime,
+  onRuntimeChange,
   updatesStatus: externalUpdatesStatus,
   onUpdatesStatusChange,
   cliSettings,
@@ -2410,6 +2416,16 @@ export function SettingsModal({
                   </div>
                 </div>
               </form>
+            )}
+
+            {/* ===================== SUBAGENTS (/cswarm) ===================== */}
+            {activeTab === 'subagents' && (
+              <SubagentSettingsPanel
+                runtime={runtime}
+                onRuntimeChange={onRuntimeChange}
+                onOpenProviders={() => setActiveTab('providers')}
+                onFeedback={setFeedback}
+              />
             )}
 
             {/* ===================== WORKSPACES ===================== */}

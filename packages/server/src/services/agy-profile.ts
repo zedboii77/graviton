@@ -5,6 +5,7 @@
  *
  * Modeled on t3code's official Antigravity integration (antigravityAuthSupport.ts).
  */
+import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -235,21 +236,59 @@ export async function readProfileSettingsFile(settingsPath: string): Promise<Rec
   return {};
 }
 
+/** Per-path async mutex map preventing parallel launches from racing on settings.json or symlinks. */
+const profileLocks = new Map<string, Promise<unknown>>();
+
+async function withPathLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const normalized = path.resolve(key);
+  const prev = profileLocks.get(normalized) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(
+    () => gate,
+    () => gate,
+  );
+  profileLocks.set(normalized, tail);
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (profileLocks.get(normalized) === tail) {
+      profileLocks.delete(normalized);
+    }
+  }
+}
+
 /** User edits (permissions, MCP servers, ...) are kept; only the managed keys are replaced. */
 export async function writeProfileSettings(
   settingsPath: string,
   auth: AgyAuthConfig,
   extra?: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
-  const existing = extra ?? (await readProfileSettingsFile(settingsPath));
-  const next: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(existing)) {
-    if (!(MANAGED_SETTINGS_KEYS as readonly string[]).includes(key)) next[key] = value;
-  }
-  Object.assign(next, buildProfileSettings(auth));
-  await fs.mkdir(path.dirname(settingsPath), { recursive: true, mode: 0o700 });
-  await fs.writeFile(settingsPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-  return next;
+  return withPathLock(settingsPath, async () => {
+    const existing = extra ?? (await readProfileSettingsFile(settingsPath));
+    const next: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(existing)) {
+      if (!(MANAGED_SETTINGS_KEYS as readonly string[]).includes(key)) next[key] = value;
+    }
+    Object.assign(next, buildProfileSettings(auth));
+    await fs.mkdir(path.dirname(settingsPath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${settingsPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+    try {
+      await fs.writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      await fs.rename(tmpPath, settingsPath);
+    } catch (err) {
+      await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
+    return next;
+  });
 }
 
 const USER_CONFIG_DIRS = [
@@ -364,15 +403,17 @@ export async function prepareAgyProfile(input: {
   userHome?: string;
   warn?: (message: string, error: unknown) => void;
 }): Promise<void> {
-  for (const dir of [input.profile.geminiHome, input.profile.acpDirectory]) {
-    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    if (process.platform !== 'win32') await fs.chmod(dir, 0o700).catch(() => undefined);
-  }
-  await writeProfileSettings(input.profile.settingsPath, input.auth);
-  await linkUserConfig({
-    profileDir: input.profile.geminiHome,
-    userHome: input.userHome ?? resolveUserHome(),
-    warn: input.warn,
+  return withPathLock(input.profile.geminiHome, async () => {
+    for (const dir of [input.profile.geminiHome, input.profile.acpDirectory]) {
+      await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+      if (process.platform !== 'win32') await fs.chmod(dir, 0o700).catch(() => undefined);
+    }
+    await writeProfileSettings(input.profile.settingsPath, input.auth);
+    await linkUserConfig({
+      profileDir: input.profile.geminiHome,
+      userHome: input.userHome ?? resolveUserHome(),
+      warn: input.warn,
+    });
   });
 }
 

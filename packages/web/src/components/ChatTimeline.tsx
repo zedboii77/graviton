@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { Logo } from './Logo';
 import { ErrorBoundary } from './ErrorBoundary';
+import { SubagentCard } from './SubagentCard';
 import {
   computeCacheHitRate,
   type CompactionSummary,
@@ -679,25 +680,13 @@ const ActivityFold = React.memo(function ActivityFold({
               );
             }
             if (item.kind === 'subagent') {
-              const sa = item.subagent;
               return (
-                <div key={item.id} className="oc-act-row">
-                  <div className="oc-act-row-head static">
-                    <span className="oc-act-row-icon">
-                      <Bot size={13} className="oc-tool-ico oc-tool-ico-agent" />
-                    </span>
-                    <span className="oc-act-label">{sa.role}</span>
-                    {sa.model && <span className="oc-badge">{sa.model}</span>}
-                    <span className="oc-act-desc">{sa.summary || sa.typeName}</span>
-                    <span className="oc-act-meta">
-                      {sa.status === 'running' ? (
-                        <Loader2 size={12} className="spin" />
-                      ) : (
-                        <CheckCircle2 size={12} className="text-ok" />
-                      )}
-                    </span>
-                  </div>
-                </div>
+                <SubagentCard
+                  key={item.id}
+                  sessionId={sessionId}
+                  subagent={item.subagent}
+                  onOpenFile={onOpenFile}
+                />
               );
             }
             return (

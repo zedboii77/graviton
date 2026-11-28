@@ -1,0 +1,2136 @@
+import { execFile } from 'node:child_process';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs/promises';
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import {
+  stripOpenAiModelPrefix,
+  toOpenAiModelId,
+  type ExecutionMode,
+  type PermissionOption,
+  type PermissionRequest,
+  type ReasoningEffort,
+  type SubagentActivity,
+  type SubagentBoardEntry,
+  type SubagentBridgeConfig,
+  type SubagentBridgeStatus,
+  type SubagentPreset,
+  type SubagentUsageRecord,
+  type SubagentWorkerDetail,
+  type SubagentWorkerTurn,
+  type SubagentWorkspaceMode,
+  type TokenUsage,
+  type ToolCallItem,
+} from '@graviton/shared';
+import type { CliDriver } from '../drivers/types.js';
+import {
+  getOpenAiProviderDisplayName,
+  isOpenAiProviderEnabled,
+  normalizeOpenAiModelCatalog,
+  validateOpenAiProviderConfig,
+  type OpenAiProviderConfig,
+} from './openai-bridge.js';
+import type { AcpMcpServerSpec } from './secret-service.js';
+
+const execFileAsync = promisify(execFile);
+
+export const SUBAGENT_MIN_CONCURRENT = 1;
+export const SUBAGENT_MAX_CONCURRENT = 8;
+export const SUBAGENT_DEFAULT_CONCURRENT = 4;
+export const SUBAGENT_MIN_TIMEOUT_MS = 5_000;
+export const SUBAGENT_MAX_TIMEOUT_MS = 1_800_000;
+export const SUBAGENT_DEFAULT_TIMEOUT_MS = 300_000;
+export const SUBAGENT_MAX_PRESETS = 24;
+export const SUBAGENT_MAX_BOARD_ENTRIES = 60;
+export const SUBAGENT_MAX_RESPONSE_CHARS = 48_000;
+export const SUBAGENT_MAX_THINKING_CHARS = 24_000;
+
+export const SUBAGENT_WORKER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
+export const SUBAGENT_PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+const RESERVED_WORKER_NAMES = new Set(['all', 'coordinator']);
+const RESERVED_PRESET_IDS = new Set(['default', 'all']);
+const VALID_EFFORTS: ReadonlySet<ReasoningEffort> = new Set([
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+const VALID_WORKSPACES: ReadonlySet<SubagentWorkspaceMode> = new Set(['inherit', 'worktree']);
+
+export const DEFAULT_SUBAGENT_BRIDGE_CONFIG: SubagentBridgeConfig = {
+  enabled: false,
+  defaultModel: '',
+  defaultWorkspace: 'worktree',
+  presets: [],
+  maxConcurrent: SUBAGENT_DEFAULT_CONCURRENT,
+  defaultTimeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+  autoCleanup: true,
+};
+
+export class SubagentBridgeError extends Error {
+  constructor(
+    readonly statusCode: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'SubagentBridgeError';
+  }
+}
+
+export function isSubagentSlotId(sessionId: string): boolean {
+  return sessionId.startsWith('sub:');
+}
+
+function normalizeEffort(raw: unknown): ReasoningEffort | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toLowerCase() as ReasoningEffort;
+  return VALID_EFFORTS.has(clean) ? clean : undefined;
+}
+
+function normalizeWorkspace(
+  raw: unknown,
+  fallback: SubagentWorkspaceMode = 'worktree',
+): SubagentWorkspaceMode {
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase() as SubagentWorkspaceMode;
+    if (VALID_WORKSPACES.has(clean)) return clean;
+  }
+  return fallback;
+}
+
+function cleanModelId(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return stripOpenAiModelPrefix(raw.trim()).slice(0, 200);
+}
+
+/** Permissive sanitizer for loading persisted settings from runtime.json. */
+export function sanitizeSubagentBridgeConfig(raw: unknown): SubagentBridgeConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_SUBAGENT_BRIDGE_CONFIG, presets: [] };
+  }
+  const obj = raw as Record<string, unknown>;
+  const enabled = obj.enabled === true;
+  const defaultModel = cleanModelId(obj.defaultModel);
+  const defaultEffort = normalizeEffort(obj.defaultEffort);
+  const defaultWorkspace = normalizeWorkspace(obj.defaultWorkspace, 'worktree');
+  const maxConcurrent =
+    typeof obj.maxConcurrent === 'number' && Number.isFinite(obj.maxConcurrent)
+      ? Math.max(
+          SUBAGENT_MIN_CONCURRENT,
+          Math.min(SUBAGENT_MAX_CONCURRENT, Math.round(obj.maxConcurrent)),
+        )
+      : SUBAGENT_DEFAULT_CONCURRENT;
+  const defaultTimeoutMs =
+    typeof obj.defaultTimeoutMs === 'number' && Number.isFinite(obj.defaultTimeoutMs)
+      ? Math.max(
+          SUBAGENT_MIN_TIMEOUT_MS,
+          Math.min(SUBAGENT_MAX_TIMEOUT_MS, Math.round(obj.defaultTimeoutMs)),
+        )
+      : SUBAGENT_DEFAULT_TIMEOUT_MS;
+  const autoCleanup = obj.autoCleanup !== false;
+
+  const presets: SubagentPreset[] = [];
+  const seenIds = new Set<string>();
+  if (Array.isArray(obj.presets)) {
+    for (const item of obj.presets) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const p = item as Record<string, unknown>;
+      const id = typeof p.id === 'string' ? p.id.trim().toLowerCase() : '';
+      const model = cleanModelId(p.model);
+      if (!id || !SUBAGENT_PRESET_ID_RE.test(id) || RESERVED_PRESET_IDS.has(id) || seenIds.has(id)) {
+        continue;
+      }
+      if (!model) continue;
+      seenIds.add(id);
+      const label =
+        typeof p.label === 'string' && p.label.trim()
+          ? p.label.trim().slice(0, 64)
+          : id;
+      const effort = normalizeEffort(p.effort);
+      const workspace = normalizeWorkspace(p.workspace, defaultWorkspace);
+      const systemPrompt =
+        typeof p.systemPrompt === 'string' && p.systemPrompt.trim()
+          ? p.systemPrompt.trim().slice(0, 2_000)
+          : undefined;
+      presets.push({
+        id,
+        label,
+        model,
+        ...(effort ? { effort } : {}),
+        workspace,
+        ...(systemPrompt ? { systemPrompt } : {}),
+      });
+      if (presets.length >= SUBAGENT_MAX_PRESETS) break;
+    }
+  }
+
+  return {
+    enabled,
+    defaultModel,
+    ...(defaultEffort ? { defaultEffort } : {}),
+    defaultWorkspace,
+    presets,
+    maxConcurrent,
+    defaultTimeoutMs,
+    autoCleanup,
+  };
+}
+
+/** Strict validator for PUT /api/runtime/subagents. */
+export function validateSubagentBridgeConfig(
+  raw: unknown,
+  openAiConfig?: OpenAiProviderConfig,
+): SubagentBridgeConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new SubagentBridgeError(400, 'Subagent configuration must be a JSON object.');
+  }
+  const obj = raw as Record<string, unknown>;
+
+  const enabled = obj.enabled === true;
+  const defaultModel = cleanModelId(obj.defaultModel);
+  const defaultEffort = obj.defaultEffort !== undefined && obj.defaultEffort !== ''
+    ? normalizeEffort(obj.defaultEffort)
+    : undefined;
+  if (obj.defaultEffort !== undefined && obj.defaultEffort !== '' && !defaultEffort) {
+    throw new SubagentBridgeError(400, `Invalid defaultEffort '${String(obj.defaultEffort)}'.`);
+  }
+
+  let defaultWorkspace: SubagentWorkspaceMode = 'worktree';
+  if (obj.defaultWorkspace !== undefined) {
+    if (
+      typeof obj.defaultWorkspace !== 'string' ||
+      !VALID_WORKSPACES.has(obj.defaultWorkspace.trim().toLowerCase() as SubagentWorkspaceMode)
+    ) {
+      throw new SubagentBridgeError(400, "defaultWorkspace must be 'worktree' or 'inherit'.");
+    }
+    defaultWorkspace = obj.defaultWorkspace.trim().toLowerCase() as SubagentWorkspaceMode;
+  }
+
+  let maxConcurrent = SUBAGENT_DEFAULT_CONCURRENT;
+  if (obj.maxConcurrent !== undefined) {
+    if (
+      typeof obj.maxConcurrent !== 'number' ||
+      !Number.isInteger(obj.maxConcurrent) ||
+      obj.maxConcurrent < SUBAGENT_MIN_CONCURRENT ||
+      obj.maxConcurrent > SUBAGENT_MAX_CONCURRENT
+    ) {
+      throw new SubagentBridgeError(
+        400,
+        `maxConcurrent must be an integer between ${SUBAGENT_MIN_CONCURRENT} and ${SUBAGENT_MAX_CONCURRENT}.`,
+      );
+    }
+    maxConcurrent = obj.maxConcurrent;
+  }
+
+  let defaultTimeoutMs = SUBAGENT_DEFAULT_TIMEOUT_MS;
+  if (obj.defaultTimeoutMs !== undefined) {
+    if (
+      typeof obj.defaultTimeoutMs !== 'number' ||
+      !Number.isInteger(obj.defaultTimeoutMs) ||
+      obj.defaultTimeoutMs < SUBAGENT_MIN_TIMEOUT_MS ||
+      obj.defaultTimeoutMs > SUBAGENT_MAX_TIMEOUT_MS
+    ) {
+      throw new SubagentBridgeError(
+        400,
+        `defaultTimeoutMs must be an integer between ${SUBAGENT_MIN_TIMEOUT_MS} and ${SUBAGENT_MAX_TIMEOUT_MS}.`,
+      );
+    }
+    defaultTimeoutMs = obj.defaultTimeoutMs;
+  }
+
+  const autoCleanup = obj.autoCleanup !== false;
+
+  const catalog = openAiConfig ? normalizeOpenAiModelCatalog(openAiConfig) : [];
+  const catalogIds = new Set(catalog.map((m) => m.id));
+  if (openAiConfig?.model) catalogIds.add(stripOpenAiModelPrefix(openAiConfig.model));
+
+  const presets: SubagentPreset[] = [];
+  const seenIds = new Set<string>();
+  if (obj.presets !== undefined) {
+    if (!Array.isArray(obj.presets)) {
+      throw new SubagentBridgeError(400, 'presets must be an array.');
+    }
+    if (obj.presets.length > SUBAGENT_MAX_PRESETS) {
+      throw new SubagentBridgeError(400, `At most ${SUBAGENT_MAX_PRESETS} presets are supported.`);
+    }
+    for (let i = 0; i < obj.presets.length; i += 1) {
+      const item = obj.presets[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new SubagentBridgeError(400, `presets[${i}] must be an object.`);
+      }
+      const p = item as Record<string, unknown>;
+      const id = typeof p.id === 'string' ? p.id.trim().toLowerCase() : '';
+      if (!SUBAGENT_PRESET_ID_RE.test(id)) {
+        throw new SubagentBridgeError(
+          400,
+          `presets[${i}].id '${id}' must be a lowercase slug (a-z, 0-9, -, _).`,
+        );
+      }
+      if (RESERVED_PRESET_IDS.has(id)) {
+        throw new SubagentBridgeError(400, `presets[${i}].id '${id}' is reserved.`);
+      }
+      if (seenIds.has(id)) {
+        throw new SubagentBridgeError(400, `Duplicate preset ID '${id}'.`);
+      }
+      seenIds.add(id);
+
+      const label = typeof p.label === 'string' ? p.label.trim().slice(0, 64) : '';
+      if (!label) {
+        throw new SubagentBridgeError(400, `presets[${i}].label is required.`);
+      }
+
+      const model = cleanModelId(p.model);
+      if (!model) {
+        throw new SubagentBridgeError(400, `presets[${i}].model is required.`);
+      }
+      if (enabled && catalogIds.size > 0 && !catalogIds.has(model)) {
+        throw new SubagentBridgeError(
+          400,
+          `Preset '${id}' model '${model}' is not in the configured Custom Provider catalog.`,
+        );
+      }
+
+      let effort: ReasoningEffort | undefined;
+      if (p.effort !== undefined && p.effort !== '') {
+        effort = normalizeEffort(p.effort);
+        if (!effort) {
+          throw new SubagentBridgeError(
+            400,
+            `presets[${i}].effort '${String(p.effort)}' is invalid.`,
+          );
+        }
+      }
+
+      let workspace: SubagentWorkspaceMode = defaultWorkspace;
+      if (p.workspace !== undefined) {
+        if (
+          typeof p.workspace !== 'string' ||
+          !VALID_WORKSPACES.has(p.workspace.trim().toLowerCase() as SubagentWorkspaceMode)
+        ) {
+          throw new SubagentBridgeError(
+            400,
+            `presets[${i}].workspace must be 'worktree' or 'inherit'.`,
+          );
+        }
+        workspace = p.workspace.trim().toLowerCase() as SubagentWorkspaceMode;
+      }
+
+      const systemPrompt =
+        typeof p.systemPrompt === 'string' && p.systemPrompt.trim()
+          ? p.systemPrompt.trim().slice(0, 2_000)
+          : undefined;
+
+      presets.push({
+        id,
+        label,
+        model,
+        ...(effort ? { effort } : {}),
+        workspace,
+        ...(systemPrompt ? { systemPrompt } : {}),
+      });
+    }
+  }
+
+  let effectiveDefaultModel = defaultModel;
+  if (enabled) {
+    if (!effectiveDefaultModel && openAiConfig?.model) {
+      effectiveDefaultModel = stripOpenAiModelPrefix(openAiConfig.model);
+    }
+    if (!effectiveDefaultModel) {
+      throw new SubagentBridgeError(
+        400,
+        'Choose a default custom model before enabling the Subagent Bridge.',
+      );
+    }
+    if (catalogIds.size > 0 && !catalogIds.has(effectiveDefaultModel)) {
+      throw new SubagentBridgeError(
+        400,
+        `defaultModel '${effectiveDefaultModel}' is not in the configured Custom Provider catalog.`,
+      );
+    }
+  }
+
+  return {
+    enabled,
+    defaultModel: effectiveDefaultModel,
+    ...(defaultEffort ? { defaultEffort } : {}),
+    defaultWorkspace,
+    presets,
+    maxConcurrent,
+    defaultTimeoutMs,
+    autoCleanup,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Git Worktree Manager
+// ---------------------------------------------------------------------------
+
+function safeGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    const upper = k.toUpperCase();
+    if (upper === 'GRAVITON_PASSWORD' || upper === 'GRAVITON_PASSWORD_FILE') continue;
+    env[k] = v;
+  }
+  env.GIT_TERMINAL_PROMPT = '0';
+  return env;
+}
+
+async function runGit(
+  cwd: string,
+  args: string[],
+  timeoutMs = 20_000,
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync('git', args, {
+      cwd,
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+      env: safeGitEnv(),
+    });
+    return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '' };
+  } catch (err: unknown) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    return {
+      ok: false,
+      stdout: typeof e.stdout === 'string' ? e.stdout : '',
+      stderr: typeof e.stderr === 'string' ? e.stderr : e.message ?? '',
+    };
+  }
+}
+
+function sanitizePathSlug(input: string, fallback = 'item'): string {
+  const clean = input.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+  return clean && clean !== '.' && clean !== '..' ? clean : fallback;
+}
+
+export interface CreatedWorktree {
+  worktreePath: string;
+  workerCwd: string;
+  branch: string;
+  repoRoot: string;
+  baseCommit: string;
+  baseDirty: boolean;
+}
+
+export interface WorktreeGitSummary {
+  branch?: string;
+  changedFiles: string[];
+  diffStat?: string;
+}
+
+export class WorktreeManager {
+  readonly rootDir: string;
+
+  constructor(dataDir: string) {
+    this.rootDir = path.resolve(dataDir, 'worktrees');
+  }
+
+  private assertInsideRoot(targetPath: string): string {
+    const resolved = path.resolve(targetPath);
+    if (resolved !== this.rootDir && !resolved.startsWith(`${this.rootDir}${path.sep}`)) {
+      throw new SubagentBridgeError(400, 'Worktree path escaped managed worktrees root.');
+    }
+    return resolved;
+  }
+
+  async createWorktree(
+    parentSessionId: string,
+    parentCwd: string,
+    workerName: string,
+  ): Promise<CreatedWorktree> {
+    const inside = await runGit(parentCwd, ['rev-parse', '--is-inside-work-tree']);
+    if (!inside.ok || inside.stdout.trim() !== 'true') {
+      throw new SubagentBridgeError(
+        400,
+        "Workspace is not a git repository; re-spawn this worker with workspace: 'inherit'.",
+      );
+    }
+
+    const topRes = await runGit(parentCwd, ['rev-parse', '--show-toplevel']);
+    if (!topRes.ok || !topRes.stdout.trim()) {
+      throw new SubagentBridgeError(
+        400,
+        "Unable to resolve git repository root; re-spawn with workspace: 'inherit'.",
+      );
+    }
+    const repoRoot = path.resolve(topRes.stdout.trim());
+
+    const headRes = await runGit(repoRoot, ['rev-parse', '--verify', 'HEAD']);
+    if (!headRes.ok || !headRes.stdout.trim()) {
+      throw new SubagentBridgeError(
+        400,
+        "Git repository has no HEAD commit yet; create an initial commit or use workspace: 'inherit'.",
+      );
+    }
+    const baseCommit = headRes.stdout.trim();
+
+    const dirtyRes = await runGit(repoRoot, ['status', '--porcelain']);
+    const baseDirty = dirtyRes.ok && dirtyRes.stdout.trim().length > 0;
+
+    const parentSlug = sanitizePathSlug(parentSessionId, 'session');
+    const workerSlug = sanitizePathSlug(workerName, 'worker');
+    const shortId = randomBytes(3).toString('hex');
+    const branch = `graviton/sub-${workerSlug}-${shortId}`;
+
+    const parentDir = this.assertInsideRoot(path.join(this.rootDir, parentSlug));
+    await fs.mkdir(parentDir, { recursive: true, mode: 0o700 });
+
+    let worktreePath = this.assertInsideRoot(path.join(parentDir, workerSlug));
+    try {
+      await fs.access(worktreePath);
+      worktreePath = this.assertInsideRoot(path.join(parentDir, `${workerSlug}-${shortId}`));
+    } catch {
+      // Path does not exist yet — ideal
+    }
+
+    const addRes = await runGit(repoRoot, ['worktree', 'add', '-b', branch, worktreePath, 'HEAD']);
+    if (!addRes.ok) {
+      throw new SubagentBridgeError(
+        500,
+        `Failed to create git worktree: ${addRes.stderr.trim() || addRes.stdout.trim() || 'unknown error'}`,
+      );
+    }
+
+    const relCwd = path.relative(repoRoot, path.resolve(parentCwd));
+    const workerCwd =
+      relCwd && !relCwd.startsWith('..') && !path.isAbsolute(relCwd)
+        ? path.join(worktreePath, relCwd)
+        : worktreePath;
+
+    return {
+      worktreePath,
+      workerCwd,
+      branch,
+      repoRoot,
+      baseCommit,
+      baseDirty,
+    };
+  }
+
+  async inspectGitSummary(
+    worktreePath: string,
+    branch?: string,
+    baseCommit?: string,
+  ): Promise<WorktreeGitSummary> {
+    try {
+      await fs.access(worktreePath);
+    } catch {
+      return { ...(branch ? { branch } : {}), changedFiles: [] };
+    }
+
+    const baseRef = baseCommit || 'HEAD';
+    const [statusRes, namesRes, statRes] = await Promise.all([
+      runGit(worktreePath, ['status', '--porcelain']),
+      runGit(worktreePath, ['diff', '--name-only', baseRef]),
+      runGit(worktreePath, ['diff', '--stat', baseRef]),
+    ]);
+
+    const changedSet = new Set<string>();
+    const untracked: string[] = [];
+
+    if (namesRes.ok) {
+      for (const line of namesRes.stdout.split(/\r?\n/)) {
+        const file = line.trim();
+        if (file) changedSet.add(file);
+      }
+    }
+
+    if (statusRes.ok) {
+      for (const line of statusRes.stdout.split(/\r?\n/)) {
+        if (line.length < 4) continue;
+        const code = line.slice(0, 2);
+        let file = line.slice(3).trim();
+        const renameIdx = file.indexOf(' -> ');
+        if (renameIdx >= 0) file = file.slice(renameIdx + 4).trim();
+        if (file.startsWith('"') && file.endsWith('"')) file = file.slice(1, -1);
+        if (!file) continue;
+        changedSet.add(file);
+        if (code === '??') untracked.push(file);
+      }
+    }
+
+    const diffStatParts: string[] = [];
+    if (statRes.ok && statRes.stdout.trim()) {
+      diffStatParts.push(statRes.stdout.trim());
+    }
+    if (untracked.length > 0) {
+      diffStatParts.push(
+        `Untracked (${untracked.length}): ${untracked.slice(0, 12).join(', ')}${untracked.length > 12 ? '…' : ''}`,
+      );
+    }
+    const diffStat = diffStatParts.length > 0 ? diffStatParts.join('\n') : undefined;
+
+    return {
+      ...(branch ? { branch } : {}),
+      changedFiles: [...changedSet],
+      ...(diffStat ? { diffStat } : {}),
+    };
+  }
+
+  async removeWorktree(
+    repoRoot: string | undefined,
+    worktreePath: string,
+    branch?: string,
+    deleteBranch = false,
+  ): Promise<{ removedWorktree: boolean; deletedBranch: boolean }> {
+    const safePath = this.assertInsideRoot(worktreePath);
+    let removedWorktree = false;
+
+    if (repoRoot) {
+      const rem = await runGit(repoRoot, ['worktree', 'remove', '--force', safePath]);
+      if (rem.ok) removedWorktree = true;
+    }
+
+    try {
+      await fs.rm(safePath, { recursive: true, force: true });
+      removedWorktree = true;
+    } catch {
+      // Ignore if already removed
+    }
+
+    if (repoRoot) {
+      await runGit(repoRoot, ['worktree', 'prune']);
+    }
+
+    let deletedBranch = false;
+    if (deleteBranch && repoRoot && branch) {
+      const del = await runGit(repoRoot, ['branch', '-D', branch]);
+      deletedBranch = del.ok;
+    }
+
+    // Best-effort cleanup of empty parent folder
+    const parentDir = path.dirname(safePath);
+    if (parentDir !== this.rootDir && parentDir.startsWith(`${this.rootDir}${path.sep}`)) {
+      await fs.rmdir(parentDir).catch(() => undefined);
+    }
+
+    return { removedWorktree, deletedBranch };
+  }
+
+  /** Prune orphaned worktree directories left behind by a prior server process. */
+  async pruneOrphans(activeWorktreePaths: ReadonlySet<string> = new Set()): Promise<number> {
+    let pruned = 0;
+    const parentDirs = await fs.readdir(this.rootDir, { withFileTypes: true }).catch(() => []);
+    const reposToPrune = new Set<string>();
+
+    for (const parentEntry of parentDirs) {
+      if (!parentEntry.isDirectory()) continue;
+      const parentPath = path.join(this.rootDir, parentEntry.name);
+      const workers = await fs.readdir(parentPath, { withFileTypes: true }).catch(() => []);
+      for (const workerEntry of workers) {
+        const wtPath = path.resolve(parentPath, workerEntry.name);
+        if (activeWorktreePaths.has(wtPath)) continue;
+
+        // Inspect .git pointer file to find the parent repo so git worktree prune cleans metadata too
+        try {
+          const dotGit = await fs.readFile(path.join(wtPath, '.git'), 'utf8');
+          const match = dotGit.match(/^gitdir:\s*(.+)$/m);
+          if (match?.[1]) {
+            const gitDir = path.resolve(wtPath, match[1].trim());
+            const marker = `${path.sep}.git${path.sep}worktrees${path.sep}`;
+            const idx = gitDir.indexOf(marker);
+            if (idx > 0) {
+              reposToPrune.add(gitDir.slice(0, idx));
+            }
+          }
+        } catch {
+          // Missing or unreadable .git pointer
+        }
+
+        await fs.rm(wtPath, { recursive: true, force: true }).catch(() => undefined);
+        pruned += 1;
+      }
+      await fs.rmdir(parentPath).catch(() => undefined);
+    }
+
+    for (const repoRoot of reposToPrune) {
+      await runGit(repoRoot, ['worktree', 'prune']).catch(() => undefined);
+    }
+
+    return pruned;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SubagentBridgeService
+// ---------------------------------------------------------------------------
+
+interface ManagedWorker {
+  id: string;
+  slotId: string;
+  parentSessionId: string;
+  parentTurnId?: string;
+  parentCwd: string;
+  name: string;
+  role: string;
+  presetId: string;
+  providerName: string;
+  model: string;
+  effort?: ReasoningEffort;
+  systemPrompt?: string;
+  workspaceMode: SubagentWorkspaceMode;
+  workerCwd: string;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  repoRoot?: string;
+  baseCommit?: string;
+  baseDirty?: boolean;
+  status: SubagentActivity['status'];
+  killed: boolean;
+  waitingForPermission: boolean;
+  currentStep?: string;
+  summary?: string;
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
+  toolCallCount: number;
+  usage: TokenUsage;
+  turns: SubagentWorkerTurn[];
+  gitSummary?: WorktreeGitSummary;
+  activeTurnPromise?: Promise<void>;
+  lastProgressEmitAt: number;
+}
+
+interface Waiter {
+  targetIds: Set<string>;
+  mode: 'all' | 'any';
+  resolve: (reason: 'completed' | 'canceled' | 'timeout') => void;
+  timer: NodeJS.Timeout;
+}
+
+interface ParentSwarmState {
+  title?: string;
+  board: SubagentBoardEntry[];
+  /** Currently active/latest worker by roster name. */
+  byName: Map<string, ManagedWorker>;
+  /** All workers ever created in this parent session (keyed by worker.id) so historical transcripts remain inspectable. */
+  byId: Map<string, ManagedWorker>;
+  waiters: Set<Waiter>;
+}
+
+export interface ParentSessionSnapshot {
+  id: string;
+  cwd: string;
+  mode: ExecutionMode;
+  activeTurnId?: string;
+}
+
+export interface SubagentBridgeServiceOptions {
+  dataDir: string;
+  getConfig: () => SubagentBridgeConfig;
+  getOpenAiConfig: () => OpenAiProviderConfig;
+  getDriver: () => CliDriver;
+  setSessionTarget: (sessionId: string, target: { model: string; effort?: ReasoningEffort }) => void;
+  clearSessionTarget: (sessionId: string) => void;
+  getParentSession: (parentSessionId: string) => ParentSessionSnapshot | undefined;
+  onSubagentUpdate: (
+    parentSessionId: string,
+    turnId: string | undefined,
+    activity: SubagentActivity,
+  ) => void;
+  onBoardUpdate: (
+    parentSessionId: string,
+    title: string | undefined,
+    entries: SubagentBoardEntry[],
+  ) => void;
+  requestParentPermission: (
+    parentSessionId: string,
+    request: PermissionRequest,
+  ) => Promise<{ optionId: string; kind: PermissionOption['kind'] }>;
+  onWorkerUsage?: (parentSessionId: string, record: SubagentUsageRecord) => void;
+}
+
+function emptyUsage(): TokenUsage {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    cacheReadTokens: 0,
+    totalTokens: 0,
+  };
+}
+
+function addUsage(acc: TokenUsage, delta?: TokenUsage): TokenUsage {
+  if (!delta) return acc;
+  return {
+    inputTokens: acc.inputTokens + (delta.inputTokens || 0),
+    outputTokens: acc.outputTokens + (delta.outputTokens || 0),
+    thinkingTokens: acc.thinkingTokens + (delta.thinkingTokens || 0),
+    cacheReadTokens: acc.cacheReadTokens + (delta.cacheReadTokens || 0),
+    totalTokens: acc.totalTokens + (delta.totalTokens || 0),
+  };
+}
+
+function summarizeTextLine(text: string | undefined, maxLen = 140): string | undefined {
+  if (!text) return undefined;
+  for (const line of text.split(/\r?\n/)) {
+    const clean = line.replace(/^#+\s*/, '').replace(/\s+/g, ' ').trim();
+    if (clean) {
+      return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+    }
+  }
+  return undefined;
+}
+
+function describeToolStep(tool: ToolCallItem): string {
+  const params = tool.parameters;
+  const cmd =
+    typeof params?.CommandLine === 'string'
+      ? params.CommandLine
+      : typeof params?.command === 'string'
+        ? params.command
+        : undefined;
+  const file =
+    tool.filePath ||
+    (typeof params?.Path === 'string'
+      ? params.Path
+      : typeof params?.TargetFile === 'string'
+        ? params.TargetFile
+        : typeof params?.path === 'string'
+          ? params.path
+          : undefined);
+
+  let detail = '';
+  if (tool.kind === 'command' && cmd) {
+    detail = `Running ${cmd.trim().slice(0, 72)}`;
+  } else if (tool.kind === 'edit' && file) {
+    detail = `Editing ${path.basename(file)}`;
+  } else if (tool.kind === 'read' && file) {
+    detail = `Reading ${path.basename(file)}`;
+  } else if (tool.kind === 'search') {
+    const q = typeof params?.Query === 'string' ? params.Query : typeof params?.query === 'string' ? params.query : '';
+    detail = q ? `Searching "${q.trim().slice(0, 48)}"` : `Searching workspace`;
+  } else {
+    detail = tool.title || tool.name;
+  }
+  return detail.length > 96 ? `${detail.slice(0, 95)}…` : detail;
+}
+
+function appendBoundedString(current: string, chunk: string, maxChars: number): string {
+  if (!chunk) return current;
+  const next = current + chunk;
+  if (next.length <= maxChars) return next;
+  return next.slice(next.length - maxChars);
+}
+
+export class SubagentBridgeService {
+  readonly worktrees: WorktreeManager;
+  private readonly parents = new Map<string, ParentSwarmState>();
+
+  constructor(private readonly options: SubagentBridgeServiceOptions) {
+    this.worktrees = new WorktreeManager(options.dataDir);
+  }
+
+  private getOrCreateParent(parentSessionId: string): ParentSwarmState {
+    let state = this.parents.get(parentSessionId);
+    if (!state) {
+      state = {
+        board: [],
+        byName: new Map(),
+        byId: new Map(),
+        waiters: new Set(),
+      };
+      this.parents.set(parentSessionId, state);
+    }
+    return state;
+  }
+
+  getStatus(): SubagentBridgeStatus {
+    const config = this.options.getConfig();
+    const oai = this.options.getOpenAiConfig();
+    const providerIssue = !isOpenAiProviderEnabled(oai)
+      ? 'Enable and configure a Custom Provider first.'
+      : validateOpenAiProviderConfig(oai) ?? undefined;
+    const providerReady = !providerIssue;
+    const catalog = normalizeOpenAiModelCatalog(oai);
+    const availableModels = catalog.map((m) => ({
+      id: m.id,
+      label: m.label || m.id,
+      efforts: (m.efforts && m.efforts.length > 0 ? m.efforts : ['low', 'medium', 'high']) as ReasoningEffort[],
+      defaultEffort: (m.defaultEffort ?? 'medium') as ReasoningEffort,
+    }));
+    const providerName = oai.baseUrl ? getOpenAiProviderDisplayName(oai) : undefined;
+    return {
+      config,
+      providerReady,
+      ...(providerName ? { providerName } : {}),
+      ...(providerIssue ? { providerIssue } : {}),
+      availableModels,
+    };
+  }
+
+  /** True when graviton-subagents MCP & coordinator prompt guidance should attach to this session. */
+  isAvailableForSession(sessionId: string): boolean {
+    if (!sessionId || isSubagentSlotId(sessionId)) return false;
+    const cfg = this.options.getConfig();
+    if (!cfg.enabled) return false;
+    const oai = this.options.getOpenAiConfig();
+    if (!isOpenAiProviderEnabled(oai) || validateOpenAiProviderConfig(oai) !== null) {
+      return false;
+    }
+    return Boolean(cfg.defaultModel || oai.model || cfg.presets.length > 0);
+  }
+
+  getCoordinatorGuidance(sessionId: string): string | undefined {
+    if (!this.isAvailableForSession(sessionId)) return undefined;
+    const cfg = this.options.getConfig();
+    const oai = this.options.getOpenAiConfig();
+    const providerName = getOpenAiProviderDisplayName(oai);
+    const defaultModel = cfg.defaultModel || stripOpenAiModelPrefix(oai.model || '');
+    const presetLines =
+      cfg.presets.length > 0
+        ? cfg.presets
+            .map(
+              (p) =>
+                `- \`${p.id}\` (${p.label}): model \`${p.model}\`${p.effort ? `, effort \`${p.effort}\`` : ''}, workspace \`${p.workspace}\``,
+            )
+            .join('\n')
+        : '- (No named presets configured — omit `preset` to use the default model.)';
+
+    return [
+      '<graviton_custom_swarm>',
+      `Graviton's custom swarm (\`/cswarm\`) is enabled via the \`graviton-subagents\` MCP server (Custom Provider: **${providerName}**, max concurrent workers: ${cfg.maxConcurrent}).`,
+      'Available tools: `subagent_spawn`, `subagent_wait`, `subagent_message`, `subagent_board`, `subagent_kill`.',
+      `Default worker model (when \`preset\` is omitted): \`${defaultModel}\`${cfg.defaultEffort ? ` (effort \`${cfg.defaultEffort}\`)` : ''}, default workspace \`${cfg.defaultWorkspace}\`.`,
+      'Configured presets (Presets + Default only — arbitrary model IDs are rejected):',
+      presetLines,
+      'Rules:',
+      '- When the user invokes `/cswarm` or asks to delegate work to custom-provider subagents, ALWAYS use the `graviton-subagents` MCP tools (never built-in `invoke_subagent` or `swarm`).',
+      '- Only pass configured preset IDs (or omit `preset` for default). Spawn independent workers in one parallel `subagent_spawn` call (or use `tasks[]` to shard), then collect results with `subagent_wait` (`mode: "any"` or `"all"`).',
+      '- Use `workspace: "worktree"` for parallel code-editing workers so each gets an isolated git branch; use `workspace: "inherit"` for read-only research/review. Inspect diffs and merge/cherry-pick before calling `subagent_kill(name, removeWorktree: true, deleteBranch: true)`.',
+      '- Keep workers alive across follow-ups with `subagent_message` while they are `waiting`, and use `subagent_board` to share decisions or inspect live status.',
+      '</graviton_custom_swarm>',
+    ].join('\n');
+  }
+
+  private toActivity(w: ManagedWorker): SubagentActivity {
+    return {
+      id: w.id,
+      typeName: 'graviton-custom-worker',
+      role: w.role,
+      model: w.model,
+      conversationId: w.slotId,
+      status: w.status,
+      ...(w.summary ? { summary: w.summary } : {}),
+      startedAt: w.startedAt,
+      ...(w.finishedAt !== undefined ? { finishedAt: w.finishedAt } : {}),
+      managed: true,
+      workerName: w.name,
+      providerName: w.providerName,
+      presetId: w.presetId,
+      ...(w.effort ? { effort: w.effort } : {}),
+      workspaceMode: w.workspaceMode,
+      ...(w.worktreePath ? { worktreePath: w.worktreePath } : {}),
+      ...(w.worktreeBranch ? { worktreeBranch: w.worktreeBranch } : {}),
+      ...(w.currentStep ? { currentStep: w.currentStep } : {}),
+      toolCallCount: w.toolCallCount,
+      ...(w.usage.totalTokens > 0 ? { usage: { ...w.usage } } : {}),
+      ...(w.error ? { error: w.error } : {}),
+      hasTranscript: true,
+    };
+  }
+
+  private emitWorkerUpdate(w: ManagedWorker): void {
+    this.options.onSubagentUpdate(w.parentSessionId, w.parentTurnId, this.toActivity(w));
+  }
+
+  private wakeWaiters(parent: ParentSwarmState): void {
+    for (const waiter of [...parent.waiters]) {
+      const workers = [...waiter.targetIds]
+        .map((id) => parent.byId.get(id))
+        .filter((w): w is ManagedWorker => Boolean(w));
+      const isSettled = (w: ManagedWorker): boolean => !w.activeTurnPromise;
+      const done =
+        workers.length === 0 ||
+        (waiter.mode === 'any' ? workers.some(isSettled) : workers.every(isSettled));
+      if (done) {
+        clearTimeout(waiter.timer);
+        parent.waiters.delete(waiter);
+        waiter.resolve('completed');
+      }
+    }
+  }
+
+  private buildWorkerSystemPrompt(
+    worker: ManagedWorker,
+    parent: ParentSwarmState,
+  ): string {
+    const parts: string[] = [
+      `You are custom subagent worker "${worker.name}" (role: ${worker.role}, preset: ${worker.presetId}, model: ${worker.model}) working under a coordinator in Graviton.`,
+      worker.workspaceMode === 'worktree'
+        ? `Workspace isolation: You are working in an isolated git worktree at \`${worker.workerCwd}\` on branch \`${worker.worktreeBranch}\`. Make all edits inside this working directory and verify your changes.`
+        : `Workspace mode: You share the parent workspace at \`${worker.workerCwd}\`. Stay strictly within your assigned scope and avoid interfering with unrelated files.`,
+    ];
+
+    if (worker.systemPrompt) {
+      parts.push(`Role instructions:\n${worker.systemPrompt}`);
+    }
+
+    if (parent.title || parent.board.length > 0) {
+      const recent = parent.board.slice(-10);
+      const boardLines = [
+        parent.title ? `Swarm title: ${parent.title}` : '',
+        ...recent.map((e) => `- [${e.author}] ${e.message}`),
+      ].filter(Boolean);
+      if (boardLines.length > 0) {
+        parts.push(`Shared swarm board:\n${boardLines.join('\n')}`);
+      }
+    }
+
+    parts.push(
+      'Execution rules: Do NOT spawn nested subagents. Complete the assigned brief directly and return a concise, verified report (changed files, key findings, and test/command output).',
+    );
+    return parts.join('\n\n');
+  }
+
+  private resolvePresetAndModel(
+    presetInput: unknown,
+    workspaceInput: unknown,
+    roleInput: unknown,
+  ): {
+    presetId: string;
+    role: string;
+    model: string;
+    effort?: ReasoningEffort;
+    workspace: SubagentWorkspaceMode;
+    systemPrompt?: string;
+    providerName: string;
+  } {
+    const cfg = this.options.getConfig();
+    const oai = this.options.getOpenAiConfig();
+    if (!cfg.enabled) {
+      throw new SubagentBridgeError(400, 'Custom Subagent Bridge is disabled in Settings → Subagents.');
+    }
+    const providerIssue = !isOpenAiProviderEnabled(oai)
+      ? 'Custom Provider is not enabled in Settings → Custom Provider.'
+      : validateOpenAiProviderConfig(oai);
+    if (providerIssue) {
+      throw new SubagentBridgeError(400, providerIssue);
+    }
+
+    const providerName = getOpenAiProviderDisplayName(oai);
+    const catalog = normalizeOpenAiModelCatalog(oai);
+    const catalogMap = new Map(catalog.map((m) => [m.id, m]));
+
+    let workspaceOverride: SubagentWorkspaceMode | undefined;
+    if (workspaceInput !== undefined) {
+      if (
+        typeof workspaceInput !== 'string' ||
+        !VALID_WORKSPACES.has(workspaceInput.trim().toLowerCase() as SubagentWorkspaceMode)
+      ) {
+        throw new SubagentBridgeError(400, "workspace must be 'inherit' or 'worktree'.");
+      }
+      workspaceOverride = workspaceInput.trim().toLowerCase() as SubagentWorkspaceMode;
+    }
+
+    const roleOverride =
+      typeof roleInput === 'string' && roleInput.trim() ? roleInput.trim().slice(0, 80) : undefined;
+
+    if (presetInput !== undefined && presetInput !== null && presetInput !== '') {
+      if (typeof presetInput !== 'string') {
+        throw new SubagentBridgeError(400, 'preset must be a string preset ID.');
+      }
+      const slug = presetInput.trim().toLowerCase();
+      const preset = cfg.presets.find((p) => p.id === slug);
+      if (!preset) {
+        const validIds = cfg.presets.map((p) => p.id);
+        throw new SubagentBridgeError(
+          400,
+          validIds.length > 0
+            ? `Unknown preset '${presetInput}'. Valid presets: ${validIds.join(', ')} (or omit preset to use default '${cfg.defaultModel || oai.model}').`
+            : `Unknown preset '${presetInput}'. No presets are configured; omit preset to use the default model.`,
+        );
+      }
+      const catalogEntry = catalogMap.get(preset.model);
+      return {
+        presetId: preset.id,
+        role: roleOverride || preset.label,
+        model: preset.model,
+        effort: preset.effort ?? catalogEntry?.defaultEffort ?? cfg.defaultEffort ?? 'medium',
+        workspace: workspaceOverride ?? preset.workspace,
+        systemPrompt: preset.systemPrompt,
+        providerName,
+      };
+    }
+
+    const defaultModel = cfg.defaultModel || stripOpenAiModelPrefix(oai.model || '');
+    if (!defaultModel) {
+      throw new SubagentBridgeError(
+        400,
+        'No default custom model configured in Settings → Subagents.',
+      );
+    }
+    const catalogEntry = catalogMap.get(defaultModel);
+    return {
+      presetId: 'default',
+      role: roleOverride || 'Worker',
+      model: defaultModel,
+      effort: cfg.defaultEffort ?? catalogEntry?.defaultEffort ?? 'medium',
+      workspace: workspaceOverride ?? cfg.defaultWorkspace,
+      providerName,
+    };
+  }
+
+  private launchWorkerTurn(
+    parent: ParentSwarmState,
+    worker: ManagedWorker,
+    prompt: string,
+    isFirstTurn: boolean,
+  ): Promise<void> {
+    const parentSnapshot = this.options.getParentSession(worker.parentSessionId);
+    const parentMode: ExecutionMode = parentSnapshot?.mode ?? 'auto';
+    if (parentSnapshot?.activeTurnId) {
+      worker.parentTurnId = parentSnapshot.activeTurnId;
+    }
+
+    const turn: SubagentWorkerTurn = {
+      prompt,
+      response: '',
+      toolCalls: [],
+      startedAt: Date.now(),
+      status: 'running',
+    };
+    worker.turns.push(turn);
+    worker.status = 'running';
+    worker.finishedAt = undefined;
+    worker.error = undefined;
+    worker.waitingForPermission = false;
+    worker.currentStep = isFirstTurn ? 'Starting worker…' : 'Processing follow-up…';
+    worker.lastProgressEmitAt = Date.now();
+    this.emitWorkerUpdate(worker);
+
+    const driver = this.options.getDriver();
+    const systemPromptAppend = isFirstTurn
+      ? this.buildWorkerSystemPrompt(worker, parent)
+      : undefined;
+
+    this.options.setSessionTarget(worker.slotId, {
+      model: worker.model,
+      ...(worker.effort ? { effort: worker.effort } : {}),
+    });
+
+    const turnPromise = (async () => {
+      try {
+        await driver.sendPrompt(
+          {
+            sessionId: worker.slotId,
+            cwd: worker.workerCwd,
+            model: toOpenAiModelId(worker.model),
+            effort: worker.effort ?? 'medium',
+            mode: parentMode,
+            ...(systemPromptAppend ? { systemPromptAppend } : {}),
+          },
+          prompt,
+          undefined,
+          {
+            onTextDelta: (delta) => {
+              turn.response = appendBoundedString(turn.response, delta, SUBAGENT_MAX_RESPONSE_CHARS);
+              const now = Date.now();
+              if (!worker.killed && worker.status === 'running' && now - worker.lastProgressEmitAt > 600) {
+                worker.currentStep = 'Writing response…';
+                worker.lastProgressEmitAt = now;
+                this.emitWorkerUpdate(worker);
+              }
+            },
+            onThinkingDelta: (delta) => {
+              turn.thinking = appendBoundedString(
+                turn.thinking ?? '',
+                delta,
+                SUBAGENT_MAX_THINKING_CHARS,
+              );
+              const now = Date.now();
+              if (!worker.killed && worker.status === 'running' && now - worker.lastProgressEmitAt > 800) {
+                worker.currentStep = 'Reasoning…';
+                worker.lastProgressEmitAt = now;
+                this.emitWorkerUpdate(worker);
+              }
+            },
+            onToolUpdate: (tool) => {
+              const idx = turn.toolCalls.findIndex((t) => t.id === tool.id);
+              if (idx >= 0) {
+                turn.toolCalls[idx] = { ...tool, startedAt: turn.toolCalls[idx]!.startedAt };
+              } else {
+                turn.toolCalls.push(tool);
+                worker.toolCallCount += 1;
+              }
+              if (!worker.killed) {
+                const now = Date.now();
+                worker.currentStep = describeToolStep(tool);
+                if (
+                  idx < 0 ||
+                  tool.status !== 'running' ||
+                  now - worker.lastProgressEmitAt > 300
+                ) {
+                  worker.lastProgressEmitAt = now;
+                  this.emitWorkerUpdate(worker);
+                }
+              }
+            },
+            onPermissionRequest: async (request) => {
+              const tagged: PermissionRequest = {
+                ...request,
+                sessionId: worker.parentSessionId,
+                title: `[${worker.name} · ${worker.model}] ${request.title}`,
+                description:
+                  worker.workspaceMode === 'worktree' && worker.worktreePath
+                    ? `${request.description} (isolated worktree: ${worker.worktreePath})`
+                    : `${request.description} (shared workspace: ${worker.workerCwd})`,
+              };
+              worker.waitingForPermission = true;
+              if (!worker.killed) {
+                worker.status = 'waiting';
+                worker.currentStep = 'Waiting for permission approval…';
+                this.emitWorkerUpdate(worker);
+              }
+              try {
+                return await this.options.requestParentPermission(worker.parentSessionId, tagged);
+              } finally {
+                worker.waitingForPermission = false;
+                if (!worker.killed && turn.status === 'running') {
+                  worker.status = 'running';
+                  worker.currentStep = 'Resuming…';
+                  this.emitWorkerUpdate(worker);
+                }
+              }
+            },
+            onTurnComplete: (result) => {
+              if (!turn.response && result.response) {
+                turn.response = result.response.slice(0, SUBAGENT_MAX_RESPONSE_CHARS);
+              }
+              turn.status = result.status;
+              turn.error = result.error;
+              turn.usage = result.usage;
+              turn.finishedAt = Date.now();
+
+              if (result.usage) {
+                worker.usage = addUsage(worker.usage, result.usage);
+                this.options.onWorkerUsage?.(worker.parentSessionId, {
+                  model: worker.model,
+                  inputTokens: result.usage.inputTokens,
+                  outputTokens: result.usage.outputTokens,
+                  thinkingTokens: result.usage.thinkingTokens,
+                  cacheReadTokens: result.usage.cacheReadTokens,
+                  totalTokens: result.usage.totalTokens,
+                  toolCalls: turn.toolCalls.length,
+                  timestamp: turn.finishedAt,
+                });
+              }
+            },
+          },
+        );
+      } catch (err) {
+        if (turn.status === 'running') {
+          turn.status = 'error';
+          turn.error = err instanceof Error ? err.message : String(err);
+          turn.finishedAt = Date.now();
+        }
+      } finally {
+        if (turn.status === 'running') {
+          turn.status = worker.killed ? 'canceled' : 'done';
+          turn.finishedAt = Date.now();
+        }
+        if (worker.workspaceMode === 'worktree' && worker.worktreePath && !worker.killed) {
+          worker.gitSummary = await this.worktrees
+            .inspectGitSummary(worker.worktreePath, worker.worktreeBranch, worker.baseCommit)
+            .catch(() => worker.gitSummary);
+        }
+
+        if (!worker.killed) {
+          worker.currentStep = undefined;
+          if (turn.status === 'done') {
+            worker.status = 'waiting';
+            worker.summary =
+              summarizeTextLine(turn.response) ??
+              (worker.gitSummary?.changedFiles.length
+                ? `Changed ${worker.gitSummary.changedFiles.length} file${worker.gitSummary.changedFiles.length === 1 ? '' : 's'}`
+                : 'Turn completed (waiting for follow-up)');
+          } else if (turn.status === 'canceled') {
+            worker.status = 'canceled';
+            worker.finishedAt = Date.now();
+            worker.summary = 'Canceled';
+          } else {
+            worker.status = 'error';
+            worker.error = turn.error || 'Worker turn failed';
+            worker.finishedAt = Date.now();
+            worker.summary = summarizeTextLine(worker.error) ?? 'Error';
+          }
+          this.emitWorkerUpdate(worker);
+        }
+
+        worker.activeTurnPromise = undefined;
+        this.wakeWaiters(parent);
+      }
+    })();
+
+    worker.activeTurnPromise = turnPromise;
+    return turnPromise;
+  }
+
+  private formatWorkerTurnResult(worker: ManagedWorker): Record<string, unknown> {
+    const lastTurn = worker.turns[worker.turns.length - 1];
+    const durationMs = lastTurn
+      ? (lastTurn.finishedAt ?? Date.now()) - lastTurn.startedAt
+      : 0;
+    return {
+      name: worker.name,
+      id: worker.id,
+      preset: worker.presetId,
+      role: worker.role,
+      provider: worker.providerName,
+      model: worker.model,
+      ...(worker.effort ? { effort: worker.effort } : {}),
+      status: worker.status,
+      workspaceMode: worker.workspaceMode,
+      ...(worker.worktreeBranch ? { branch: worker.worktreeBranch } : {}),
+      ...(worker.worktreePath ? { worktreePath: worker.worktreePath } : {}),
+      ...(worker.baseDirty ? { baseDirty: true } : {}),
+      response: lastTurn?.response ?? '',
+      ...(worker.error || lastTurn?.error ? { error: worker.error || lastTurn?.error } : {}),
+      changedFiles: worker.gitSummary?.changedFiles ?? [],
+      ...(worker.gitSummary?.diffStat ? { diffStat: worker.gitSummary.diffStat } : {}),
+      toolCallCount: worker.toolCallCount,
+      usage: worker.usage,
+      durationMs,
+      turnCount: worker.turns.length,
+    };
+  }
+
+  private resolveTimeoutMs(rawTimeout: unknown): number {
+    const cfg = this.options.getConfig();
+    if (rawTimeout === undefined) return cfg.defaultTimeoutMs;
+    if (
+      typeof rawTimeout !== 'number' ||
+      !Number.isInteger(rawTimeout) ||
+      rawTimeout < SUBAGENT_MIN_TIMEOUT_MS ||
+      rawTimeout > SUBAGENT_MAX_TIMEOUT_MS
+    ) {
+      throw new SubagentBridgeError(
+        400,
+        `timeoutMs must be an integer between ${SUBAGENT_MIN_TIMEOUT_MS} and ${SUBAGENT_MAX_TIMEOUT_MS}.`,
+      );
+    }
+    return rawTimeout;
+  }
+
+  async handleSpawn(
+    parentSessionId: string,
+    cwd: string,
+    rawInput: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (isSubagentSlotId(parentSessionId)) {
+      throw new SubagentBridgeError(403, 'Nested custom subagents are not allowed.');
+    }
+
+    const rawWorkers = rawInput.workers;
+    if (!Array.isArray(rawWorkers) || rawWorkers.length === 0) {
+      throw new SubagentBridgeError(400, 'workers must be a non-empty array.');
+    }
+
+    // Expand optional tasks[] sharding entries into individual worker specs
+    interface NormalizedSpawnSpec {
+      name: string;
+      preset?: unknown;
+      role?: unknown;
+      brief: string;
+      workspace?: unknown;
+    }
+
+    const expanded: NormalizedSpawnSpec[] = [];
+    for (let i = 0; i < rawWorkers.length; i += 1) {
+      const entry = rawWorkers[i];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new SubagentBridgeError(400, `workers[${i}] must be an object.`);
+      }
+      const w = entry as Record<string, unknown>;
+      // Enforce Presets + Default only: explicitly reject raw model overrides
+      if ('model' in w && w.model !== undefined) {
+        throw new SubagentBridgeError(
+          400,
+          "Arbitrary 'model' selection is disabled (Presets + Default only). Specify a configured 'preset' ID or omit 'preset' to use the default model.",
+        );
+      }
+
+      const allowedKeys = new Set(['name', 'preset', 'role', 'brief', 'workspace', 'tasks']);
+      for (const k of Object.keys(w)) {
+        if (!allowedKeys.has(k)) {
+          throw new SubagentBridgeError(400, `Unknown property '${k}' on workers[${i}].`);
+        }
+      }
+
+      const baseName = typeof w.name === 'string' ? w.name.trim().toLowerCase() : '';
+      const brief = typeof w.brief === 'string' ? w.brief.trim() : '';
+      if (!baseName) {
+        throw new SubagentBridgeError(400, `workers[${i}].name is required.`);
+      }
+      if (!brief) {
+        throw new SubagentBridgeError(400, `workers[${i}].brief is required.`);
+      }
+
+      if (w.tasks !== undefined) {
+        if (!Array.isArray(w.tasks) || w.tasks.length === 0 || !w.tasks.every((t) => typeof t === 'string' && t.trim())) {
+          throw new SubagentBridgeError(
+            400,
+            `workers[${i}].tasks must be a non-empty array of non-empty strings.`,
+          );
+        }
+        w.tasks.forEach((slice, idx) => {
+          const shardName = `${baseName}-${idx + 1}`;
+          expanded.push({
+            name: shardName,
+            preset: w.preset,
+            role: w.role,
+            brief: `${brief}\n\nAssigned slice (${idx + 1}/${(w.tasks as string[]).length}): ${(slice as string).trim()}`,
+            workspace: w.workspace,
+          });
+        });
+      } else {
+        expanded.push({
+          name: baseName,
+          preset: w.preset,
+          role: w.role,
+          brief,
+          workspace: w.workspace,
+        });
+      }
+    }
+
+    if (expanded.length > SUBAGENT_MAX_CONCURRENT) {
+      throw new SubagentBridgeError(
+        400,
+        `Cannot spawn ${expanded.length} workers at once; maximum is ${SUBAGENT_MAX_CONCURRENT}.`,
+      );
+    }
+
+    const parent = this.getOrCreateParent(parentSessionId);
+    const cfg = this.options.getConfig();
+
+    const runningCount = [...parent.byName.values()].filter((w) => Boolean(w.activeTurnPromise)).length;
+    if (runningCount + expanded.length > cfg.maxConcurrent) {
+      throw new SubagentBridgeError(
+        429,
+        `Concurrency limit exceeded: ${runningCount} worker(s) running, spawning ${expanded.length} would exceed maxConcurrent (${cfg.maxConcurrent}).`,
+      );
+    }
+
+    // Validate all specs before creating any worktrees or spawning processes
+    const batchNames = new Set<string>();
+    const validated = expanded.map((spec) => {
+      if (!SUBAGENT_WORKER_NAME_RE.test(spec.name) || RESERVED_WORKER_NAMES.has(spec.name)) {
+        throw new SubagentBridgeError(
+          400,
+          `Invalid worker name '${spec.name}'. Must match ^[a-z0-9][a-z0-9_-]{0,23}$ and not be 'all' or 'coordinator'.`,
+        );
+      }
+      if (batchNames.has(spec.name)) {
+        throw new SubagentBridgeError(400, `Duplicate worker name '${spec.name}' in spawn batch.`);
+      }
+      batchNames.add(spec.name);
+
+      const existing = parent.byName.get(spec.name);
+      if (existing && !existing.killed && (existing.status === 'running' || existing.status === 'waiting')) {
+        throw new SubagentBridgeError(
+          409,
+          `Worker '${spec.name}' already exists (status: ${existing.status}). Use subagent_message to continue it or subagent_kill first.`,
+        );
+      }
+
+      const resolved = this.resolvePresetAndModel(spec.preset, spec.workspace, spec.role);
+      return { spec, resolved };
+    });
+
+    const parentSession = this.options.getParentSession(parentSessionId);
+    const effectiveCwd = parentSession?.cwd || cwd || process.cwd();
+
+    const createdWorkers: ManagedWorker[] = [];
+    const createdWorktreesForRollback: Array<{ repoRoot: string; worktreePath: string; branch: string }> = [];
+
+    try {
+      for (const { spec, resolved } of validated) {
+        let workerCwd = effectiveCwd;
+        let worktreePath: string | undefined;
+        let worktreeBranch: string | undefined;
+        let repoRoot: string | undefined;
+        let baseCommit: string | undefined;
+        let baseDirty: boolean | undefined;
+
+        if (resolved.workspace === 'worktree') {
+          const wt = await this.worktrees.createWorktree(parentSessionId, effectiveCwd, spec.name);
+          workerCwd = wt.workerCwd;
+          worktreePath = wt.worktreePath;
+          worktreeBranch = wt.branch;
+          repoRoot = wt.repoRoot;
+          baseCommit = wt.baseCommit;
+          baseDirty = wt.baseDirty;
+          createdWorktreesForRollback.push({
+            repoRoot: wt.repoRoot,
+            worktreePath: wt.worktreePath,
+            branch: wt.branch,
+          });
+        }
+
+        const nonce = randomBytes(4).toString('hex');
+        const slotId = `sub:${parentSessionId}:${spec.name}:${nonce}`;
+        const worker: ManagedWorker = {
+          id: slotId,
+          slotId,
+          parentSessionId,
+          parentTurnId: parentSession?.activeTurnId,
+          parentCwd: effectiveCwd,
+          name: spec.name,
+          role: resolved.role,
+          presetId: resolved.presetId,
+          providerName: resolved.providerName,
+          model: resolved.model,
+          effort: resolved.effort,
+          systemPrompt: resolved.systemPrompt,
+          workspaceMode: resolved.workspace,
+          workerCwd,
+          worktreePath,
+          worktreeBranch,
+          repoRoot,
+          baseCommit,
+          baseDirty,
+          status: 'running',
+          killed: false,
+          waitingForPermission: false,
+          startedAt: Date.now(),
+          toolCallCount: 0,
+          usage: emptyUsage(),
+          turns: [],
+          lastProgressEmitAt: 0,
+        };
+        createdWorkers.push(worker);
+      }
+    } catch (err) {
+      // Roll back any worktrees created before the failure
+      await Promise.all(
+        createdWorktreesForRollback.map((wt) =>
+          this.worktrees.removeWorktree(wt.repoRoot, wt.worktreePath, wt.branch, true).catch(() => undefined),
+        ),
+      );
+      throw err;
+    }
+
+    // Register & launch all workers in parallel
+    for (let i = 0; i < createdWorkers.length; i += 1) {
+      const worker = createdWorkers[i]!;
+      const brief = validated[i]!.spec.brief;
+      parent.byName.set(worker.name, worker);
+      parent.byId.set(worker.id, worker);
+      void this.launchWorkerTurn(parent, worker, brief, true);
+    }
+
+    const spawnedSummaries = createdWorkers.map((w) => ({
+      name: w.name,
+      id: w.id,
+      preset: w.presetId,
+      role: w.role,
+      provider: w.providerName,
+      model: w.model,
+      ...(w.effort ? { effort: w.effort } : {}),
+      workspaceMode: w.workspaceMode,
+      ...(w.worktreeBranch ? { worktreeBranch: w.worktreeBranch } : {}),
+      ...(w.worktreePath ? { worktreePath: w.worktreePath } : {}),
+      ...(w.baseDirty ? { baseDirty: true, warning: 'Parent repository had uncommitted changes; worktree started from HEAD.' } : {}),
+      status: w.status,
+    }));
+
+    if (rawInput.wait === true) {
+      const waitRes = await this.handleWait(parentSessionId, {
+        names: createdWorkers.map((w) => w.name),
+        mode: 'all',
+        ...(rawInput.timeoutMs !== undefined ? { timeoutMs: rawInput.timeoutMs } : {}),
+      });
+      return {
+        workers: spawnedSummaries,
+        ...waitRes,
+      };
+    }
+
+    return { workers: spawnedSummaries };
+  }
+
+  async handleWait(
+    parentSessionId: string,
+    rawInput: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const parent = this.parents.get(parentSessionId);
+    const mode = rawInput.mode === 'any' ? 'any' : rawInput.mode === undefined || rawInput.mode === 'all' ? 'all' : null;
+    if (!mode) {
+      throw new SubagentBridgeError(400, "mode must be 'all' or 'any'.");
+    }
+    const timeoutMs = this.resolveTimeoutMs(rawInput.timeoutMs);
+
+    if (!parent || parent.byName.size === 0) {
+      return { results: [], stillRunning: [], timedOut: false };
+    }
+
+    let targets: ManagedWorker[];
+    if (rawInput.names !== undefined) {
+      if (!Array.isArray(rawInput.names) || !rawInput.names.every((n) => typeof n === 'string')) {
+        throw new SubagentBridgeError(400, 'names must be an array of worker name strings.');
+      }
+      if (rawInput.names.length === 0) {
+        targets = [...parent.byName.values()].filter((w) => !w.killed);
+      } else {
+        targets = rawInput.names.map((rawName) => {
+          const key = rawName.trim().toLowerCase();
+          const worker = parent.byName.get(key);
+          if (!worker) {
+            throw new SubagentBridgeError(404, `Unknown worker '${rawName}'.`);
+          }
+          return worker;
+        });
+      }
+    } else {
+      const running = [...parent.byName.values()].filter((w) => Boolean(w.activeTurnPromise));
+      targets = running.length > 0 ? running : [...parent.byName.values()].filter((w) => !w.killed);
+    }
+
+    const isSettled = (w: ManagedWorker): boolean => !w.activeTurnPromise;
+    const alreadyDone =
+      targets.length === 0 ||
+      (mode === 'any' ? targets.some(isSettled) : targets.every(isSettled));
+
+    let reason: 'completed' | 'canceled' | 'timeout' = 'completed';
+    if (!alreadyDone) {
+      reason = await new Promise<'completed' | 'canceled' | 'timeout'>((resolve) => {
+        const waiter: Waiter = {
+          targetIds: new Set(targets.map((w) => w.id)),
+          mode,
+          resolve,
+          timer: setTimeout(() => {
+            parent.waiters.delete(waiter);
+            resolve('timeout');
+          }, timeoutMs),
+        };
+        waiter.timer.unref?.();
+        parent.waiters.add(waiter);
+      });
+    }
+
+    const results = targets
+      .filter((w) => !w.activeTurnPromise)
+      .map((w) => this.formatWorkerTurnResult(w));
+    const stillRunning = [...parent.byName.values()]
+      .filter((w) => Boolean(w.activeTurnPromise))
+      .map((w) => w.name);
+
+    return {
+      results,
+      stillRunning,
+      timedOut: reason === 'timeout',
+      ...(reason === 'canceled' ? { canceled: true } : {}),
+    };
+  }
+
+  async handleMessage(
+    parentSessionId: string,
+    rawInput: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const name = typeof rawInput.name === 'string' ? rawInput.name.trim().toLowerCase() : '';
+    const message = typeof rawInput.message === 'string' ? rawInput.message.trim() : '';
+    if (!name || !message) {
+      throw new SubagentBridgeError(400, 'name and message are required.');
+    }
+
+    const parent = this.parents.get(parentSessionId);
+    const worker = parent?.byName.get(name);
+    if (!parent || !worker) {
+      throw new SubagentBridgeError(404, `Unknown worker '${name}'.`);
+    }
+    if (worker.killed) {
+      throw new SubagentBridgeError(409, `Worker '${name}' has been killed and cannot receive messages.`);
+    }
+    if (worker.activeTurnPromise) {
+      throw new SubagentBridgeError(
+        409,
+        `Worker '${name}' is still running. Call subagent_wait before sending another message.`,
+      );
+    }
+
+    const cfg = this.options.getConfig();
+    const runningCount = [...parent.byName.values()].filter((w) => Boolean(w.activeTurnPromise)).length;
+    if (runningCount + 1 > cfg.maxConcurrent) {
+      throw new SubagentBridgeError(
+        429,
+        `Concurrency limit exceeded: ${runningCount} worker(s) running (maxConcurrent=${cfg.maxConcurrent}).`,
+      );
+    }
+
+    const shouldWait = rawInput.wait !== false;
+    const timeoutMs = this.resolveTimeoutMs(rawInput.timeoutMs);
+
+    void this.launchWorkerTurn(parent, worker, message, false);
+
+    if (!shouldWait) {
+      return {
+        name: worker.name,
+        id: worker.id,
+        status: worker.status,
+      };
+    }
+
+    const waitRes = await this.handleWait(parentSessionId, {
+      names: [worker.name],
+      mode: 'all',
+      timeoutMs,
+    });
+    const first = Array.isArray(waitRes.results) ? waitRes.results[0] : undefined;
+    return first
+      ? { ...(first as Record<string, unknown>), timedOut: waitRes.timedOut }
+      : { name: worker.name, status: worker.status, ...waitRes };
+  }
+
+  handleBoard(
+    parentSessionId: string,
+    rawInput: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const action = typeof rawInput.action === 'string' ? rawInput.action.trim().toLowerCase() : '';
+    const parent = this.getOrCreateParent(parentSessionId);
+    const cfg = this.options.getConfig();
+    const oai = this.options.getOpenAiConfig();
+
+    if (action === 'status') {
+      const workers = [...parent.byName.values()].map((w) => ({
+        name: w.name,
+        id: w.id,
+        preset: w.presetId,
+        role: w.role,
+        provider: w.providerName,
+        model: w.model,
+        ...(w.effort ? { effort: w.effort } : {}),
+        status: w.status,
+        workspaceMode: w.workspaceMode,
+        ...(w.worktreeBranch ? { branch: w.worktreeBranch } : {}),
+        ...(w.currentStep ? { currentStep: w.currentStep } : {}),
+        ...(w.summary ? { summary: w.summary } : {}),
+        toolCallCount: w.toolCallCount,
+        tokens: w.usage.totalTokens,
+        turns: w.turns.length,
+        killed: w.killed,
+      }));
+      const runningCount = workers.filter((w) => w.status === 'running').length;
+      return {
+        ...(parent.title ? { title: parent.title } : {}),
+        provider: oai.baseUrl ? getOpenAiProviderDisplayName(oai) : undefined,
+        defaultModel: cfg.defaultModel || stripOpenAiModelPrefix(oai.model || ''),
+        presets: cfg.presets.map((p) => ({
+          id: p.id,
+          label: p.label,
+          model: p.model,
+          ...(p.effort ? { effort: p.effort } : {}),
+          workspace: p.workspace,
+        })),
+        maxConcurrent: cfg.maxConcurrent,
+        runningCount,
+        workers,
+        boardEntries: parent.board.slice(-15),
+      };
+    }
+
+    if (action === 'read') {
+      return {
+        ...(parent.title ? { title: parent.title } : {}),
+        entries: parent.board,
+      };
+    }
+
+    if (action === 'post') {
+      const message = typeof rawInput.message === 'string' ? rawInput.message.trim() : '';
+      if (!message) {
+        throw new SubagentBridgeError(400, "message is required when action is 'post'.");
+      }
+      const entry: SubagentBoardEntry = {
+        id: `brd-${randomUUID().slice(0, 8)}`,
+        author: 'coordinator',
+        message: message.slice(0, 4_000),
+        createdAt: Date.now(),
+      };
+      parent.board.push(entry);
+      if (parent.board.length > SUBAGENT_MAX_BOARD_ENTRIES) {
+        parent.board = parent.board.slice(-SUBAGENT_MAX_BOARD_ENTRIES);
+      }
+      this.options.onBoardUpdate(parentSessionId, parent.title, parent.board);
+      return { ok: true, entry, totalEntries: parent.board.length };
+    }
+
+    if (action === 'title') {
+      const title = typeof rawInput.title === 'string' ? rawInput.title.trim().slice(0, 120) : '';
+      if (!title) {
+        throw new SubagentBridgeError(400, "title is required when action is 'title'.");
+      }
+      parent.title = title;
+      this.options.onBoardUpdate(parentSessionId, parent.title, parent.board);
+      return { ok: true, title };
+    }
+
+    throw new SubagentBridgeError(400, "action must be 'status', 'read', 'post', or 'title'.");
+  }
+
+  private async killSingleWorker(
+    parent: ParentSwarmState,
+    worker: ManagedWorker,
+    removeWorktree: boolean,
+    deleteBranch: boolean,
+  ): Promise<{
+    name: string;
+    id: string;
+    status: SubagentActivity['status'];
+    removedWorktree: boolean;
+    deletedBranch: boolean;
+  }> {
+    const wasRunning = Boolean(worker.activeTurnPromise);
+    worker.killed = true;
+    worker.currentStep = undefined;
+    worker.status = wasRunning ? 'canceled' : worker.status === 'error' ? 'error' : 'done';
+    worker.finishedAt = worker.finishedAt ?? Date.now();
+    if (wasRunning) {
+      worker.summary = 'Stopped';
+    }
+
+    const driver = this.options.getDriver();
+    if (wasRunning) {
+      await driver.cancelTurn(worker.slotId).catch(() => undefined);
+    }
+    await driver.closeSession(worker.slotId).catch(() => undefined);
+    this.options.clearSessionTarget(worker.slotId);
+    worker.activeTurnPromise = undefined;
+
+    let removedWorktree = false;
+    let deletedBranch = false;
+    if (removeWorktree && worker.worktreePath) {
+      const res = await this.worktrees
+        .removeWorktree(worker.repoRoot, worker.worktreePath, worker.worktreeBranch, deleteBranch)
+        .catch(() => ({ removedWorktree: false, deletedBranch: false }));
+      removedWorktree = res.removedWorktree;
+      deletedBranch = res.deletedBranch;
+      if (removedWorktree) {
+        worker.worktreePath = undefined;
+      }
+    }
+
+    this.emitWorkerUpdate(worker);
+    this.wakeWaiters(parent);
+
+    return {
+      name: worker.name,
+      id: worker.id,
+      status: worker.status,
+      removedWorktree,
+      deletedBranch,
+    };
+  }
+
+  async handleKill(
+    parentSessionId: string,
+    rawInput: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const name = typeof rawInput.name === 'string' ? rawInput.name.trim().toLowerCase() : '';
+    if (!name) {
+      throw new SubagentBridgeError(400, "name is required (worker name or 'all').");
+    }
+    const removeWorktree = rawInput.removeWorktree === true;
+    const deleteBranch = rawInput.deleteBranch === true;
+    const parent = this.parents.get(parentSessionId);
+    if (!parent) {
+      if (name === 'all') return { killed: [] };
+      throw new SubagentBridgeError(404, `Unknown worker '${name}'.`);
+    }
+
+    if (name === 'all') {
+      const targets = [...parent.byName.values()];
+      const killed = await Promise.all(
+        targets.map((w) => this.killSingleWorker(parent, w, removeWorktree, deleteBranch)),
+      );
+      return { killed };
+    }
+
+    const worker = parent.byName.get(name) ?? parent.byId.get(rawInput.name as string);
+    if (!worker) {
+      throw new SubagentBridgeError(404, `Unknown worker '${name}'.`);
+    }
+
+    const result = await this.killSingleWorker(parent, worker, removeWorktree, deleteBranch);
+    return { killed: [result] };
+  }
+
+  // --- REST & lifecycle helpers ---
+
+  listForSession(parentSessionId: string): {
+    title?: string;
+    entries: SubagentBoardEntry[];
+    workers: SubagentActivity[];
+  } {
+    const parent = this.parents.get(parentSessionId);
+    if (!parent) {
+      return { entries: [], workers: [] };
+    }
+    return {
+      ...(parent.title ? { title: parent.title } : {}),
+      entries: [...parent.board],
+      workers: [...parent.byId.values()].map((w) => this.toActivity(w)),
+    };
+  }
+
+  async getWorkerDetail(
+    parentSessionId: string,
+    workerIdOrName: string,
+  ): Promise<SubagentWorkerDetail | undefined> {
+    const parent = this.parents.get(parentSessionId);
+    if (!parent) return undefined;
+    const worker =
+      parent.byId.get(workerIdOrName) ?? parent.byName.get(workerIdOrName.trim().toLowerCase());
+    if (!worker) return undefined;
+
+    if (worker.workspaceMode === 'worktree' && worker.worktreePath) {
+      worker.gitSummary = await this.worktrees
+        .inspectGitSummary(worker.worktreePath, worker.worktreeBranch, worker.baseCommit)
+        .catch(() => worker.gitSummary);
+    }
+
+    return {
+      worker: this.toActivity(worker),
+      turns: worker.turns.map((t) => ({
+        ...t,
+        toolCalls: t.toolCalls.map((tc) => ({ ...tc })),
+      })),
+      ...(worker.gitSummary ? { gitSummary: { ...worker.gitSummary } } : {}),
+    };
+  }
+
+  async killWorkerFromUi(
+    parentSessionId: string,
+    workerIdOrName: string,
+    opts?: { removeWorktree?: boolean; deleteBranch?: boolean },
+  ): Promise<SubagentActivity | undefined> {
+    const parent = this.parents.get(parentSessionId);
+    if (!parent) return undefined;
+    const worker =
+      parent.byId.get(workerIdOrName) ?? parent.byName.get(workerIdOrName.trim().toLowerCase());
+    if (!worker) return undefined;
+    await this.killSingleWorker(
+      parent,
+      worker,
+      opts?.removeWorktree === true,
+      opts?.deleteBranch === true,
+    );
+    return this.toActivity(worker);
+  }
+
+  async updateParentMode(parentSessionId: string, mode: ExecutionMode): Promise<void> {
+    const parent = this.parents.get(parentSessionId);
+    if (!parent) return;
+    const driver = this.options.getDriver();
+    if (!driver.updateSessionConfig) return;
+    const activeWorkers = [...parent.byName.values()].filter((w) => !w.killed);
+    await Promise.all(
+      activeWorkers.map((w) =>
+        driver.updateSessionConfig?.(w.slotId, { mode })?.catch(() => undefined),
+      ),
+    );
+  }
+
+  /** Called when the parent session's active turn is canceled: cancels active workers & unblocks waiters immediately. */
+  async cancelActiveForParent(parentSessionId: string): Promise<void> {
+    const parent = this.parents.get(parentSessionId);
+    if (!parent) return;
+
+    const driver = this.options.getDriver();
+    const runningWorkers = [...parent.byName.values()].filter((w) => Boolean(w.activeTurnPromise));
+
+    // Synchronously transition running workers and unblock waiters before awaiting ACP cancel RPCs,
+    // so subagent_wait deterministically receives { canceled: true, stillRunning: [] } immediately.
+    for (const w of runningWorkers) {
+      w.currentStep = undefined;
+      w.status = 'canceled';
+      w.finishedAt = Date.now();
+      w.summary = 'Canceled with parent turn';
+      w.activeTurnPromise = undefined;
+      this.emitWorkerUpdate(w);
+    }
+
+    for (const waiter of [...parent.waiters]) {
+      clearTimeout(waiter.timer);
+      parent.waiters.delete(waiter);
+      waiter.resolve('canceled');
+    }
+
+    await Promise.all(
+      runningWorkers.map((w) => driver.cancelTurn(w.slotId).catch(() => undefined)),
+    );
+  }
+
+  /** Called when a parent session is closed or deleted. */
+  async disposeParent(parentSessionId: string): Promise<void> {
+    const parent = this.parents.get(parentSessionId);
+    if (!parent) return;
+    this.parents.delete(parentSessionId);
+
+    for (const waiter of [...parent.waiters]) {
+      clearTimeout(waiter.timer);
+      parent.waiters.delete(waiter);
+      waiter.resolve('canceled');
+    }
+
+    const autoCleanup = this.options.getConfig().autoCleanup;
+    await Promise.all(
+      [...parent.byName.values()].map((w) =>
+        this.killSingleWorker(parent, w, autoCleanup, false).catch(() => undefined),
+      ),
+    );
+  }
+
+  async dispose(): Promise<void> {
+    const parentIds = [...this.parents.keys()];
+    await Promise.all(parentIds.map((id) => this.disposeParent(id)));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Loopback-only Authenticated HTTP Bridge for `subagent-mcp-shim.mjs`
+// ---------------------------------------------------------------------------
+
+export class SubagentMcpBridge {
+  readonly token: string;
+  private server?: http.Server;
+  private port = 0;
+  private readonly shimPath: string;
+
+  constructor(private readonly service: SubagentBridgeService) {
+    this.token = randomBytes(32).toString('hex');
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    // Works from both `packages/server/src/services/` (tsx) and `packages/server/dist/services/` (built)
+    this.shimPath = path.resolve(here, '../../subagent-mcp-shim.mjs');
+  }
+
+  async start(): Promise<void> {
+    if (this.server) return;
+    this.server = http.createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+    // Allow long-running subagent_wait requests up to 30+ minutes without premature socket close
+    this.server.requestTimeout = 0;
+    this.server.headersTimeout = 60_000;
+    await new Promise<void>((resolve) => {
+      this.server!.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = this.server.address();
+    this.port = typeof addr === 'object' && addr ? addr.port : 0;
+  }
+
+  async close(): Promise<void> {
+    if (!this.server) return;
+    const srv = this.server;
+    this.server = undefined;
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+
+  getUrl(): string {
+    return `http://127.0.0.1:${this.port}`;
+  }
+
+  getMcpServerSpec(sessionId: string, cwd: string): AcpMcpServerSpec {
+    return {
+      name: 'graviton-subagents',
+      command: process.execPath,
+      args: [this.shimPath],
+      env: [
+        { name: 'GRAVITON_SUBAGENT_BRIDGE_URL', value: this.getUrl() },
+        { name: 'GRAVITON_SUBAGENT_BRIDGE_TOKEN', value: this.token },
+        { name: 'GRAVITON_SESSION_ID', value: sessionId },
+        { name: 'GRAVITON_SESSION_CWD', value: cwd },
+      ],
+    };
+  }
+
+  private verifyToken(req: IncomingMessage): boolean {
+    const auth = req.headers.authorization;
+    if (typeof auth !== 'string' || !auth.startsWith('Bearer ')) return false;
+    const raw = auth.slice('Bearer '.length);
+    const a = Buffer.from(raw, 'utf8');
+    const b = Buffer.from(this.token, 'utf8');
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
+  }
+
+  private sendJson(res: ServerResponse, status: number, payload: unknown): void {
+    if (res.writableEnded) return;
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify(payload));
+  }
+
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.verifyToken(req)) {
+      this.sendJson(res, 401, { error: 'Unauthorized subagent bridge request.' });
+      return;
+    }
+    if (req.method !== 'POST') {
+      this.sendJson(res, 405, { error: 'Method not allowed.' });
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of req) {
+      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += b.length;
+      if (total > 512 * 1024) {
+        this.sendJson(res, 413, { error: 'Request body too large.' });
+        return;
+      }
+      chunks.push(b);
+    }
+
+    let body: { sessionId?: string; cwd?: string; input?: Record<string, unknown> };
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as typeof body;
+    } catch {
+      this.sendJson(res, 400, { error: 'Invalid JSON.' });
+      return;
+    }
+
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+    const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : process.cwd();
+    const input = body.input && typeof body.input === 'object' ? body.input : {};
+    if (!sessionId) {
+      this.sendJson(res, 400, { error: 'sessionId is required.' });
+      return;
+    }
+    if (isSubagentSlotId(sessionId)) {
+      this.sendJson(res, 403, { error: 'Nested subagent bridge calls are forbidden.' });
+      return;
+    }
+
+    try {
+      if (req.url === '/mcp/subagent/spawn') {
+        this.sendJson(res, 200, await this.service.handleSpawn(sessionId, cwd, input));
+      } else if (req.url === '/mcp/subagent/wait') {
+        this.sendJson(res, 200, await this.service.handleWait(sessionId, input));
+      } else if (req.url === '/mcp/subagent/message') {
+        this.sendJson(res, 200, await this.service.handleMessage(sessionId, input));
+      } else if (req.url === '/mcp/subagent/board') {
+        this.sendJson(res, 200, this.service.handleBoard(sessionId, input));
+      } else if (req.url === '/mcp/subagent/kill') {
+        this.sendJson(res, 200, await this.service.handleKill(sessionId, input));
+      } else {
+        this.sendJson(res, 404, { error: `Unknown subagent bridge route: ${req.url}` });
+      }
+    } catch (err) {
+      if (err instanceof SubagentBridgeError) {
+        this.sendJson(res, err.statusCode, { error: err.message });
+      } else {
+        this.sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  }
+}

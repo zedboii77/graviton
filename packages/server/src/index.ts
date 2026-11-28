@@ -23,6 +23,7 @@ import {
   type SecretAnswerPayload,
   type ServerEvent,
   type Session,
+  type SubagentBridgeConfig,
   type UpdateSettings,
 } from '@graviton/shared';
 import {
@@ -85,6 +86,14 @@ import {
   SecretService,
   SecretServiceError,
 } from './services/secret-service.js';
+import {
+  SubagentBridgeError,
+  SubagentBridgeService,
+  SubagentMcpBridge,
+  isSubagentSlotId,
+  sanitizeSubagentBridgeConfig,
+  validateSubagentBridgeConfig,
+} from './services/subagent-bridge.js';
 
 const gzipAsync = promisify(gzip);
 const GZIP_MIN_BYTES = 2048;
@@ -196,6 +205,8 @@ export interface GravitonServer {
   port: number;
   host: string;
   secretBridge: SecretMcpBridge;
+  subagentBridge: SubagentMcpBridge;
+  subagentService: SubagentBridgeService;
   close: () => Promise<void>;
 }
 
@@ -226,6 +237,7 @@ interface PersistedRuntimeSettings {
   gcpProject?: string;
   gcpLocation?: string;
   openaiProvider?: PersistedOpenAiSettings;
+  subagentBridge?: SubagentBridgeConfig;
   /** Live ACP-observed model context windows keyed by scope (`<authMethod>:<profileId>`) then canonical model ID. */
   observedContextWindows?: Record<string, Record<string, number>>;
   /** Persisted auto-update preferences for Antigravity CLI and Graviton. */
@@ -362,6 +374,9 @@ async function loadRuntimeSettings(dataDir: string): Promise<PersistedRuntimeSet
     }
     const observed = sanitizeObservedContextWindows(parsed.observedContextWindows);
     if (observed) out.observedContextWindows = observed;
+    if (parsed.subagentBridge && typeof parsed.subagentBridge === 'object' && !Array.isArray(parsed.subagentBridge)) {
+      out.subagentBridge = sanitizeSubagentBridgeConfig(parsed.subagentBridge);
+    }
     if (parsed.updates && typeof parsed.updates === 'object' && !Array.isArray(parsed.updates)) {
       const u = parsed.updates as Record<string, unknown>;
       const cleanUpdates: Partial<UpdateSettings> = {};
@@ -486,6 +501,9 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     autoUpdateAgy: Boolean(persisted.updates?.autoUpdateAgy),
     autoUpdateGraviton: Boolean(persisted.updates?.autoUpdateGraviton),
   };
+  let subagentBridgeConfig: SubagentBridgeConfig = sanitizeSubagentBridgeConfig(
+    persisted.subagentBridge,
+  );
   const observedContextWindows: Record<string, Record<string, number>> =
     persisted.observedContextWindows ?? {};
 
@@ -560,6 +578,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       ...rt,
       availableModels,
       ...(hasOpenAiMeta ? { openaiProvider: toPublicOpenAiConfig(oaiCfg) } : { openaiProvider: undefined }),
+      subagentBridge: subagentBridgeConfig,
       activeProfileId: active.id,
       activeProfileName: active.name,
       profiles: profileRegistry.list(),
@@ -614,11 +633,21 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         }
       : {};
     const hasObserved = Object.keys(observedContextWindows).length > 0;
+    const hasSubagentConfig = Boolean(
+      subagentBridgeConfig.enabled ||
+        subagentBridgeConfig.defaultModel ||
+        subagentBridgeConfig.presets.length > 0 ||
+        subagentBridgeConfig.maxConcurrent !== 4 ||
+        subagentBridgeConfig.defaultTimeoutMs !== 300_000 ||
+        subagentBridgeConfig.defaultWorkspace !== 'worktree' ||
+        !subagentBridgeConfig.autoCleanup,
+    );
     const snapshot: PersistedRuntimeSettings = {
       authMethod,
       ...(gcpProject ? { gcpProject } : {}),
       ...(gcpLocation ? { gcpLocation } : {}),
       ...(Object.keys(openaiPersisted).length > 0 ? { openaiProvider: openaiPersisted } : {}),
+      ...(hasSubagentConfig ? { subagentBridge: subagentBridgeConfig } : {}),
       ...(hasObserved
         ? {
             observedContextWindows: Object.fromEntries(
@@ -795,6 +824,52 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   const secretBridge = new SecretMcpBridge(secretService);
   await secretBridge.start();
 
+  let sessionManagerRef: SessionManager | undefined;
+  let driver!: CliDriver;
+  const getDriver = (): CliDriver => driver;
+
+  const subagentService = new SubagentBridgeService({
+    dataDir: config.dataDir,
+    getConfig: () => subagentBridgeConfig,
+    getOpenAiConfig,
+    getDriver,
+    setSessionTarget: (sessionId, target) => openaiBridge.setSessionTarget(sessionId, target),
+    clearSessionTarget: (sessionId) => openaiBridge.clearSessionTarget(sessionId),
+    getParentSession: (parentSessionId) => {
+      const s = sessionManagerRef?.get(parentSessionId);
+      if (!s) return undefined;
+      return {
+        id: s.id,
+        cwd: s.cwd,
+        mode: s.mode,
+        activeTurnId: sessionManagerRef?.getActiveAssistantTurnId(parentSessionId),
+      };
+    },
+    onSubagentUpdate: (parentSessionId, turnId, activity) => {
+      sessionManagerRef?.upsertSubagentActivity(parentSessionId, activity, turnId);
+    },
+    onBoardUpdate: (parentSessionId, title, entries) => {
+      broadcast({
+        type: 'subagent:board',
+        sessionId: parentSessionId,
+        ...(title ? { title } : {}),
+        entries,
+      });
+    },
+    requestParentPermission: (parentSessionId, request) => {
+      if (!sessionManagerRef) {
+        return Promise.reject(new Error('Session manager is not initialized.'));
+      }
+      return sessionManagerRef.requestPermission(parentSessionId, request);
+    },
+    onWorkerUsage: (parentSessionId, record) => {
+      sessionManagerRef?.recordSubagentUsage(parentSessionId, record);
+    },
+  });
+  const subagentBridge = new SubagentMcpBridge(subagentService);
+  await subagentBridge.start();
+  void subagentService.worktrees.pruneOrphans().catch(() => undefined);
+
   const isOpenAiSessionModel = (modelId: string): boolean => {
     if (authMethod === 'openai-compatible' || isOpenAiModelId(modelId)) return true;
     if (!isOpenAiProviderEnabled(getOpenAiConfig())) return false;
@@ -820,10 +895,17 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         openaiBridge.clearSessionTarget(sessionId);
         secretService.cancelSession(sessionId);
       },
-      getSessionMcpServers: (sessionId, cwd) => [secretBridge.getMcpServerSpec(sessionId, cwd)],
+      getSessionMcpServers: (sessionId, cwd) => {
+        // Recursion guard: custom worker slots (`sub:...`) never receive graviton-subagents (or parent-bound secret cards).
+        if (isSubagentSlotId(sessionId)) return [];
+        const specs = [secretBridge.getMcpServerSpec(sessionId, cwd)];
+        if (subagentService.isAvailableForSession(sessionId)) {
+          specs.push(subagentBridge.getMcpServerSpec(sessionId, cwd));
+        }
+        return specs;
+      },
     });
-  let driver: CliDriver = createDriver();
-  const getDriver = (): CliDriver => driver;
+  driver = createDriver();
 
   const refreshRuntime = async (opts?: { fetchOpenAi?: boolean }): Promise<RuntimeStatus> => {
     await driver.dispose();
@@ -968,9 +1050,16 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       return undefined;
     },
     getWorkspaceNote: async (workspaceId) => (await notesService.getNote(workspaceId)).content,
-    onModeChanged: syncTurboCliSettings,
+    getSubagentGuidance: (session) => subagentService.getCoordinatorGuidance(session.id),
+    onModeChanged: async (session, prevMode, nextMode) => {
+      await syncTurboCliSettings(session, prevMode, nextMode);
+      await subagentService.updateParentMode(session.id, nextMode);
+    },
     onModelContextWindow: recordObservedContextWindow,
+    onTurnCanceled: (sessionId) => subagentService.cancelActiveForParent(sessionId),
+    onSessionDeleted: (sessionId) => subagentService.disposeParent(sessionId),
   });
+  sessionManagerRef = sessionManager;
   await sessionManager.init();
   const updateService = new UpdateService({
     getAgyBin: () => runtime.agyPath ?? config.agyBin,
@@ -1448,6 +1537,40 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           return;
         }
 
+        // ---- Custom-Provider Subagent Bridge (/cswarm) ----
+        if (pathname === '/api/runtime/subagents' && method === 'GET') {
+          await sendJson(res, 200, subagentService.getStatus());
+          return;
+        }
+
+        if (pathname === '/api/runtime/subagents' && method === 'PUT') {
+          const body = await readJsonBody<Record<string, unknown>>(req);
+          const prevEnabled = subagentBridgeConfig.enabled;
+          const prevFingerprint = JSON.stringify(subagentBridgeConfig);
+          const validated = validateSubagentBridgeConfig(body, getOpenAiConfig());
+          subagentBridgeConfig = validated;
+          await persistRuntimeSettings();
+          runtime = attachProfileMeta(runtime);
+          runtime.serverPort = actualPortRef.value ?? runtime.serverPort;
+          broadcast({ type: 'connected', runtime });
+
+          // Recycle idle parent ACP sessions when attachment/presets changed so the next turn
+          // immediately gets updated graviton-subagents MCP tools and coordinator guidance.
+          if (prevEnabled !== validated.enabled || prevFingerprint !== JSON.stringify(validated)) {
+            const idleIds = sessionManager
+              .listSummaries()
+              .filter((s) => s.status === 'idle')
+              .map((s) => s.id);
+            await Promise.all(idleIds.map((id) => getDriver().closeSession(id).catch(() => undefined)));
+          }
+
+          await sendJson(res, 200, {
+            ...subagentService.getStatus(),
+            runtime,
+          });
+          return;
+        }
+
         // `/api/runtime/driver` is the pre-ACP-only name; the driver field is ignored.
         if (
           (pathname === '/api/runtime/agy' || pathname === '/api/runtime/driver') &&
@@ -1910,6 +2033,45 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           return;
         }
 
+        const subagentListMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/subagents$/);
+        if (subagentListMatch && method === 'GET') {
+          const sessionId = decodeURIComponent(subagentListMatch[1]);
+          if (!sessionManager.get(sessionId)) {
+            await sendJson(res, 404, { error: 'Session not found' });
+            return;
+          }
+          await sendJson(res, 200, subagentService.listForSession(sessionId));
+          return;
+        }
+
+        const subagentKillMatch = pathname.match(
+          /^\/api\/sessions\/([^/]+)\/subagents\/([^/]+)\/kill$/,
+        );
+        if (subagentKillMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(subagentKillMatch[1]);
+          const workerId = decodeURIComponent(subagentKillMatch[2]);
+          const body = await readJsonBody<{ removeWorktree?: boolean; deleteBranch?: boolean }>(req);
+          const worker = await subagentService.killWorkerFromUi(sessionId, workerId, {
+            removeWorktree: body.removeWorktree === true,
+            deleteBranch: body.deleteBranch === true,
+          });
+          if (!worker) await sendJson(res, 404, { error: 'Subagent worker not found' });
+          else await sendJson(res, 200, { ok: true, worker });
+          return;
+        }
+
+        const subagentDetailMatch = pathname.match(
+          /^\/api\/sessions\/([^/]+)\/subagents\/([^/]+)$/,
+        );
+        if (subagentDetailMatch && method === 'GET') {
+          const sessionId = decodeURIComponent(subagentDetailMatch[1]);
+          const workerId = decodeURIComponent(subagentDetailMatch[2]);
+          const detail = await subagentService.getWorkerDetail(sessionId, workerId);
+          if (!detail) await sendJson(res, 404, { error: 'Subagent worker not found' });
+          else await sendJson(res, 200, detail);
+          return;
+        }
+
         const permMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/permissions\/([^/]+)$/);
         if (permMatch && method === 'POST') {
           const sessionId = decodeURIComponent(permMatch[1]);
@@ -2045,6 +2207,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         return;
       }
       if (err instanceof SecretServiceError) {
+        await sendJson(res, err.statusCode, { error: err.message });
+        return;
+      }
+      if (err instanceof SubagentBridgeError) {
         await sendJson(res, err.statusCode, { error: err.message });
         return;
       }
@@ -2205,10 +2371,14 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     port: actualPort,
     host: config.host,
     secretBridge,
+    subagentBridge,
+    subagentService,
     close: async () => {
       serverAbort.abort();
       updateService.dispose();
       authService.clearSessions();
+      await subagentService.dispose();
+      await subagentBridge.close();
       secretService.dispose();
       await secretBridge.close();
       terminalService.dispose();

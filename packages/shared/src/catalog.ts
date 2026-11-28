@@ -232,6 +232,13 @@ export const ANTIGRAVITY_SLASH_COMMANDS: SlashCommandDescriptor[] = [
     argsHint: '<task>',
   },
   {
+    command: '/cswarm',
+    category: 'Reasoning',
+    description:
+      "Graviton's custom swarm — orchestrate configured custom-provider subagent workers (git worktrees + parallel execution)",
+    argsHint: '<task>',
+  },
+  {
     command: '/teamwork',
     category: 'Reasoning',
     description: 'Start collaborative multi-agent team for long-horizon work',
