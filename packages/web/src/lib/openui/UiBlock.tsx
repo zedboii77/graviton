@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ChevronRight,
   Info,
+  Loader2,
   StickyNote,
 } from 'lucide-react';
 import { MarkdownView } from '../markdown';
@@ -16,6 +17,7 @@ import { isUiElementNode, parseOpenUiLang, type UiElementNode, type UiValue } fr
 export interface UiBlockProps {
   source: string;
   interactive?: boolean;
+  streaming?: boolean;
   onSubmitAnswer?: (summary: string, data: Record<string, unknown>) => void;
   onOpenFile?: (path: string, line?: number) => void;
 }
@@ -1019,6 +1021,26 @@ const UI_BLOCK_KIT_CSS = `
   color: var(--status-success);
   font-weight: 500;
 }
+.oc-ui-streaming {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--oc-tile-bg);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.oc-ui-streaming-footer {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
 .oc-ui-invalid {
   display: flex;
   flex-direction: column;
@@ -1625,7 +1647,7 @@ function TableNode({ node }: { node: UiElementNode }) {
   const inCard = useContext(InCardContext);
   if (columns.length === 0) return null;
 
-  const rows = rawRows.map((row) => (Array.isArray(row) ? row : []));
+  const rows = rawRows.filter((row): row is UiValue[] => Array.isArray(row));
   const numericCols = columns.map(
     (_, colIdx) => rows.length > 0 && rows.every((row) => typeof row[colIdx] === 'number')
   );
@@ -2604,13 +2626,14 @@ function formatAnswerSummary(
 export function UiBlock({
   source,
   interactive = true,
+  streaming = false,
   onSubmitAnswer,
   onOpenFile,
 }: UiBlockProps) {
   useInsertionEffect(injectKitStyles, []);
 
-  const parsed = useMemo(() => parseOpenUiLang(source), [source]);
-  const root = parsed.kind === 'ready' ? parsed.root : null;
+  const parsed = useMemo(() => parseOpenUiLang(source, { streaming }), [source, streaming]);
+  const root = parsed.kind === 'ready' || parsed.kind === 'streaming' ? parsed.root : null;
 
   const fields = useMemo(() => (root ? collectFields(root) : []), [root]);
   const uniqueTitles = useMemo(() => (root ? collectUniqueCardTitles(root) : new Set<string>()), [root]);
@@ -2629,7 +2652,7 @@ export function UiBlock({
     return { ...base, ...values };
   }, [fields, values]);
 
-  const canAnswer = interactive && Boolean(onSubmitAnswer) && !sent;
+  const canAnswer = interactive && !streaming && Boolean(onSubmitAnswer) && !sent;
   const disabled = !canAnswer;
 
   const submitAll = useCallback(
@@ -2687,6 +2710,33 @@ export function UiBlock({
     }),
     [mergedValues, disabled, chosen, notes, uniqueTitles, interactive, decisions, submitAll]
   );
+
+  if (parsed.kind === 'streaming') {
+    if (!parsed.root) {
+      return (
+        <div className="oc-ui-block">
+          <div className="oc-ui-streaming" role="status" aria-live="polite">
+            <Loader2 size={14} className="spin" />
+            <span>Rendering visual…</span>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="oc-ui-block is-streaming" data-oc-ui-block="">
+        <FileOpenerContext.Provider value={onOpenFile}>
+          <FormContext.Provider value={formContext}>
+            <NodeRenderer node={parsed.root} />
+          </FormContext.Provider>
+        </FileOpenerContext.Provider>
+        <div className="oc-ui-streaming-footer" role="status" aria-live="polite">
+          <Loader2 size={12} className="spin" />
+          <span>Rendering visual…</span>
+        </div>
+      </div>
+    );
+  }
 
   if (parsed.kind === 'invalid') {
     return (

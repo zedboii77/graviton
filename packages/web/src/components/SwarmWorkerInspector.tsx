@@ -688,7 +688,11 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
 
                 {turn.response && (
                   <div className="swb-md">
-                    <MarkdownView content={turn.response} onOpenFile={onOpenFile} />
+                    <MarkdownView
+                      content={turn.response}
+                      streaming={turn.status === 'running'}
+                      onOpenFile={onOpenFile}
+                    />
                   </div>
                 )}
 

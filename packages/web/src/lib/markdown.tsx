@@ -26,6 +26,7 @@ export interface MarkdownViewProps {
   content: string;
   compact?: boolean;
   interactive?: boolean;
+  streaming?: boolean;
   onSubmitUiAnswer?: (summary: string, data: Record<string, unknown>) => void;
   onRunCommand?: (cmd: string) => void;
   onOpenFile?: (path: string, line?: number) => void;
@@ -1041,7 +1042,7 @@ interface ListItemNode {
 }
 
 type Block =
-  | { type: 'code'; language: string; code: string }
+  | { type: 'code'; language: string; code: string; closed?: boolean }
   | { type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; text: string }
   | { type: 'hr' }
   | { type: 'spacer' }
@@ -1258,17 +1259,19 @@ function parseBlocksUncached(content: string): Block[] {
       const markerLen = marker.length;
       const language = fenceMatch[2].trim() || 'text';
       const codeLines: string[] = [];
+      let closed = false;
       i += 1;
       while (i < lines.length) {
         const trimmed = lines[i].trim();
         if (trimmed.startsWith(markerChar.repeat(markerLen)) && /^[`~]+$/.test(trimmed)) {
+          closed = true;
           i += 1;
           break;
         }
         codeLines.push(lines[i]);
         i += 1;
       }
-      blocks.push({ type: 'code', language, code: codeLines.join('\n') });
+      blocks.push({ type: 'code', language, code: codeLines.join('\n'), closed });
       continue;
     }
 
@@ -1537,13 +1540,14 @@ function renderBlockList(
   opts: {
     compact: boolean;
     interactive: boolean;
+    streaming: boolean;
     onSubmitUiAnswer?: (summary: string, data: Record<string, unknown>) => void;
     onRunCommand?: (cmd: string) => void;
     onOpenFile?: (path: string, line?: number) => void;
     resolveImageSrc?: (src: string) => string | null;
   },
 ): React.ReactNode[] {
-  const { compact, interactive, onSubmitUiAnswer, onRunCommand, onOpenFile, resolveImageSrc } = opts;
+  const { compact, interactive, streaming, onSubmitUiAnswer, onRunCommand, onOpenFile, resolveImageSrc } = opts;
 
   return blocks.map((block, index) => {
     const key = `${keyPrefix}-${index}`;
@@ -1556,6 +1560,7 @@ function renderBlockList(
               key={key}
               source={block.code}
               interactive={interactive}
+              streaming={streaming && !block.closed}
               onSubmitAnswer={onSubmitUiAnswer}
               onOpenFile={onOpenFile}
             />
@@ -1767,6 +1772,7 @@ export const MarkdownView = React.memo(function MarkdownView({
   content,
   compact = false,
   interactive = true,
+  streaming = false,
   onSubmitUiAnswer,
   onRunCommand,
   onOpenFile,
@@ -1788,6 +1794,7 @@ export const MarkdownView = React.memo(function MarkdownView({
       {renderBlockList(blocks, 'b', {
         compact,
         interactive,
+        streaming,
         onSubmitUiAnswer,
         onRunCommand,
         onOpenFile,

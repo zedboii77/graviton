@@ -448,7 +448,11 @@ export const SubagentCard = React.memo(function SubagentCard({
 
                 {turn.response && (
                   <div className="sw-turn-response">
-                    <MarkdownView content={turn.response} onOpenFile={onOpenFile} />
+                    <MarkdownView
+                      content={turn.response}
+                      streaming={turn.status === 'running'}
+                      onOpenFile={onOpenFile}
+                    />
                   </div>
                 )}
 

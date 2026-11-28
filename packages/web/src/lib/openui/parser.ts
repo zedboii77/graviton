@@ -15,6 +15,7 @@ export interface UiElementNode {
 
 export type OpenUiParseResult =
   | { kind: 'ready'; root: UiElementNode; dropped: string[] }
+  | { kind: 'streaming'; root: UiElementNode | null }
   | { kind: 'invalid'; errors: string[] };
 
 export function isUiElementNode(value: unknown): value is UiElementNode {
@@ -169,6 +170,7 @@ type TokKind =
   | 'colon'
   | 'equals'
   | 'newline'
+  | 'unknown'
   | 'eof';
 
 interface Tok {
@@ -176,11 +178,11 @@ interface Tok {
   value: string;
   line: number;
   col: number;
+  unterminated?: boolean;
 }
 
-function tokenizeOpenUi(source: string): { tokens: Tok[]; errors: string[] } {
+function tokenizeOpenUi(source: string): { tokens: Tok[] } {
   const tokens: Tok[] = [];
-  const errors: string[] = [];
   const src = source.replace(/\r\n/g, '\n');
 
   let i = 0;
@@ -272,10 +274,13 @@ function tokenizeOpenUi(source: string): { tokens: Tok[]; errors: string[] } {
         str += c;
         advance();
       }
-      if (!closed) {
-        errors.push(`Unterminated string literal at line ${startLine}:${startCol}`);
-      }
-      tokens.push({ kind: 'string', value: str, line: startLine, col: startCol });
+      tokens.push({
+        kind: 'string',
+        value: str,
+        line: startLine,
+        col: startCol,
+        ...(closed ? {} : { unterminated: true }),
+      });
       continue;
     }
 
@@ -336,12 +341,12 @@ function tokenizeOpenUi(source: string): { tokens: Tok[]; errors: string[] } {
       continue;
     }
 
-    errors.push(`Unexpected character "${ch}" at line ${line}:${col}`);
+    tokens.push({ kind: 'unknown', value: ch, line, col });
     advance();
   }
 
   tokens.push({ kind: 'eof', value: '', line, col });
-  return { tokens, errors };
+  return { tokens };
 }
 
 // ============================================================
@@ -414,9 +419,8 @@ class OpenUiParser {
   private pos = 0;
   readonly errors: string[] = [];
 
-  constructor(tokens: Tok[], initialErrors: string[]) {
+  constructor(tokens: Tok[]) {
     this.tokens = tokens;
-    this.errors.push(...initialErrors);
   }
 
   private peek(offset = 0): Tok {
@@ -435,14 +439,20 @@ class OpenUiParser {
     }
   }
 
-  parseProgram(): Map<string, AstExpr> {
+  parseProgram(streaming = false): Map<string, AstExpr> {
     const statements = new Map<string, AstExpr>();
 
     while (this.peek().kind !== 'eof') {
       this.skipNewlines();
       if (this.peek().kind === 'eof') break;
 
+      const errCountBefore = this.errors.length;
       const nameTok = this.peek();
+      if (nameTok.kind === 'unknown') {
+        this.errors.push(`Unexpected character "${nameTok.value}" at line ${nameTok.line}:${nameTok.col}`);
+        while (this.peek().kind !== 'newline' && this.peek().kind !== 'eof') this.consume();
+        continue;
+      }
       if (nameTok.kind !== 'ident') {
         this.errors.push(`Expected statement identifier at line ${nameTok.line}:${nameTok.col}, got "${nameTok.value || nameTok.kind}"`);
         // Skip to next newline
@@ -467,15 +477,16 @@ class OpenUiParser {
       this.skipNewlines();
 
       const expr = this.parseExpr();
-      if (expr) {
-        statements.set(nameTok.value, expr);
-      }
 
       // After statement, consume optional trailing newlines
       if (this.peek().kind !== 'newline' && this.peek().kind !== 'eof') {
         const stray = this.peek();
         this.errors.push(`Unexpected token "${stray.value}" after statement "${nameTok.value}" at line ${stray.line}:${stray.col}`);
         while (this.peek().kind !== 'newline' && this.peek().kind !== 'eof') this.consume();
+      }
+
+      if (expr && (!streaming || this.errors.length === errCountBefore)) {
+        statements.set(nameTok.value, expr);
       }
     }
 
@@ -487,7 +498,16 @@ class OpenUiParser {
 
     if (tok.kind === 'string') {
       this.consume();
+      if (tok.unterminated) {
+        this.errors.push(`Unterminated string literal at line ${tok.line}:${tok.col}`);
+      }
       return { kind: 'literal', value: tok.value };
+    }
+
+    if (tok.kind === 'unknown') {
+      this.consume();
+      this.errors.push(`Unexpected character "${tok.value}" at line ${tok.line}:${tok.col}`);
+      return null;
     }
 
     if (tok.kind === 'number') {
@@ -691,7 +711,8 @@ function resolveExpr(
   visiting: Set<string>,
   usedNames: Set<string>,
   errors: string[],
-  dropped: string[]
+  dropped: string[],
+  streaming = false
 ): UiValue {
   switch (expr.kind) {
     case 'literal':
@@ -704,23 +725,25 @@ function resolveExpr(
       }
       const target = statements.get(expr.name);
       if (!target) {
-        errors.push(`Undefined name: ${expr.name}`);
+        if (!streaming) {
+          errors.push(`Undefined name: ${expr.name}`);
+        }
         return null;
       }
       usedNames.add(expr.name);
       visiting.add(expr.name);
-      const resolved = resolveExpr(target, statements, visiting, usedNames, errors, dropped);
+      const resolved = resolveExpr(target, statements, visiting, usedNames, errors, dropped, streaming);
       visiting.delete(expr.name);
       return resolved;
     }
 
     case 'array':
-      return expr.items.map((item) => resolveExpr(item, statements, visiting, usedNames, errors, dropped));
+      return expr.items.map((item) => resolveExpr(item, statements, visiting, usedNames, errors, dropped, streaming));
 
     case 'object': {
       const obj: { [k: string]: UiValue } = {};
       for (const [k, v] of expr.entries) {
-        obj[k] = resolveExpr(v, statements, visiting, usedNames, errors, dropped);
+        obj[k] = resolveExpr(v, statements, visiting, usedNames, errors, dropped, streaming);
       }
       return obj;
     }
@@ -729,7 +752,7 @@ function resolveExpr(
       const args: UiValue[] = [];
       let positionalIdx = 0;
       for (const arg of expr.args) {
-        const val = resolveExpr(arg.expr, statements, visiting, usedNames, errors, dropped);
+        const val = resolveExpr(arg.expr, statements, visiting, usedNames, errors, dropped, streaming);
         if (arg.name === undefined) {
           while (args.length < positionalIdx) args.push(null);
           args[positionalIdx] = val;
@@ -754,23 +777,62 @@ function resolveExpr(
   }
 }
 
-export function parseOpenUiLang(source: string): OpenUiParseResult {
+function hasRenderableContent(node: UiElementNode): boolean {
+  switch (node.typeName) {
+    case 'Stack':
+    case 'Row':
+      return (
+        Array.isArray(node.args[0]) &&
+        node.args[0].some((child) => isUiElementNode(child) && hasRenderableContent(child))
+      );
+    case 'Card':
+    case 'Details':
+      return (
+        (typeof node.args[0] === 'string' && node.args[0].trim().length > 0) ||
+        (Array.isArray(node.args[1]) &&
+          node.args[1].some((child) => isUiElementNode(child) && hasRenderableContent(child)))
+      );
+    case 'Tabs':
+      return (
+        Array.isArray(node.args[0]) &&
+        node.args[0].some((child) => isUiElementNode(child) && child.typeName === 'Tab')
+      );
+    case 'BarChart':
+    case 'LineChart':
+      return (
+        Array.isArray(node.args[1]) &&
+        node.args[1].some((child) => isUiElementNode(child) && child.typeName === 'Series')
+      );
+    default:
+      return KNOWN_COMPONENTS.has(node.typeName);
+  }
+}
+
+export function parseOpenUiLang(
+  source: string,
+  opts?: { streaming?: boolean },
+): OpenUiParseResult {
+  const streaming = Boolean(opts?.streaming);
   const trimmed = source.trim();
   if (!trimmed) {
-    return { kind: 'invalid', errors: ['The UI block is empty'] };
+    return streaming
+      ? { kind: 'streaming', root: null }
+      : { kind: 'invalid', errors: ['The UI block is empty'] };
   }
 
-  const { tokens, errors: lexErrors } = tokenizeOpenUi(trimmed);
-  const parser = new OpenUiParser(tokens, lexErrors);
-  const statements = parser.parseProgram();
+  const { tokens } = tokenizeOpenUi(trimmed);
+  const parser = new OpenUiParser(tokens);
+  const statements = parser.parseProgram(streaming);
 
-  if (parser.errors.length > 0) {
+  if (!streaming && parser.errors.length > 0) {
     return { kind: 'invalid', errors: parser.errors };
   }
 
   const rootExpr = statements.get('root');
   if (!rootExpr) {
-    return { kind: 'invalid', errors: ['The block needs root = Stack([...])'] };
+    return streaming
+      ? { kind: 'streaming', root: null }
+      : { kind: 'invalid', errors: ['The block needs root = Stack([...])'] };
   }
 
   const resolveErrors: string[] = [];
@@ -778,14 +840,31 @@ export function parseOpenUiLang(source: string): OpenUiParseResult {
   const usedNames = new Set<string>(['root']);
   const visiting = new Set<string>(['root']);
 
-  const rootValue = resolveExpr(rootExpr, statements, visiting, usedNames, resolveErrors, dropped);
+  const rootValue = resolveExpr(
+    rootExpr,
+    statements,
+    visiting,
+    usedNames,
+    resolveErrors,
+    dropped,
+    streaming,
+  );
 
-  if (resolveErrors.length > 0) {
+  if (!streaming && resolveErrors.length > 0) {
     return { kind: 'invalid', errors: resolveErrors };
   }
 
   if (!isUiElementNode(rootValue) || rootValue.typeName !== 'Stack') {
-    return { kind: 'invalid', errors: ['The root statement must be root = Stack([...])'] };
+    return streaming
+      ? { kind: 'streaming', root: null }
+      : { kind: 'invalid', errors: ['The root statement must be root = Stack([...])'] };
+  }
+
+  if (streaming) {
+    return {
+      kind: 'streaming',
+      root: hasRenderableContent(rootValue) ? rootValue : null,
+    };
   }
 
   return {

@@ -935,6 +935,7 @@ const TurnView = React.memo(function TurnView({
           <MarkdownView
             content={turn.content}
             interactive={turn.status === 'done'}
+            streaming={turn.status === 'streaming'}
             onSubmitUiAnswer={onSubmitUiAnswer}
             onRunCommand={onRunShellCommand}
             onOpenFile={onOpenFile}
