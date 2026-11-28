@@ -46,6 +46,7 @@ import { api } from '../lib/api';
 import type { FontSizeScale, UiDensity, UiPreferences } from '../lib/ui-prefs';
 import { GoogleSignIn } from './GoogleSignIn';
 import { OpenAiModelManager } from './OpenAiModelManager';
+import { ModelIcon } from './ModelIcon';
 import { SubagentSettingsPanel } from './SubagentSettingsPanel';
 
 export type SettingsTab =
@@ -1825,6 +1826,7 @@ export function SettingsModal({
                             }
                           }}
                         >
+                          <ModelIcon model={preset.sampleModel} size={13} />
                           {preset.label}
                         </button>
                       ))}
@@ -1837,16 +1839,24 @@ export function SettingsModal({
                     help="Display name labels this group in the model picker."
                   >
                     <div className="oai-conn-grid">
-                      <input
-                        type="text"
-                        className="field-input"
-                        placeholder="Label (e.g. OpenRouter)"
-                        aria-label="OpenAI-compatible provider name"
-                        maxLength={64}
-                        value={oaiName}
-                        onChange={(e) => setOaiName(e.target.value)}
-                        autoComplete="off"
-                      />
+                      <div className="settings-model-field">
+                        <ModelIcon
+                          model={oaiModel}
+                          label={oaiName}
+                          provider={oaiBaseUrl}
+                          size={14}
+                        />
+                        <input
+                          type="text"
+                          className="field-input"
+                          placeholder="Label (e.g. OpenRouter)"
+                          aria-label="OpenAI-compatible provider name"
+                          maxLength={64}
+                          value={oaiName}
+                          onChange={(e) => setOaiName(e.target.value)}
+                          autoComplete="off"
+                        />
+                      </div>
                       <input
                         type="url"
                         className="field-input"
@@ -2047,16 +2057,19 @@ export function SettingsModal({
                         label="Fast / title model (optional)"
                         help="Used for lightweight non-tool calls like conversation title generation."
                       >
-                        <input
-                          type="text"
-                          className="field-input"
-                          placeholder="e.g. gpt-4.1-mini or openai/gpt-4o-mini"
-                          aria-label="Fast model ID"
-                          value={oaiFastModel}
-                          onChange={(e) => setOaiFastModel(e.target.value)}
-                          autoComplete="off"
-                          spellCheck={false}
-                        />
+                        <div className="settings-model-field">
+                          <ModelIcon model={oaiFastModel} size={14} />
+                          <input
+                            type="text"
+                            className="field-input"
+                            placeholder="e.g. gpt-4.1-mini or openai/gpt-4o-mini"
+                            aria-label="Fast model ID"
+                            value={oaiFastModel}
+                            onChange={(e) => setOaiFastModel(e.target.value)}
+                            autoComplete="off"
+                            spellCheck={false}
+                          />
+                        </div>
                       </SettingsRow>
                       <SettingsRow
                         label="Default max output tokens"

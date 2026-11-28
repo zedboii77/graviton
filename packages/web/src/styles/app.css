@@ -2328,6 +2328,10 @@
   opacity: 0.9;
 }
 
+.turn-meta-model-icon {
+  opacity: 0.9;
+}
+
 .turn-footer-meta > span + span::before {
   content: '\00b7';
   margin: 0 6px;
@@ -3212,6 +3216,53 @@ label.option-row:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Model / provider family marks (ModelIcon) */
+.model-icon {
+  --mi-color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--mi-color);
+  vertical-align: -2px;
+}
+
+.model-icon svg {
+  display: block;
+}
+
+.model-icon[data-family='gemini'] { --mi-color: #8fa8f5; }
+.model-icon[data-family='claude'] { --mi-color: #d4926f; }
+.model-icon[data-family='openai'] { --mi-color: #8fc9ad; }
+.model-icon[data-family='deepseek'] { --mi-color: #7aa7ee; }
+.model-icon[data-family='qwen'] { --mi-color: #a99bdd; }
+.model-icon[data-family='kimi'] { --mi-color: #b9a7dd; }
+.model-icon[data-family='glm'] { --mi-color: #79c3bd; }
+.model-icon[data-family='grok'] { --mi-color: #b6b9c1; }
+.model-icon[data-family='mistral'] { --mi-color: #e0a05c; }
+.model-icon[data-family='llama'] { --mi-color: #8f9ce8; }
+.model-icon[data-family='minimax'] { --mi-color: #dd8f8f; }
+.model-icon[data-family='generic'] { --mi-color: var(--text-muted); }
+
+:root[data-theme='light'] .model-icon {
+  filter: brightness(0.82) saturate(1.05);
+}
+
+.model-trigger .model-icon,
+.oc-model-row-name .model-icon {
+  margin-right: 1px;
+}
+
+.model-trigger .model-icon svg {
+  opacity: 1;
+}
+
+.swb-chip .model-icon,
+.sw-chip .model-icon,
+.oc-badge .model-icon {
+  opacity: 0.95;
 }
 
 .oc-action-disc {
@@ -4751,6 +4802,10 @@ label.option-row:hover {
   .composer-textarea { font-size: 16px; max-height: 30vh; }
   .composer-controls { gap: 4px; }
   .composer-icon-btn { width: 40px; height: 40px; }
+  /* The dedicated effort picker covers reasoning effort on mobile; the only other
+     item in the options menu (Chat width) is already hidden here and lives in
+     Settings → Customization → Reading & density. */
+  .composer-options-trigger { display: none; }
   .composer-select { height: 40px; padding: 0 6px 0 8px; }
   .composer-select select { font-size: 16px; }
   .model-trigger { max-width: 130px; font-size: 14px; }

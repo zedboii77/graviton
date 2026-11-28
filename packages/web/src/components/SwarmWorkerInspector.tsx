@@ -33,6 +33,7 @@ import type {
 import { api } from '../lib/api';
 import { formatDuration, formatTokens } from '../lib/format';
 import { MarkdownView } from '../lib/markdown';
+import { ModelIcon } from './ModelIcon';
 
 const STATUS_LABEL: Record<SwarmWorkerStatus, string> = {
   running: 'Running',
@@ -173,7 +174,12 @@ function NativeStep({ step }: { step: SwarmTranscriptStep }) {
       <div className="swb-step-head">
         <span className="swb-step-idx">#{step.index}</span>
         <span className="swb-step-type">{step.type}</span>
-        {step.model && <span className="swb-chip">{step.model}</span>}
+        {step.model && (
+          <span className="swb-chip">
+            <ModelIcon model={step.model} size={10} />
+            {step.model}
+          </span>
+        )}
         {step.status && <span className="swb-chip swb-chip-quiet">{step.status}</span>}
         <span className="swb-step-spacer" />
         {step.usage && step.usage.totalTokens > 0 && (
@@ -470,6 +476,11 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
             <span
               className={`swb-chip${worker.modelProvider === 'google' || /^google\b/i.test(worker.providerName || '') ? ' swb-chip-google' : ''}`}
             >
+              <ModelIcon
+                model={worker.model}
+                provider={worker.modelProvider === 'google' ? 'google' : worker.providerName}
+                size={11}
+              />
               {modelChip}
             </span>
           )}

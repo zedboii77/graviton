@@ -17,6 +17,7 @@ import {
 import type { OpenAiModelConfig, ReasoningEffort } from '@graviton/shared';
 import { api } from '../lib/api';
 import { formatTokens } from '../lib/format';
+import { ModelIcon } from './ModelIcon';
 
 const CONTEXT_PRESETS: Array<{ label: string; value: number }> = [
   { label: '32K', value: 32_768 },
@@ -304,6 +305,9 @@ export function OpenAiModelManager({
 
       {/* Add custom model row */}
       <div className="oai-add-row">
+        <span className="oai-add-preview" aria-hidden="true">
+          <ModelIcon model={newModelId} size={16} />
+        </span>
         <input
           type="text"
           className="field-input oai-add-id"
@@ -465,6 +469,13 @@ export function OpenAiModelManager({
 
                   <div className="oai-model-item-info">
                     <div className="oai-model-item-top">
+                      <ModelIcon
+                        model={m.id}
+                        label={m.label}
+                        provider={m.ownedBy}
+                        size={14}
+                        title={m.label || m.id}
+                      />
                       <span className="oai-model-item-label" title={m.id}>
                         {m.label || m.id}
                       </span>

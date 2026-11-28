@@ -21,7 +21,6 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
-  Sparkles,
   Terminal,
   Wrench,
   X,
@@ -31,6 +30,7 @@ import {
 import { Logo } from './Logo';
 import { ErrorBoundary } from './ErrorBoundary';
 import { SubagentCard } from './SubagentCard';
+import { ModelIcon } from './ModelIcon';
 import {
   computeCacheHitRate,
   type CompactionSummary,
@@ -970,7 +970,7 @@ const TurnView = React.memo(function TurnView({
           <div className="turn-footer-meta">
             {turn.model && (
               <span className="turn-meta-item turn-meta-model">
-                <Sparkles size={11.5} className="turn-meta-ico" aria-hidden="true" />
+                <ModelIcon model={turn.model} size={12} className="turn-meta-model-icon" />
                 <span>{turn.model}</span>
               </span>
             )}

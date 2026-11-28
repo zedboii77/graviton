@@ -20,6 +20,7 @@ import type {
   SubagentWorkspaceMode,
 } from '@graviton/shared';
 import { api } from '../lib/api';
+import { ModelIcon } from './ModelIcon';
 
 const PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const RESERVED_IDS = new Set(['default', 'all']);
@@ -42,6 +43,28 @@ function decodeModelChoice(raw: string): { provider?: SubagentModelProvider; mod
     return { provider: prov, model };
   }
   return { model };
+}
+
+/** Small family mark shown next to model selects so the provider is recognizable at a glance. */
+function ModelChoiceMark({
+  modelId,
+  provider,
+  providerName,
+}: {
+  modelId: string;
+  provider?: SubagentModelProvider;
+  providerName?: string;
+}) {
+  if (!modelId) return null;
+  return (
+    <ModelIcon
+      model={modelId}
+      provider={provider === 'google' ? 'google' : providerName}
+      family={provider === 'google' ? 'Gemini 4' : undefined}
+      size={13}
+      title={modelId}
+    />
+  );
 }
 
 const DEFAULT_CONFIG: SubagentBridgeConfig = {
@@ -471,7 +494,14 @@ export function SubagentSettingsPanel({
           <div className="settings-row">
             <div className="settings-row-text">
               <div className="settings-row-label">
-                <span>Default worker model</span>
+                <span className="subagent-model-label">
+                  <ModelChoiceMark
+                    modelId={draft.defaultModel}
+                    provider={defaultMeta?.provider ?? draft.defaultProvider}
+                    providerName={status?.providerName}
+                  />
+                  <span>Default worker model</span>
+                </span>
                 {defaultIsGoogle && (
                   <span className="subagent-provider-badge google">Google</span>
                 )}
@@ -631,6 +661,11 @@ export function SubagentSettingsPanel({
                       </label>
                       <label className="subagent-preset-field subagent-preset-field-wide">
                         <span className="subagent-field-label-row">
+                          <ModelChoiceMark
+                            modelId={preset.model}
+                            provider={presetMeta?.provider ?? preset.provider}
+                            providerName={status?.providerName}
+                          />
                           <span>Worker model</span>
                           {presetIsGoogle && (
                             <span className="subagent-provider-badge google">Google</span>

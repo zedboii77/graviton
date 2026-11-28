@@ -46,6 +46,7 @@ import { formatTokens } from '../lib/format';
 import { FileTypeIcon } from '../lib/file-icons';
 import { draftKeyForSession, getComposerDraft, setComposerDraft } from '../lib/composer-drafts';
 import { SecretRequestCard } from './SecretRequestCard';
+import { ModelIcon } from './ModelIcon';
 
 export interface ComposerProps {
   session: Session | null;
@@ -379,6 +380,19 @@ export const Composer = memo(function Composer({
     };
   }, [modePickerOpen, modelPickerOpen, effortPickerOpen, optionsOpen]);
 
+  // The options menu trigger is desktop-only (see the <=860px styles); make sure a
+  // popover left open on desktop doesn't linger after the viewport shrinks.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(max-width: 860px)');
+    const closeOnMobile = () => {
+      if (mq.matches) setOptionsOpen(false);
+    };
+    closeOnMobile();
+    mq.addEventListener('change', closeOnMobile);
+    return () => mq.removeEventListener('change', closeOnMobile);
+  }, []);
+
   const toggleFavorite = (id: string) => {
     setFavorites((prev) => {
       const next = prev.includes(id) ? prev.filter((f) => f !== id) : [...prev, id];
@@ -511,6 +525,13 @@ export const Composer = memo(function Composer({
         }}
       >
         <span className="oc-model-row-name">
+          <ModelIcon
+            model={m.upstreamModelId ?? m.id}
+            label={m.label}
+            provider={m.providerName ?? m.provider}
+            family={m.family}
+            size={14}
+          />
           <span className="oc-model-row-label-text">{m.label}</span>
           {showProviderTag && m.provider === 'openai-compatible' && (
             <span className="oc-model-provider-tag">
@@ -963,7 +984,6 @@ export const Composer = memo(function Composer({
                   className="field-input"
                   placeholder="Search models"
                   value={modelSearch}
-                  autoFocus
                   onChange={(e) => setModelSearch(e.target.value)}
                 />
               </div>
@@ -1177,7 +1197,7 @@ export const Composer = memo(function Composer({
 
               <button
                 type="button"
-                className={`composer-icon-btn ${optionsOpen ? 'active' : ''}`}
+                className={`composer-icon-btn composer-options-trigger ${optionsOpen ? 'active' : ''}`}
                 title="More options"
                 aria-label="More options"
                 aria-haspopup="dialog"
@@ -1236,6 +1256,13 @@ export const Composer = memo(function Composer({
                     {currentModel.providerName || 'OpenAI'}
                   </span>
                 )}
+                <ModelIcon
+                  model={currentModel?.upstreamModelId ?? currentModel?.id}
+                  label={currentModel?.label}
+                  provider={currentModel?.providerName ?? currentModel?.provider}
+                  family={currentModel?.family}
+                  size={14}
+                />
                 <span className="model-trigger-label">{currentModel?.label ?? 'Model'}</span>
                 <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
               </button>

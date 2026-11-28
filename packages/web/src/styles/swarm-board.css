@@ -715,6 +715,10 @@
   white-space: nowrap;
 }
 
+.swb-chip > .model-icon {
+  margin-right: 1px;
+}
+
 .swb-chip-branch {
   color: var(--accent);
 }

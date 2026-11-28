@@ -38,6 +38,7 @@ import { api } from '../lib/api';
 import { formatDuration, formatTokens } from '../lib/format';
 import { MarkdownView } from '../lib/markdown';
 import { SwarmStatusIcon, SwarmWorkerInspector } from './SwarmWorkerInspector';
+import { ModelIcon } from './ModelIcon';
 
 type SwarmView = 'roster' | 'board' | 'plan';
 type SourceFilter = 'all' | SwarmSource;
@@ -216,6 +217,11 @@ function WorkerCard({
             className={`swb-chip${worker.modelProvider === 'google' || /^google\b/i.test(worker.providerName || '') ? ' swb-chip-google' : ''}`}
             title={modelChip}
           >
+            <ModelIcon
+              model={worker.model}
+              provider={worker.modelProvider === 'google' ? 'google' : worker.providerName}
+              size={10}
+            />
             {modelChip}
           </span>
         )}

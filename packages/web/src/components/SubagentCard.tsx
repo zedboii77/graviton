@@ -24,6 +24,7 @@ import type { SubagentActivity, SubagentWorkerDetail, ToolCallItem } from '@grav
 import { api } from '../lib/api';
 import { formatDuration, formatTokens } from '../lib/format';
 import { MarkdownView } from '../lib/markdown';
+import { ModelIcon } from './ModelIcon';
 
 function WorkerToolRow({
   tool,
@@ -189,7 +190,16 @@ export const SubagentCard = React.memo(function SubagentCard({
             <Bot size={13} className="oc-tool-ico oc-tool-ico-agent" />
           </span>
           <span className="oc-act-label">{sa.role}</span>
-          {sa.model && <span className="oc-badge">{sa.model}</span>}
+          {sa.model && (
+            <span className="oc-badge">
+              <ModelIcon
+                model={sa.model}
+                provider={sa.modelProvider === 'google' ? 'google' : sa.providerName}
+                size={11}
+              />
+              {sa.model}
+            </span>
+          )}
           <span className="oc-act-desc">{sa.summary || sa.typeName}</span>
           <span className="oc-act-meta">
             {sa.status === 'running' ? (
@@ -253,6 +263,11 @@ export const SubagentCard = React.memo(function SubagentCard({
             <span
               className={`sw-chip sw-chip-model${sa.modelProvider === 'google' || /^google\b/i.test(sa.providerName || '') ? ' sw-chip-google' : ''}`}
             >
+              <ModelIcon
+                model={sa.model}
+                provider={sa.modelProvider === 'google' ? 'google' : sa.providerName}
+                size={11}
+              />
               {modelChip}
             </span>
           )}

@@ -15,7 +15,6 @@ import {
   Plus,
   Search,
   Settings,
-  Sparkles,
   StickyNote,
   Terminal,
   Wrench,
@@ -29,6 +28,7 @@ import {
   type WorkspaceProject,
 } from '@graviton/shared';
 import { formatRelativeTime } from '../lib/format';
+import { ModelIcon } from './ModelIcon';
 
 export type CommandPalettePage =
   | 'chat'
@@ -436,7 +436,15 @@ export function CommandPalette({
       subtitle: m.description,
       keywords: `${m.id} ${m.upstreamModelId ?? ''} ${m.family} ${m.providerName ?? ''} ${m.provider === 'openai-compatible' ? 'openai custom' : ''}`,
       badge: m.provider === 'openai-compatible' ? (m.providerName || m.badge || 'OpenAI') : m.badge,
-      icon: <Sparkles size={16} strokeWidth={1.75} />,
+      icon: (
+        <ModelIcon
+          model={m.upstreamModelId ?? m.id}
+          label={m.label}
+          provider={m.providerName ?? m.provider}
+          family={m.family}
+          size={16}
+        />
+      ),
       onSelect: () => {
         onSelectModel(m.id);
         onClose();

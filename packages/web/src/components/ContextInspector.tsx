@@ -11,6 +11,7 @@ import {
   type Session,
 } from '@graviton/shared';
 import { formatDuration, formatTokens } from '../lib/format';
+import { ModelIcon } from './ModelIcon';
 
 const MODE_LABELS: Record<ExecutionMode, string> = {
   auto: 'Auto',
@@ -189,7 +190,17 @@ export const ContextInspector = memo(function ContextInspector({
                 <>
                   <div className="ci-row-title">
                     {sa.role}
-                    {sa.model && <span className="ci-mono-sub"> {sa.model}</span>}
+                    {sa.model && (
+                      <span className="ci-mono-sub">
+                        {' '}
+                        <ModelIcon
+                          model={sa.model}
+                          provider={sa.modelProvider === 'google' ? 'google' : sa.providerName}
+                          size={11}
+                        />{' '}
+                        {sa.model}
+                      </span>
+                    )}
                     {clickable && (
                       <Network
                         size={11}

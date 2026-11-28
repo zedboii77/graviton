@@ -3,6 +3,7 @@ import { BarChart3, RefreshCw } from 'lucide-react';
 import type { WorkspaceProject, WorkspaceStats } from '@graviton/shared';
 import { formatTokens } from '../lib/format';
 import { EmptyState, PageHeader } from './PageKit';
+import { ModelIcon } from './ModelIcon';
 
 export interface StatsViewProps {
   stats: WorkspaceStats | null;
@@ -268,7 +269,10 @@ export function StatsView({ stats, workspaces = [], loading, onRefresh }: StatsV
                     return (
                       <li key={entry.model} className="model-usage-row">
                         <div className="model-usage-top">
-                          <span className="model-usage-name">{entry.model}</span>
+                          <span className="model-usage-name">
+                            <ModelIcon model={entry.model} size={13} />
+                            {entry.model}
+                          </span>
                           <span className="model-usage-meta">
                             {formatTokens(entry.tokens)} · {entry.turns} turns · {entry.sessions} sessions
                           </span>

@@ -10,6 +10,7 @@ import {
 import type { SessionSummary, WorkspaceProject } from '@graviton/shared';
 import { formatRelativeTime, formatTokens } from '../lib/format';
 import { EmptyState, PageHeader } from './PageKit';
+import { ModelIcon } from './ModelIcon';
 
 export interface ArchiveViewProps {
   sessions: SessionSummary[];
@@ -162,7 +163,10 @@ export function ArchiveView({
                           <span>{formatRelativeTime(session.updatedAt)}</span>
                           <span>{session.numTurns} turns</span>
                           <span>{formatTokens(session.totalTokens)} tokens</span>
-                          <span>{session.model}</span>
+                          <span className="archive-model">
+                            <ModelIcon model={session.model} size={12} />
+                            {session.model}
+                          </span>
                         </div>
                       </div>
 
