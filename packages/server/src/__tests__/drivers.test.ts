@@ -8,11 +8,17 @@ import {
   estimateSessionContextUsage,
   type ContextUsage,
   type PermissionRequest,
+  type ServerEvent,
   type Session,
   type SubagentActivity,
   type ToolCallItem,
 } from '@graviton/shared';
-import { AcpCliDriver, mapAntigravitySessionMode } from '../drivers/acp-driver.js';
+import {
+  AcpCliDriver,
+  mapAntigravitySessionMode,
+  parseAcpContextUsage,
+  parseAcpTurnUsage,
+} from '../drivers/acp-driver.js';
 import { PERSONAL_AUTH } from '../services/agy-profile.js';
 import {
   SessionManager,
@@ -935,6 +941,246 @@ rl.on('line', (line) => {
       assert.deepEqual(afterRestart.byModel, [
         { model: 'gemini-4-neon', sessions: 1, turns: 1, tokens: 2_450 },
       ]);
+    } finally {
+      await rm(tmpData, { recursive: true, force: true });
+    }
+  });
+
+  it('parseAcpTurnUsage/parseAcpContextUsage normalize ACP and OpenAI-style mid-turn payloads', () => {
+    assert.deepEqual(
+      parseAcpTurnUsage({ inputTokens: 120, outputTokens: 35, thoughtTokens: 12, cachedReadTokens: 80, totalTokens: 247 }),
+      { inputTokens: 120, outputTokens: 35, thinkingTokens: 12, cacheReadTokens: 80, totalTokens: 247 },
+    );
+    // OpenAI-style prompt tokens include the cached prefix
+    assert.deepEqual(
+      parseAcpTurnUsage({ prompt_tokens: 1_000, completion_tokens: 40, cached_tokens: 600 }),
+      { inputTokens: 400, outputTokens: 40, thinkingTokens: 0, cacheReadTokens: 600, totalTokens: 1_040 },
+    );
+    // Totals are derived when the agent omits them
+    assert.deepEqual(parseAcpTurnUsage({ input_tokens: 10, output_tokens: 5 }), {
+      inputTokens: 10,
+      outputTokens: 5,
+      thinkingTokens: 0,
+      cacheReadTokens: 0,
+      totalTokens: 15,
+    });
+    assert.equal(parseAcpTurnUsage(undefined), undefined);
+    assert.equal(parseAcpTurnUsage({ inputTokens: 0, outputTokens: 0 }), undefined);
+
+    assert.deepEqual(parseAcpContextUsage({ used: 8_785, size: 1_048_576 }), {
+      used: 8_785,
+      size: 1_048_576,
+    });
+    assert.deepEqual(parseAcpContextUsage({ context_used: 500, context_size: 2_000 }), {
+      used: 500,
+      size: 2_000,
+    });
+    assert.equal(parseAcpContextUsage({ used: 500 }), undefined);
+  });
+
+  it('AcpCliDriver forwards mid-turn usage and context occupancy before the turn completes', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'gc-acp-live-usage-'));
+    try {
+      const binPath = path.join(tmpDir, 'fake-agy.mjs');
+      const script = `#!/usr/bin/env node
+import readline from 'node:readline';
+const send = (o) => console.log(JSON.stringify({ jsonrpc: '2.0', ...o }));
+const update = (u) => send({ method: 'session/update', params: { sessionId: 'live-1', update: u } });
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  else if (msg.method === 'session/new') send({ id: msg.id, result: { sessionId: 'live-1' } });
+  else if (msg.method === 'session/prompt') {
+    update({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'streaming…' },
+      usage: { inputTokens: 900, outputTokens: 120, thoughtTokens: 30, cachedReadTokens: 400, totalTokens: 1_450 },
+      context_usage: { used: 51_200, size: 200_000 },
+    });
+    send({ id: msg.id, result: { stopReason: 'end_turn' } });
+  } else if (msg.id !== undefined) send({ id: msg.id, result: {} });
+});
+`;
+      await writeFile(binPath, script, 'utf8');
+      await chmod(binPath, 0o755);
+
+      const driver = new AcpCliDriver(binPath, {
+        profileDir: path.join(tmpDir, 'profile'),
+        userHome: tmpDir,
+        getAuth: () => PERSONAL_AUTH,
+      });
+
+      const order: string[] = [];
+      let seenUsage: unknown;
+      let seenContext: ContextUsage | undefined;
+      await driver.sendPrompt(
+        { sessionId: 's-live-usage', cwd: tmpDir, model: 'gemini-4-neon-medium', effort: 'medium', mode: 'default' },
+        'ping',
+        undefined,
+        {
+          onTextDelta: () => order.push('text'),
+          onToolUpdate: () => {},
+          onTurnUsage: (usage) => {
+            order.push('usage');
+            seenUsage = usage;
+          },
+          onContextUsage: (ctx) => {
+            order.push('context');
+            seenContext = ctx;
+          },
+          onPermissionRequest: async () => ({ optionId: 'allow_once', kind: 'allow_once' }),
+          onTurnComplete: () => order.push('complete'),
+        },
+      );
+
+      assert.deepEqual(seenUsage, {
+        inputTokens: 900,
+        outputTokens: 120,
+        thinkingTokens: 30,
+        cacheReadTokens: 400,
+        totalTokens: 1_450,
+      });
+      assert.deepEqual(seenContext, { used: 51_200, size: 200_000 });
+      assert.deepEqual(order, ['usage', 'context', 'text', 'complete']);
+
+      await driver.dispose();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('SessionManager streams throttled live context ticks during a turn and reconciles on completion', async () => {
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'gc-sm-live-usage-'));
+    try {
+      const events: ServerEvent[] = [];
+      const fakeDriver: CliDriver = {
+        async sendPrompt(_cfg, _prompt, _attachments, callbacks) {
+          // No agent-reported usage at all: the server must fall back to a live estimate.
+          for (let i = 0; i < 10; i += 1) {
+            callbacks.onTextDelta('x'.repeat(400));
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          callbacks.onTurnComplete({
+            status: 'done',
+            usage: {
+              inputTokens: 500,
+              outputTokens: 1_000,
+              thinkingTokens: 0,
+              cacheReadTokens: 0,
+              totalTokens: 1_500,
+            },
+          });
+        },
+        async cancelTurn() {},
+        async closeSession() {},
+        async dispose() {},
+      };
+
+      const sm = new SessionManager(tmpData, () => fakeDriver, (e) => events.push(e));
+      await sm.init();
+      const session = await sm.create({ workspaceId: 'ws-live', cwd: tmpData });
+      await sm.sendPrompt(session.id, 'Stream a long answer');
+      for (let i = 0; i < 100 && sm.get(session.id)!.status !== 'idle'; i += 1) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+
+      const ticks = events.filter(
+        (e): e is Extract<ServerEvent, { type: 'session:usage' }> => e.type === 'session:usage',
+      );
+      assert.ok(ticks.length >= 2, `expected live usage ticks, got ${ticks.length}`);
+      // Throttled to ≤ 4/s while ~400ms of streaming happened.
+      assert.ok(ticks.length <= 5, `expected throttled ticks, got ${ticks.length}`);
+
+      const finishedIdx = events.findIndex((e) => e.type === 'turn:finished');
+      assert.ok(finishedIdx > 0);
+      assert.ok(events.findIndex((e) => e.type === 'session:usage') < finishedIdx);
+
+      // Fallback estimate grows with the streamed output and is flagged as estimated.
+      const liveCtx = ticks
+        .map((t) => t.liveContextUsage)
+        .filter((c): c is ContextUsage => Boolean(c));
+      assert.ok(liveCtx.length >= 1);
+      assert.ok(liveCtx.every((c) => c.estimated === true));
+      const firstUsed = liveCtx[0].used;
+      const lastUsed = liveCtx[liveCtx.length - 1].used;
+      assert.ok(lastUsed > firstUsed, `expected growing occupancy, got ${firstUsed} → ${lastUsed}`);
+      const liveUsage = ticks.map((t) => t.liveUsage).filter((u) => Boolean(u));
+      assert.ok(liveUsage.length >= 1);
+      assert.ok(ticks.some((t) => t.liveUsageEstimated === true));
+
+      // End-of-turn reconciliation: authoritative usage only, no live residue or double counting.
+      const updated = sm.get(session.id)!;
+      assert.deepEqual(updated.cumulativeUsage, {
+        inputTokens: 500,
+        outputTokens: 1_000,
+        thinkingTokens: 0,
+        cacheReadTokens: 0,
+        totalTokens: 1_500,
+      });
+      assert.equal(updated.liveUsage, undefined);
+      assert.equal(updated.liveContextUsage, undefined);
+      assert.equal(updated.liveUsageEstimated, undefined);
+      assert.equal(updated.turns.find((t) => t.role === 'assistant')!.usage?.totalTokens, 1_500);
+    } finally {
+      await rm(tmpData, { recursive: true, force: true });
+    }
+  });
+
+  it('SessionManager prefers agent-reported mid-turn usage and context over the streamed estimate', async () => {
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'gc-sm-live-reported-'));
+    try {
+      const events: ServerEvent[] = [];
+      const fakeDriver: CliDriver = {
+        async sendPrompt(_cfg, _prompt, _attachments, callbacks) {
+          callbacks.onContextUsage?.({ used: 90_000, size: 200_000 });
+          callbacks.onTurnUsage?.({
+            inputTokens: 1_000,
+            outputTokens: 250,
+            thinkingTokens: 50,
+            cacheReadTokens: 4_000,
+            totalTokens: 5_300,
+          });
+          callbacks.onTextDelta('hello world');
+          await new Promise((r) => setTimeout(r, 30));
+          callbacks.onTurnComplete({
+            status: 'done',
+            usage: {
+              inputTokens: 1_200,
+              outputTokens: 300,
+              thinkingTokens: 60,
+              cacheReadTokens: 4_500,
+              totalTokens: 6_060,
+            },
+          });
+        },
+        async cancelTurn() {},
+        async closeSession() {},
+        async dispose() {},
+      };
+
+      const sm = new SessionManager(tmpData, () => fakeDriver, (e) => events.push(e));
+      await sm.init();
+      const session = await sm.create({ workspaceId: 'ws-live', cwd: tmpData });
+      await sm.sendPrompt(session.id, 'Report usage');
+      for (let i = 0; i < 100 && sm.get(session.id)!.status !== 'idle'; i += 1) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+
+      const ticks = events.filter(
+        (e): e is Extract<ServerEvent, { type: 'session:usage' }> => e.type === 'session:usage',
+      );
+      assert.ok(ticks.length >= 1);
+      const reportedTick = ticks.find((t) => t.liveUsage?.totalTokens === 5_300);
+      assert.ok(reportedTick, 'expected an agent-reported live usage tick');
+      assert.equal(reportedTick?.liveUsageEstimated, undefined);
+      assert.deepEqual(reportedTick?.contextUsage, { used: 90_000, size: 200_000 });
+
+      const updated = sm.get(session.id)!;
+      // Agent-reported context survives the turn; cumulative usage counts the final result once.
+      assert.deepEqual(updated.contextUsage, { used: 90_000, size: 200_000 });
+      assert.equal(updated.cumulativeUsage.totalTokens, 6_060);
+      assert.equal(updated.cumulativeUsage.cacheReadTokens, 4_500);
+      assert.equal(updated.liveUsage, undefined);
     } finally {
       await rm(tmpData, { recursive: true, force: true });
     }

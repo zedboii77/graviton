@@ -3,7 +3,10 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   OPENUI_GUIDANCE,
+  addTokenUsage,
   computeCacheHitRate,
+  emptyTokenUsage,
+  type ContextUsage,
   type ExecutionMode,
   type ImageAttachment,
   type MessageSearchHit,
@@ -55,6 +58,15 @@ interface DeletedSessionStatsRecord {
 
 const SAVE_DEBOUNCE_MS = 500;
 const DELTA_BATCH_MS = 24;
+/**
+ * Minimum gap between live usage ticks for one session. Context/usage updates arrive per streamed
+ * step (often dozens per second); 250ms keeps the panel live at ≤ 4 updates/s.
+ */
+const LIVE_USAGE_THROTTLE_MS = 250;
+/** Rough characters-per-token ratio used for the streaming fallback context estimate. */
+const CHARS_PER_TOKEN = 4;
+/** Fixed per-turn overhead (system prompt, tool schemas) for the fallback context estimate. */
+const CONTEXT_ESTIMATE_BASE_TOKENS = 2_500;
 const COMPACT_PARAM_PREVIEW_MAX_CHARS = 256;
 export const WORKSPACE_NOTES_MAX_CHARS = 32_000;
 
@@ -165,6 +177,10 @@ function normalizeLoadedSession(s: Session): Session {
   // Recover cleanly if server restarted mid-turn
   s.status = 'idle';
   s.pendingPermissions = [];
+  // Live mid-turn telemetry never survives a restart (it is folded into the turn on completion).
+  delete s.liveUsage;
+  delete s.liveUsageEstimated;
+  delete s.liveContextUsage;
   // Fields from removed features (git / multi-run, driver choice, agy launch flags and the
   // outer-harness goal loop) may exist in older stores; they are ignored and dropped.
   const legacy = s as unknown as Record<string, unknown>;
@@ -1353,6 +1369,141 @@ export class SessionManager {
       }
     };
 
+    // --- Live mid-turn usage telemetry ---------------------------------------------------
+    // The context panel used to refresh only when `turn:finished` arrived. We now stream
+    // throttled `session:usage` ticks (≤ 4/s) carrying the running turn's token usage and the
+    // current context occupancy, so the UI moves while the agent is still working.
+    let liveTurnUsage: TokenUsage | undefined;
+    let liveContextUsage: ContextUsage | undefined;
+    let lastLiveUsageAt = 0;
+    let liveUsageTimer: NodeJS.Timeout | undefined;
+    let turnSettled = false;
+
+    const contextWindowSize = (): number => {
+      if (session.contextUsage && session.contextUsage.size > 0) return session.contextUsage.size;
+      const fromModel = turnModel ? this.options?.getModelContextWindow?.(turnModel) : undefined;
+      if (fromModel && fromModel > 0) return fromModel;
+      return 1_000_000;
+    };
+
+    // Occupancy at the start of the turn: the agent's last reported count when available,
+    // otherwise a bounded char-based estimate of the conversation so far.
+    const contextBaseTokens = (() => {
+      if (session.contextUsage && session.contextUsage.used > 0) {
+        // The reported count is a snapshot from before this prompt, so add the prompt itself.
+        const assistantIdx = session.turns.findIndex((t) => t.id === assistantTurn.id);
+        const promptTurn = assistantIdx > 0 ? session.turns[assistantIdx - 1] : undefined;
+        const promptChars = promptTurn?.content?.length ?? 0;
+        return session.contextUsage.used + Math.round(promptChars / CHARS_PER_TOKEN);
+      }
+      let chars = 0;
+      for (const t of session.turns) {
+        if (t.id === assistantTurn.id) continue;
+        chars += (t.content?.length ?? 0) + (t.thinking?.length ?? 0);
+        for (const tc of t.toolCalls) {
+          chars += (tc.output?.length ?? 0) + (tc.diff?.length ?? 0) + 120;
+        }
+      }
+      return Math.round(chars / CHARS_PER_TOKEN) + CONTEXT_ESTIMATE_BASE_TOKENS;
+    })();
+
+    const streamedTurnChars = (): number => {
+      let chars = (assistantTurn.content?.length ?? 0) + (assistantTurn.thinking?.length ?? 0);
+      for (const tc of assistantTurn.toolCalls) {
+        chars += (tc.output?.length ?? 0) + (tc.diff?.length ?? 0);
+      }
+      return chars;
+    };
+
+    /**
+     * Current context occupancy: the latest agent-reported count when it is ahead of the
+     * streamed-character estimate, otherwise base occupancy + streamed output chars / 4.
+     */
+    const computeLiveContextUsage = (): ContextUsage | undefined => {
+      const size = contextWindowSize();
+      if (size <= 0) return undefined;
+      const estimatedUsed = Math.min(
+        size,
+        contextBaseTokens + Math.round(streamedTurnChars() / CHARS_PER_TOKEN),
+      );
+      const reported = session.contextUsage;
+      if (reported && reported.size > 0 && reported.used >= estimatedUsed) {
+        return { used: reported.used, size: reported.size };
+      }
+      return { used: estimatedUsed, size, estimated: true };
+    };
+
+    const estimateStreamedUsage = (): TokenUsage | undefined => {
+      const outputTokens = Math.round((assistantTurn.content?.length ?? 0) / CHARS_PER_TOKEN);
+      const thinkingTokens = Math.round((assistantTurn.thinking?.length ?? 0) / CHARS_PER_TOKEN);
+      if (outputTokens <= 0 && thinkingTokens <= 0) return undefined;
+      return {
+        inputTokens: 0,
+        outputTokens,
+        thinkingTokens,
+        cacheReadTokens: 0,
+        totalTokens: outputTokens + thinkingTokens,
+      };
+    };
+
+    const publishLiveUsage = (): void => {
+      liveUsageTimer = undefined;
+      if (turnSettled || session.status === 'idle' || session.status === 'error') return;
+      lastLiveUsageAt = Date.now();
+      const usage = liveTurnUsage ?? estimateStreamedUsage();
+      const estimated = liveTurnUsage === undefined && usage !== undefined;
+      liveContextUsage = computeLiveContextUsage();
+      session.liveUsage = usage ? { ...usage } : undefined;
+      session.liveUsageEstimated = estimated ? true : undefined;
+      session.liveContextUsage = liveContextUsage;
+      this.broadcast({
+        type: 'session:usage',
+        sessionId: session.id,
+        turnId: assistantTurn.id,
+        ...(usage ? { liveUsage: usage } : {}),
+        ...(estimated ? { liveUsageEstimated: true } : {}),
+        ...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
+        ...(liveContextUsage ? { liveContextUsage } : {}),
+      });
+    };
+
+    const scheduleLiveUsage = (force = false): void => {
+      if (force) {
+        if (liveUsageTimer) {
+          clearTimeout(liveUsageTimer);
+          liveUsageTimer = undefined;
+        }
+        publishLiveUsage();
+        return;
+      }
+      const elapsed = Date.now() - lastLiveUsageAt;
+      if (elapsed >= LIVE_USAGE_THROTTLE_MS) {
+        if (liveUsageTimer) {
+          clearTimeout(liveUsageTimer);
+          liveUsageTimer = undefined;
+        }
+        publishLiveUsage();
+        return;
+      }
+      if (!liveUsageTimer) {
+        liveUsageTimer = setTimeout(publishLiveUsage, LIVE_USAGE_THROTTLE_MS - elapsed);
+        liveUsageTimer.unref?.();
+      }
+    };
+
+    const clearLiveUsage = (): void => {
+      turnSettled = true;
+      if (liveUsageTimer) {
+        clearTimeout(liveUsageTimer);
+        liveUsageTimer = undefined;
+      }
+      session.liveUsage = undefined;
+      session.liveUsageEstimated = undefined;
+      session.liveContextUsage = undefined;
+      liveTurnUsage = undefined;
+      liveContextUsage = undefined;
+    };
+
     const systemPromptParts: string[] = [];
     if (session.injectUiGuidance !== false) {
       systemPromptParts.push(OPENUI_GUIDANCE);
@@ -1400,9 +1551,11 @@ export class SessionManager {
           closeThinkingBlock();
           assistantTurn.content += delta;
           this.queueDelta(session.id, assistantTurn.id, 'text', delta);
+          scheduleLiveUsage();
         },
         onThinkingDelta: (delta) => {
           assistantTurn.thinking = (assistantTurn.thinking ?? '') + delta;
+          scheduleLiveUsage();
           if (!activeThinkingBlock) {
             const cleaned = delta.replace(/^\s+/, '');
             if (!cleaned) return;
@@ -1456,6 +1609,7 @@ export class SessionManager {
             turnId: assistantTurn.id,
             toolCall: toCompactToolCall(normalizedTool),
           });
+          scheduleLiveUsage();
         },
         onSubagentUpdate: (subagent) => {
           const idx = assistantTurn.subagents.findIndex((s) => s.id === subagent.id);
@@ -1516,7 +1670,15 @@ export class SessionManager {
           ) {
             session.contextUsage = contextUsage;
             this.emitPatch(session, { contextUsage: session.contextUsage });
+            scheduleLiveUsage();
           }
+        },
+        onTurnUsage: (turnUsage) => {
+          liveTurnUsage = turnUsage;
+          assistantTurn.usage = turnUsage;
+          // Agent-reported usage arrives at most a few times per turn, so publish immediately
+          // rather than risk throttling it away when the turn ends within the window.
+          scheduleLiveUsage(true);
         },
         onPermissionRequest: (request) => {
           this.flushDelta(session.id, assistantTurn.id);
@@ -1524,6 +1686,10 @@ export class SessionManager {
         },
         onTurnComplete: (result) => {
           closeThinkingBlock();
+          if (liveUsageTimer) {
+            clearTimeout(liveUsageTimer);
+            liveUsageTimer = undefined;
+          }
           const prevCliConvId = session.cliConversationId;
           if (result.cliConversationId) {
             session.cliConversationId = result.cliConversationId;
@@ -1559,18 +1725,28 @@ export class SessionManager {
           }
           assistantTurn.status = result.status;
           assistantTurn.error = result.error;
-          assistantTurn.usage = result.usage;
+          // End-of-turn reconciliation: the authoritative usage replaces any live mid-turn figure.
+          const reportedLiveUsage = liveTurnUsage;
+          assistantTurn.usage =
+            result.usage ??
+            reportedLiveUsage ??
+            estimateStreamedUsage() ??
+            assistantTurn.usage;
           assistantTurn.durationSeconds = result.durationSeconds;
           assistantTurn.finishedAt = Date.now();
 
           if (result.usage) {
-            session.cumulativeUsage = {
-              inputTokens: session.cumulativeUsage.inputTokens + result.usage.inputTokens,
-              outputTokens: session.cumulativeUsage.outputTokens + result.usage.outputTokens,
-              thinkingTokens: session.cumulativeUsage.thinkingTokens + result.usage.thinkingTokens,
-              cacheReadTokens: session.cumulativeUsage.cacheReadTokens + result.usage.cacheReadTokens,
-              totalTokens: session.cumulativeUsage.totalTokens + result.usage.totalTokens,
-            };
+            session.cumulativeUsage = addTokenUsage(session.cumulativeUsage, result.usage);
+          } else if (reportedLiveUsage) {
+            // Some agents only report usage mid-turn; fold the last reported value in exactly once.
+            session.cumulativeUsage = addTokenUsage(session.cumulativeUsage, reportedLiveUsage);
+          }
+
+          // The live mid-turn numbers are now folded into the turn + cumulative totals.
+          const finalContextUsage = session.contextUsage ?? liveContextUsage;
+          clearLiveUsage();
+          if (!session.contextUsage && finalContextUsage && finalContextUsage.size > 0) {
+            session.contextUsage = finalContextUsage;
           }
 
           session.status = result.status === 'error' ? 'error' : 'idle';
@@ -1755,6 +1931,17 @@ export class SessionManager {
     await Promise.resolve(this.options?.onTurnCanceled?.(sessionId)).catch(() => undefined);
     await this.getDriver().cancelTurn(sessionId);
     session.status = 'idle';
+    // Drop any live mid-turn telemetry so a canceled turn never leaves a stale panel behind.
+    if (session.liveUsage || session.liveContextUsage || session.liveUsageEstimated) {
+      session.liveUsage = undefined;
+      session.liveUsageEstimated = undefined;
+      session.liveContextUsage = undefined;
+      this.broadcast({
+        type: 'session:usage',
+        sessionId: session.id,
+        ...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
+      });
+    }
     this.emitPatch(session, {
       status: session.status,
       pendingPermissions: session.pendingPermissions,

@@ -40,7 +40,13 @@ export interface DriverCallbacks {
   onSubagentUpdate?: (subagent: SubagentActivity) => void;
   onPlanUpdate?: (plan: PlanStep[]) => void;
   onTitleUpdate?: (title: string) => void;
+  /** Latest agent-reported context-window occupancy (ACP `usage_update`). */
   onContextUsage?: (usage: ContextUsage) => void;
+  /**
+   * Mid-turn token usage reported by the agent (e.g. per-message `usage` attached to a
+   * `session/update`). Replaces any previously reported usage for the running turn.
+   */
+  onTurnUsage?: (usage: TokenUsage) => void;
   onPermissionRequest: (request: PermissionRequest) => Promise<{
     optionId: string;
     kind: PermissionRequest['options'][number]['kind'];

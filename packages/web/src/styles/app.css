@@ -1397,6 +1397,36 @@
   pointer-events: none;
 }
 
+/* Live context-window ring in the rail (updates during a turn) */
+.oc-rail-context {
+  color: var(--text-muted);
+  transition: color var(--transition-fast);
+}
+.oc-rail-context.live {
+  color: var(--text-secondary);
+}
+.oc-rail-context .tone-warn { stroke: var(--warn); }
+.oc-rail-context .tone-danger { stroke: var(--danger); }
+.oc-rail-context .tone-ok { stroke: currentColor; }
+
+.oc-rail-live-pip {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg-canvas);
+  pointer-events: none;
+  animation: oc-live-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes oc-live-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
 /* =========================
    Chat timeline
    ========================= */

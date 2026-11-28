@@ -87,11 +87,17 @@ export const TopBar = memo(function TopBar({
   const [renameDraft, setRenameDraft] = useState('');
 
   const modelMeta = findModelDescriptor(models, activeSession?.model);
-  const { used: usedTokens, size: ctxWindow } = estimateSessionContextUsage(
+  const {
+    used: usedTokens,
+    size: ctxWindow,
+    estimated: ctxEstimated,
+  } = estimateSessionContextUsage(
     activeSession,
     modelMeta?.contextWindow ?? 1_000_000,
   );
   const ctxPct = Math.min(100, (usedTokens / ctxWindow) * 100);
+  const ctxLive =
+    activeSession?.status === 'running' || activeSession?.status === 'waiting_permission';
 
   const activeId = activeSession?.id;
   useEffect(() => {
@@ -335,8 +341,8 @@ export const TopBar = memo(function TopBar({
             type="button"
             className="context-ring-pill"
             onClick={onToggleRightPanel}
-            title={`Context used: ${formatTokens(usedTokens)} of ${formatTokens(ctxWindow)} (${ctxPct.toFixed(1)}%)`}
-            aria-label={`Context used ${ctxPct.toFixed(0)} percent`}
+            title={`Context used: ${formatTokens(usedTokens)} of ${formatTokens(ctxWindow)} (${ctxPct.toFixed(1)}%)${ctxLive ? (ctxEstimated ? ' — live estimate' : ' — live') : ''}`}
+            aria-label={`Context used ${ctxPct.toFixed(0)} percent${ctxLive ? ' (live)' : ''}`}
           >
             <ContextRing pct={ctxPct} />
             <span>{ctxPct < 10 ? ctxPct.toFixed(1) : Math.round(ctxPct)}%</span>
