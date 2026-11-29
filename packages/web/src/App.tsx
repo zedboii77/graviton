@@ -3053,6 +3053,7 @@ export function App() {
                   <ErrorBoundary variant="panel" title="Chat timeline" resetKeys={[activeSessionId]}>
                     <ChatTimeline
                       session={activeSession}
+                      models={models}
                       workspaceName={activeWorkspaceName}
                       onForkFromTurn={handleForkFromTurn}
                       onRewindToTurn={handleRewindToTurn}

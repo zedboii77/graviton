@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   ArrowDown,
@@ -18,6 +19,7 @@ import {
   Layers,
   Loader2,
   Minimize2,
+  MoreHorizontal,
   RotateCcw,
   Search,
   ShieldAlert,
@@ -33,9 +35,12 @@ import { SubagentCard } from './SubagentCard';
 import { ModelIcon } from './ModelIcon';
 import {
   computeCacheHitRate,
+  findModelDescriptor,
+  stripOpenAiModelPrefix,
   type CompactionSummary,
   type ImageAttachment,
   type MessageTurn,
+  type ModelDescriptor,
   type QuoteContext,
   type Session,
   type SubagentActivity,
@@ -49,6 +54,7 @@ import { formatDuration, formatTokens } from '../lib/format';
 
 export interface ChatTimelineProps {
   session: Session | null;
+  models?: ModelDescriptor[];
   workspaceName: string;
   onForkFromTurn: (turnId: string) => void;
   onRewindToTurn: (turnId: string) => void;
@@ -756,6 +762,7 @@ function formatCompactionDetail(info: CompactionSummary): string {
 const TurnView = React.memo(function TurnView({
   sessionId,
   turn,
+  models,
   isCompactCommand,
   userTurnRef,
   onFork,
@@ -770,6 +777,7 @@ const TurnView = React.memo(function TurnView({
 }: {
   sessionId: string;
   turn: MessageTurn;
+  models?: ModelDescriptor[];
   isCompactCommand?: boolean;
   userTurnRef?: React.RefObject<HTMLElement | null>;
   onFork: (turnId: string) => void;
@@ -784,6 +792,33 @@ const TurnView = React.memo(function TurnView({
 }) {
   const [copied, setCopied] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    if (!menuPos) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuPos(null);
+    };
+    const onViewportChange = () => {
+      if (window.innerWidth > 860) setMenuPos(null);
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('scroll', onViewportChange, true);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('scroll', onViewportChange, true);
+    };
+  }, [menuPos]);
+
+  const modelMeta = useMemo(
+    () => (turn.model && models ? findModelDescriptor(models, turn.model) : undefined),
+    [models, turn.model],
+  );
+  const modelDisplayName = turn.model
+    ? (modelMeta?.label ?? stripOpenAiModelPrefix(turn.model))
+    : undefined;
 
   const effectiveCompaction: CompactionSummary | undefined = useMemo(() => {
     if (turn.role === 'user') return undefined;
@@ -967,15 +1002,21 @@ const TurnView = React.memo(function TurnView({
       {turn.error && <TurnError message={turn.error} />}
 
       {turn.status !== 'streaming' && (
-        <footer className="turn-footer">
+        <footer className={`turn-footer${menuPos ? ' menu-open' : ''}`}>
           <div className="turn-footer-meta">
-            {turn.model && (
-              <span className="turn-meta-item turn-meta-model">
-                <ModelIcon model={turn.model} size={12} className="turn-meta-model-icon" />
-                <span>{turn.model}</span>
+            {turn.model && modelDisplayName && (
+              <span className="turn-meta-item turn-meta-model" title={modelDisplayName}>
+                <ModelIcon
+                  model={modelMeta?.upstreamModelId ?? turn.model}
+                  label={modelMeta?.label}
+                  provider={modelMeta?.providerName ?? modelMeta?.provider}
+                  family={modelMeta?.family}
+                  size={12}
+                  className="turn-meta-model-icon"
+                />
+                <span className="turn-meta-model-name">{modelDisplayName}</span>
               </span>
             )}
-            {turn.mode && <span className="turn-meta-item">{turn.mode}</span>}
             {turn.durationSeconds !== undefined && (
               <span className="turn-meta-item">
                 <Clock size={11} className="turn-meta-ico" aria-hidden="true" />
@@ -989,7 +1030,7 @@ const TurnView = React.memo(function TurnView({
               </span>
             )}
             {turn.createdAt && (
-              <span className="turn-meta-item">
+              <span className="turn-meta-item turn-meta-time">
                 {new Date(turn.createdAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
               </span>
             )}
@@ -997,35 +1038,6 @@ const TurnView = React.memo(function TurnView({
           </div>
 
           <div className="turn-footer-actions">
-            {turn.content && (
-              <button
-                type="button"
-                className={`turn-action-btn${copied ? ' is-copied' : ''}`}
-                title="Copy response"
-                aria-label="Copy response"
-                onClick={handleCopy}
-              >
-                {copied ? <Check size={14} /> : <Copy size={14} />}
-              </button>
-            )}
-            <button
-              type="button"
-              className="turn-action-btn"
-              title="Fork from here"
-              aria-label="Fork session from this turn"
-              onClick={() => onFork(turn.id)}
-            >
-              <GitFork size={14} />
-            </button>
-            <button
-              type="button"
-              className="turn-action-btn"
-              title="Rewind to here"
-              aria-label="Rewind session to this turn"
-              onClick={() => onRewind(turn.id)}
-            >
-              <RotateCcw size={14} />
-            </button>
             {turn.usage && (
               <button
                 type="button"
@@ -1038,9 +1050,95 @@ const TurnView = React.memo(function TurnView({
                 <BarChart2 size={14} />
               </button>
             )}
+            <button
+              type="button"
+              className={`turn-action-btn${menuPos ? ' active' : ''}${copied ? ' is-copied' : ''}`}
+              title={copied ? 'Copied' : 'More actions'}
+              aria-label="More actions"
+              aria-haspopup="menu"
+              aria-expanded={menuPos !== null}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (menuPos) {
+                  setMenuPos(null);
+                  return;
+                }
+                const r = e.currentTarget.getBoundingClientRect();
+                const itemCount = turn.content ? 3 : 2;
+                const menuH = itemCount * 36 + 12;
+                const y =
+                  r.bottom + 4 + menuH > window.innerHeight
+                    ? Math.max(8, r.top - menuH - 4)
+                    : r.bottom + 4;
+                const x = Math.max(8, Math.min(r.right - 188, window.innerWidth - 196));
+                setMenuPos({ x, y });
+              }}
+            >
+              {copied ? <Check size={14} /> : <MoreHorizontal size={14} />}
+            </button>
           </div>
         </footer>
       )}
+
+      {menuPos &&
+        createPortal(
+          <>
+            <div className="popover-scrim row-menu-scrim" onClick={() => setMenuPos(null)} />
+            <div
+              className="row-menu"
+              role="menu"
+              aria-label="Message actions"
+              style={{ '--mx': `${menuPos.x}px`, '--my': `${menuPos.y}px` } as React.CSSProperties}
+            >
+              <div className="row-menu-title">
+                {modelDisplayName
+                  ? turn.createdAt
+                    ? `${modelDisplayName} · ${new Date(turn.createdAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+                    : modelDisplayName
+                  : 'Message actions'}
+              </div>
+              {turn.content && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="row-menu-item"
+                  onClick={() => {
+                    handleCopy();
+                    setMenuPos(null);
+                  }}
+                >
+                  {copied ? <Check size={15} /> : <Copy size={15} />}
+                  <span>{copied ? 'Copied' : 'Copy response'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                className="row-menu-item"
+                onClick={() => {
+                  setMenuPos(null);
+                  onFork(turn.id);
+                }}
+              >
+                <GitFork size={15} />
+                <span>Fork from here</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="row-menu-item"
+                onClick={() => {
+                  setMenuPos(null);
+                  onRewind(turn.id);
+                }}
+              >
+                <RotateCcw size={15} />
+                <span>Rewind to here</span>
+              </button>
+            </div>
+          </>,
+          document.body,
+        )}
 
       {statsOpen && turn.usage && (
         <div className="oc-box oc-turn-stats-drawer">
@@ -1080,6 +1178,7 @@ const TurnView = React.memo(function TurnView({
 
 export const ChatTimeline = React.memo(function ChatTimeline({
   session,
+  models,
   workspaceName,
   onForkFromTurn,
   onRewindToTurn,
@@ -1353,6 +1452,7 @@ export const ChatTimeline = React.memo(function ChatTimeline({
                 <TurnView
                   sessionId={session.id}
                   turn={turn}
+                  models={models}
                   isCompactCommand={isCompactCommand}
                   userTurnRef={turn.id === lastUserTurnId ? lastUserTurnRef : undefined}
                   onFork={onForkFromTurn}

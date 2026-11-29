@@ -2331,6 +2331,7 @@
 
 .turn-assistant:hover .turn-footer,
 .turn-footer:focus-within,
+.turn-footer.menu-open,
 .turn-assistant:focus-within .turn-footer {
   opacity: 1;
 }
@@ -2360,6 +2361,11 @@
 
 .turn-meta-model-icon {
   opacity: 0.9;
+  flex-shrink: 0;
+}
+
+.turn-meta-model-name {
+  min-width: 0;
 }
 
 .turn-footer-meta > span + span::before {
@@ -4746,8 +4752,9 @@ label.option-row:hover {
   .oc-session-tab:not(.active) { display: none; }
   .oc-session-tab.active { flex: 1; min-width: 0; max-width: none; padding: 0 6px; background: transparent; font-weight: 600; }
   .oc-session-tab.active .oc-session-tab-close { display: none; }
-  .topbar-session-title { max-width: none; font-size: 14px; font-weight: 600; }
-  .topbar-session-rename-btn { opacity: 0.75; }
+  .topbar-session-title { flex: 1; min-width: 0; max-width: none; font-size: 14px; font-weight: 600; }
+  .topbar-session-rename-btn,
+  .topbar .oc-tabs-add { display: none; }
   .oc-session-rename-input, .topbar-rename-input { height: 30px; font-size: 14px; }
   .context-ring-pill { min-height: 40px; padding: 0 8px; }
   .topbar-page-titles { min-width: 0; }
@@ -4817,11 +4824,11 @@ label.option-row:hover {
   .oc-starter-title { font-size: 14px; }
   .turn-action-btn { width: 36px; height: 36px; }
   .oc-activity-trigger { min-height: 36px; }
-  .turn-footer { flex-wrap: nowrap; gap: 4px; }
+  .turn-footer { flex-wrap: nowrap; gap: 6px; }
   .turn-footer-meta { flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; white-space: nowrap; overflow: hidden; }
   .turn-footer-meta > span { flex-shrink: 0; }
-  .turn-footer-meta > span:first-child { flex-shrink: 1; min-width: 0; overflow: hidden; }
-  .turn-footer-meta > span:first-child > span { overflow: hidden; text-overflow: ellipsis; }
+  .turn-footer-meta > .turn-meta-model { flex-shrink: 1; min-width: 0; overflow: hidden; }
+  .turn-meta-model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .turn-footer-actions { flex-shrink: 0; margin-left: 0; }
 
   /* Composer */
@@ -4859,6 +4866,10 @@ label.option-row:hover {
 
   .panel-split { flex-direction: column; }
   .driver-radio-grid, .cli-structured-grid, .runtime-status-grid, .settings-auth-methods { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 600px) {
+  .turn-meta-time { display: none; }
 }
 
 /* =========================================================
