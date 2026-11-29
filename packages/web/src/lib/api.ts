@@ -64,6 +64,7 @@ export function notifyUnauthorized(): void {
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
+    cache: 'no-store',
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -575,38 +576,200 @@ export const api = {
     request<string[]>(`/api/files/search?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(q)}`),
 };
 
+const WS_HEARTBEAT_INTERVAL_MS = 25_000;
+const WS_HEARTBEAT_IDLE_MS = 20_000;
+const WS_HEARTBEAT_PONG_TIMEOUT_MS = 5_000;
+const WS_RESUME_PONG_TIMEOUT_MS = 2_500;
+const WS_STUCK_CONNECTING_MS = 4_000;
+const WS_HIDDEN_RECONNECT_MS = 15_000;
+const WS_BACKOFF_STEPS_MS = [500, 1000, 1800, 3000, 5000];
+
 export class HarnessSocket {
   private ws?: WebSocket;
   private reconnectTimer?: number;
+  private heartbeatTimer?: number;
+  private pongTimer?: number;
+  private connectStartedAt = 0;
+  private lastActivityAt = 0;
+  private hasConnectedOnce = false;
+  private hadDisconnectOrError = false;
+  private reconnectAttempt = 0;
   private disposed = false;
 
   constructor(
     private readonly onEvent: (event: ServerEvent) => void,
     private readonly onConnectionChange: (connected: boolean) => void,
     private readonly onUnauthorized?: () => void,
+    private readonly onReconnect?: () => void,
   ) {}
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== undefined) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+  }
+
+  private clearPongTimer(): void {
+    if (this.pongTimer !== undefined) {
+      window.clearTimeout(this.pongTimer);
+      this.pongTimer = undefined;
+    }
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== undefined) {
+      window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = window.setInterval(() => {
+      if (this.disposed) return;
+      // Pause active probing while backgrounded so mobile suspension doesn't waste battery.
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - this.lastActivityAt >= WS_HEARTBEAT_IDLE_MS) {
+        this.probeLiveness(WS_HEARTBEAT_PONG_TIMEOUT_MS);
+      }
+    }, WS_HEARTBEAT_INTERVAL_MS);
+  }
+
+  private scheduleReconnect(): void {
+    if (this.disposed || this.reconnectTimer !== undefined) return;
+    const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    const baseDelay = isHidden
+      ? WS_HIDDEN_RECONNECT_MS
+      : WS_BACKOFF_STEPS_MS[Math.min(this.reconnectAttempt, WS_BACKOFF_STEPS_MS.length - 1)];
+    if (!isHidden) {
+      this.reconnectAttempt += 1;
+    }
+    const jitter = isHidden ? 0 : Math.floor(Math.random() * 250);
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = undefined;
+      this.connect();
+    }, baseDelay + jitter);
+  }
+
+  private probeLiveness(timeoutMs: number): void {
+    const ws = this.ws;
+    if (this.disposed || !ws || ws.readyState !== WebSocket.OPEN) return;
+    this.clearPongTimer();
+    this.pongTimer = window.setTimeout(() => {
+      this.pongTimer = undefined;
+      if (this.disposed || this.ws !== ws) return;
+      this.forceReconnectNow();
+    }, timeoutMs);
+    try {
+      ws.send(JSON.stringify({ type: 'ping', ts: Date.now() } satisfies ClientEvent));
+    } catch {
+      this.forceReconnectNow();
+    }
+  }
+
+  /**
+   * Immediately closes any stale/half-open socket and starts a fresh WebSocket connection.
+   */
+  forceReconnectNow(): void {
+    if (this.disposed) return;
+    const stale = this.ws;
+    this.ws = undefined;
+    this.stopHeartbeat();
+    this.clearPongTimer();
+    this.clearReconnectTimer();
+    this.hadDisconnectOrError = true;
+    this.reconnectAttempt = 0;
+    if (stale) {
+      try {
+        stale.close();
+      } catch {
+        // ignore close errors on dead sockets
+      }
+    }
+    this.onConnectionChange(false);
+    this.connect();
+  }
+
+  /**
+   * Verifies socket liveness when returning from background/sleep or network recovery.
+   * Reconnects immediately if closed/wedged, or sends an active ping probe to catch
+   * half-open mobile TCP sockets whose `readyState` still reads OPEN.
+   */
+  verifyOrReconnect(opts?: { forceProbe?: boolean; probeTimeoutMs?: number }): void {
+    if (this.disposed) return;
+    const ws = this.ws;
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      this.clearReconnectTimer();
+      this.reconnectAttempt = 0;
+      if (ws && ws.readyState === WebSocket.CLOSING) {
+        this.ws = undefined;
+        this.stopHeartbeat();
+        this.clearPongTimer();
+        this.hadDisconnectOrError = true;
+      }
+      this.connect();
+      return;
+    }
+    if (ws.readyState === WebSocket.CONNECTING) {
+      if (Date.now() - this.connectStartedAt >= WS_STUCK_CONNECTING_MS) {
+        this.forceReconnectNow();
+      }
+      return;
+    }
+    if (ws.readyState === WebSocket.OPEN) {
+      const idleMs = Date.now() - this.lastActivityAt;
+      if (opts?.forceProbe || idleMs >= 3_000) {
+        this.probeLiveness(opts?.probeTimeoutMs ?? WS_RESUME_PONG_TIMEOUT_MS);
+      }
+    }
+  }
+
+  isConnected(): boolean {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
 
   connect(): void {
     if (this.disposed) return;
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+    this.clearReconnectTimer();
+
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}/ws`;
     const ws = new WebSocket(url);
     this.ws = ws;
+    this.connectStartedAt = Date.now();
     let opened = false;
 
-    const scheduleReconnect = () => {
-      if (this.disposed) return;
-      this.reconnectTimer = window.setTimeout(() => this.connect(), 1800);
-    };
-
     ws.onopen = () => {
+      if (this.disposed || this.ws !== ws) return;
       opened = true;
+      const shouldNotifyReconnect = this.hasConnectedOnce || this.hadDisconnectOrError;
+      this.hasConnectedOnce = true;
+      this.hadDisconnectOrError = false;
+      this.reconnectAttempt = 0;
+      this.lastActivityAt = Date.now();
+      this.clearPongTimer();
+      this.startHeartbeat();
       this.onConnectionChange(true);
+      if (shouldNotifyReconnect) {
+        this.onReconnect?.();
+      }
     };
 
     ws.onmessage = (ev) => {
+      if (this.disposed || this.ws !== ws) return;
+      this.lastActivityAt = Date.now();
+      this.clearPongTimer();
       try {
         const parsed = JSON.parse(String(ev.data)) as ServerEvent;
+        if (parsed.type === 'pong') return;
         this.onEvent(parsed);
       } catch {
         // ignore
@@ -614,6 +777,11 @@ export class HarnessSocket {
     };
 
     ws.onclose = (ev) => {
+      if (this.ws !== ws) return;
+      this.ws = undefined;
+      this.stopHeartbeat();
+      this.clearPongTimer();
+      this.hadDisconnectOrError = true;
       this.onConnectionChange(false);
       if (this.disposed) return;
       if (ev.code === 1008) {
@@ -625,23 +793,29 @@ export class HarnessSocket {
         void api
           .authStatus()
           .then((st) => {
-            if (this.disposed) return;
+            if (this.disposed || this.ws) return;
             if (!st.authenticated) {
               this.onUnauthorized?.();
             } else {
-              scheduleReconnect();
+              this.scheduleReconnect();
             }
           })
           .catch(() => {
-            scheduleReconnect();
+            if (this.disposed || this.ws) return;
+            this.scheduleReconnect();
           });
         return;
       }
-      scheduleReconnect();
+      this.scheduleReconnect();
     };
 
     ws.onerror = () => {
-      ws.close();
+      if (this.ws !== ws) return;
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
     };
   }
 
@@ -653,7 +827,15 @@ export class HarnessSocket {
 
   dispose(): void {
     this.disposed = true;
-    if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
-    this.ws?.close();
+    this.clearReconnectTimer();
+    this.stopHeartbeat();
+    this.clearPongTimer();
+    const current = this.ws;
+    this.ws = undefined;
+    try {
+      current?.close();
+    } catch {
+      // ignore
+    }
   }
 }

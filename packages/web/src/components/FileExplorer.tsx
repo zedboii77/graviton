@@ -47,6 +47,8 @@ export interface FileExplorerProps {
   onQuoteSelection?: (quote: { filePath: string; lineRange?: string; text: string }) => void;
   /** Called after files change on disk (create/rename/delete/upload/save). */
   onChanged?: () => void;
+  /** Incremented on foreground/resume to silently refresh the directory listing. */
+  syncNonce?: number;
 }
 
 type DialogState =
@@ -76,6 +78,7 @@ export function FileExplorer({
   onMentionFile,
   onQuoteSelection,
   onChanged,
+  syncNonce = 0,
 }: FileExplorerProps) {
   const [dir, setDir] = useState('');
   const [entries, setEntries] = useState<FsEntry[]>([]);
@@ -107,22 +110,38 @@ export function FileExplorer({
   const load = useCallback(
     async (path: string, quiet = false) => {
       const id = ++reqId.current;
-      if (!quiet) setLoading(true);
-      setError(null);
+      if (!quiet) {
+        setLoading(true);
+        setError(null);
+      }
       try {
         const r = await fsApi.list(cwd, path);
         if (id !== reqId.current) return;
+        setError(null);
         setEntries(r.entries);
       } catch (err) {
         if (id !== reqId.current) return;
-        setError(err instanceof Error ? err.message : 'Failed to load folder');
-        setEntries([]);
+        if (!quiet) {
+          setError(err instanceof Error ? err.message : 'Failed to load folder');
+          setEntries([]);
+        }
       } finally {
         if (id === reqId.current) setLoading(false);
       }
     },
     [cwd],
   );
+
+  const dirRef = useRef(dir);
+  dirRef.current = dir;
+  const lastSyncNonceRef = useRef(syncNonce);
+  useEffect(() => {
+    if (syncNonce === lastSyncNonceRef.current) return;
+    lastSyncNonceRef.current = syncNonce;
+    if (cwd) {
+      void load(dirRef.current, true);
+    }
+  }, [syncNonce, cwd, load]);
 
   // Reset when the project changes.
   useEffect(() => {

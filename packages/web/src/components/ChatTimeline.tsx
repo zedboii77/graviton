@@ -298,12 +298,17 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
     setLoadingDetails(true);
     onLoadToolDetails(sessionId, turnId, tool.id)
       .then((details) => {
-        if (mountedRef.current && details) {
+        if (!mountedRef.current) return;
+        if (details) {
           setLoadedDetails(details);
+        } else {
+          // Allow retry if the fetch returned null (e.g. transient mobile wake network failure)
+          detailsRequestedRef.current = false;
         }
       })
       .catch(() => {
-        // Keep row interactive even if detail fetch fails
+        // Keep row interactive and allow retry on next expand/update
+        detailsRequestedRef.current = false;
       })
       .finally(() => {
         if (mountedRef.current) {
@@ -311,6 +316,22 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
         }
       });
   }, [onLoadToolDetails, sessionId, turnId, tool.id]);
+
+  // If the user expanded a tool call while it was running (e.g. before backgrounding) and it
+  // later completes with compact output/diff, fetch the final details automatically.
+  const prevToolStatusRef = useRef(tool.status);
+  useEffect(() => {
+    const prevStatus = prevToolStatusRef.current;
+    prevToolStatusRef.current = tool.status;
+    const wasInProgress = prevStatus === 'running' || prevStatus === 'waiting_permission';
+    const isTerminal = tool.status !== 'running' && tool.status !== 'waiting_permission';
+    if (wasInProgress && isTerminal) {
+      detailsRequestedRef.current = false;
+      if (expanded && needsDetails) {
+        requestDetailsOnce();
+      }
+    }
+  }, [tool.status, expanded, needsDetails, requestDetailsOnce]);
 
   const handleToggleExpand = () => {
     if (!hasBody) return;

@@ -3022,13 +3022,56 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     }
   });
 
+  const socketAlive = new Map<WebSocket, boolean>();
+  const wsHeartbeatTimer = setInterval(() => {
+    for (const ws of sockets) {
+      if (socketAlive.get(ws) === false) {
+        sockets.delete(ws);
+        socketSessions.delete(ws);
+        socketAlive.delete(ws);
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      socketAlive.set(ws, false);
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, 30_000);
+  wsHeartbeatTimer.unref?.();
+
   wss.on('connection', (ws) => {
     sockets.add(ws);
+    socketAlive.set(ws, true);
     ws.send(JSON.stringify({ type: 'connected', runtime } satisfies ServerEvent));
 
+    ws.on('pong', () => {
+      socketAlive.set(ws, true);
+    });
+
     ws.on('message', (raw) => {
+      socketAlive.set(ws, true);
       try {
         const msg = JSON.parse(raw.toString('utf8')) as ClientEvent;
+        if (msg.type === 'ping') {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'pong',
+                ...(typeof msg.ts === 'number' ? { ts: msg.ts } : {}),
+              } satisfies ServerEvent),
+            );
+          }
+          return;
+        }
         if (msg.type === 'terminal:exec') {
           terminalService.exec(
             msg.terminalId,
@@ -3069,6 +3112,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     ws.on('close', () => {
       sockets.delete(ws);
       socketSessions.delete(ws);
+      socketAlive.delete(ws);
     });
   });
 
@@ -3113,6 +3157,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     nativeSwarmService,
     close: async () => {
       serverAbort.abort();
+      clearInterval(wsHeartbeatTimer);
       for (const timer of swarmBroadcastTimers.values()) {
         clearTimeout(timer);
       }

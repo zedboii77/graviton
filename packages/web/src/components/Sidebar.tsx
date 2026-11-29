@@ -74,6 +74,7 @@ export interface SidebarProps {
   showThemeButton?: boolean;
   showTimestamps?: boolean;
   onLogout?: () => void;
+  syncNonce?: number;
 }
 
 export const Sidebar = memo(function Sidebar({
@@ -110,6 +111,7 @@ export const Sidebar = memo(function Sidebar({
   showThemeButton = true,
   showTimestamps = true,
   onLogout,
+  syncNonce,
 }: SidebarProps) {
   const [query, setQuery] = useState('');
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
@@ -513,6 +515,7 @@ export const Sidebar = memo(function Sidebar({
           onSwitchProfile={onSwitchProfile}
           onRefresh={onRefreshQuota}
           onOpenSettings={handleQuotaOpenSettings}
+          syncNonce={syncNonce}
         />
       )}
 

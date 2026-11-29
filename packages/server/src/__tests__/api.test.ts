@@ -953,4 +953,53 @@ describe('Server performance optimizations', () => {
       await rm(tmpStatic, { recursive: true, force: true });
     }
   });
+
+  it('responds to WebSocket ping probes with pong echoing timestamp', async () => {
+    const tmpWorkspace = await mkdtemp(path.join(os.tmpdir(), 'gc-ws-ping-ws-'));
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'gc-ws-ping-data-'));
+    const tmpStatic = await mkdtemp(path.join(os.tmpdir(), 'gc-ws-ping-dist-'));
+    const fakeAgy = await createFakeAgy(tmpData);
+    const srv = await startServer({
+      port: 0,
+      host: '127.0.0.1',
+      defaultCwd: tmpWorkspace,
+      dataDir: tmpData,
+      staticDir: tmpStatic,
+      agyBin: fakeAgy,
+      userHome: tmpData,
+    });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+
+      const ts = Date.now();
+      const pongPromise = new Promise<ServerEvent>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('Timed out waiting for pong')), 3_000);
+        ws.on('message', (raw) => {
+          const parsed = JSON.parse(raw.toString('utf8')) as ServerEvent;
+          if (parsed.type === 'pong') {
+            clearTimeout(timeout);
+            resolve(parsed);
+          }
+        });
+      });
+
+      ws.send(JSON.stringify({ type: 'ping', ts }));
+      const pong = await pongPromise;
+      assert.equal(pong.type, 'pong');
+      if (pong.type === 'pong') {
+        assert.equal(pong.ts, ts);
+      }
+    } finally {
+      if (ws.readyState === WebSocket.OPEN) ws.close();
+      await srv.close();
+      await rm(tmpWorkspace, { recursive: true, force: true });
+      await rm(tmpData, { recursive: true, force: true });
+      await rm(tmpStatic, { recursive: true, force: true });
+    }
+  });
 });

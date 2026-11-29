@@ -633,6 +633,7 @@ export interface SwarmBoardPanelProps {
   onPrefillComposer: (text: string) => void;
   onOpenSubagentSettings: () => void;
   isExpanded?: boolean;
+  syncNonce?: number;
 }
 
 export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
@@ -647,6 +648,7 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
   onPrefillComposer,
   onOpenSubagentSettings,
   isExpanded = false,
+  syncNonce = 0,
 }: SwarmBoardPanelProps) {
   const [view, setView] = useState<SwarmView | null>(null);
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
@@ -753,9 +755,10 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
   const hasRunning = (snapshot?.workers ?? []).some((w) => w.status === 'running');
   useEffect(() => {
     if (!hasRunning) return;
+    setNowTick(Date.now());
     const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [hasRunning]);
+  }, [hasRunning, syncNonce]);
 
   const filteredWorkers = useMemo(() => {
     const workers = snapshot?.workers ?? [];
@@ -1411,6 +1414,7 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
       onSnapshotUpdate={onSnapshotUpdate}
       presets={presets}
       defaultModel={snapshot?.cswarmDefaultModel}
+      syncNonce={syncNonce}
     />
   ) : null;
 

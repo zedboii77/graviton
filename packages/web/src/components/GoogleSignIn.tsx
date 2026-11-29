@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Check, Copy, ExternalLink, LogIn, RefreshCw, X } from 'lucide-react';
 import type { GoogleSignInStatus } from '@graviton/shared';
 import { api } from '../lib/api';
+import { useAppResume } from '../lib/page-lifecycle';
 
 export interface GoogleSignInProps {
   /** Account profile ID to sign into (defaults to active/primary). */
@@ -79,18 +80,38 @@ export function GoogleSignIn({
   const activeHere = active && isForThisProfile;
   const activeElsewhere = active && !isForThisProfile;
 
+  const [pollTick, setPollTick] = useState(0);
+
   // Poll while a flow is active so progress, timeouts and success show up without a click.
+  // Reschedules even after a transient network error (e.g. returning from Google OAuth on mobile).
   useEffect(() => {
     if (!active) return;
+    let alive = true;
     const delay = status.phase === 'awaiting-code' ? 4000 : 1200;
     const timer = window.setTimeout(() => {
       api
         .googleSignInStatus()
-        .then(apply)
-        .catch(() => undefined);
+        .then((next) => {
+          if (alive) apply(next);
+        })
+        .catch(() => {
+          if (alive) setPollTick((t) => t + 1);
+        });
     }, delay);
-    return () => window.clearTimeout(timer);
-  }, [active, status, apply]);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [active, status, pollTick, apply]);
+
+  // Immediately re-check OAuth progress when returning from the Google sign-in tab/app.
+  useAppResume(() => {
+    if (!active) return;
+    api
+      .googleSignInStatus()
+      .then(apply)
+      .catch(() => undefined);
+  });
 
   const start = async () => {
     setBusy(true);

@@ -17,7 +17,6 @@ import {
   type ChatWidth,
   type ContextUsage,
   type ExecutionMode,
-  type FileTreeNode,
   type ImageAttachment,
   type McpServerDescriptor,
   type MessageTurn,
@@ -51,6 +50,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, HarnessSocket, subscribeUnauthorized } from './lib/api';
+import { useAppResume } from './lib/page-lifecycle';
 import { clearComposerDraft, draftKeyForSession, getComposerDraft } from './lib/composer-drafts';
 import { applyThemePalette } from './lib/theme';
 import {
@@ -310,6 +310,8 @@ function mergeSingleToolCall(
     existing.hasOutput === incoming.hasOutput &&
     existing.hasDiff === incoming.hasDiff &&
     existing.hasParameters === incoming.hasParameters &&
+    existing.diffStats?.add === incoming.diffStats?.add &&
+    existing.diffStats?.del === incoming.diffStats?.del &&
     existing.output === output &&
     existing.diff === diff &&
     existing.error === error &&
@@ -458,7 +460,6 @@ export function App() {
   const images = imagesByKey[activeDraftKey] ?? EMPTY_IMAGES;
   const quotes = quotesByKey[activeDraftKey] ?? EMPTY_QUOTES;
 
-  const [fileTree, setFileTree] = useState<FileTreeNode[]>([]);
   const [targetFile, setTargetFile] = useState<{ path: string; line?: number; external?: boolean; nonce: number } | null>(null);
 
   // Multi-shell terminal state
@@ -474,6 +475,7 @@ export function App() {
   const [noteUpdatedAt, setNoteUpdatedAt] = useState<number | null>(null);
   const [noteSaving, setNoteSaving] = useState(false);
   const noteSaveTimerRef = useRef<number | null>(null);
+  const [resumeSyncNonce, setResumeSyncNonce] = useState(0);
 
   // Non-blocking toast notifications
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -671,6 +673,18 @@ export function App() {
   quotesByKeyRef.current = quotesByKey;
   const noteContentRef = useRef(noteContent);
   noteContentRef.current = noteContent;
+  const noteUpdatedAtRef = useRef(noteUpdatedAt);
+  noteUpdatedAtRef.current = noteUpdatedAt;
+  const noteSavingRef = useRef(noteSaving);
+  noteSavingRef.current = noteSaving;
+  const authStateRef = useRef(authState);
+  authStateRef.current = authState;
+  const activePageRef = useRef(activePage);
+  activePageRef.current = activePage;
+  const settingsOpenRef = useRef(settingsOpen);
+  settingsOpenRef.current = settingsOpen;
+  const openTabIdsRef = useRef(openTabIds);
+  openTabIdsRef.current = openTabIds;
 
   const discardingSessionsRef = useRef<Set<string>>(new Set());
   const pendingOptimisticRef = useRef<Record<string, PendingOptimisticSend[]>>({});
@@ -681,35 +695,33 @@ export function App() {
   const inFlightToolDetailsRef = useRef<Map<string, Promise<ToolCallDetails | null>>>(new Map());
   const deltaBufferRef = useRef<Map<string, BufferedTurnDelta>>(new Map());
   const deltaRafRef = useRef<number | null>(null);
+  const resyncInFlightRef = useRef(false);
+  const resyncQueuedRef = useRef(false);
+  const resyncRetryTimerRef = useRef<number | null>(null);
+  const lastResyncCompletedAtRef = useRef(0);
+  const syncAppStateRef = useRef<(opts?: { force?: boolean; isRetry?: boolean }) => Promise<void>>(
+    async () => {},
+  );
 
-  const refreshFiles = useCallback(async (cwd: string) => {
-    if (!cwd) return;
-    try {
-      setFileTree(await api.getFileTree(cwd));
-    } catch {
-      setFileTree([]);
-    }
-  }, []);
-
-  const refreshStats = useCallback(async () => {
-    setStatsLoading(true);
+  const refreshStats = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) setStatsLoading(true);
     try {
       setStats(await api.getStats());
     } catch {
       // ignore
     } finally {
-      setStatsLoading(false);
+      if (!opts?.silent) setStatsLoading(false);
     }
   }, []);
 
-  const refreshQuota = useCallback(async (force = false) => {
-    setQuotaLoading(true);
+  const refreshQuota = useCallback(async (force = false, opts?: { silent?: boolean }) => {
+    if (!opts?.silent) setQuotaLoading(true);
     try {
       setQuota(await api.getQuota(force));
     } catch {
       // keep last known quota snapshot on transient errors
     } finally {
-      setQuotaLoading(false);
+      if (!opts?.silent) setQuotaLoading(false);
     }
   }, []);
 
@@ -769,6 +781,43 @@ export function App() {
       }
       lastServerUpdatedAtRef.current[next.id] = next.updatedAt;
 
+      // If an optimistic send landed on the server while backgrounded (so WS `turn:added` was
+      // missed), consume its placeholder pair outside setSessionsById so the updater stays pure.
+      let effectiveConsumed = consumedOptIds;
+      const existingSnapshot = sessionsRef.current[next.id];
+      const pendingList = pendingOptimisticRef.current[next.id];
+      if (existingSnapshot && pendingList && pendingList.length > 0) {
+        const existingRealIds = new Set(
+          existingSnapshot.turns.filter((t) => !t.id.startsWith(OPT_TURN_PREFIX)).map((t) => t.id),
+        );
+        const newlyArrivedUserTurns = next.turns.filter(
+          (t) => t.role === 'user' && !existingRealIds.has(t.id),
+        );
+        if (newlyArrivedUserTurns.length > 0) {
+          const matchedIndices = new Set<number>();
+          const extraConsumed = new Set<string>(consumedOptIds);
+          for (const ut of newlyArrivedUserTurns) {
+            const idx = pendingList.findIndex(
+              (p, i) => !matchedIndices.has(i) && p.prompt === ut.content,
+            );
+            if (idx >= 0) {
+              matchedIndices.add(idx);
+              extraConsumed.add(pendingList[idx].optUserId);
+              extraConsumed.add(pendingList[idx].optAssistantId);
+            }
+          }
+          if (matchedIndices.size > 0) {
+            const remaining = pendingList.filter((_, i) => !matchedIndices.has(i));
+            if (remaining.length > 0) {
+              pendingOptimisticRef.current[next.id] = remaining;
+            } else {
+              delete pendingOptimisticRef.current[next.id];
+            }
+            effectiveConsumed = extraConsumed;
+          }
+        }
+      }
+
       setSessionsById((prev) => {
         const existing = prev[next.id];
         if (!existing) {
@@ -789,12 +838,16 @@ export function App() {
           const pt = existingTurnById.get(nt.id);
           if (!pt) return nt;
 
+          // A completed/errored/canceled turn from the server always supersedes a stale local
+          // streaming copy (even if finalized content was trimmed).
+          const ntFinishedWhilePtStreaming = pt.status === 'streaming' && nt.status !== 'streaming';
           const ptAhead =
-            (pt.status !== 'streaming' && nt.status === 'streaming') ||
-            pt.content.length > nt.content.length ||
-            (pt.thinking?.length ?? 0) > (nt.thinking?.length ?? 0) ||
-            (pt.thinkingBlocks?.length ?? 0) > (nt.thinkingBlocks?.length ?? 0) ||
-            pt.toolCalls.length > nt.toolCalls.length;
+            !ntFinishedWhilePtStreaming &&
+            ((pt.status !== 'streaming' && nt.status === 'streaming') ||
+              pt.content.length > nt.content.length ||
+              (pt.thinking?.length ?? 0) > (nt.thinking?.length ?? 0) ||
+              (pt.thinkingBlocks?.length ?? 0) > (nt.thinkingBlocks?.length ?? 0) ||
+              pt.toolCalls.length > nt.toolCalls.length);
 
           const mergedToolCalls = mergeToolCallsPreservingDetails(
             next.id,
@@ -808,11 +861,23 @@ export function App() {
             return mergedToolCalls === pt.toolCalls ? pt : { ...pt, toolCalls: mergedToolCalls };
           }
 
+          const sameThinkingBlocks =
+            (pt.thinkingBlocks?.length ?? 0) === (nt.thinkingBlocks?.length ?? 0) &&
+            (pt.thinkingBlocks ?? []).every((pb, idx) => {
+              const nb = nt.thinkingBlocks?.[idx];
+              return (
+                nb !== undefined &&
+                pb.id === nb.id &&
+                pb.content === nb.content &&
+                pb.finishedAt === nb.finishedAt
+              );
+            });
+
           if (
             pt.status === nt.status &&
             pt.content === nt.content &&
             pt.thinking === nt.thinking &&
-            (pt.thinkingBlocks?.length ?? 0) === (nt.thinkingBlocks?.length ?? 0) &&
+            sameThinkingBlocks &&
             pt.compaction === nt.compaction &&
             pt.error === nt.error &&
             pt.finishedAt === nt.finishedAt &&
@@ -826,6 +891,8 @@ export function App() {
                 psa.status === nsa.status &&
                 psa.currentStep === nsa.currentStep &&
                 psa.summary === nsa.summary &&
+                psa.error === nsa.error &&
+                psa.hasTranscript === nsa.hasTranscript &&
                 psa.toolCallCount === nsa.toolCallCount &&
                 psa.finishedAt === nsa.finishedAt &&
                 psa.worktreeBranch === nsa.worktreeBranch &&
@@ -844,7 +911,7 @@ export function App() {
         });
 
         const remainingOptTurns = existing.turns.filter(
-          (t) => t.id.startsWith(OPT_TURN_PREFIX) && !consumedOptIds?.has(t.id),
+          (t) => t.id.startsWith(OPT_TURN_PREFIX) && !effectiveConsumed?.has(t.id),
         );
         const finalTurns =
           remainingOptTurns.length > 0 ? [...mergedTurns, ...remainingOptTurns] : mergedTurns;
@@ -1681,11 +1748,39 @@ export function App() {
       }
     };
 
-    const socket = new HarnessSocket(handleEvent, setWsConnected, () => {
-      setPasswordInput('');
-      setAuthError('Session expired. Please sign in again.');
-      setAuthState({ checked: true, required: true, authed: false, loadError: '' });
-    });
+    const socket = new HarnessSocket(
+      handleEvent,
+      setWsConnected,
+      () => {
+        setPasswordInput('');
+        setAuthError('Session expired. Please sign in again.');
+        setAuthState({ checked: true, required: true, authed: false, loadError: '' });
+      },
+      () => {
+        // Any interactive shell stream was tied to the dropped socket; clear stuck spinners.
+        setShells((prev) =>
+          prev.some((sh) => sh.running)
+            ? prev.map((sh) =>
+                sh.running
+                  ? {
+                      ...sh,
+                      running: false,
+                      lines: [
+                        ...sh.lines,
+                        {
+                          id: `${Date.now()}-reconnect`,
+                          stream: 'system',
+                          data: '[connection restored — previous shell stream ended]\n',
+                        },
+                      ],
+                    }
+                  : sh,
+              )
+            : prev,
+        );
+        void syncAppStateRef.current({ force: true });
+      },
+    );
     socketRef.current = socket;
     socket.connect();
     return () => {
@@ -1705,11 +1800,350 @@ export function App() {
     refreshSwarm,
   ]);
 
+  // Silent full-state reconciliation for background/foreground resume, tab refocus,
+  // bfcache restoration, network recovery, and WebSocket reconnects.
+  const syncAppState = useCallback(
+    async (opts?: { force?: boolean; isRetry?: boolean }) => {
+      const force = Boolean(opts?.force);
+      const isRetry = Boolean(opts?.isRetry);
+
+      if (resyncRetryTimerRef.current !== null) {
+        window.clearTimeout(resyncRetryTimerRef.current);
+        resyncRetryTimerRef.current = null;
+      }
+
+      if (resyncInFlightRef.current) {
+        if (force) resyncQueuedRef.current = true;
+        return;
+      }
+
+      if (!force && Date.now() - lastResyncCompletedAtRef.current < 1_000) {
+        return;
+      }
+
+      const auth = authStateRef.current;
+      if (!auth.checked) {
+        await checkAuthStatus();
+        return;
+      }
+
+      if (auth.required && !auth.authed) {
+        // Silently check whether the user signed in from another tab without disturbing password input.
+        try {
+          const st = await api.authStatus();
+          if (st.authenticated) {
+            setAuthError('');
+            setPasswordInput('');
+            setAuthState({ checked: true, required: st.required, authed: true, loadError: '' });
+            await bootstrapData();
+          }
+        } catch {
+          // stay on auth screen
+        }
+        return;
+      }
+
+      resyncInFlightRef.current = true;
+      let coreFailed = false;
+      let turnCompletedWhileAway = false;
+
+      try {
+        const targetSessionId = activeSessionIdRef.current;
+        const prevActiveStatus = targetSessionId
+          ? sessionsRef.current[targetSessionId]?.status
+          : undefined;
+
+        const [rtRes, wsRes, summariesRes, secretsRes, activeSessionRes] =
+          await Promise.allSettled([
+            api.getRuntime(),
+            api.listWorkspaces(),
+            api.listSessions(),
+            api.listPendingSecrets(),
+            targetSessionId ? api.getSession(targetSessionId) : Promise.resolve(null),
+          ]);
+
+        if (rtRes.status === 'fulfilled') {
+          setRuntime(rtRes.value);
+          if (rtRes.value.authMethod) setAuthMethod(rtRes.value.authMethod);
+        } else {
+          coreFailed = true;
+        }
+
+        if (wsRes.status === 'fulfilled') {
+          const wsList = wsRes.value;
+          setWorkspaces(wsList);
+          if (wsList.length > 0) {
+            setActiveWorkspaceId((prev) =>
+              prev && wsList.some((w) => w.id === prev) ? prev : wsList[0].id,
+            );
+          }
+        }
+
+        if (secretsRes.status === 'fulfilled') {
+          setPendingSecrets(secretsRes.value);
+        }
+
+        let liveIds: Set<string> | null = null;
+        let resolvedActiveId = targetSessionId;
+
+        if (summariesRes.status === 'fulfilled') {
+          const serverSummaries = summariesRes.value;
+          liveIds = new Set(serverSummaries.map((s) => s.id));
+
+          // Preserve optimistic `running` status for any in-flight prompt send not yet on server.
+          const mergedSummaries = serverSummaries.map((sum) => {
+            if (sum.status === 'idle' && pendingOptimisticRef.current[sum.id]?.length) {
+              return { ...sum, status: 'running' as const };
+            }
+            return sum;
+          });
+          setSessionSummaries(mergedSummaries);
+
+          // Prune sessions deleted on the server while this tab was backgrounded.
+          const staleIds = new Set<string>();
+          for (const id of Object.keys(sessionsRef.current)) {
+            if (!liveIds.has(id) && !discardingSessionsRef.current.has(id)) {
+              staleIds.add(id);
+            }
+          }
+          for (const id of openTabIdsRef.current) {
+            if (!liveIds.has(id) && !discardingSessionsRef.current.has(id)) {
+              staleIds.add(id);
+            }
+          }
+
+          if (staleIds.size > 0) {
+            for (const id of staleIds) {
+              delete pendingOptimisticRef.current[id];
+              delete lastServerUpdatedAtRef.current[id];
+              delete swarmReqSeqRef.current[id];
+              delete swarmFallbackAtRef.current[id];
+              clearComposerDraft(id);
+              for (const key of deltaBufferRef.current.keys()) {
+                if (key.startsWith(`${id}\0`)) {
+                  deltaBufferRef.current.delete(key);
+                }
+              }
+            }
+            setSessionsById((prev) => {
+              let changed = false;
+              const copy = { ...prev };
+              for (const id of staleIds) {
+                if (id in copy) {
+                  delete copy[id];
+                  changed = true;
+                }
+              }
+              return changed ? copy : prev;
+            });
+            setSwarmBySession((prev) => {
+              let changed = false;
+              const copy = { ...prev };
+              for (const id of staleIds) {
+                if (id in copy) {
+                  delete copy[id];
+                  changed = true;
+                }
+              }
+              return changed ? copy : prev;
+            });
+            setOpenTabIds((prev) => prev.filter((id) => !staleIds.has(id)));
+          }
+
+          const currentActive = activeSessionIdRef.current;
+          if (currentActive && staleIds.has(currentActive)) {
+            const fallbackId =
+              openTabIdsRef.current.find((id) => !staleIds.has(id) && liveIds!.has(id)) ??
+              serverSummaries.find((s) => !s.archived)?.id ??
+              null;
+            resolvedActiveId = fallbackId;
+            setActiveSessionId(fallbackId);
+            if (fallbackId) {
+              openSessionTab(fallbackId);
+              void api
+                .getSession(fallbackId)
+                .then((full) => {
+                  flushDeltaBuffer();
+                  reconcileSessionFromServer(full);
+                })
+                .catch(() => {});
+            }
+          } else if (
+            !currentActive &&
+            openTabIdsRef.current.length === 0 &&
+            Object.keys(sessionsRef.current).length === 0
+          ) {
+            // Recover gracefully if initial bootstrap was interrupted while offline.
+            const firstActive = serverSummaries.find((s) => !s.archived);
+            if (firstActive) {
+              resolvedActiveId = firstActive.id;
+              setActiveSessionId(firstActive.id);
+              setOpenTabIds(serverSummaries.filter((s) => !s.archived).slice(0, 4).map((s) => s.id));
+              void api
+                .getSession(firstActive.id)
+                .then((full) => {
+                  reconcileSessionFromServer(full);
+                  if (activeSessionIdRef.current === full.id) {
+                    setActiveWorkspaceId(full.workspaceId);
+                  }
+                })
+                .catch(() => {});
+            }
+          }
+        } else {
+          coreFailed = true;
+        }
+
+        let freshActiveSession: Session | null = null;
+        if (targetSessionId) {
+          const stillExists = liveIds === null || liveIds.has(targetSessionId);
+          if (stillExists && !discardingSessionsRef.current.has(targetSessionId)) {
+            if (activeSessionRes.status === 'fulfilled' && activeSessionRes.value) {
+              const fresh = activeSessionRes.value;
+              freshActiveSession = fresh;
+              flushDeltaBuffer();
+              reconcileSessionFromServer(fresh);
+              if (
+                (prevActiveStatus === 'running' || prevActiveStatus === 'waiting_permission') &&
+                fresh.status === 'idle'
+              ) {
+                turnCompletedWhileAway = true;
+              }
+            } else if (activeSessionRes.status === 'rejected') {
+              coreFailed = true;
+            }
+          }
+        }
+
+        // Refresh contextual surfaces silently without interrupting edits or showing spinners.
+        void refreshQuota(turnCompletedWhileAway, { silent: true });
+
+        if (resolvedActiveId) {
+          const activeSess =
+            (freshActiveSession?.id === resolvedActiveId ? freshActiveSession : undefined) ??
+            sessionsRef.current[resolvedActiveId];
+          const shouldSyncSwarm =
+            rightSurfaceRef.current === 'swarm' ||
+            Boolean(swarmBySessionRef.current[resolvedActiveId]) ||
+            Boolean(activeSess?.turns.some((t) => t.subagents.length > 0));
+          if (shouldSyncSwarm) {
+            void refreshSwarm(resolvedActiveId, { silent: true });
+          }
+        }
+
+        if (activePageRef.current === 'stats') {
+          void refreshStats({ silent: true });
+        }
+        if (activePageRef.current === 'skills' && activeCwdRef.current) {
+          void refreshExtensions(activeCwdRef.current);
+        }
+
+        if (
+          rightSurfaceRef.current === 'notes' &&
+          activeWorkspaceRef.current?.id &&
+          noteSaveTimerRef.current === null &&
+          !noteSavingRef.current
+        ) {
+          const wsId = activeWorkspaceRef.current.id;
+          void api
+            .getNote(wsId)
+            .then((res) => {
+              if (
+                activeWorkspaceRef.current?.id === wsId &&
+                noteSaveTimerRef.current === null &&
+                !noteSavingRef.current &&
+                res.updatedAt !== noteUpdatedAtRef.current
+              ) {
+                setNoteContent(res.content);
+                setNoteUpdatedAt(res.updatedAt);
+              }
+            })
+            .catch(() => {});
+        }
+
+        if (settingsOpenRef.current) {
+          void api.getCliSettings().then(setCliSettings).catch(() => {});
+          void api.getUpdatesStatus().then(setUpdatesStatus).catch(() => {});
+        }
+
+        setResumeSyncNonce((n) => n + 1);
+
+        if (!coreFailed) {
+          lastResyncCompletedAtRef.current = Date.now();
+        } else if (
+          !isRetry &&
+          typeof document !== 'undefined' &&
+          document.visibilityState === 'visible' &&
+          (typeof navigator === 'undefined' || navigator.onLine !== false)
+        ) {
+          // Mobile radios often finish waking 0.5-1.5s after `visibilitychange`; retry once.
+          resyncRetryTimerRef.current = window.setTimeout(() => {
+            resyncRetryTimerRef.current = null;
+            if (document.visibilityState === 'visible') {
+              void syncAppStateRef.current({ force: true, isRetry: true });
+            }
+          }, 1_500);
+        }
+      } finally {
+        resyncInFlightRef.current = false;
+        if (resyncQueuedRef.current) {
+          resyncQueuedRef.current = false;
+          void syncAppStateRef.current({ force: true });
+        }
+      }
+    },
+    [
+      bootstrapData,
+      checkAuthStatus,
+      flushDeltaBuffer,
+      openSessionTab,
+      reconcileSessionFromServer,
+      refreshExtensions,
+      refreshQuota,
+      refreshStats,
+      refreshSwarm,
+    ],
+  );
+  syncAppStateRef.current = syncAppState;
+
+  // Cancel any pending mobile-wake retry timer when hidden again or unmounted.
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden' && resyncRetryTimerRef.current !== null) {
+        window.clearTimeout(resyncRetryTimerRef.current);
+        resyncRetryTimerRef.current = null;
+      }
+    };
+    document.addEventListener('visibilitychange', onHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      if (resyncRetryTimerRef.current !== null) {
+        window.clearTimeout(resyncRetryTimerRef.current);
+        resyncRetryTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Auto-update app state & verify WebSocket liveness whenever the tab/app returns from
+  // background, refocuses, restores from bfcache, unfreezes, or regains connectivity.
+  useAppResume((evt) => {
+    // Re-sync mobile visual viewport height (iOS keyboard may have dismissed while backgrounded).
+    const vv = window.visualViewport;
+    if (vv && window.matchMedia(MOBILE_QUERY).matches) {
+      document.documentElement.style.setProperty('--app-height', `${Math.round(vv.height)}px`);
+      if (vv.offsetTop > 0) window.scrollTo(0, 0);
+    }
+
+    if (authStateRef.current.checked && authStateRef.current.authed) {
+      socketRef.current?.verifyOrReconnect({ forceProbe: evt.strong });
+    }
+    void syncAppStateRef.current({ force: evt.strong });
+  });
+
   useEffect(() => {
     if (!activeCwd) return;
-    void refreshFiles(activeCwd);
     void refreshExtensions(activeCwd);
-  }, [activeCwd, refreshFiles, refreshExtensions]);
+  }, [activeCwd, refreshExtensions]);
 
   // Refresh page data when navigating
   useEffect(() => {
@@ -1812,9 +2246,27 @@ export function App() {
       });
       openSessionTab(id);
 
-      if (!cached || (summary && summary.updatedAt > cached.updatedAt)) {
+      const cachedPendingCount = cached
+        ? cached.pendingPermissions.filter((p) => !p.resolved).length
+        : 0;
+      const needsRefresh =
+        !cached ||
+        cached.status === 'running' ||
+        cached.status === 'waiting_permission' ||
+        Boolean(
+          summary &&
+            (summary.updatedAt > cached.updatedAt ||
+              summary.status !== cached.status ||
+              summary.numTurns !== cached.numTurns ||
+              summary.totalTokens !== cached.cumulativeUsage.totalTokens ||
+              summary.pendingPermissionCount !== cachedPendingCount ||
+              summary.title !== cached.title),
+        );
+
+      if (needsRefresh) {
         try {
           const full = await api.getSession(id);
+          flushDeltaBuffer();
           reconcileSessionFromServer(full);
           if (activeSessionIdRef.current === id) {
             setActiveWorkspaceId(full.workspaceId);
@@ -1826,7 +2278,7 @@ export function App() {
         }
       }
     },
-    [openSessionTab, pushToast, reconcileSessionFromServer],
+    [flushDeltaBuffer, openSessionTab, pushToast, reconcileSessionFromServer],
   );
 
   const handleNewSession = useCallback(
@@ -3021,6 +3473,7 @@ export function App() {
         showThemeButton={uiPrefs.showSidebarThemeButton}
         showTimestamps={uiPrefs.showSidebarTimestamps}
         onLogout={authState.required ? () => void handleLogout() : undefined}
+        syncNonce={resumeSyncNonce}
       />
 
       <div className="workspace-column">
@@ -3274,6 +3727,7 @@ export function App() {
                           }}
                           onOpenSubagentSettings={() => handleOpenSettings('subagents')}
                           isExpanded={rightExpanded}
+                          syncNonce={resumeSyncNonce}
                         />
                       </Suspense>
                     )}
@@ -3283,7 +3737,7 @@ export function App() {
                         <FileExplorer
                           cwd={activeCwd}
                           targetFile={targetFile}
-                          onChanged={() => void refreshFiles(activeCwd)}
+                          syncNonce={resumeSyncNonce}
                           onMentionFile={(relPath) => {
                             handleAddAttachment(relPath);
                             setRightExpanded(false);

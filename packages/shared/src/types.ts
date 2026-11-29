@@ -959,11 +959,13 @@ export type ServerEvent =
   | { type: 'secret:updated'; request: PendingSecretRequest }
   | { type: 'secret:resolved'; sessionId: string; requestId: string }
   | { type: 'updates:status'; updates: UpdatesStatus }
+  | { type: 'pong'; ts?: number }
   | { type: 'terminal:output'; terminalId: string; data: string; stream: 'stdout' | 'stderr' | 'system' }
   | { type: 'terminal:exit'; terminalId: string; code: number | null };
 
 export type ClientEvent =
   | { type: 'subscribe'; sessionId?: string }
+  | { type: 'ping'; ts?: number }
   | { type: 'terminal:exec'; terminalId: string; cwd: string; command: string }
   | { type: 'terminal:kill'; terminalId: string };
 

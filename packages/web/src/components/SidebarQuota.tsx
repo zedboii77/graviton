@@ -18,6 +18,7 @@ export interface SidebarQuotaProps {
   onSwitchProfile?: (profileId: string) => void;
   onRefresh: () => void;
   onOpenSettings: () => void;
+  syncNonce?: number;
 }
 
 const COLLAPSED_KEY = 'gc-sidebar-quota-collapsed';
@@ -81,6 +82,7 @@ export const SidebarQuota = memo(function SidebarQuota({
   onSwitchProfile,
   onRefresh,
   onOpenSettings,
+  syncNonce,
 }: SidebarQuotaProps) {
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
@@ -92,12 +94,14 @@ export const SidebarQuota = memo(function SidebarQuota({
   const [manualGroupName, setManualGroupName] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  // Tick relative reset countdowns once per minute client-side (no network calls).
+  // Tick relative reset countdowns once per minute client-side (no network calls),
+  // and immediately refresh the clock whenever fresh quota arrives or the page resumes.
   useEffect(() => {
     if (!quota?.available) return;
+    setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 60_000);
     return () => window.clearInterval(id);
-  }, [quota?.available]);
+  }, [quota?.available, quota?.fetchedAt, syncNonce]);
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {

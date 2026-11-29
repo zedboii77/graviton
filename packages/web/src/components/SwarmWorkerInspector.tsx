@@ -232,6 +232,7 @@ export interface SwarmWorkerInspectorProps {
   onSnapshotUpdate?: (snapshot: SwarmSnapshot) => void;
   presets?: SwarmPresetOption[];
   defaultModel?: string;
+  syncNonce?: number;
 }
 
 export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
@@ -244,6 +245,7 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
   onSnapshotUpdate,
   presets,
   defaultModel,
+  syncNonce = 0,
 }: SwarmWorkerInspectorProps) {
   const [detail, setDetail] = useState<SwarmWorkerDetail | null>(null);
   const [loading, setLoading] = useState(false);
@@ -308,6 +310,15 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
     }, delay);
     return () => window.clearTimeout(timer);
   }, [fetchDetail, worker.status, worker.toolCallCount, worker.turnCount]);
+
+  // Immediately refresh worker transcript and elapsed clock when the app resumes.
+  const lastSyncNonceRef = useRef(syncNonce);
+  useEffect(() => {
+    if (syncNonce === lastSyncNonceRef.current) return;
+    lastSyncNonceRef.current = syncNonce;
+    setNowTick(Date.now());
+    void fetchDetail({ silent: hasDetailRef.current });
+  }, [syncNonce, fetchDetail]);
 
   useEffect(() => {
     if (worker.status !== 'running') return;
