@@ -314,6 +314,10 @@ export const Composer = memo(function Composer({
     session?.effort && efforts.includes(session.effort)
       ? session.effort
       : (currentModel?.defaultEffort ?? efforts[0] ?? 'medium');
+  const activeEffortLabel =
+    activeEffort === 'xhigh'
+      ? 'Extra'
+      : activeEffort.charAt(0).toUpperCase() + activeEffort.slice(1);
 
   // Restore persisted unsent draft whenever switching sessions
   useEffect(() => {
@@ -1141,26 +1145,64 @@ export const Composer = memo(function Composer({
             }}
           />
 
-          <textarea
-            ref={textareaRef}
-            id="prompt-composer"
-            className="composer-textarea"
-            rows={1}
-            placeholder={
-              isRunning
-                ? followUpMode === 'steer'
-                  ? 'Steer the current turn…'
-                  : 'Queue a follow-up…'
-                : 'Ask anything…  @ files  / commands'
-            }
-            value={draft}
-            onChange={(e) => {
-              setHistoryIdx(-1);
-              updateDraft(e.target.value);
-            }}
-            onPaste={handlePaste}
-            onKeyDown={handleKeyDown}
-          />
+          <div className="composer-input-row">
+            <textarea
+              ref={textareaRef}
+              id="prompt-composer"
+              className="composer-textarea"
+              rows={1}
+              placeholder={
+                isRunning
+                  ? followUpMode === 'steer'
+                    ? 'Steer the current turn…'
+                    : 'Queue a follow-up…'
+                  : 'Ask anything…  @ files  / commands'
+              }
+              value={draft}
+              onChange={(e) => {
+                setHistoryIdx(-1);
+                updateDraft(e.target.value);
+              }}
+              onPaste={handlePaste}
+              onKeyDown={handleKeyDown}
+            />
+
+            {(isRunning || hasPayload) && (
+              <div className="composer-input-actions">
+                {isRunning && (
+                  <button
+                    type="button"
+                    id="stop-turn-btn"
+                    className="oc-action-disc stop"
+                    onClick={onCancel}
+                    title="Stop"
+                    aria-label="Stop current turn"
+                  >
+                    <Square size={12} fill="currentColor" />
+                  </button>
+                )}
+
+                {hasPayload && (
+                  <button
+                    type="button"
+                    id="send-prompt-btn"
+                    className="oc-action-disc"
+                    onClick={dispatchSubmit}
+                    title={
+                      isRunning
+                        ? followUpMode === 'steer'
+                          ? 'Steer now (Enter)'
+                          : 'Queue (Enter)'
+                        : 'Send (Enter)'
+                    }
+                    aria-label="Send prompt"
+                  >
+                    <ArrowUp size={16} strokeWidth={2} />
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="composer-controls">
             <div className="composer-left-controls">
@@ -1270,13 +1312,9 @@ export const Composer = memo(function Composer({
               {efforts.length > 1 && (
                 <button
                   type="button"
-                  className={`composer-icon-btn effort-trigger ${effortPickerOpen ? 'active' : ''}`}
-                  title={`Reasoning effort: ${
-                    activeEffort === 'xhigh'
-                      ? 'Extra'
-                      : activeEffort.charAt(0).toUpperCase() + activeEffort.slice(1)
-                  }`}
-                  aria-label={`Reasoning effort: ${activeEffort}`}
+                  className={`composer-select effort-trigger ${effortPickerOpen ? 'active' : ''}`}
+                  title={`Reasoning effort: ${activeEffortLabel}`}
+                  aria-label={`Reasoning effort: ${activeEffortLabel}`}
                   aria-haspopup="dialog"
                   aria-expanded={effortPickerOpen}
                   onClick={() => {
@@ -1286,40 +1324,8 @@ export const Composer = memo(function Composer({
                     setOptionsOpen(false);
                   }}
                 >
-                  <Brain size={16} strokeWidth={1.75} />
-                </button>
-              )}
-
-              {isRunning && (
-                <button
-                  type="button"
-                  id="stop-turn-btn"
-                  className="oc-action-disc stop"
-                  onClick={onCancel}
-                  title="Stop"
-                  aria-label="Stop current turn"
-                >
-                  <Square size={12} fill="currentColor" />
-                </button>
-              )}
-
-              {(!isRunning || hasPayload) && (
-                <button
-                  type="button"
-                  id="send-prompt-btn"
-                  className="oc-action-disc"
-                  disabled={!hasPayload}
-                  onClick={dispatchSubmit}
-                  title={
-                    isRunning
-                      ? followUpMode === 'steer'
-                        ? 'Steer now (Enter)'
-                        : 'Queue (Enter)'
-                      : 'Send (Enter)'
-                  }
-                  aria-label="Send prompt"
-                >
-                  <ArrowUp size={16} strokeWidth={2} />
+                  <Brain size={15} strokeWidth={1.75} aria-hidden="true" />
+                  <span className="effort-trigger-label">{activeEffortLabel}</span>
                 </button>
               )}
             </div>

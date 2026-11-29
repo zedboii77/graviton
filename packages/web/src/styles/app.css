@@ -3128,8 +3128,17 @@ label.option-row:hover {
   color: var(--text-primary);
 }
 
+.composer-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  width: 100%;
+}
+
 .composer-textarea {
   display: block;
+  flex: 1 1 auto;
+  min-width: 0;
   width: 100%;
   border: none;
   background: transparent;
@@ -3137,11 +3146,23 @@ label.option-row:hover {
   outline: none;
   font-size: var(--fs-chat);
   line-height: 1.5;
-  padding: 2px 4px 8px;
-  min-height: 32px;
+  padding: 5px 4px 7px;
+  min-height: 36px;
   max-height: 36vh;
   overflow-y: auto;
   color: var(--text-primary);
+}
+
+.composer-input-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding-bottom: 4px;
+}
+
+.composer-input-actions .oc-action-disc {
+  margin-left: 0;
 }
 
 .composer-textarea::placeholder {
@@ -3165,7 +3186,7 @@ label.option-row:hover {
 }
 
 .composer-left-controls { flex: 0 0 auto; }
-.composer-right-controls { flex: 0 1 auto; justify-content: flex-end; gap: 4px; }
+.composer-right-controls { flex: 1 1 auto; justify-content: flex-end; gap: 4px; }
 
 .composer-icon-btn {
   position: relative;
@@ -3244,7 +3265,8 @@ label.option-row:hover {
 
 .model-trigger {
   color: var(--text-primary);
-  max-width: 190px;
+  flex: 0 1 auto;
+  max-width: none;
 }
 
 .model-trigger-label {
@@ -3252,6 +3274,24 @@ label.option-row:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.effort-trigger {
+  flex-shrink: 0;
+  padding: 0 7px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.effort-trigger:hover,
+.effort-trigger.active {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.effort-trigger-label {
+  font-size: 12.5px;
+  font-weight: 500;
 }
 
 /* Model / provider family marks (ModelIcon) */
@@ -4836,19 +4876,20 @@ label.option-row:hover {
     padding: 4px max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
   }
   .composer-shell.oc-composer-surface { padding: 10px 8px 6px 10px; }
-  .composer-textarea { font-size: 16px; max-height: 30vh; }
+  .composer-textarea { font-size: 16px; min-height: 38px; padding: 6px 4px 8px; max-height: 30vh; }
   .composer-controls { gap: 4px; }
-  .composer-icon-btn { width: 40px; height: 40px; }
+  .composer-icon-btn { width: 36px; height: 40px; }
   /* The dedicated effort picker covers reasoning effort on mobile; the only other
      item in the options menu (Chat width) is already hidden here and lives in
      Settings → Customization → Reading & density. */
   .composer-options-trigger { display: none; }
-  .composer-select { height: 40px; padding: 0 6px 0 8px; }
+  .composer-select { height: 40px; padding: 0 6px; }
   .composer-select select { font-size: 16px; }
-  .model-trigger { max-width: 130px; font-size: 14px; }
+  .model-trigger { max-width: none; font-size: 13.5px; padding: 0 4px 0 6px; }
+  .effort-trigger { padding: 0 6px; font-size: 13px; }
   .option-width { display: none; }
   .option-row { min-height: 48px; }
-  .oc-action-disc { width: 40px; height: 40px; }
+  .oc-action-disc { width: 34px; height: 34px; }
   .composer-popover {
     max-height: min(56vh, 380px);
     overscroll-behavior: contain;
