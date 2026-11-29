@@ -2866,12 +2866,17 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
 
       // ---- Static Web UI SPA serving ----
       const cleanRel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+      const hasHiddenSegment = cleanRel
+        .split('/')
+        .some((seg) => seg.startsWith('.') && seg !== '.well-known');
       const candidate = path.resolve(staticDir, cleanRel);
       const isAssetRequest =
-        pathname.startsWith('/assets/') || (cleanRel !== 'index.html' && Boolean(path.extname(cleanRel)));
+        hasHiddenSegment ||
+        pathname.startsWith('/assets/') ||
+        (cleanRel !== 'index.html' && Boolean(path.extname(cleanRel)));
       let fileToServe: string | undefined;
 
-      if (candidate === staticDir || candidate.startsWith(staticDir + path.sep)) {
+      if (!hasHiddenSegment && (candidate === staticDir || candidate.startsWith(staticDir + path.sep))) {
         try {
           const st = await stat(candidate);
           if (st.isFile()) fileToServe = candidate;
@@ -2903,9 +2908,14 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         const ext = path.extname(fileToServe);
         const content = await readFile(fileToServe);
         const isHashedAsset = pathname.startsWith('/assets/') && fileToServe === candidate;
+        const cacheControl = isHashedAsset
+          ? 'public, max-age=31536000, immutable'
+          : ext === '.html'
+            ? 'no-cache, no-store, must-revalidate'
+            : 'no-cache';
         const headers: Record<string, string> = {
           'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
-          'Cache-Control': isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
+          'Cache-Control': cacheControl,
         };
         if (GZIP_STATIC_EXTS.has(ext) && content.length > GZIP_MIN_BYTES) {
           headers['Vary'] = 'Accept-Encoding';

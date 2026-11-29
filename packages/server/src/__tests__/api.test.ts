@@ -925,22 +925,27 @@ describe('Server performance optimizations', () => {
       const missingIcon = await fetch(`${base}/missing-icon.png`);
       assert.equal(missingIcon.status, 404);
 
+      // Hidden dotfiles in staticDir must return 404 (not served or SPA-fallback)
+      await writeFile(path.join(tmpStatic, '.secret-meta.json'), '{"hidden":true}', 'utf8');
+      const hiddenDotfile = await fetch(`${base}/.secret-meta.json`);
+      assert.equal(hiddenDotfile.status, 404);
+
       // Existing hashed JS chunk serves JS with immutable cache header
       const liveChunk = await fetch(`${base}/assets/SettingsModal-new123.js`);
       assert.equal(liveChunk.status, 200);
       assert.match(liveChunk.headers.get('content-type') ?? '', /javascript/);
       assert.match(liveChunk.headers.get('cache-control') ?? '', /immutable/);
 
-      // Root & SPA client route return index.html with no-cache
+      // Root & SPA client route return index.html with strict no-store cache headers
       const rootRes = await fetch(`${base}/`);
       assert.equal(rootRes.status, 200);
       assert.match(rootRes.headers.get('content-type') ?? '', /text\/html/);
-      assert.equal(rootRes.headers.get('cache-control'), 'no-cache');
+      assert.equal(rootRes.headers.get('cache-control'), 'no-cache, no-store, must-revalidate');
 
       const spaRes = await fetch(`${base}/sessions/abc-123`);
       assert.equal(spaRes.status, 200);
       assert.match(await spaRes.text(), /SPA/);
-      assert.equal(spaRes.headers.get('cache-control'), 'no-cache');
+      assert.equal(spaRes.headers.get('cache-control'), 'no-cache, no-store, must-revalidate');
     } finally {
       await srv.close();
       await rm(tmpWorkspace, { recursive: true, force: true });

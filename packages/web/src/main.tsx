@@ -8,6 +8,9 @@ import './styles/mobile-views.css';
 import './styles/swarm-board.css';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { reconcileChunkReloadGuardOnBoot } from './lib/lazy-retry';
+
+reconcileChunkReloadGuardOnBoot();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

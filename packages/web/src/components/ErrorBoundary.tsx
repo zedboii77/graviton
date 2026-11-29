@@ -1,6 +1,10 @@
 import { Component, Fragment, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, RefreshCw, RotateCcw, X } from 'lucide-react';
-import { isChunkLoadError, resetFailedLazyModules } from '../lib/lazy-retry';
+import {
+  clearChunkReloadGuard,
+  isChunkLoadError,
+  resetFailedLazyModules,
+} from '../lib/lazy-retry';
 
 export interface ErrorBoundaryProps {
   children: ReactNode;
@@ -60,6 +64,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   };
 
   private handleReload = (): void => {
+    clearChunkReloadGuard();
     window.location.reload();
   };
 
