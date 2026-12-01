@@ -739,6 +739,8 @@ export interface RuntimeStatus {
   profilePath: string;
   /** The settings.json agy reads from the active profile. */
   settingsPath: string;
+  /** The config/mcp_config.json agy reads from the active profile for MCP servers. */
+  mcpConfigPath?: string;
   /** Active account profile ID (defaults to `default`). */
   activeProfileId?: string;
   /** Display name of the active account profile. */
@@ -977,6 +979,10 @@ export interface SkillDescriptor {
   description: string;
   source: 'global' | 'workspace' | 'builtin';
   filePath?: string;
+  /** True when frontmatter declares `disable-slash-command: true` (agent-invoked only). */
+  disableSlashCommand?: boolean;
+  /** Name of the plugin supplying this skill, when discovered inside an enabled plugin. */
+  pluginName?: string;
 }
 
 export interface McpServerDescriptor {
@@ -984,6 +990,12 @@ export interface McpServerDescriptor {
   transport: 'stdio' | 'http';
   commandOrUrl: string;
   enabled: boolean;
+  /** Where the server entry was loaded from. */
+  source?: 'profile' | 'plugin' | 'legacy';
+  /** Name of the plugin supplying this server when `source === 'plugin'`. */
+  pluginName?: string;
+  /** Source config file path where this server is defined. */
+  filePath?: string;
 }
 
 export interface WorkspaceStats {

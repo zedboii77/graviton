@@ -727,7 +727,7 @@ export function App() {
 
   const refreshExtensions = useCallback(async (cwd?: string) => {
     try {
-      const [sk, mcp] = await Promise.all([api.listSkills(cwd), api.listMcpServers()]);
+      const [sk, mcp] = await Promise.all([api.listSkills(cwd), api.listMcpServers(cwd)]);
       setSkills(sk);
       setMcpServers(mcp);
     } catch {
@@ -3070,6 +3070,7 @@ export function App() {
   const handleOpenSettings = useCallback((tab?: SettingsTab) => {
     setSettingsTab(typeof tab === 'string' ? tab : undefined);
     setSettingsOpen(true);
+    void api.getCliSettings().then(setCliSettings).catch(() => undefined);
   }, []);
   const handleCloseSettings = useCallback(() => setSettingsOpen(false), []);
   const handleOpenFolderPicker = useCallback(() => setFolderPickerOpen(true), []);
@@ -3454,6 +3455,7 @@ export function App() {
             setRuntime(res.runtime);
             if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
             void api.getCliSettings().then(setCliSettings).catch(() => undefined);
+            void refreshExtensions(activeCwd);
             void refreshQuota(true);
             const target = res.profiles.find((p) => p.id === profileId);
             if (target) pushToast(`Switched account to ${target.name}`, 'info');
@@ -3591,16 +3593,17 @@ export function App() {
                     <SkillsMcpView
                       skills={skills}
                       mcpServers={mcpServers}
+                      mcpConfigPath={runtime?.mcpConfigPath}
                       onRefresh={() => void refreshExtensions(activeCwd)}
                       onUseSkill={(name) => {
                         setExternalDraft({
-                          text: `$${name} `,
+                          text: `/${name} `,
                           mode: 'append',
                           nonce: externalDraftNonceRef.current++,
                         });
                         setActivePage('chat');
                       }}
-                      onOpenCliSettings={handleOpenSettings}
+                      onOpenCliSettings={() => handleOpenSettings('cli')}
                     />
                   </Suspense>
                 </ErrorBoundary>
@@ -3967,6 +3970,7 @@ export function App() {
                 setRuntime(res.runtime);
                 if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
                 void api.getCliSettings().then(setCliSettings).catch(() => undefined);
+                void refreshExtensions(activeCwd);
                 void refreshQuota(true);
               }}
               onRenameProfile={async (profileId, name) => {
@@ -3978,10 +3982,12 @@ export function App() {
                 setRuntime(res.runtime);
                 if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
                 void api.getCliSettings().then(setCliSettings).catch(() => undefined);
+                void refreshExtensions(activeCwd);
                 void refreshQuota(true);
               }}
               onSaveCliSettings={async (settings) => {
                 setCliSettings(await api.saveCliSettings(settings));
+                void refreshExtensions(activeCwd);
               }}
               onAddWorkspace={handleAddWorkspace}
               onBrowseWorkspace={handleOpenFolderPicker}

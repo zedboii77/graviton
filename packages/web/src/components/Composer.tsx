@@ -430,20 +430,72 @@ export const Composer = memo(function Composer({
     }
   };
 
-  // `/` slash commands
+  // `/` slash commands & slash-invocable skills
   const slashMatches = useMemo(() => {
     if (!draft.startsWith('/') || draft.includes(' ')) return [];
     const q = draft.toLowerCase();
-    return ANTIGRAVITY_SLASH_COMMANDS.filter((c) => c.command.startsWith(q)).slice(0, 8);
-  }, [draft]);
+    const seen = new Set<string>();
+    const combined: Array<{
+      command: string;
+      argsHint?: string;
+      description: string;
+      badge?: string;
+    }> = [];
 
-  // `$` skills trigger
+    for (const c of ANTIGRAVITY_SLASH_COMMANDS) {
+      const key = c.command.toLowerCase();
+      seen.add(key);
+      if (key.startsWith(q)) {
+        combined.push({ command: c.command, argsHint: c.argsHint, description: c.description });
+      }
+    }
+
+    // Deduplicate skills with workspace > global > builtin precedence
+    const sourceRank: Record<SkillDescriptor['source'], number> = {
+      workspace: 3,
+      global: 2,
+      builtin: 1,
+    };
+    const bestSkills = new Map<string, SkillDescriptor>();
+    for (const s of skills) {
+      if (s.disableSlashCommand) continue;
+      const key = `/${s.name}`.toLowerCase();
+      if (seen.has(key)) continue;
+      const existing = bestSkills.get(key);
+      if (!existing || sourceRank[s.source] > sourceRank[existing.source]) {
+        bestSkills.set(key, s);
+      }
+    }
+
+    const needle = q.slice(1);
+    for (const s of bestSkills.values()) {
+      const cmd = `/${s.name}`;
+      if (
+        cmd.toLowerCase().startsWith(q) ||
+        (needle.length > 0 && s.name.toLowerCase().includes(needle))
+      ) {
+        combined.push({
+          command: cmd,
+          description: s.description,
+          badge: s.source,
+        });
+      }
+    }
+
+    return combined.slice(0, 10);
+  }, [draft, skills]);
+
+  // `$` skills trigger (convenience alias that inserts `/<skill>`)
   const skillMatches = useMemo(() => {
     const m = draft.match(/(?:^|\s)\$([^\s$]*)$/);
     if (!m) return [];
     const q = (m[1] ?? '').toLowerCase();
     return skills
-      .filter((s) => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
+      .filter(
+        (s) =>
+          !s.disableSlashCommand &&
+          (s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q)),
+      )
       .slice(0, 8);
   }, [draft, skills]);
 
@@ -568,7 +620,7 @@ export const Composer = memo(function Composer({
   const applySkill = (skillName: string) => {
     updateDraft((prev) =>
       prev.replace(/(?:^|\s)\$[^\s$]*$/, (m) =>
-        m.startsWith(' ') ? ` $${skillName} ` : `$${skillName} `,
+        m.startsWith(' ') ? ` /${skillName} ` : `/${skillName} `,
       ),
     );
     textareaRef.current?.focus();
@@ -777,6 +829,7 @@ export const Composer = memo(function Composer({
                 >
                   <span className="popover-cmd">{cmd.command}</span>
                   {cmd.argsHint && <span className="popover-args">{cmd.argsHint}</span>}
+                  {cmd.badge && <span className="oc-badge">{cmd.badge}</span>}
                   <span className="popover-desc">{cmd.description}</span>
                 </button>
               ))}
@@ -795,7 +848,7 @@ export const Composer = memo(function Composer({
                   className="composer-popover-item"
                   onClick={() => applySkill(sk.name)}
                 >
-                  <span className="popover-cmd">${sk.name}</span>
+                  <span className="popover-cmd">/{sk.name}</span>
                   <span className="oc-badge">{sk.source}</span>
                   <span className="popover-desc">{sk.description}</span>
                 </button>

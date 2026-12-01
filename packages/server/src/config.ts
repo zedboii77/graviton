@@ -23,8 +23,11 @@ import {
   agyAuthConfigIssue,
   buildAcpArgs,
   buildAgySpawnEnv,
+  extractMcpServersMap,
+  readProfileMcpServers,
   readProfileSettingsFile,
   resolveAgyProfile,
+  writeProfileMcpServers,
   writeProfileSettings,
   type AgyAuthConfig,
   type AgyProfile,
@@ -171,15 +174,37 @@ export function getAgySettingsPath(
   return resolveAgyProfile(getProfileDir(config, profileDirOverride)).settingsPath;
 }
 
-/** User-editable settings; the `auth`/`gcp` keys are managed by Graviton and hidden. */
+/** The config/mcp_config.json agy reads from Graviton's active profile for MCP servers. */
+export function getAgyMcpConfigPath(
+  config: Pick<ServerConfig, 'dataDir'>,
+  profileDirOverride?: string,
+): string {
+  return resolveAgyProfile(getProfileDir(config, profileDirOverride)).mcpConfigPath;
+}
+
+/**
+ * User-editable settings; the `auth`/`gcp` keys are managed by Graviton and hidden.
+ * `mcpServers` is hydrated from `<profile>/config/mcp_config.json` (which `agy` actually loads),
+ * falling back to any legacy `mcpServers` entries still in `settings.json`.
+ */
 export async function readAgySettings(
   config: Pick<ServerConfig, 'dataDir'>,
   profileDirOverride?: string,
 ): Promise<AntigravityCliSettings> {
-  const raw = await readProfileSettingsFile(getAgySettingsPath(config, profileDirOverride));
+  const profile = resolveAgyProfile(getProfileDir(config, profileDirOverride));
+  const [raw, profileMcp] = await Promise.all([
+    readProfileSettingsFile(profile.settingsPath),
+    readProfileMcpServers(profile.mcpConfigPath),
+  ]);
   const visible: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw)) {
+    if (key === 'mcpServers') continue;
     if (!(MANAGED_SETTINGS_KEYS as readonly string[]).includes(key)) visible[key] = value;
+  }
+  const legacyMcp = extractMcpServersMap(raw);
+  const mergedMcp = { ...legacyMcp, ...profileMcp };
+  if (Object.keys(mergedMcp).length > 0) {
+    visible.mcpServers = mergedMcp;
   }
   return visible as AntigravityCliSettings;
 }
@@ -189,12 +214,27 @@ export async function writeAgySettings(
   settings: AntigravityCliSettings,
   auth: AgyAuthConfig,
   profileDirOverride?: string,
+  options?: { syncMcpConfig?: boolean },
 ): Promise<AntigravityCliSettings> {
-  await writeProfileSettings(
-    getAgySettingsPath(config, profileDirOverride),
-    auth,
-    settings as Record<string, unknown>,
-  );
+  const profile = resolveAgyProfile(getProfileDir(config, profileDirOverride));
+  const hasMcpKey = Object.prototype.hasOwnProperty.call(settings, 'mcpServers');
+  const settingsWithoutMcp: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(settings)) {
+    if (key === 'mcpServers') continue;
+    settingsWithoutMcp[key] = value;
+  }
+
+  await writeProfileSettings(profile.settingsPath, auth, settingsWithoutMcp);
+
+  if (options?.syncMcpConfig !== false && hasMcpKey) {
+    const rawMcp = settings.mcpServers;
+    const mcpMap =
+      rawMcp && typeof rawMcp === 'object' && !Array.isArray(rawMcp)
+        ? (rawMcp as Record<string, unknown>)
+        : {};
+    await writeProfileMcpServers(profile.mcpConfigPath, mcpMap);
+  }
+
   return readAgySettings(config, profileDirOverride);
 }
 
@@ -542,6 +582,7 @@ export async function probeAgyRuntime(
     authConfigIssue,
     profilePath: profile.geminiHome,
     settingsPath: profile.settingsPath,
+    mcpConfigPath: profile.mcpConfigPath,
     minAgyVersion: MIN_AGY_VERSION,
     recommendedAgyVersion: RECOMMENDED_AGY_VERSION,
     authRequired,

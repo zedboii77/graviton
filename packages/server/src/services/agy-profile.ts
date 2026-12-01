@@ -118,6 +118,8 @@ export interface AgyProfile {
   /** `<geminiHome>/antigravity-acp`, the app data dir agy joins beneath gemini-dir. */
   acpDirectory: string;
   settingsPath: string;
+  /** `<geminiHome>/config/mcp_config.json`, where agy reads profile MCP servers. */
+  mcpConfigPath: string;
   caBundlePath?: string;
 }
 
@@ -147,6 +149,7 @@ export function resolveAgyProfile(profileDir: string, baseEnv: NodeJS.ProcessEnv
     geminiHome,
     acpDirectory,
     settingsPath: path.join(acpDirectory, 'settings.json'),
+    mcpConfigPath: path.join(geminiHome, 'config', 'mcp_config.json'),
     ...(caBundlePath ? { caBundlePath } : {}),
   };
 }
@@ -236,6 +239,31 @@ export async function readProfileSettingsFile(settingsPath: string): Promise<Rec
   return {};
 }
 
+export function extractMcpServersMap(
+  raw: Record<string, unknown> | undefined,
+): Record<string, Record<string, unknown>> {
+  if (!raw) return {};
+  const mcp = raw.mcpServers;
+  if (!mcp || typeof mcp !== 'object' || Array.isArray(mcp)) return {};
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const [name, cfg] of Object.entries(mcp as Record<string, unknown>)) {
+    if (cfg && typeof cfg === 'object' && !Array.isArray(cfg)) {
+      out[name] = cfg as Record<string, unknown>;
+    }
+  }
+  return out;
+}
+
+export async function readProfileMcpConfigFile(mcpConfigPath: string): Promise<Record<string, unknown>> {
+  return readProfileSettingsFile(mcpConfigPath);
+}
+
+export async function readProfileMcpServers(
+  mcpConfigPath: string,
+): Promise<Record<string, Record<string, unknown>>> {
+  return extractMcpServersMap(await readProfileMcpConfigFile(mcpConfigPath));
+}
+
 /** Per-path async mutex map preventing parallel launches from racing on settings.json or symlinks. */
 const profileLocks = new Map<string, Promise<unknown>>();
 
@@ -289,6 +317,48 @@ export async function writeProfileSettings(
     }
     return next;
   });
+}
+
+/** Atomically writes the profile's `config/mcp_config.json` (`mcpServers` map) with 0600 permissions. */
+export async function writeProfileMcpServers(
+  mcpConfigPath: string,
+  mcpServers: Record<string, unknown>,
+): Promise<Record<string, Record<string, unknown>>> {
+  return withPathLock(mcpConfigPath, async () => {
+    const existing = await readProfileMcpConfigFile(mcpConfigPath);
+    const normalized = extractMcpServersMap({ mcpServers });
+    const next: Record<string, unknown> = {
+      ...existing,
+      mcpServers: normalized,
+    };
+    await fs.mkdir(path.dirname(mcpConfigPath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${mcpConfigPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+    try {
+      await fs.writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      await fs.rename(tmpPath, mcpConfigPath);
+    } catch (err) {
+      await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
+    return normalized;
+  });
+}
+
+/** Mirrors `<source>/config/mcp_config.json` into `<target>/config/mcp_config.json`. */
+export async function mirrorProfileMcpConfig(
+  sourceMcpConfigPath: string,
+  targetMcpConfigPath: string,
+  options?: { onlyIfNonEmpty?: boolean },
+): Promise<void> {
+  if (path.resolve(sourceMcpConfigPath) === path.resolve(targetMcpConfigPath)) return;
+  const sourceServers = await readProfileMcpServers(sourceMcpConfigPath);
+  const hasSourceEntries = Object.keys(sourceServers).length > 0;
+  if (options?.onlyIfNonEmpty && !hasSourceEntries) return;
+  if (!hasSourceEntries && !(await pathExists(targetMcpConfigPath))) return;
+  await writeProfileMcpServers(targetMcpConfigPath, sourceServers);
 }
 
 const USER_CONFIG_DIRS = [

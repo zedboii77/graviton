@@ -46,6 +46,7 @@ import { AcpCliDriver } from './drivers/acp-driver.js';
 import type { CliDriver } from './drivers/types.js';
 import {
   VALID_AUTH_METHODS,
+  mirrorProfileMcpConfig,
   prepareAgyProfile,
   resolveAgyProfile,
   type AgyAuthConfig,
@@ -1298,6 +1299,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           },
           getAuth(),
           activeProfileDir(),
+          { syncMcpConfig: false },
         );
         // If idle, recycle the ACP process so the next turn picks up unrestricted settings.json natively
         // (conversation history is preserved via session/resume).
@@ -1326,7 +1328,9 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           next.toolPermission = 'request-review';
           next.allowNonWorkspaceAccess = false;
         }
-        await writeAgySettings(config, next, getAuth(), activeProfileDir());
+        await writeAgySettings(config, next, getAuth(), activeProfileDir(), {
+          syncMcpConfig: false,
+        });
         // If idle, recycle the ACP process so the next turn picks up the restored settings.json policy
         // (conversation history is preserved via session/resume).
         if (session.status === 'idle') {
@@ -2056,7 +2060,20 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
 
         if (pathname === '/api/cli-settings' && method === 'PUT') {
           const body = await readJsonBody<AntigravityCliSettings>(req);
-          const saved = await writeAgySettings(config, body, getAuth(), activeProfileDir());
+          const mcpUpdated = Object.prototype.hasOwnProperty.call(body, 'mcpServers');
+          const profileDir = activeProfileDir();
+          const saved = await writeAgySettings(config, body, getAuth(), profileDir);
+          if (mcpUpdated) {
+            await mirrorProfileMcpConfig(
+              resolveAgyProfile(profileDir).mcpConfigPath,
+              resolveAgyProfile(openaiProfileDir).mcpConfigPath,
+            ).catch(() => undefined);
+            for (const s of sessionManager.listSummaries()) {
+              if (s.status === 'idle') {
+                await getDriver().closeSession(s.id).catch(() => undefined);
+              }
+            }
+          }
           sendJson(res, 200, saved);
           return;
         }
@@ -2860,15 +2877,29 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         // ---- Extensions: Skills & MCP ----
         if (pathname === '/api/extensions/skills' && method === 'GET') {
           const cwd = url.searchParams.get('cwd') || config.defaultCwd;
-          sendJson(res, 200, await discoverSkills(cwd, config.userHome));
+          sendJson(
+            res,
+            200,
+            await discoverSkills(cwd, {
+              userHome: config.userHome,
+              profileDir: activeProfileDir(),
+            }),
+          );
           return;
         }
 
         if (pathname === '/api/extensions/mcp' && method === 'GET') {
+          const cwd = url.searchParams.get('cwd') || undefined;
+          const profileDir = activeProfileDir();
           sendJson(
             res,
             200,
-            await discoverMcpServers(getAgySettingsPath(config, activeProfileDir()), config.userHome),
+            await discoverMcpServers({
+              profileDir,
+              profileSettingsPath: getAgySettingsPath(config, profileDir),
+              cwd,
+              userHome: config.userHome,
+            }),
           );
           return;
         }

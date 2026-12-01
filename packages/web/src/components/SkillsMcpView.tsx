@@ -6,6 +6,7 @@ import type { McpServerDescriptor, SkillDescriptor } from '@graviton/shared';
 export interface SkillsMcpViewProps {
   skills: SkillDescriptor[];
   mcpServers: McpServerDescriptor[];
+  mcpConfigPath?: string;
   onRefresh: () => void;
   onUseSkill: (skillName: string) => void;
   onOpenCliSettings: () => void;
@@ -26,6 +27,7 @@ function sourceBadgeClass(source: SkillDescriptor['source']): string {
 export function SkillsMcpView({
   skills,
   mcpServers,
+  mcpConfigPath,
   onRefresh,
   onUseSkill,
   onOpenCliSettings,
@@ -120,7 +122,7 @@ export function SkillsMcpView({
             <EmptyState icon={<Sparkles size={22} strokeWidth={1.75} />} title="No skills found">
               <p>
                 Add skills under <code>.agents/skills/</code> in a workspace, or{' '}
-                <code>~/.gemini/antigravity/skills/</code> for all workspaces.
+                <code>~/.gemini/config/skills/</code> for all workspaces.
               </p>
             </EmptyState>
           ) : (
@@ -129,19 +131,29 @@ export function SkillsMcpView({
                 <li key={skill.id} className="skill-card">
                   <div className="skill-card-main">
                     <div className="skill-card-title-wrap">
-                      <code className="skill-card-name">/{skill.name}</code>
+                      <code className="skill-card-name">
+                        {skill.disableSlashCommand ? skill.name : `/${skill.name}`}
+                      </code>
                       <span className={sourceBadgeClass(skill.source)}>{skill.source}</span>
+                      {skill.pluginName && (
+                        <span className="badge">plugin: {skill.pluginName}</span>
+                      )}
+                      {skill.disableSlashCommand && (
+                        <span className="badge">agent-only</span>
+                      )}
                     </div>
                     {skill.description && <p className="skill-card-desc">{skill.description}</p>}
                     {skill.filePath && <code className="skill-card-path">{skill.filePath}</code>}
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    onClick={() => onUseSkill(skill.name)}
-                  >
-                    <span>Use</span>
-                  </button>
+                  {!skill.disableSlashCommand && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => onUseSkill(skill.name)}
+                    >
+                      <span>Use</span>
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>
@@ -151,7 +163,8 @@ export function SkillsMcpView({
         <section className="mcp-section">
           <div className="mcp-toolbar">
             <span className="mcp-summary-note">
-              Servers come from your Antigravity <code>settings.json</code>.
+              Servers come from{' '}
+              <code>{mcpConfigPath ?? 'config/mcp_config.json'}</code>.
             </span>
             <button type="button" className="btn btn-ghost" onClick={onOpenCliSettings}>
               <Settings size={16} strokeWidth={1.75} />
@@ -171,6 +184,12 @@ export function SkillsMcpView({
                     <div className="skill-card-title-wrap">
                       <strong className="mcp-card-name">{server.name}</strong>
                       <span className="badge">{server.transport}</span>
+                      {server.source === 'plugin' && server.pluginName && (
+                        <span className="badge">plugin: {server.pluginName}</span>
+                      )}
+                      {server.source === 'legacy' && (
+                        <span className="badge badge-warn">settings.json</span>
+                      )}
                       <span className={`badge${server.enabled ? ' badge-ok' : ' badge-danger'}`}>
                         {server.enabled ? 'Enabled' : 'Disabled'}
                       </span>

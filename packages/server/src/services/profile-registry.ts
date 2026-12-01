@@ -15,6 +15,7 @@ import path from 'node:path';
 import type { AccountProfileSummary } from '@graviton/shared';
 import {
   MANAGED_SETTINGS_KEYS,
+  mirrorProfileMcpConfig,
   prepareAgyProfile,
   readProfileSettingsFile,
   resolveAgyProfile,
@@ -257,6 +258,9 @@ export class ProfileRegistry {
       if (Object.keys(nonManaged).length > 0) {
         await writeProfileSettings(targetProfile.settingsPath, input.auth, nonManaged);
       }
+      await mirrorProfileMcpConfig(sourceProfile.mcpConfigPath, targetProfile.mcpConfigPath, {
+        onlyIfNonEmpty: true,
+      });
     }
 
     const record: StoredProfileRecord = {

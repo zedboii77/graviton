@@ -310,7 +310,7 @@ function SettingsGroup({
   children,
 }: {
   title: string;
-  desc?: string;
+  desc?: React.ReactNode;
   action?: React.ReactNode;
   flush?: boolean;
   children: React.ReactNode;
@@ -825,6 +825,12 @@ export function SettingsModal({
           return;
         }
         payload = parsed;
+        if (
+          !Object.prototype.hasOwnProperty.call(parsed, 'mcpServers') &&
+          Object.keys(getMcpServerMap(cliSettings)).length > 0
+        ) {
+          payload = { ...parsed, mcpServers: {} };
+        }
       } catch (err) {
         setJsonError(err instanceof Error ? err.message : 'Invalid JSON syntax');
         return;
@@ -2294,7 +2300,15 @@ export function SettingsModal({
 
                     <SettingsGroup
                       title="MCP servers"
-                      desc="External Model Context Protocol tools available to agents."
+                      desc={
+                        <>
+                          Stored in{' '}
+                          <code className="settings-inline-code">
+                            {runtime?.mcpConfigPath ?? 'config/mcp_config.json'}
+                          </code>
+                          . Changes apply to new and idle sessions.
+                        </>
+                      }
                       action={<span className="badge">{mcpEntries.length} configured</span>}
                     >
                       <div className="cli-mcp-add-row">
@@ -2320,7 +2334,7 @@ export function SettingsModal({
                           className="field-input cli-mcp-target"
                           placeholder={
                             newMcpTransport === 'http'
-                              ? 'https://mcp.example.com/sse'
+                              ? 'https://mcp.example.com/mcp'
                               : 'Command (e.g. npx)'
                           }
                           value={newMcpCommandOrUrl}
@@ -2401,21 +2415,45 @@ export function SettingsModal({
                                   </div>
                                   <code className="cli-mcp-item-cmd">{commandOrUrl || '—'}</code>
                                 </div>
-                                <button
-                                  type="button"
-                                  className="icon-btn danger"
-                                  aria-label={`Remove MCP server ${name}`}
-                                  title="Remove"
-                                  onClick={() => {
-                                    setDraftSettings((prev) => {
-                                      const nextMap = { ...getMcpServerMap(prev) };
-                                      delete nextMap[name];
-                                      return { ...prev, mcpServers: nextMap };
-                                    });
-                                  }}
-                                >
-                                  <Trash2 size={15} strokeWidth={1.75} />
-                                </button>
+                                <div className="cli-mcp-item-actions">
+                                  <input
+                                    type="checkbox"
+                                    className="gc-switch"
+                                    checked={!disabled}
+                                    aria-label={`Enable MCP server ${name}`}
+                                    title={disabled ? 'Enable server' : 'Disable server'}
+                                    onChange={(e) => {
+                                      const nextEnabled = e.target.checked;
+                                      setDraftSettings((prev) => {
+                                        const nextMap = { ...getMcpServerMap(prev) };
+                                        const cur = { ...(nextMap[name] ?? {}) };
+                                        delete cur.enabled;
+                                        if (nextEnabled) {
+                                          delete cur.disabled;
+                                        } else {
+                                          cur.disabled = true;
+                                        }
+                                        nextMap[name] = cur;
+                                        return { ...prev, mcpServers: nextMap };
+                                      });
+                                    }}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="icon-btn danger"
+                                    aria-label={`Remove MCP server ${name}`}
+                                    title="Remove"
+                                    onClick={() => {
+                                      setDraftSettings((prev) => {
+                                        const nextMap = { ...getMcpServerMap(prev) };
+                                        delete nextMap[name];
+                                        return { ...prev, mcpServers: nextMap };
+                                      });
+                                    }}
+                                  >
+                                    <Trash2 size={15} strokeWidth={1.75} />
+                                  </button>
+                                </div>
                               </li>
                             );
                           })}

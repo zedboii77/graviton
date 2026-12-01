@@ -27,6 +27,7 @@ import {
   agyAuthConfigIssue,
   buildAcpArgs,
   buildAgySpawnEnv,
+  mirrorProfileMcpConfig,
   prepareAgyProfile,
   readProfileSettingsFile,
   resolveAgyProfile,
@@ -656,6 +657,7 @@ export class AcpCliDriver implements CliDriver {
         }
       }
       await writeProfileSettings(profile.settingsPath, auth, nonManaged);
+      await mirrorProfileMcpConfig(sourceProfile.mcpConfigPath, profile.mcpConfigPath);
     }
 
     if (usesOpenAiBridge) {

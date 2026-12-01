@@ -549,7 +549,10 @@ export const api = {
     request<SkillDescriptor[]>(
       cwd ? `/api/extensions/skills?cwd=${encodeURIComponent(cwd)}` : '/api/extensions/skills',
     ),
-  listMcpServers: () => request<McpServerDescriptor[]>('/api/extensions/mcp'),
+  listMcpServers: (cwd?: string) =>
+    request<McpServerDescriptor[]>(
+      cwd ? `/api/extensions/mcp?cwd=${encodeURIComponent(cwd)}` : '/api/extensions/mcp',
+    ),
   getNote: (workspaceId: string) =>
     request<{ workspaceId: string; content: string; updatedAt: number | null }>(
       `/api/notes?workspaceId=${encodeURIComponent(workspaceId)}`,
