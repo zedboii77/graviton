@@ -8,13 +8,14 @@
 
 A sleek, cloud-first web interface for **Google Antigravity CLI (`agy`)**, built on the official Agent Client Protocol (ACP v1).
 
+[![Website](https://img.shields.io/badge/Website-gravitonsite.web.id-da7c47?style=flat-square)](https://gravitonsite.web.id)
 [![License: MIT](https://img.shields.io/badge/License-MIT-da7c47?style=flat-square)](./LICENSE)
 ![Node.js 20+](https://img.shields.io/badge/Node.js-20%2B-339933?style=flat-square&logo=node.js&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white)
 ![Protocol](https://img.shields.io/badge/Protocol-ACP%20v1-5A67D8?style=flat-square)
 ![agy](https://img.shields.io/badge/agy-1.5.1%2B-4285F4?style=flat-square)
 
-[Features](#features) · [Screenshots](#screenshots) · [Quick Start](#quick-start) · [Providers](#providers--sign-in) · [CLI & Configuration](#cli--configuration) · [Architecture](#architecture) · [Inspiration](#inspiration) · [License](#license)
+**[Website](https://gravitonsite.web.id)** · [Features](#features) · [Screenshots](#screenshots) · [Quick Start](#quick-start) · [Providers](#providers--sign-in) · [CLI & Configuration](#cli--configuration) · [Architecture](#architecture) · [Inspiration](#inspiration) · [License](#license)
 
 <br />
 
