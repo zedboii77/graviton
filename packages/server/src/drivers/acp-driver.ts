@@ -352,7 +352,16 @@ function inferToolKind(name: string): ToolCallItem['kind'] {
   ) {
     return 'command';
   }
-  if (lower.includes('search') || lower.includes('grep') || lower.includes('find') || lower.includes('glob')) return 'search';
+  if (
+    lower.includes('search') ||
+    lower.includes('grep') ||
+    lower.includes('find') ||
+    lower.includes('glob') ||
+    lower.startsWith('rg_') ||
+    lower.includes('_rg_')
+  ) {
+    return 'search';
+  }
   if (lower.includes('subagent') || lower.includes('swarm') || lower.includes('team')) return 'subagent';
   if (lower.includes('mcp')) return 'mcp';
   return 'other';

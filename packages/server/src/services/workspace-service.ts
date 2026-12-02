@@ -9,6 +9,7 @@ import type {
   FileTreeNode,
   WorkspaceProject,
 } from '@graviton/shared';
+import { rankFilePaths, ripgrepListFiles } from './ripgrep-service.js';
 
 const IGNORED_DIRS: ReadonlySet<string> = new Set([
   '.git',
@@ -485,11 +486,22 @@ export class WorkspaceService {
 
   async searchFiles(cwd: string, query: string): Promise<string[]> {
     const resolvedRoot = path.resolve(cwd);
+
+    // Primary: bundled/system ripgrep (`rg --files`) — faster and respects `.gitignore`.
+    const rgResults = await ripgrepListFiles(resolvedRoot, query, {
+      limit: MAX_SEARCH_RESULTS,
+      ignoredDirs: IGNORED_DIRS,
+    });
+    if (rgResults !== null) {
+      return rgResults;
+    }
+
+    // Fallback: Node.js recursive walk if ripgrep is unavailable.
     const needle = query.trim().toLowerCase();
-    const results: string[] = [];
+    const collected: string[] = [];
 
     const walk = async (dir: string, depth: number): Promise<void> => {
-      if (depth > 8 || results.length >= MAX_SEARCH_RESULTS) return;
+      if (depth > 8 || collected.length >= MAX_SEARCH_RESULTS * 5) return;
 
       let entries: Dirent[];
       try {
@@ -501,7 +513,7 @@ export class WorkspaceService {
       entries.sort((a, b) => a.name.localeCompare(b.name));
 
       for (const entry of entries) {
-        if (results.length >= MAX_SEARCH_RESULTS) break;
+        if (collected.length >= MAX_SEARCH_RESULTS * 5) break;
 
         if (entry.isDirectory()) {
           if (IGNORED_DIRS.has(entry.name)) continue;
@@ -510,13 +522,13 @@ export class WorkspaceService {
           const fullPath = path.join(dir, entry.name);
           const relPath = path.relative(resolvedRoot, fullPath).split(path.sep).join('/');
           if (!needle || relPath.toLowerCase().includes(needle)) {
-            results.push(relPath);
+            collected.push(relPath);
           }
         }
       }
     };
 
     await walk(resolvedRoot, 0);
-    return results;
+    return rankFilePaths(collected, query, MAX_SEARCH_RESULTS);
   }
 }

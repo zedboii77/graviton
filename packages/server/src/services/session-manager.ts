@@ -297,6 +297,7 @@ export interface SessionManagerOptions {
   getModelContextWindow?: (modelId: string) => number | undefined;
   getWorkspaceNote?: (workspaceId: string) => Promise<string | undefined> | string | undefined;
   getSubagentGuidance?: (session: Session) => string | undefined;
+  getSearchGuidance?: (session: Session) => string | undefined;
   onModeChanged?: (
     session: Session,
     prevMode: ExecutionMode,
@@ -1522,6 +1523,10 @@ export class SessionManager {
     const subagentGuidance = this.options?.getSubagentGuidance?.(session);
     if (subagentGuidance) {
       systemPromptParts.push(subagentGuidance);
+    }
+    const searchGuidance = this.options?.getSearchGuidance?.(session);
+    if (searchGuidance) {
+      systemPromptParts.push(searchGuidance);
     }
     const systemPromptAppend =
       systemPromptParts.length > 0 ? systemPromptParts.join('\n\n') : undefined;

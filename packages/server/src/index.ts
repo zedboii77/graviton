@@ -52,6 +52,7 @@ import {
   type AgyAuthConfig,
 } from './services/agy-profile.js';
 import { GoogleSignInError, GoogleSignInService } from './services/google-signin.js';
+import { getSearchMcpServerSpec, getSearchToolGuidance } from './services/ripgrep-service.js';
 import {
   applyObservedContextWindows,
   canonicalModelContextKey,
@@ -1208,9 +1209,11 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         secretService.cancelSession(sessionId);
       },
       getSessionMcpServers: (sessionId, cwd) => {
-        // Recursion guard: custom worker slots (`sub:...`) never receive graviton-subagents (or parent-bound secret cards).
-        if (isSubagentSlotId(sessionId)) return [];
-        const specs = [secretBridge.getMcpServerSpec(sessionId, cwd)];
+        const searchSpec = getSearchMcpServerSpec(sessionId, cwd);
+        // Recursion guard: custom worker slots (`sub:...`) never receive graviton-subagents (or parent-bound secret cards),
+        // but they do receive Graviton's built-in ripgrep search server.
+        if (isSubagentSlotId(sessionId)) return [searchSpec];
+        const specs = [searchSpec, secretBridge.getMcpServerSpec(sessionId, cwd)];
         if (subagentService.isAvailableForSession(sessionId)) {
           specs.push(subagentBridge.getMcpServerSpec(sessionId, cwd));
         }
@@ -1366,6 +1369,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     },
     getWorkspaceNote: async (workspaceId) => (await notesService.getNote(workspaceId)).content,
     getSubagentGuidance: (session) => subagentService.getCoordinatorGuidance(session.id),
+    getSearchGuidance: () => getSearchToolGuidance(),
     onModeChanged: async (session, prevMode, nextMode) => {
       await syncTurboCliSettings(session, prevMode, nextMode);
       await subagentService.updateParentMode(session.id, nextMode);

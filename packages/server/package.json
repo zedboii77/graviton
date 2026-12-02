@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@graviton/shared": "*",
+    "@vscode/ripgrep": "^1.18.0",
     "ws": "^8.18.1"
   },
   "devDependencies": {

@@ -547,7 +547,15 @@ function inferToolKind(name: string): ToolCallItem['kind'] {
   if (lower.includes('command') || lower.includes('terminal') || lower.includes('shell') || lower.includes('exec')) {
     return 'command';
   }
-  if (lower.includes('search') || lower.includes('grep') || lower.includes('find')) return 'search';
+  if (
+    lower.includes('search') ||
+    lower.includes('grep') ||
+    lower.includes('find') ||
+    lower.startsWith('rg_') ||
+    lower.includes('_rg_')
+  ) {
+    return 'search';
+  }
   return 'other';
 }
 
