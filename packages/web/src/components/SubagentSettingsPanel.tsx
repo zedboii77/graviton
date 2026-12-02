@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -99,6 +99,23 @@ export function SubagentSettingsPanel({
   const [savedSnapshot, setSavedSnapshot] = useState<SubagentBridgeConfig>(
     runtime?.subagentBridge ?? DEFAULT_CONFIG,
   );
+  const timeoutMinutes = Math.max(1, Math.round((draft.defaultTimeoutMs || 300_000) / 60_000));
+  const [maxConcurrentDraft, setMaxConcurrentDraft] = useState(() => String(draft.maxConcurrent));
+  const [timeoutMinutesDraft, setTimeoutMinutesDraft] = useState(() => String(timeoutMinutes));
+  const maxConcurrentFocusedRef = useRef(false);
+  const timeoutMinutesFocusedRef = useRef(false);
+
+  useEffect(() => {
+    if (!maxConcurrentFocusedRef.current) {
+      setMaxConcurrentDraft(String(draft.maxConcurrent));
+    }
+  }, [draft.maxConcurrent]);
+
+  useEffect(() => {
+    if (!timeoutMinutesFocusedRef.current) {
+      setTimeoutMinutesDraft(String(timeoutMinutes));
+    }
+  }, [timeoutMinutes]);
 
   const loadConfig = useCallback(async () => {
     setLoading(true);
@@ -349,7 +366,6 @@ export function SubagentSettingsPanel({
     }
   };
 
-  const timeoutMinutes = Math.max(1, Math.round((draft.defaultTimeoutMs || 300_000) / 60_000));
   const defaultMeta = resolveModelMeta(draft.defaultModel, draft.defaultProvider);
   const defaultIsGoogle =
     (defaultMeta?.provider ?? draft.defaultProvider) === 'google';
@@ -782,9 +798,25 @@ export function SubagentSettingsPanel({
                 min={1}
                 max={8}
                 aria-label="Max concurrent workers"
-                value={draft.maxConcurrent}
+                value={maxConcurrentDraft}
+                onFocus={() => {
+                  maxConcurrentFocusedRef.current = true;
+                }}
+                onBlur={() => {
+                  maxConcurrentFocusedRef.current = false;
+                  const n = Number.parseInt(maxConcurrentDraft.trim(), 10);
+                  if (Number.isFinite(n)) {
+                    const clamped = Math.max(1, Math.min(8, n));
+                    setMaxConcurrentDraft(String(clamped));
+                    setDraft((prev) => ({ ...prev, maxConcurrent: clamped }));
+                  } else {
+                    setMaxConcurrentDraft(String(draft.maxConcurrent));
+                  }
+                }}
                 onChange={(e) => {
-                  const n = Number.parseInt(e.target.value, 10);
+                  const raw = e.target.value;
+                  setMaxConcurrentDraft(raw);
+                  const n = Number.parseInt(raw.trim(), 10);
                   if (Number.isFinite(n)) {
                     setDraft((prev) => ({
                       ...prev,
@@ -810,9 +842,25 @@ export function SubagentSettingsPanel({
                 min={1}
                 max={30}
                 aria-label="Default wait timeout in minutes"
-                value={timeoutMinutes}
+                value={timeoutMinutesDraft}
+                onFocus={() => {
+                  timeoutMinutesFocusedRef.current = true;
+                }}
+                onBlur={() => {
+                  timeoutMinutesFocusedRef.current = false;
+                  const mins = Number.parseInt(timeoutMinutesDraft.trim(), 10);
+                  if (Number.isFinite(mins)) {
+                    const clamped = Math.max(1, Math.min(30, mins));
+                    setTimeoutMinutesDraft(String(clamped));
+                    setDraft((prev) => ({ ...prev, defaultTimeoutMs: clamped * 60_000 }));
+                  } else {
+                    setTimeoutMinutesDraft(String(timeoutMinutes));
+                  }
+                }}
                 onChange={(e) => {
-                  const mins = Number.parseInt(e.target.value, 10);
+                  const raw = e.target.value;
+                  setTimeoutMinutesDraft(raw);
+                  const mins = Number.parseInt(raw.trim(), 10);
                   if (Number.isFinite(mins)) {
                     const clamped = Math.max(1, Math.min(30, mins));
                     setDraft((prev) => ({ ...prev, defaultTimeoutMs: clamped * 60_000 }));

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Brain,
   Check,
@@ -38,16 +38,16 @@ const EFFORT_CHOICES: Array<{ id: ReasoningEffort; label: string }> = [
 
 type FilterMode = 'all' | 'visible' | 'hidden';
 
-function parseTokenCount(raw: string): number | undefined {
-  const clean = raw.trim().toLowerCase().replace(/,/g, '');
+function parseTokenCount(raw: string, min = 256, max = 100_000_000): number | undefined {
+  const clean = raw.trim().toLowerCase().replace(/[\s,_]/g, '');
   if (!clean) return undefined;
-  const match = clean.match(/^(\d+(?:\.\d+)?)\s*([km])?$/);
+  const match = clean.match(/^(\d+(?:\.\d+)?)([km])?$/);
   if (!match) return undefined;
   const num = Number.parseFloat(match[1]);
   if (!Number.isFinite(num) || num <= 0) return undefined;
   const mult = match[2] === 'm' ? 1_000_000 : match[2] === 'k' ? 1_000 : 1;
   const total = Math.round(num * mult);
-  return total >= 256 && total <= 100_000_000 ? total : undefined;
+  return total >= min && total <= max ? total : undefined;
 }
 
 function mergeDiscoveredCatalog(
@@ -556,219 +556,364 @@ export function OpenAiModelManager({
                 </div>
 
                 {isEditing && (
-                  <div className="oai-model-editor">
-                    <div className="oai-editor-grid">
-                      <label className="oai-editor-field">
-                        <span>Display label</span>
-                        <input
-                          type="text"
-                          className="field-input"
-                          placeholder={m.id}
-                          value={m.label ?? ''}
-                          onChange={(e) =>
-                            updateModel(m.id, (cur) => ({
-                              ...cur,
-                              label: e.target.value || undefined,
-                            }))
-                          }
-                        />
-                      </label>
-                      <label className="oai-editor-field">
-                        <span>Context window (tokens)</span>
-                        <input
-                          type="number"
-                          min={256}
-                          max={100000000}
-                          className="field-input"
-                          value={m.contextWindow ?? ''}
-                          onChange={(e) => {
-                            const val = Number.parseInt(e.target.value, 10);
-                            updateModel(m.id, (cur) => ({
-                              ...cur,
-                              contextWindow: Number.isFinite(val) && val >= 256 ? val : undefined,
-                              contextWindowSource: Number.isFinite(val) && val >= 256 ? 'custom' : 'estimated',
-                            }));
-                          }}
-                        />
-                      </label>
-                      <label className="oai-editor-field">
-                        <span>Max output tokens (optional)</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={10000000}
-                          className="field-input"
-                          placeholder="Provider default"
-                          value={m.maxOutputTokens ?? ''}
-                          onChange={(e) => {
-                            const raw = e.target.value.trim();
-                            const val = raw ? Number.parseInt(raw, 10) : undefined;
-                            updateModel(m.id, (cur) => ({
-                              ...cur,
-                              maxOutputTokens: val && Number.isFinite(val) && val > 0 ? val : undefined,
-                            }));
-                          }}
-                        />
-                      </label>
-                    </div>
-
-                    <div className="oai-ctx-presets">
-                      <span className="oai-editor-label">Quick context:</span>
-                      {CONTEXT_PRESETS.map((preset) => (
-                        <button
-                          key={preset.label}
-                          type="button"
-                          className={`btn btn-ghost xs${m.contextWindow === preset.value ? ' active' : ''}`}
-                          onClick={() =>
-                            updateModel(m.id, (cur) => ({
-                              ...cur,
-                              contextWindow: preset.value,
-                              contextWindowSource: 'custom',
-                            }))
-                          }
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="oai-editor-caps">
-                      <span className="oai-editor-label">Capabilities:</span>
-                      <label className="oai-cap-check">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(m.capabilities?.reasoning)}
-                          onChange={(e) => {
-                            const on = e.target.checked;
-                            updateModel(m.id, (cur) => ({
-                              ...cur,
-                              capabilities: { ...(cur.capabilities ?? {}), reasoning: on },
-                              efforts: on
-                                ? cur.efforts && cur.efforts.length > 0
-                                  ? cur.efforts
-                                  : ['low', 'medium', 'high']
-                                : [],
-                            }));
-                          }}
-                        />
-                        <span>Reasoning</span>
-                      </label>
-                      <label className="oai-cap-check">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(m.capabilities?.vision)}
-                          onChange={(e) =>
-                            updateModel(m.id, (cur) => ({
-                              ...cur,
-                              capabilities: { ...(cur.capabilities ?? {}), vision: e.target.checked },
-                            }))
-                          }
-                        />
-                        <span>Vision</span>
-                      </label>
-                      <label className="oai-cap-check">
-                        <input
-                          type="checkbox"
-                          checked={m.capabilities?.tools !== false}
-                          onChange={(e) =>
-                            updateModel(m.id, (cur) => ({
-                              ...cur,
-                              capabilities: { ...(cur.capabilities ?? {}), tools: e.target.checked },
-                            }))
-                          }
-                        />
-                        <span>Tools</span>
-                      </label>
-                    </div>
-
-                    <div className="oai-editor-efforts">
-                      <span className="oai-editor-label">Reasoning efforts:</span>
-                      <div className="oai-effort-chips">
-                        {EFFORT_CHOICES.map((opt) => {
-                          const active = (m.efforts ?? []).includes(opt.id);
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              className={`btn btn-ghost xs${active ? ' active' : ''}`}
-                              onClick={() => toggleEffort(m, opt.id)}
-                            >
-                              {active && <Check size={11} />}
-                              <span>{opt.label}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                      {(m.efforts?.length ?? 0) > 1 && (
-                        <label className="oai-default-effort">
-                          <span className="oai-editor-label">Default:</span>
-                          <select
-                            className="field-select oai-default-effort-select"
-                            aria-label={`Default reasoning effort for ${m.id}`}
-                            value={
-                              m.defaultEffort && m.efforts?.includes(m.defaultEffort)
-                                ? m.defaultEffort
-                                : (m.efforts?.[0] ?? 'medium')
-                            }
-                            onChange={(e) =>
-                              updateModel(m.id, (cur) => ({
-                                ...cur,
-                                defaultEffort: e.target.value as ReasoningEffort,
-                              }))
-                            }
-                          >
-                            {(m.efforts ?? []).map((eff) => {
-                              const label = EFFORT_CHOICES.find((c) => c.id === eff)?.label ?? eff;
-                              return (
-                                <option key={eff} value={eff}>
-                                  {label}
-                                </option>
-                              );
-                            })}
-                          </select>
-                        </label>
-                      )}
-                    </div>
-
-                    <label className="oai-editor-field">
-                      <span>Description (optional)</span>
-                      <input
-                        type="text"
-                        className="field-input"
-                        placeholder="Short note shown in model picker / command palette"
-                        value={m.description ?? ''}
-                        onChange={(e) =>
-                          updateModel(m.id, (cur) => ({
-                            ...cur,
-                            description: e.target.value || undefined,
-                          }))
-                        }
-                      />
-                    </label>
-
-                    <div className="oai-editor-foot">
-                      <button
-                        type="button"
-                        className="btn btn-ghost xs"
-                        onClick={() => onChangeFastModel(isFast ? '' : m.id)}
-                      >
-                        {isFast ? 'Unset fast/title model' : 'Use as fast/title model'}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-primary xs"
-                        onClick={() => setEditingId(null)}
-                      >
-                        Done
-                      </button>
-                    </div>
-                  </div>
+                  <OpenAiModelEditor
+                    key={m.id}
+                    model={m}
+                    isFast={isFast}
+                    onUpdate={(updater) => updateModel(m.id, updater)}
+                    onToggleEffort={(eff) => toggleEffort(m, eff)}
+                    onToggleFast={() => onChangeFastModel(isFast ? '' : m.id)}
+                    onClose={() => setEditingId(null)}
+                  />
                 )}
               </li>
             );
           })}
         </ul>
       )}
+    </div>
+  );
+}
+
+interface OpenAiModelEditorProps {
+  model: OpenAiModelConfig;
+  isFast: boolean;
+  onUpdate: (updater: (cur: OpenAiModelConfig) => OpenAiModelConfig) => void;
+  onToggleEffort: (eff: ReasoningEffort) => void;
+  onToggleFast: () => void;
+  onClose: () => void;
+}
+
+function OpenAiModelEditor({
+  model: m,
+  isFast,
+  onUpdate,
+  onToggleEffort,
+  onToggleFast,
+  onClose,
+}: OpenAiModelEditorProps) {
+  const [ctxDraft, setCtxDraft] = useState(() =>
+    m.contextWindow !== undefined ? String(m.contextWindow) : '',
+  );
+  const [maxOutDraft, setMaxOutDraft] = useState(() =>
+    m.maxOutputTokens !== undefined ? String(m.maxOutputTokens) : '',
+  );
+  const ctxFocusedRef = useRef(false);
+  const maxOutFocusedRef = useRef(false);
+
+  useEffect(() => {
+    if (!ctxFocusedRef.current) {
+      setCtxDraft(m.contextWindow !== undefined ? String(m.contextWindow) : '');
+    }
+  }, [m.contextWindow]);
+
+  useEffect(() => {
+    if (!maxOutFocusedRef.current) {
+      setMaxOutDraft(m.maxOutputTokens !== undefined ? String(m.maxOutputTokens) : '');
+    }
+  }, [m.maxOutputTokens]);
+
+  const ctxTrimmed = ctxDraft.trim();
+  const ctxParsed = parseTokenCount(ctxTrimmed, 256, 100_000_000);
+  const ctxInvalid = ctxTrimmed.length > 0 && ctxParsed === undefined;
+
+  const maxOutTrimmed = maxOutDraft.trim();
+  const maxOutParsed = parseTokenCount(maxOutTrimmed, 1, 10_000_000);
+  const maxOutInvalid = maxOutTrimmed.length > 0 && maxOutParsed === undefined;
+
+  const handleCtxChange = (raw: string) => {
+    setCtxDraft(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      onUpdate((cur) => ({
+        ...cur,
+        contextWindow: undefined,
+        contextWindowSource: 'estimated',
+      }));
+      return;
+    }
+    const parsed = parseTokenCount(trimmed, 256, 100_000_000);
+    if (parsed !== undefined) {
+      onUpdate((cur) => ({
+        ...cur,
+        contextWindow: parsed,
+        contextWindowSource: 'custom',
+      }));
+    }
+  };
+
+  const handleCtxCommit = () => {
+    const trimmed = ctxDraft.trim();
+    if (!trimmed) {
+      setCtxDraft('');
+      return;
+    }
+    const parsed = parseTokenCount(trimmed, 256, 100_000_000);
+    if (parsed !== undefined) {
+      setCtxDraft(String(parsed));
+      onUpdate((cur) => ({
+        ...cur,
+        contextWindow: parsed,
+        contextWindowSource: 'custom',
+      }));
+    } else {
+      setCtxDraft(m.contextWindow !== undefined ? String(m.contextWindow) : '');
+    }
+  };
+
+  const handleMaxOutChange = (raw: string) => {
+    setMaxOutDraft(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      onUpdate((cur) => ({ ...cur, maxOutputTokens: undefined }));
+      return;
+    }
+    const parsed = parseTokenCount(trimmed, 1, 10_000_000);
+    if (parsed !== undefined) {
+      onUpdate((cur) => ({ ...cur, maxOutputTokens: parsed }));
+    }
+  };
+
+  const handleMaxOutCommit = () => {
+    const trimmed = maxOutDraft.trim();
+    if (!trimmed) {
+      setMaxOutDraft('');
+      return;
+    }
+    const parsed = parseTokenCount(trimmed, 1, 10_000_000);
+    if (parsed !== undefined) {
+      setMaxOutDraft(String(parsed));
+      onUpdate((cur) => ({ ...cur, maxOutputTokens: parsed }));
+    } else {
+      setMaxOutDraft(m.maxOutputTokens !== undefined ? String(m.maxOutputTokens) : '');
+    }
+  };
+
+  return (
+    <div className="oai-model-editor">
+      <div className="oai-editor-grid">
+        <label className="oai-editor-field">
+          <span>Display label</span>
+          <input
+            type="text"
+            className="field-input"
+            placeholder={m.id}
+            value={m.label ?? ''}
+            onChange={(e) =>
+              onUpdate((cur) => ({
+                ...cur,
+                label: e.target.value || undefined,
+              }))
+            }
+          />
+        </label>
+        <label className="oai-editor-field">
+          <span>Context window (tokens)</span>
+          <input
+            type="text"
+            className="field-input"
+            placeholder="e.g. 128000 or 200K"
+            title="Enter token count (256–100M) or shorthand like 128K, 200K, 1M"
+            aria-invalid={ctxInvalid || undefined}
+            value={ctxDraft}
+            autoComplete="off"
+            spellCheck={false}
+            onFocus={() => {
+              ctxFocusedRef.current = true;
+            }}
+            onBlur={() => {
+              ctxFocusedRef.current = false;
+              handleCtxCommit();
+            }}
+            onChange={(e) => handleCtxChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                handleCtxCommit();
+              }
+            }}
+          />
+        </label>
+        <label className="oai-editor-field">
+          <span>Max output tokens (optional)</span>
+          <input
+            type="text"
+            className="field-input"
+            placeholder="Provider default (e.g. 16K)"
+            title="Enter token count (1–10M) or shorthand like 8K, 16K, 64K"
+            aria-invalid={maxOutInvalid || undefined}
+            value={maxOutDraft}
+            autoComplete="off"
+            spellCheck={false}
+            onFocus={() => {
+              maxOutFocusedRef.current = true;
+            }}
+            onBlur={() => {
+              maxOutFocusedRef.current = false;
+              handleMaxOutCommit();
+            }}
+            onChange={(e) => handleMaxOutChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                handleMaxOutCommit();
+              }
+            }}
+          />
+        </label>
+      </div>
+
+      <div className="oai-ctx-presets">
+        <span className="oai-editor-label">Quick context:</span>
+        {CONTEXT_PRESETS.map((preset) => (
+          <button
+            key={preset.label}
+            type="button"
+            className={`btn btn-ghost xs${m.contextWindow === preset.value ? ' active' : ''}`}
+            onClick={() => {
+              setCtxDraft(String(preset.value));
+              onUpdate((cur) => ({
+                ...cur,
+                contextWindow: preset.value,
+                contextWindowSource: 'custom',
+              }));
+            }}
+          >
+            {preset.label}
+          </button>
+        ))}
+      </div>
+
+      <div className="oai-editor-caps">
+        <span className="oai-editor-label">Capabilities:</span>
+        <label className="oai-cap-check">
+          <input
+            type="checkbox"
+            checked={Boolean(m.capabilities?.reasoning)}
+            onChange={(e) => {
+              const on = e.target.checked;
+              onUpdate((cur) => ({
+                ...cur,
+                capabilities: { ...(cur.capabilities ?? {}), reasoning: on },
+                efforts: on
+                  ? cur.efforts && cur.efforts.length > 0
+                    ? cur.efforts
+                    : ['low', 'medium', 'high']
+                  : [],
+              }));
+            }}
+          />
+          <span>Reasoning</span>
+        </label>
+        <label className="oai-cap-check">
+          <input
+            type="checkbox"
+            checked={Boolean(m.capabilities?.vision)}
+            onChange={(e) =>
+              onUpdate((cur) => ({
+                ...cur,
+                capabilities: { ...(cur.capabilities ?? {}), vision: e.target.checked },
+              }))
+            }
+          />
+          <span>Vision</span>
+        </label>
+        <label className="oai-cap-check">
+          <input
+            type="checkbox"
+            checked={m.capabilities?.tools !== false}
+            onChange={(e) =>
+              onUpdate((cur) => ({
+                ...cur,
+                capabilities: { ...(cur.capabilities ?? {}), tools: e.target.checked },
+              }))
+            }
+          />
+          <span>Tools</span>
+        </label>
+      </div>
+
+      <div className="oai-editor-efforts">
+        <span className="oai-editor-label">Reasoning efforts:</span>
+        <div className="oai-effort-chips">
+          {EFFORT_CHOICES.map((opt) => {
+            const active = (m.efforts ?? []).includes(opt.id);
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                className={`btn btn-ghost xs${active ? ' active' : ''}`}
+                onClick={() => onToggleEffort(opt.id)}
+              >
+                {active && <Check size={11} />}
+                <span>{opt.label}</span>
+              </button>
+            );
+          })}
+        </div>
+        {(m.efforts?.length ?? 0) > 1 && (
+          <label className="oai-default-effort">
+            <span className="oai-editor-label">Default:</span>
+            <select
+              className="field-select oai-default-effort-select"
+              aria-label={`Default reasoning effort for ${m.id}`}
+              value={
+                m.defaultEffort && m.efforts?.includes(m.defaultEffort)
+                  ? m.defaultEffort
+                  : (m.efforts?.[0] ?? 'medium')
+              }
+              onChange={(e) =>
+                onUpdate((cur) => ({
+                  ...cur,
+                  defaultEffort: e.target.value as ReasoningEffort,
+                }))
+              }
+            >
+              {(m.efforts ?? []).map((eff) => {
+                const label = EFFORT_CHOICES.find((c) => c.id === eff)?.label ?? eff;
+                return (
+                  <option key={eff} value={eff}>
+                    {label}
+                  </option>
+                );
+              })}
+            </select>
+          </label>
+        )}
+      </div>
+
+      <label className="oai-editor-field">
+        <span>Description (optional)</span>
+        <input
+          type="text"
+          className="field-input"
+          placeholder="Short note shown in model picker / command palette"
+          value={m.description ?? ''}
+          onChange={(e) =>
+            onUpdate((cur) => ({
+              ...cur,
+              description: e.target.value || undefined,
+            }))
+          }
+        />
+      </label>
+
+      <div className="oai-editor-foot">
+        <button
+          type="button"
+          className="btn btn-ghost xs"
+          onClick={onToggleFast}
+        >
+          {isFast ? 'Unset fast/title model' : 'Use as fast/title model'}
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary xs"
+          onClick={onClose}
+        >
+          Done
+        </button>
+      </div>
     </div>
   );
 }
