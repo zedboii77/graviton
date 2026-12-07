@@ -50,7 +50,7 @@ function parseTokenCount(raw: string, min = 256, max = 100_000_000): number | un
   return total >= min && total <= max ? total : undefined;
 }
 
-function mergeDiscoveredCatalog(
+export function mergeDiscoveredCatalog(
   existing: OpenAiModelConfig[],
   fetched: OpenAiModelConfig[],
 ): { merged: OpenAiModelConfig[]; addedCount: number } {
@@ -125,7 +125,11 @@ export interface OpenAiModelManagerProps {
   fastModel: string;
   lastFetchedAt?: number;
   busy?: boolean;
-  onChangeCatalog: (next: OpenAiModelConfig[]) => void;
+  fetching?: boolean;
+  onRequestFetch?: () => Promise<void>;
+  onChangeCatalog: (
+    next: OpenAiModelConfig[] | ((prev: OpenAiModelConfig[]) => OpenAiModelConfig[]),
+  ) => void;
   onChangeDefaultModel: (modelId: string) => void;
   onChangeFastModel: (modelId: string) => void;
   onFetched?: (info: { total: number; added: number; fetchedAt: number }) => void;
@@ -140,6 +144,8 @@ export function OpenAiModelManager({
   fastModel,
   lastFetchedAt,
   busy,
+  fetching: externalFetching,
+  onRequestFetch,
   onChangeCatalog,
   onChangeDefaultModel,
   onChangeFastModel,
@@ -148,10 +154,15 @@ export function OpenAiModelManager({
 }: OpenAiModelManagerProps) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<FilterMode>('all');
-  const [fetching, setFetching] = useState(false);
+  const [localFetching, setLocalFetching] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [newModelId, setNewModelId] = useState('');
   const [newModelCtx, setNewModelCtx] = useState('');
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
+  const defaultModelRef = useRef(defaultModel);
+  defaultModelRef.current = defaultModel;
+  const fetching = externalFetching ?? localFetching;
 
   const visibleCount = useMemo(
     () => catalog.filter((m) => m.visible).length,
@@ -175,25 +186,29 @@ export function OpenAiModelManager({
   }, [catalog, search, filter]);
 
   const handleFetch = async () => {
+    if (onRequestFetch) {
+      await onRequestFetch();
+      return;
+    }
     const trimmedUrl = baseUrl.trim();
     if (!trimmedUrl) return;
-    setFetching(true);
+    setLocalFetching(true);
     try {
       const res = await api.discoverOpenAiModels({
         baseUrl: trimmedUrl,
         ...(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
       });
-      const { merged, addedCount } = mergeDiscoveredCatalog(catalog, res.catalog);
+      const { merged, addedCount } = mergeDiscoveredCatalog(catalogRef.current, res.catalog);
       onChangeCatalog(merged);
-      if (!defaultModel.trim() && merged.length > 0) {
-        const firstVisible = merged.find((m) => m.visible) ?? merged[0];
+      if (!defaultModelRef.current.trim() && merged.length > 0) {
+        const firstVisible = merged.find((m) => m.visible);
         if (firstVisible) onChangeDefaultModel(firstVisible.id);
       }
       onFetched?.({ total: res.catalog.length, added: addedCount, fetchedAt: res.fetchedAt });
     } catch (err) {
       onError?.(err instanceof Error ? err.message : 'Failed to fetch models from provider');
     } finally {
-      setFetching(false);
+      setLocalFetching(false);
     }
   };
 
@@ -231,7 +246,16 @@ export function OpenAiModelManager({
   };
 
   const toggleVisible = (id: string) => {
-    updateModel(id, (m) => ({ ...m, visible: !m.visible }));
+    const target = catalog.find((m) => m.id === id);
+    const nextVisible = target ? !target.visible : true;
+    const nextCatalog = catalog.map((m) => (m.id === id ? { ...m, visible: nextVisible } : m));
+    onChangeCatalog(nextCatalog);
+    if (!nextVisible && defaultModel === id) {
+      const nextDefault = nextCatalog.find((m) => m.visible)?.id ?? '';
+      if (nextDefault) onChangeDefaultModel(nextDefault);
+    } else if (nextVisible && !defaultModel.trim()) {
+      onChangeDefaultModel(id);
+    }
   };
 
   const setFilteredVisibility = (visible: boolean) => {
@@ -281,7 +305,7 @@ export function OpenAiModelManager({
     <div className="oai-manager">
       <div className="oai-manager-head">
         <div className="oai-manager-stats">
-          <strong>Model manager</strong>
+          <strong>Model catalog</strong>
           <span className="oai-manager-counts">
             {visibleCount} visible · {catalog.length} total
           </span>
@@ -362,10 +386,15 @@ export function OpenAiModelManager({
             <input
               type="text"
               className="field-input"
-              placeholder="Filter models…"
+              placeholder="Filter models by ID, label, or owner…"
               aria-label="Filter OpenAI-compatible models"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                }
+              }}
             />
             {search && (
               <button
@@ -705,6 +734,12 @@ function OpenAiModelEditor({
                 label: e.target.value || undefined,
               }))
             }
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                onClose();
+              }
+            }}
           />
         </label>
         <label className="oai-editor-field">
@@ -895,6 +930,12 @@ function OpenAiModelEditor({
               description: e.target.value || undefined,
             }))
           }
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              onClose();
+            }
+          }}
         />
       </label>
 

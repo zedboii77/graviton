@@ -394,6 +394,7 @@ summary::-webkit-details-marker { display: none; }
 }
 .settings-nav-dot.ok { background: var(--ok); }
 .settings-nav-dot.warn { background: var(--warn); }
+.settings-nav-dot.dirty { background: var(--accent); }
 
 .settings-nav-pill {
   margin-left: auto;
@@ -854,6 +855,9 @@ label.settings-row { cursor: pointer; }
 }
 
 /* OpenAI-compatible bridge settings & Model Manager */
+.oai-panel {
+  gap: 16px;
+}
 .oai-header-toggle {
   display: inline-flex;
   align-items: center;
@@ -863,6 +867,291 @@ label.settings-row { cursor: pointer; }
   color: var(--text-secondary);
   cursor: pointer;
 }
+.oai-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.oai-summary-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--foreground) var(--oc-tile-tone, 3.2%), transparent);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.oai-summary-tile:hover {
+  border-color: var(--border-default);
+  background: var(--bg-hover);
+}
+.oai-summary-tile.active {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-default));
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+.oai-summary-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.oai-summary-tile strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.oai-summary-tile strong.tone-ok { color: var(--ok); }
+.oai-summary-tile strong.tone-warn { color: var(--warn); }
+.oai-summary-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.oai-subnav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--foreground) 4%, transparent);
+}
+.oai-subnav-tab {
+  flex: 1 1 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 5px 12px;
+  border: none;
+  border-radius: calc(var(--radius-md) - 3px);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease;
+}
+.oai-subnav-tab:hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--foreground) 4%, transparent);
+}
+.oai-subnav-tab.active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14), inset 0 0 0 1px var(--border-subtle);
+}
+.oai-subnav-tab.active svg {
+  color: var(--accent);
+}
+.oai-subnav-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+.oai-subnav-dot.warn {
+  background: var(--warn);
+}
+.oai-subnav-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
+  color: var(--text-secondary);
+}
+.oai-subnav-pill.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.oai-subtab-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.oai-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+.oai-preset-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--foreground) var(--oc-tile-tone, 3.2%), transparent);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.oai-preset-card:hover:not(:disabled) {
+  border-color: var(--border-default);
+  background: var(--bg-hover);
+}
+.oai-preset-card.active {
+  border-color: color-mix(in srgb, var(--accent) 65%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.oai-preset-card:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.oai-preset-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+.oai-preset-meta strong {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.oai-preset-meta span {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.oai-conn-fields {
+  display: grid;
+  grid-template-columns: minmax(170px, 0.72fr) minmax(0, 1.28fr);
+  gap: 12px;
+  align-items: start;
+}
+.oai-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.oai-field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.oai-field-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+.oai-field-error {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--danger);
+  line-height: 1.4;
+}
+.field-input.is-invalid {
+  border-color: color-mix(in srgb, var(--danger) 70%, transparent);
+}
+.field-input.is-invalid:focus {
+  border-color: var(--danger);
+}
+
+.oai-input-with-action {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.oai-key-input-wrap {
+  flex: 1 1 auto;
+}
+.oai-input-with-action .field-input {
+  width: 100%;
+  padding-right: 34px;
+}
+.oai-input-inline-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+}
+.oai-input-inline-btn:hover {
+  color: var(--text-primary);
+}
+
+.oai-test-row {
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
+.oai-test-result {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.4;
+  border-top: none !important;
+}
+.oai-test-result.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.oai-test-result.err {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.oai-test-result-ico {
+  display: inline-flex;
+  flex: none;
+}
+.oai-test-result-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.oai-mode-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--foreground) 3%, transparent);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+.oai-mode-hint > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--accent);
+}
+.oai-saved-hint {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .oai-presets {
   display: flex;
   flex-wrap: wrap;
@@ -1001,7 +1290,7 @@ label.settings-row { cursor: pointer; }
   display: flex;
   flex-direction: column;
   gap: 5px;
-  max-height: 340px;
+  max-height: 380px;
   overflow-y: auto;
 }
 .oai-model-item {
@@ -1195,7 +1484,17 @@ label.settings-row { cursor: pointer; }
   .settings-gcp-grid .btn { width: 100%; justify-content: center; }
   .gsi-actions .btn { flex: 1 1 100%; justify-content: center; min-height: 44px; }
   .gsi-actions .btn.xs { flex: none; min-height: 0; }
+  .oai-summary-strip { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .oai-subnav { overflow-x: auto; scrollbar-width: none; }
+  .oai-subnav::-webkit-scrollbar { display: none; }
+  .oai-subnav-tab { flex: 0 0 auto; min-height: 38px; padding: 6px 12px; }
+  .oai-preset-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .oai-conn-fields { grid-template-columns: minmax(0, 1fr); }
   .oai-conn-grid { grid-template-columns: minmax(0, 1fr); }
+  .oai-test-row { flex-direction: column; align-items: stretch; gap: 10px; }
+  .oai-test-row .settings-row-control { justify-content: flex-start; }
+  .oai-test-row .btn { width: 100%; justify-content: center; }
+  .oai-test-result { flex-wrap: wrap; }
   .oai-add-row { flex-wrap: wrap; }
   .oai-add-ctx { flex: 1 1 120px; width: auto; }
   .oai-editor-grid { grid-template-columns: minmax(0, 1fr); }

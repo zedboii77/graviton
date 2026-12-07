@@ -12,7 +12,6 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
-  Globe,
   KeyRound,
   LogIn,
   LogOut,
@@ -47,8 +46,16 @@ import {
 import { api } from '../lib/api';
 import type { FontSizeScale, UiDensity, UiPreferences } from '../lib/ui-prefs';
 import { GoogleSignIn } from './GoogleSignIn';
-import { OpenAiModelManager } from './OpenAiModelManager';
-import { ModelIcon } from './ModelIcon';
+import { mergeDiscoveredCatalog } from './OpenAiModelManager';
+import {
+  CustomProviderPanel,
+  buildOpenAiDraftFromSaved,
+  serializeOpenAiDraftSnapshot,
+  serializeSavedOpenAiSnapshot,
+  type CustomProviderSubTab,
+  type OpenAiConnectionTestResult,
+  type OpenAiDraftState,
+} from './CustomProviderPanel';
 import { SubagentSettingsPanel } from './SubagentSettingsPanel';
 
 export type SettingsTab =
@@ -63,9 +70,9 @@ export type SettingsTab =
 export interface OpenAiProviderDraftPayload {
   enabled?: boolean;
   name?: string;
-  baseUrl: string;
-  model: string;
-  models: string[];
+  baseUrl?: string;
+  model?: string;
+  models?: string[];
   modelCatalog?: OpenAiModelConfig[];
   autoFetchModels?: boolean;
   fastModel?: string;
@@ -98,7 +105,9 @@ export interface SettingsModalProps {
   onSaveGeminiApiKey?: (apiKey: string) => Promise<void>;
   onSelectAuthMethod?: (method: AntigravityAuthMethod) => Promise<void>;
   onSaveGcp?: (project: string, location: string) => Promise<void>;
-  onSaveOpenAiProvider?: (payload: OpenAiProviderDraftPayload) => Promise<void>;
+  onSaveOpenAiProvider?: (
+    payload: OpenAiProviderDraftPayload,
+  ) => Promise<OpenAiProviderPublicConfig | void>;
   onSaveAgyBin: (agyBin?: string) => Promise<void>;
   /** Called after a remote Google sign-in finishes so runtime status can be refreshed. */
   onSignedIn?: () => Promise<void> | void;
@@ -153,99 +162,6 @@ const AUTH_METHOD_OPTIONS: Array<{
     fullWidth: true,
   },
 ];
-
-const OPENAI_PRESETS: Array<{ label: string; name: string; baseUrl: string; sampleModel: string }> = [
-  { label: 'OpenRouter', name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', sampleModel: 'anthropic/claude-sonnet-4.5' },
-  { label: 'OpenAI', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', sampleModel: 'gpt-4.1' },
-  { label: 'DeepSeek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', sampleModel: 'deepseek-chat' },
-  { label: 'Ollama', name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', sampleModel: 'qwen2.5-coder:32b' },
-  { label: 'LM Studio', name: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', sampleModel: 'local-model' },
-];
-
-const OPENAI_WEB_SEARCH_OPTIONS: Array<{
-  id: OpenAiWebSearchProvider;
-  label: string;
-  needsKey: boolean;
-  optionalKey?: boolean;
-  needsBaseUrl?: boolean;
-  keyPlaceholder?: string;
-  help: string;
-}> = [
-  {
-    id: 'auto',
-    label: 'Built-in auto (Exa + Bing RSS, no key needed)',
-    needsKey: false,
-    help: 'Searches the live web via Exa with automatic Bing RSS and DuckDuckGo/Wikipedia fallbacks so search_web works out of the box.',
-  },
-  {
-    id: 'tavily',
-    label: 'Tavily API',
-    needsKey: true,
-    keyPlaceholder: 'tvly-...',
-    help: 'AI-focused search with synthesized answers and domain filtering. Falls back to built-in search if unavailable.',
-  },
-  {
-    id: 'brave',
-    label: 'Brave Search API',
-    needsKey: true,
-    keyPlaceholder: 'BSA...',
-    help: 'Independent web index via Brave Search API (X-Subscription-Token). Falls back to built-in search if unavailable.',
-  },
-  {
-    id: 'serper',
-    label: 'Serper.dev (Google)',
-    needsKey: true,
-    keyPlaceholder: 'Serper API key',
-    help: 'Google SERP and answer boxes via Serper.dev. Falls back to built-in search if unavailable.',
-  },
-  {
-    id: 'exa',
-    label: 'Exa Search API',
-    needsKey: true,
-    keyPlaceholder: 'Exa API key',
-    help: 'Dedicated Exa Search API with highlights and domain filtering. Falls back to built-in search if unavailable.',
-  },
-  {
-    id: 'searxng',
-    label: 'SearXNG (self-hosted)',
-    needsKey: false,
-    optionalKey: true,
-    needsBaseUrl: true,
-    keyPlaceholder: 'Optional Bearer token',
-    help: 'Queries your self-hosted SearXNG instance (/search?format=json). Falls back to built-in search if unreachable.',
-  },
-  {
-    id: 'passthrough',
-    label: 'Upstream provider passthrough',
-    needsKey: false,
-    help: 'Forwards search_web sub-requests directly to your OpenAI-compatible endpoint (for search-native providers like Perplexity).',
-  },
-];
-
-function hydrateInitialCatalog(cfg?: OpenAiProviderPublicConfig): OpenAiModelConfig[] {
-  if (!cfg) return [];
-  if (Array.isArray(cfg.modelCatalog) && cfg.modelCatalog.length > 0) {
-    return cfg.modelCatalog.map((m) => ({ ...m }));
-  }
-  const seen = new Set<string>();
-  const out: OpenAiModelConfig[] = [];
-  for (const raw of [cfg.model, ...(cfg.models ?? [])]) {
-    const id = raw?.trim();
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    out.push({
-      id,
-      visible: true,
-      contextWindow: 128_000,
-      contextWindowSource: 'estimated',
-      efforts: ['low', 'medium', 'high'],
-      defaultEffort: 'medium',
-      capabilities: { tools: true, reasoning: true, vision: false },
-      source: 'manual',
-    });
-  }
-  return out;
-}
 
 const INSTALL_CMD = 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
 
@@ -487,31 +403,13 @@ export function SettingsModal({
 
   // Custom OpenAI-compatible provider state
   const effectiveOpenAi = openaiProvider ?? runtime?.openaiProvider;
-  const [oaiEnabled, setOaiEnabled] = useState(effectiveOpenAi?.enabled !== false);
-  const [oaiName, setOaiName] = useState(effectiveOpenAi?.name ?? '');
-  const [oaiBaseUrl, setOaiBaseUrl] = useState(effectiveOpenAi?.baseUrl ?? '');
-  const [oaiModel, setOaiModel] = useState(effectiveOpenAi?.model ?? '');
-  const [oaiCatalog, setOaiCatalog] = useState<OpenAiModelConfig[]>(() =>
-    hydrateInitialCatalog(effectiveOpenAi),
+  const [oaiDraft, setOaiDraft] = useState<OpenAiDraftState>(() =>
+    buildOpenAiDraftFromSaved(effectiveOpenAi),
   );
-  const [oaiAutoFetch, setOaiAutoFetch] = useState(effectiveOpenAi?.autoFetchModels !== false);
-  const [oaiLastFetchedAt, setOaiLastFetchedAt] = useState<number | undefined>(
-    effectiveOpenAi?.lastFetchedAt,
-  );
-  const [oaiFastModel, setOaiFastModel] = useState(effectiveOpenAi?.fastModel ?? '');
-  const [oaiApiKey, setOaiApiKey] = useState('');
-  const [oaiMaxTokens, setOaiMaxTokens] = useState(
-    effectiveOpenAi?.maxTokens ? String(effectiveOpenAi.maxTokens) : '',
-  );
-  const [oaiSendEffort, setOaiSendEffort] = useState(Boolean(effectiveOpenAi?.sendReasoningEffort));
-  const [oaiWebSearchProvider, setOaiWebSearchProvider] = useState<OpenAiWebSearchProvider>(
-    effectiveOpenAi?.webSearch?.provider ?? 'auto',
-  );
-  const [oaiWebSearchBaseUrl, setOaiWebSearchBaseUrl] = useState(
-    effectiveOpenAi?.webSearch?.baseUrl ?? '',
-  );
-  const [oaiWebSearchApiKey, setOaiWebSearchApiKey] = useState('');
+  const [oaiSubTab, setOaiSubTab] = useState<CustomProviderSubTab>('connection');
   const [oaiBusy, setOaiBusy] = useState(false);
+  const [oaiFetching, setOaiFetching] = useState(false);
+  const [oaiConnTest, setOaiConnTest] = useState<OpenAiConnectionTestResult | null>(null);
 
   // CLI Settings state
   const [draftSettings, setDraftSettings] = useState<AntigravityCliSettings>(cliSettings);
@@ -533,21 +431,53 @@ export function SettingsModal({
 
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
+  const savedOaiSnapshot = useMemo(
+    () => serializeSavedOpenAiSnapshot(effectiveOpenAi),
+    [effectiveOpenAi],
+  );
+  const savedCliSnapshot = useMemo(
+    () => JSON.stringify(cliSettings, null, 2),
+    [cliSettings],
+  );
+
+  const oaiDirty = useMemo(() => {
+    if (oaiDraft.apiKey.trim() || oaiDraft.webSearchApiKey.trim()) return true;
+    return serializeOpenAiDraftSnapshot(oaiDraft) !== savedOaiSnapshot;
+  }, [oaiDraft, savedOaiSnapshot]);
+
+  const cliDirty = useMemo(() => {
+    if (rawJsonMode) return rawJsonText !== savedCliSnapshot;
+    return JSON.stringify(draftSettings, null, 2) !== savedCliSnapshot;
+  }, [savedCliSnapshot, draftSettings, rawJsonMode, rawJsonText]);
+
+  const gcpDirty =
+    gcpProjectInput.trim() !== (gcpProject ?? '') ||
+    gcpLocationInput.trim() !== (gcpLocation ?? '');
+
+  // Live refs so background runtime/CLI refreshes (e.g. tab switch / WS reconnect)
+  // never clobber unsaved user edits or dismiss active feedback banners.
+  const oaiDraftRef = useRef(oaiDraft);
+  oaiDraftRef.current = oaiDraft;
+  const oaiDirtyRef = useRef(oaiDirty);
+  oaiDirtyRef.current = oaiDirty;
+  const cliDirtyRef = useRef(cliDirty);
+  cliDirtyRef.current = cliDirty;
+  const gcpDirtyRef = useRef(gcpDirty);
+  gcpDirtyRef.current = gcpDirty;
+  const agyBinRef = useRef(agyBin);
+  agyBinRef.current = agyBin;
+
+  const wasOpenRef = useRef(false);
+  const lastSyncedOaiSnapRef = useRef(savedOaiSnapshot);
+  const lastSyncedCliSnapRef = useRef(savedCliSnapshot);
+  const lastSyncedGcpKeyRef = useRef(`${gcpProject ?? ''}\0${gcpLocation ?? ''}`);
+  const lastSyncedAgyBinRef = useRef(runtime?.agyPath ?? '');
+
   const syncOpenAiDraftFromSaved = (curOai?: OpenAiProviderPublicConfig) => {
-    setOaiEnabled(curOai?.enabled !== false);
-    setOaiName(curOai?.name ?? '');
-    setOaiBaseUrl(curOai?.baseUrl ?? '');
-    setOaiModel(curOai?.model ?? '');
-    setOaiCatalog(hydrateInitialCatalog(curOai));
-    setOaiAutoFetch(curOai?.autoFetchModels !== false);
-    setOaiLastFetchedAt(curOai?.lastFetchedAt);
-    setOaiFastModel(curOai?.fastModel ?? '');
-    setOaiApiKey('');
-    setOaiMaxTokens(curOai?.maxTokens ? String(curOai.maxTokens) : '');
-    setOaiSendEffort(Boolean(curOai?.sendReasoningEffort));
-    setOaiWebSearchProvider(curOai?.webSearch?.provider ?? 'auto');
-    setOaiWebSearchBaseUrl(curOai?.webSearch?.baseUrl ?? '');
-    setOaiWebSearchApiKey('');
+    const nextSnap = serializeSavedOpenAiSnapshot(curOai);
+    lastSyncedOaiSnapRef.current = nextSnap;
+    setOaiDraft(buildOpenAiDraftFromSaved(curOai));
+    setOaiConnTest(null);
   };
 
   // Pick initial tab on modal open and load current updates/sign-in status
@@ -591,25 +521,99 @@ export function SettingsModal({
     };
   }, [open, initialTab]);
 
+  // Reset transient modal drafts ONLY on modal open transitions (false -> true).
   useEffect(() => {
-    if (!open) return;
-    setAgyBin(runtime?.agyPath ?? '');
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    const nextAgyPath = runtime?.agyPath ?? '';
+    setAgyBin(nextAgyPath);
+    lastSyncedAgyBinRef.current = nextAgyPath;
     setGcpProjectInput(gcpProject ?? '');
     setGcpLocationInput(gcpLocation ?? '');
+    lastSyncedGcpKeyRef.current = `${gcpProject ?? ''}\0${gcpLocation ?? ''}`;
     setGeminiApiKeyInput('');
     setDraftSettings(cliSettings);
-    setRawJsonText(JSON.stringify(cliSettings, null, 2));
+    setRawJsonText(savedCliSnapshot);
+    lastSyncedCliSnapRef.current = savedCliSnapshot;
     setJsonError(null);
     setFeedback(null);
     setRenamingProfileId(null);
     setRenameDraft('');
-    syncOpenAiDraftFromSaved(openaiProvider ?? runtime?.openaiProvider);
+    syncOpenAiDraftFromSaved(effectiveOpenAi);
     setSignInProfileId((prev) => {
       const list = runtime?.profiles ?? [];
       if (list.some((p) => p.id === prev)) return prev;
       return runtime?.activeProfileId ?? 'default';
     });
-  }, [open, runtime, cliSettings, gcpProject, gcpLocation, openaiProvider]);
+  }, [open]);
+
+  // Dirty-aware background sync for Custom Provider: only sync when saved values genuinely
+  // changed on the server and the user has no unsaved edits in progress.
+  useEffect(() => {
+    if (!open) return;
+    if (savedOaiSnapshot === lastSyncedOaiSnapRef.current) {
+      if (
+        effectiveOpenAi?.lastFetchedAt &&
+        effectiveOpenAi.lastFetchedAt !== oaiDraftRef.current.lastFetchedAt
+      ) {
+        setOaiDraft((prev) =>
+          prev.lastFetchedAt === effectiveOpenAi.lastFetchedAt
+            ? prev
+            : { ...prev, lastFetchedAt: effectiveOpenAi.lastFetchedAt },
+        );
+      }
+      return;
+    }
+    lastSyncedOaiSnapRef.current = savedOaiSnapshot;
+    if (!oaiDirtyRef.current) {
+      setOaiDraft(buildOpenAiDraftFromSaved(effectiveOpenAi));
+    }
+  }, [open, savedOaiSnapshot, effectiveOpenAi]);
+
+  // Dirty-aware background sync for CLI settings.
+  useEffect(() => {
+    if (!open) return;
+    if (savedCliSnapshot === lastSyncedCliSnapRef.current) return;
+    lastSyncedCliSnapRef.current = savedCliSnapshot;
+    if (!cliDirtyRef.current) {
+      setDraftSettings(cliSettings);
+      setRawJsonText(savedCliSnapshot);
+      setJsonError(null);
+    }
+  }, [open, savedCliSnapshot, cliSettings]);
+
+  // Dirty-aware background sync for GCP project/location.
+  useEffect(() => {
+    if (!open) return;
+    const nextKey = `${gcpProject ?? ''}\0${gcpLocation ?? ''}`;
+    if (nextKey === lastSyncedGcpKeyRef.current) return;
+    lastSyncedGcpKeyRef.current = nextKey;
+    if (!gcpDirtyRef.current) {
+      setGcpProjectInput(gcpProject ?? '');
+      setGcpLocationInput(gcpLocation ?? '');
+    }
+  }, [open, gcpProject, gcpLocation]);
+
+  // Dirty-aware background sync for agy binary path and valid sign-in target profile.
+  useEffect(() => {
+    if (!open) return;
+    const nextAgyPath = runtime?.agyPath ?? '';
+    if (nextAgyPath !== lastSyncedAgyBinRef.current) {
+      if (agyBinRef.current === lastSyncedAgyBinRef.current) {
+        setAgyBin(nextAgyPath);
+      }
+      lastSyncedAgyBinRef.current = nextAgyPath;
+    }
+    setSignInProfileId((prev) => {
+      const list = runtime?.profiles ?? [];
+      if (list.some((p) => p.id === prev)) return prev;
+      return runtime?.activeProfileId ?? 'default';
+    });
+  }, [open, runtime?.agyPath, runtime?.profiles, runtime?.activeProfileId]);
 
   useEffect(() => {
     if (!open) return;
@@ -621,62 +625,6 @@ export function SettingsModal({
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
   }, [open, onClose, renamingProfileId]);
-
-  const savedOaiSnapshot = useMemo(() => {
-    const cur = effectiveOpenAi;
-    return JSON.stringify({
-      enabled: cur?.enabled !== false,
-      name: cur?.name ?? '',
-      baseUrl: cur?.baseUrl ?? '',
-      model: cur?.model ?? '',
-      catalog: hydrateInitialCatalog(cur),
-      autoFetch: cur?.autoFetchModels !== false,
-      fastModel: cur?.fastModel ?? '',
-      maxTokens: cur?.maxTokens ? String(cur.maxTokens) : '',
-      sendEffort: Boolean(cur?.sendReasoningEffort),
-      wsProvider: cur?.webSearch?.provider ?? 'auto',
-      wsBaseUrl: cur?.webSearch?.baseUrl ?? '',
-    });
-  }, [effectiveOpenAi]);
-
-  const oaiDirty = useMemo(() => {
-    if (oaiApiKey.trim() || oaiWebSearchApiKey.trim()) return true;
-    const curSnap = JSON.stringify({
-      enabled: oaiEnabled,
-      name: oaiName.trim(),
-      baseUrl: oaiBaseUrl.trim(),
-      model: oaiModel.trim(),
-      catalog: oaiCatalog,
-      autoFetch: oaiAutoFetch,
-      fastModel: oaiFastModel.trim(),
-      maxTokens: oaiMaxTokens.trim(),
-      sendEffort: oaiSendEffort,
-      wsProvider: oaiWebSearchProvider,
-      wsBaseUrl: oaiWebSearchBaseUrl.trim(),
-    });
-    return curSnap !== savedOaiSnapshot;
-  }, [
-    oaiApiKey,
-    oaiWebSearchApiKey,
-    oaiEnabled,
-    oaiName,
-    oaiBaseUrl,
-    oaiModel,
-    oaiCatalog,
-    oaiAutoFetch,
-    oaiFastModel,
-    oaiMaxTokens,
-    oaiSendEffort,
-    oaiWebSearchProvider,
-    oaiWebSearchBaseUrl,
-    savedOaiSnapshot,
-  ]);
-
-  const cliDirty = useMemo(() => {
-    const saved = JSON.stringify(cliSettings, null, 2);
-    if (rawJsonMode) return rawJsonText !== saved;
-    return JSON.stringify(draftSettings, null, 2) !== saved;
-  }, [cliSettings, draftSettings, rawJsonMode, rawJsonText]);
 
   if (!open) {
     return null;
@@ -895,8 +843,6 @@ export function SettingsModal({
   const currentAuth = authMethod ?? runtime?.authMethod ?? 'oauth-personal';
   const showKeyField = currentAuth === 'gemini-api-key' || currentAuth === 'agent-platform';
   const showGcpFields = currentAuth === 'oauth-business' || currentAuth === 'agent-platform';
-  const gcpDirty =
-    gcpProjectInput.trim() !== (gcpProject ?? '') || gcpLocationInput.trim() !== (gcpLocation ?? '');
   const profiles: AccountProfileSummary[] = runtime?.profiles?.length
     ? runtime.profiles
     : [
@@ -917,10 +863,10 @@ export function SettingsModal({
   const learnMore =
     'Graviton runs the official agy command (agy acp) in its own isolated profile (--gemini-dir) and sends your prompts untouched. Each Google account profile has its own directory and signs in via official agy acp --login. Switching profiles is strictly manual—Graviton never auto-rotates accounts, copies tokens, or polls inactive accounts.';
 
-  const visibleOaiCount = oaiCatalog.filter((m) => m.visible).length;
+  const visibleOaiCount = oaiDraft.catalog.filter((m) => m.visible).length;
   const oaiConfiguredAndOn = Boolean(
-    (effectiveOpenAi?.baseUrl?.trim() || oaiBaseUrl.trim()) &&
-      (currentAuth === 'openai-compatible' || effectiveOpenAi?.enabled !== false),
+    (effectiveOpenAi?.baseUrl?.trim() || oaiDraft.baseUrl.trim()) &&
+      (currentAuth === 'openai-compatible' || oaiDraft.enabled),
   );
   const accountNeedsAttention = Boolean(runtime?.authRequired || runtime?.authConfigIssue);
   const runtimeNeedsAttention = Boolean(
@@ -1093,58 +1039,62 @@ export function SettingsModal({
     }
   };
 
-  const handleSaveOpenAi = async (
-    clearKey = false,
-    enabledOverride?: boolean,
-    clearWebSearchKey = false,
-  ) => {
+  const handleSaveOpenAi = async () => {
     if (!onSaveOpenAiProvider) return;
     setOaiBusy(true);
     setFeedback(null);
     try {
-      const nextEnabled = enabledOverride !== undefined ? enabledOverride : oaiEnabled;
-      const visibleIds = oaiCatalog.filter((m) => m.visible).map((m) => m.id);
+      const draft = oaiDraftRef.current;
+      const visibleIds = draft.catalog.filter((m) => m.visible).map((m) => m.id);
+      const draftModelId = draft.model.trim();
       const primaryModel =
-        (oaiModel.trim() && oaiCatalog.some((m) => m.id === oaiModel.trim())
-          ? oaiModel.trim()
-          : visibleIds[0] || oaiCatalog[0]?.id || oaiModel.trim()) || '';
-      const maxTokNum = oaiMaxTokens.trim() ? Number.parseInt(oaiMaxTokens.trim(), 10) : null;
-      await onSaveOpenAiProvider({
-        enabled: nextEnabled,
-        name: oaiName.trim(),
-        baseUrl: oaiBaseUrl.trim(),
+        draft.catalog.length === 0
+          ? ''
+          : (draftModelId && visibleIds.includes(draftModelId)
+              ? draftModelId
+              : visibleIds[0] ||
+                (draftModelId && draft.catalog.some((m) => m.id === draftModelId)
+                  ? draftModelId
+                  : draft.catalog[0]?.id) ||
+                '');
+      const maxTokNum = draft.maxTokens.trim() ? Number.parseInt(draft.maxTokens.trim(), 10) : null;
+      const saved = await onSaveOpenAiProvider({
+        enabled: draft.enabled,
+        name: draft.name.trim(),
+        baseUrl: draft.baseUrl.trim(),
         model: primaryModel,
         models: visibleIds,
-        modelCatalog: oaiCatalog,
-        autoFetchModels: oaiAutoFetch,
-        fastModel: oaiFastModel.trim(),
-        ...(clearKey ? { apiKey: '' } : oaiApiKey.trim() ? { apiKey: oaiApiKey.trim() } : {}),
+        modelCatalog: draft.catalog,
+        autoFetchModels: draft.autoFetch,
+        fastModel: draft.fastModel.trim(),
+        ...(draft.apiKey.trim() ? { apiKey: draft.apiKey.trim() } : {}),
         maxTokens: maxTokNum && Number.isFinite(maxTokNum) && maxTokNum > 0 ? maxTokNum : null,
-        sendReasoningEffort: oaiSendEffort,
+        sendReasoningEffort: draft.sendEffort,
         webSearch: {
-          provider: oaiWebSearchProvider,
-          baseUrl: oaiWebSearchBaseUrl.trim(),
-          ...(clearWebSearchKey
-            ? { apiKey: '' }
-            : oaiWebSearchApiKey.trim()
-              ? { apiKey: oaiWebSearchApiKey.trim() }
-              : {}),
+          provider: draft.webSearchProvider,
+          baseUrl: draft.webSearchBaseUrl.trim(),
+          ...(draft.webSearchApiKey.trim() ? { apiKey: draft.webSearchApiKey.trim() } : {}),
         },
         activate: currentAuth === 'openai-compatible',
       });
-      setOaiApiKey('');
-      setOaiWebSearchApiKey('');
+      if (saved) {
+        syncOpenAiDraftFromSaved(saved);
+      } else {
+        setOaiDraft((prev) => ({
+          ...prev,
+          model: primaryModel,
+          apiKey: '',
+          webSearchApiKey: '',
+        }));
+      }
       setFeedback({
         kind: 'ok',
-        text: clearWebSearchKey
-          ? 'Web search API key cleared.'
-          : clearKey
-            ? 'Provider API key cleared.'
-            : currentAuth === 'openai-compatible'
-              ? `Custom provider saved (${visibleIds.length} visible model${visibleIds.length === 1 ? '' : 's'}).`
-              : nextEnabled
-                ? `Custom provider saved (${visibleIds.length} model${visibleIds.length === 1 ? '' : 's'} active alongside primary account).`
-                : 'Custom provider hidden from the model picker.',
+        text:
+          currentAuth === 'openai-compatible'
+            ? `Custom provider saved (${visibleIds.length} visible model${visibleIds.length === 1 ? '' : 's'}).`
+            : draft.enabled
+              ? `Custom provider saved (${visibleIds.length} model${visibleIds.length === 1 ? '' : 's'} active alongside primary account).`
+              : 'Custom provider saved and hidden from the model picker.',
       });
     } catch (err) {
       setFeedback({
@@ -1153,6 +1103,131 @@ export function SettingsModal({
       });
     } finally {
       setOaiBusy(false);
+    }
+  };
+
+  const handleToggleOpenAiEnabled = async (next: boolean) => {
+    const canQuickToggle = !oaiDirtyRef.current && Boolean(effectiveOpenAi?.baseUrl?.trim());
+    setOaiDraft((prev) => ({ ...prev, enabled: next }));
+    if (!canQuickToggle || !onSaveOpenAiProvider) return;
+    setOaiBusy(true);
+    setFeedback(null);
+    try {
+      const saved = await onSaveOpenAiProvider({ enabled: next });
+      if (saved) {
+        lastSyncedOaiSnapRef.current = serializeSavedOpenAiSnapshot(saved);
+        setOaiDraft(buildOpenAiDraftFromSaved(saved));
+      }
+      setFeedback({
+        kind: 'ok',
+        text: next
+          ? 'Custom provider enabled alongside primary account.'
+          : 'Custom provider hidden from the model picker.',
+      });
+    } catch (err) {
+      setOaiDraft((prev) => ({ ...prev, enabled: !next }));
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to update custom provider status',
+      });
+    } finally {
+      setOaiBusy(false);
+    }
+  };
+
+  const handleClearOpenAiApiKey = async () => {
+    if (!onSaveOpenAiProvider) return;
+    setOaiBusy(true);
+    setFeedback(null);
+    try {
+      await onSaveOpenAiProvider({ apiKey: '' });
+      setOaiDraft((prev) => ({ ...prev, apiKey: '' }));
+      setFeedback({ kind: 'ok', text: 'Provider API key cleared.' });
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to clear provider API key',
+      });
+    } finally {
+      setOaiBusy(false);
+    }
+  };
+
+  const handleClearOpenAiWebSearchApiKey = async () => {
+    if (!onSaveOpenAiProvider) return;
+    setOaiBusy(true);
+    setFeedback(null);
+    try {
+      await onSaveOpenAiProvider({ webSearch: { apiKey: '' } });
+      setOaiDraft((prev) => ({ ...prev, webSearchApiKey: '' }));
+      setFeedback({ kind: 'ok', text: 'Web search API key cleared.' });
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to clear web search API key',
+      });
+    } finally {
+      setOaiBusy(false);
+    }
+  };
+
+  const handleFetchOpenAiModels = async (opts?: { fromConnectionTest?: boolean }) => {
+    const draft = oaiDraftRef.current;
+    const trimmedUrl = draft.baseUrl.trim();
+    if (!trimmedUrl) return;
+    setOaiFetching(true);
+    if (opts?.fromConnectionTest) {
+      setOaiConnTest(null);
+    }
+    setFeedback(null);
+    try {
+      const res = await api.discoverOpenAiModels({
+        baseUrl: trimmedUrl,
+        ...(draft.apiKey.trim() ? { apiKey: draft.apiKey.trim() } : {}),
+      });
+      const previewMerged = mergeDiscoveredCatalog(oaiDraftRef.current.catalog, res.catalog);
+      const addedCount = previewMerged.addedCount;
+      const visibleAfter = previewMerged.merged.filter((m) => m.visible).length;
+      setOaiDraft((prev) => {
+        const mergedRes = mergeDiscoveredCatalog(prev.catalog, res.catalog);
+        const firstVisible = mergedRes.merged.find((m) => m.visible);
+        const nextModel =
+          !prev.model.trim() && firstVisible ? firstVisible.id : prev.model;
+        return {
+          ...prev,
+          catalog: mergedRes.merged,
+          model: nextModel,
+          lastFetchedAt: res.fetchedAt,
+        };
+      });
+      const summaryText =
+        res.catalog.length > 0
+          ? visibleAfter === 0
+            ? `Connected — fetched ${res.catalog.length} model${res.catalog.length === 1 ? '' : 's'}. Pick which ones to show in Models, then save.`
+            : `Fetched ${res.catalog.length} model${res.catalog.length === 1 ? '' : 's'} from /models${addedCount > 0 ? ` (${addedCount} new)` : ''}. Save provider to apply.`
+          : 'Connected, but /models returned an empty list. Add a model ID manually in Models.';
+      setOaiConnTest({
+        kind: 'ok',
+        text: summaryText,
+        total: res.catalog.length,
+        added: addedCount,
+        testedUrl: trimmedUrl,
+      });
+      if (!opts?.fromConnectionTest) {
+        setFeedback({ kind: 'ok', text: summaryText });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch models from provider';
+      setOaiConnTest({
+        kind: 'err',
+        text: msg,
+        testedUrl: trimmedUrl,
+      });
+      if (!opts?.fromConnectionTest) {
+        setFeedback({ kind: 'err', text: msg });
+      }
+    } finally {
+      setOaiFetching(false);
     }
   };
 
@@ -1221,6 +1296,9 @@ export function SettingsModal({
       );
     }
     if (tabId === 'providers') {
+      if (oaiDirty) {
+        return <span className="settings-nav-dot dirty" title="Unsaved changes" aria-hidden="true" />;
+      }
       if (currentAuth === 'openai-compatible') {
         return <span className="settings-nav-pill ok">Sole</span>;
       }
@@ -1228,6 +1306,9 @@ export function SettingsModal({
         return <span className="settings-nav-pill">{visibleOaiCount}</span>;
       }
       return null;
+    }
+    if (tabId === 'cli' && cliDirty) {
+      return <span className="settings-nav-dot dirty" title="Unsaved changes" aria-hidden="true" />;
     }
     if (tabId === 'workspaces' && workspaces.length > 0) {
       return <span className="settings-nav-pill">{workspaces.length}</span>;
@@ -1306,9 +1387,6 @@ export function SettingsModal({
   };
 
   const mcpEntries = Object.entries(getMcpServerMap(draftSettings));
-  const activeWsOpt =
-    OPENAI_WEB_SEARCH_OPTIONS.find((o) => o.id === oaiWebSearchProvider) ??
-    OPENAI_WEB_SEARCH_OPTIONS[0];
 
   return (
     <div
@@ -1830,374 +1908,28 @@ export function SettingsModal({
 
             {/* ===================== CUSTOM PROVIDER ===================== */}
             {activeTab === 'providers' && (
-              <form
-                className="settings-section"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void handleSaveOpenAi(false);
+              <CustomProviderPanel
+                currentAuth={currentAuth}
+                savedConfig={effectiveOpenAi}
+                draft={oaiDraft}
+                dirty={oaiDirty}
+                busy={oaiBusy}
+                fetching={oaiFetching}
+                subTab={oaiSubTab}
+                connectionTest={oaiConnTest}
+                onChangeSubTab={(nextSub) => {
+                  setOaiSubTab(nextSub);
+                  if (bodyRef.current) bodyRef.current.scrollTop = 0;
                 }}
-              >
-                <SettingsPageHeader
-                  title="Custom Provider"
-                  desc={
-                    currentAuth === 'openai-compatible'
-                      ? 'Active as your sole model provider via Graviton’s localhost Gemini→OpenAI bridge.'
-                      : 'Add OpenRouter, OpenAI, DeepSeek, Ollama, LM Studio, or any OpenAI-compatible endpoint alongside your primary account.'
-                  }
-                  action={
-                    currentAuth === 'openai-compatible' ? (
-                      <span className="badge badge-ok">Sole provider</span>
-                    ) : (
-                      <label className="oai-header-toggle">
-                        <span>{oaiEnabled ? 'Enabled' : 'Disabled'}</span>
-                        <input
-                          type="checkbox"
-                          className="gc-switch"
-                          aria-label="Enable OpenAI-compatible provider alongside primary account"
-                          checked={oaiEnabled}
-                          disabled={oaiBusy}
-                          onChange={(e) => {
-                            const next = e.target.checked;
-                            setOaiEnabled(next);
-                            if (oaiBaseUrl.trim() && oaiCatalog.length > 0) {
-                              void handleSaveOpenAi(false, next);
-                            }
-                          }}
-                        />
-                      </label>
-                    )
-                  }
-                />
-
-                <SettingsGroup
-                  title="Endpoint & credentials"
-                  desc="Choose a preset or enter any OpenAI-compatible /v1 API root."
-                >
-                  <SettingsRow stacked label="Quick presets">
-                    <div className="oai-presets">
-                      {OPENAI_PRESETS.map((preset) => (
-                        <button
-                          key={preset.label}
-                          type="button"
-                          className={`btn btn-ghost xs${oaiBaseUrl.trim() === preset.baseUrl ? ' active' : ''}`}
-                          disabled={oaiBusy}
-                          onClick={() => {
-                            setOaiBaseUrl(preset.baseUrl);
-                            if (!oaiName.trim()) setOaiName(preset.name);
-                            if (oaiCatalog.length === 0 && !oaiModel.trim()) {
-                              setOaiModel(preset.sampleModel);
-                            }
-                          }}
-                        >
-                          <ModelIcon model={preset.sampleModel} size={13} />
-                          {preset.label}
-                        </button>
-                      ))}
-                    </div>
-                  </SettingsRow>
-
-                  <SettingsRow
-                    stacked
-                    label="Display name & Base URL"
-                    help="Display name labels this group in the model picker."
-                  >
-                    <div className="oai-conn-grid">
-                      <div className="settings-model-field">
-                        <ModelIcon
-                          model={oaiModel}
-                          label={oaiName}
-                          provider={oaiBaseUrl}
-                          size={14}
-                        />
-                        <input
-                          type="text"
-                          className="field-input"
-                          placeholder="Label (e.g. OpenRouter)"
-                          aria-label="OpenAI-compatible provider name"
-                          maxLength={64}
-                          value={oaiName}
-                          onChange={(e) => setOaiName(e.target.value)}
-                          autoComplete="off"
-                        />
-                      </div>
-                      <input
-                        type="url"
-                        className="field-input"
-                        placeholder="https://openrouter.ai/api/v1"
-                        aria-label="OpenAI-compatible Base URL"
-                        value={oaiBaseUrl}
-                        onChange={(e) => setOaiBaseUrl(e.target.value)}
-                        autoComplete="off"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                      />
-                    </div>
-                  </SettingsRow>
-
-                  <SettingsRow
-                    stacked
-                    label="API key (optional for local servers)"
-                    help={
-                      effectiveOpenAi?.hasApiKey
-                        ? 'Saved privately on the server (0600, persists across restarts). Never sent to browsers or agy.'
-                        : 'Leave blank for local Ollama / LM Studio / vLLM. Saved privately on the server (0600).'
-                    }
-                  >
-                    <div className="settings-auth-key-row">
-                      <input
-                        type="password"
-                        className="field-input"
-                        placeholder={effectiveOpenAi?.hasApiKey ? '•••••••• (saved on server)' : 'sk-...'}
-                        aria-label="OpenAI-compatible API key"
-                        value={oaiApiKey}
-                        onChange={(e) => setOaiApiKey(e.target.value)}
-                        autoComplete="off"
-                      />
-                      {effectiveOpenAi?.hasApiKey && (
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          disabled={oaiBusy}
-                          onClick={() => void handleSaveOpenAi(true)}
-                        >
-                          <X size={14} />
-                          <span>Clear key</span>
-                        </button>
-                      )}
-                    </div>
-                  </SettingsRow>
-
-                  <label className="settings-row">
-                    <div className="settings-row-text">
-                      <div className="settings-row-label">Auto-sync /models on startup</div>
-                      <div className="settings-row-help">
-                        Refreshes available models and context windows while keeping your visibility choices and custom overrides.
-                      </div>
-                    </div>
-                    <div className="settings-row-control">
-                      <input
-                        type="checkbox"
-                        className="gc-switch"
-                        checked={oaiAutoFetch}
-                        onChange={(e) => setOaiAutoFetch(e.target.checked)}
-                      />
-                    </div>
-                  </label>
-                </SettingsGroup>
-
-                <SettingsGroup
-                  title="Models"
-                  desc="Fetch models from /models or add IDs manually, toggle picker visibility, and customize context windows."
-                  flush
-                >
-                  <OpenAiModelManager
-                    baseUrl={oaiBaseUrl}
-                    apiKeyDraft={oaiApiKey}
-                    catalog={oaiCatalog}
-                    defaultModel={oaiModel}
-                    fastModel={oaiFastModel}
-                    lastFetchedAt={oaiLastFetchedAt}
-                    busy={oaiBusy}
-                    onChangeCatalog={setOaiCatalog}
-                    onChangeDefaultModel={setOaiModel}
-                    onChangeFastModel={setOaiFastModel}
-                    onFetched={({ total, added, fetchedAt }) => {
-                      setOaiLastFetchedAt(fetchedAt);
-                      setFeedback({
-                        kind: 'ok',
-                        text:
-                          total > 0
-                            ? `Fetched ${total} model${total === 1 ? '' : 's'} from /models${added > 0 ? ` (${added} new)` : ''}. Save provider to apply.`
-                            : 'Connected, but /models returned an empty list. Add a model ID manually.',
-                      });
-                    }}
-                    onError={(msg) => setFeedback({ kind: 'err', text: msg })}
-                  />
-                </SettingsGroup>
-
-                <SettingsGroup
-                  title="Web search & bridge"
-                  desc="Powers agy's search_web tool and request translation for custom provider models."
-                  action={
-                    <span className="badge">
-                      <Globe size={11} />
-                      <span>{oaiWebSearchProvider === 'auto' ? 'Auto' : oaiWebSearchProvider}</span>
-                    </span>
-                  }
-                >
-                  <SettingsRow
-                    stacked
-                    label="Web search backend (search_web)"
-                    help={activeWsOpt.help}
-                  >
-                    <select
-                      className="field-select"
-                      aria-label="Web search backend for OpenAI-compatible models"
-                      value={oaiWebSearchProvider}
-                      onChange={(e) =>
-                        setOaiWebSearchProvider(e.target.value as OpenAiWebSearchProvider)
-                      }
-                    >
-                      {OPENAI_WEB_SEARCH_OPTIONS.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </SettingsRow>
-
-                  {activeWsOpt.needsBaseUrl && (
-                    <SettingsRow
-                      stacked
-                      label="SearXNG Base URL"
-                      help="Root URL of your SearXNG server (must enable format=json)."
-                    >
-                      <input
-                        type="url"
-                        className="field-input"
-                        placeholder="https://search.example.com"
-                        aria-label="SearXNG Base URL"
-                        value={oaiWebSearchBaseUrl}
-                        onChange={(e) => setOaiWebSearchBaseUrl(e.target.value)}
-                        autoComplete="off"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                      />
-                    </SettingsRow>
-                  )}
-
-                  {(activeWsOpt.needsKey || activeWsOpt.optionalKey) && (
-                    <SettingsRow
-                      stacked
-                      label={
-                        activeWsOpt.optionalKey
-                          ? 'Web search API key (optional)'
-                          : `${activeWsOpt.label} key`
-                      }
-                      help={
-                        effectiveOpenAi?.webSearch?.hasApiKey
-                          ? 'Saved privately on the server (0600, persists across restarts).'
-                          : 'Saved privately on the server (0600) and never returned to browsers.'
-                      }
-                    >
-                      <div className="settings-auth-key-row">
-                        <input
-                          type="password"
-                          className="field-input"
-                          placeholder={
-                            effectiveOpenAi?.webSearch?.hasApiKey
-                              ? '•••••••• (saved on server)'
-                              : activeWsOpt.keyPlaceholder ?? 'API key'
-                          }
-                          aria-label="Web search API key"
-                          value={oaiWebSearchApiKey}
-                          onChange={(e) => setOaiWebSearchApiKey(e.target.value)}
-                          autoComplete="off"
-                        />
-                        {effectiveOpenAi?.webSearch?.hasApiKey && (
-                          <button
-                            type="button"
-                            className="btn btn-ghost"
-                            disabled={oaiBusy}
-                            onClick={() => void handleSaveOpenAi(false, undefined, true)}
-                          >
-                            <X size={14} />
-                            <span>Clear key</span>
-                          </button>
-                        )}
-                      </div>
-                    </SettingsRow>
-                  )}
-
-                  <details className="settings-more">
-                    <summary>
-                      <ChevronRight size={14} className="ci-chev" aria-hidden="true" />
-                      <span>Advanced bridge options (fast title model, max tokens, reasoning effort)</span>
-                    </summary>
-                    <div className="oai-advanced">
-                      <SettingsRow
-                        stacked
-                        label="Fast / title model (optional)"
-                        help="Used for lightweight non-tool calls like conversation title generation."
-                      >
-                        <div className="settings-model-field">
-                          <ModelIcon model={oaiFastModel} size={14} />
-                          <input
-                            type="text"
-                            className="field-input"
-                            placeholder="e.g. gpt-4.1-mini or openai/gpt-4o-mini"
-                            aria-label="Fast model ID"
-                            value={oaiFastModel}
-                            onChange={(e) => setOaiFastModel(e.target.value)}
-                            autoComplete="off"
-                            spellCheck={false}
-                          />
-                        </div>
-                      </SettingsRow>
-                      <SettingsRow
-                        label="Default max output tokens"
-                        help="Fallback cap when a model has no per-model override. Blank omits max_tokens."
-                      >
-                        <input
-                          type="number"
-                          min={1}
-                          max={10000000}
-                          className="field-input"
-                          placeholder="Provider default"
-                          aria-label="Max output tokens"
-                          value={oaiMaxTokens}
-                          onChange={(e) => setOaiMaxTokens(e.target.value)}
-                        />
-                      </SettingsRow>
-                      <label className="settings-row">
-                        <div className="settings-row-text">
-                          <div className="settings-row-label">Forward reasoning effort</div>
-                          <div className="settings-row-help">
-                            Sends <code>reasoning_effort</code> for o-series and reasoning models (auto-retries without if unsupported).
-                          </div>
-                        </div>
-                        <div className="settings-row-control">
-                          <input
-                            type="checkbox"
-                            className="gc-switch"
-                            checked={oaiSendEffort}
-                            onChange={(e) => setOaiSendEffort(e.target.checked)}
-                          />
-                        </div>
-                      </label>
-                    </div>
-                  </details>
-                </SettingsGroup>
-
-                <div className="settings-actions">
-                  {oaiDirty && (
-                    <span className="settings-dirty-hint">
-                      <span className="settings-dirty-dot" aria-hidden="true" />
-                      Unsaved changes
-                    </span>
-                  )}
-                  <div className="settings-actions-btns">
-                    {oaiDirty && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        disabled={oaiBusy}
-                        onClick={() => syncOpenAiDraftFromSaved(effectiveOpenAi)}
-                      >
-                        Discard
-                      </button>
-                    )}
-                    <button
-                      type="submit"
-                      className="btn btn-primary"
-                      disabled={oaiBusy || (!oaiBaseUrl.trim() && oaiEnabled)}
-                    >
-                      <Check size={14} />
-                      <span>{oaiBusy ? 'Saving...' : 'Save provider'}</span>
-                    </button>
-                  </div>
-                </div>
-              </form>
+                onChangeDraft={setOaiDraft}
+                onToggleEnabled={handleToggleOpenAiEnabled}
+                onSave={handleSaveOpenAi}
+                onDiscard={() => syncOpenAiDraftFromSaved(effectiveOpenAi)}
+                onClearApiKey={handleClearOpenAiApiKey}
+                onClearWebSearchApiKey={handleClearOpenAiWebSearchApiKey}
+                onFetchModels={handleFetchOpenAiModels}
+                onOpenAccountTab={() => switchTab('account')}
+              />
             )}
 
             {/* ===================== AGENT & TOOLS ===================== */}

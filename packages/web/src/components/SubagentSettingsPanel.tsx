@@ -117,13 +117,22 @@ export function SubagentSettingsPanel({
     }
   }, [timeoutMinutes]);
 
+  const dirty = useMemo(
+    () => JSON.stringify(draft) !== JSON.stringify(savedSnapshot),
+    [draft, savedSnapshot],
+  );
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+
   const loadConfig = useCallback(async () => {
     setLoading(true);
     try {
       const res = await api.getSubagentConfig();
       setStatus(res);
-      setDraft(res.config);
       setSavedSnapshot(res.config);
+      if (!dirtyRef.current) {
+        setDraft(res.config);
+      }
     } catch (err) {
       onFeedback({
         kind: 'err',
@@ -192,11 +201,6 @@ export function SubagentSettingsPanel({
     const found = resolveModelMeta(modelId, provider);
     return found && found.efforts.length > 0 ? found.efforts : ALL_EFFORTS;
   };
-
-  const dirty = useMemo(
-    () => JSON.stringify(draft) !== JSON.stringify(savedSnapshot),
-    [draft, savedSnapshot],
-  );
 
   const validationError = useMemo(() => {
     if (draft.enabled && !draft.defaultModel.trim()) {

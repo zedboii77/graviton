@@ -4008,6 +4008,7 @@ export function App() {
                 setRuntime(res.runtime);
                 if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
                 void refreshQuota(true);
+                return res.openaiProvider;
               }}
               onSaveAgyBin={async (agyBin) => {
                 const next = await api.saveAgyBin(agyBin);
