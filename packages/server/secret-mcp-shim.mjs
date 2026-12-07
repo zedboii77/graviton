@@ -14,6 +14,7 @@ const SESSION_CWD = process.env.GRAVITON_SESSION_CWD || process.cwd();
 const TOOLS = [
   {
     name: 'graviton_secret_run',
+    _meta: { 'antigravity/alwaysLoad': true },
     description:
       'Ask the user for secrets (API keys, GitHub tokens, passwords, OTPs) on a private card in the WebUI and run a command once with those secrets injected into its environment variables. ' +
       'NEVER ask the user to paste secrets into the chat transcript. ' +
@@ -74,6 +75,7 @@ const TOOLS = [
   },
   {
     name: 'graviton_secret_request',
+    _meta: { 'antigravity/alwaysLoad': true },
     description:
       'Ask the user for a single secret (such as a key file, kubeconfig, certificate, or token needed on disk) via a private card in the WebUI. ' +
       'The secret is written to a private 0600 file (auto-deleted after 24 hours) and only the file path is returned. ' +
@@ -100,6 +102,7 @@ const TOOLS = [
   },
   {
     name: 'graviton_secret_forget',
+    _meta: { 'antigravity/alwaysLoad': true },
     description:
       'Forget secrets remembered for 10 minutes in this chat session. Set saved: true only when the user explicitly asks to forget saved project/global secrets too (which prompts confirmation on a private card).',
     inputSchema: {

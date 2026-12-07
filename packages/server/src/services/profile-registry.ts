@@ -304,6 +304,14 @@ export class ProfileRegistry {
     await this.persist();
   }
 
+  async clearSignIn(id: string): Promise<void> {
+    const record = this.profiles.find((p) => p.id === id);
+    if (!record) return;
+    delete record.lastSignedInAt;
+    delete record.accountTier;
+    await this.persist();
+  }
+
   async recordAccountTier(id: string, tier?: string): Promise<boolean> {
     const record = this.profiles.find((p) => p.id === id);
     if (!record) return false;

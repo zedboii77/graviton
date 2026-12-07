@@ -21,6 +21,8 @@ export interface AccountModelDiscovery {
   defaultEffort?: ReasoningEffort;
   availableModes?: string[];
   accountTier?: string;
+  /** True when derived from an incremental `config_option_update` rather than initial session setup. */
+  fromConfigUpdate?: boolean;
 }
 
 const EFFORT_ORDER: readonly ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -82,6 +84,18 @@ const KNOWN_MODEL_META: Record<string, KnownModelMeta> = {
   'gemini-3.8-flash': {
     contextWindow: 1_000_000,
     description: 'Lightweight fast model for quick questions and scripting',
+  },
+  'gemini-3.7-flash': {
+    contextWindow: 1_000_000,
+    description: 'Fast Gemini 3 Flash model for responsive coding and iteration',
+  },
+  'gemini-3.6-flash': {
+    contextWindow: 1_000_000,
+    description: 'Lightweight Gemini 3 Flash model',
+  },
+  'gemini-3.1-pro': {
+    contextWindow: 1_000_000,
+    description: 'High-capability Gemini 3 Pro reasoning and coding model',
   },
   'claude-opus-5-5': {
     contextWindow: 200_000,

@@ -8,12 +8,15 @@ import { promisify } from 'node:util';
 import type { WebUiAuthOptions } from './services/auth-service.js';
 import {
   DEFAULT_MODELS,
+  type AcpCapabilitiesSummary,
+  type AcpInitializeResult,
   type AcpSessionNewResult,
   type AntigravityCliSettings,
   type ModelDescriptor,
   type ReasoningEffort,
   type RuntimeStatus,
 } from '@graviton/shared';
+import { extractAcpCapabilitiesSummary } from './drivers/acp-driver.js';
 import {
   AUTH_STDOUT_PREFIX,
   MANAGED_SETTINGS_KEYS,
@@ -27,6 +30,7 @@ import {
   readProfileMcpServers,
   readProfileSettingsFile,
   resolveAgyProfile,
+  resolveAgyWireAuthMethod,
   writeProfileMcpServers,
   writeProfileSettings,
   type AgyAuthConfig,
@@ -282,7 +286,26 @@ function stripAnsi(text: string): string {
 
 interface AcpAccountProbeResult {
   discovery?: AccountModelDiscovery;
+  acpCapabilities?: AcpCapabilitiesSummary;
   authRequired?: boolean;
+}
+
+const SAFE_PROBE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+async function cleanupProbeConversationArtifacts(
+  acpDirectory: string,
+  sessionId: string | undefined,
+): Promise<void> {
+  if (!sessionId || !SAFE_PROBE_SESSION_ID_RE.test(sessionId)) return;
+  const targets = [
+    path.join(acpDirectory, 'conversations', `${sessionId}.db`),
+    path.join(acpDirectory, 'conversations', `${sessionId}.db-wal`),
+    path.join(acpDirectory, 'conversations', `${sessionId}.db-shm`),
+    path.join(acpDirectory, 'brain', sessionId),
+  ];
+  await Promise.all(
+    targets.map((target) => fs.rm(target, { recursive: true, force: true }).catch(() => undefined)),
+  );
 }
 
 async function probeAcpAccount(
@@ -292,9 +315,14 @@ async function probeAcpAccount(
   auth: AgyAuthConfig,
   probeEnv: NodeJS.ProcessEnv,
 ): Promise<AcpAccountProbeResult> {
-  return new Promise((resolve) => {
+  let probeSessionId: string | undefined;
+  const probeResult = await new Promise<AcpAccountProbeResult>((resolve) => {
     let settled = false;
     let authResult: Record<string, unknown> | undefined;
+    let acpCapabilities: AcpCapabilitiesSummary | undefined;
+    let pendingResult: AcpAccountProbeResult | undefined;
+    let closeTimer: ReturnType<typeof setTimeout> | undefined;
+
     const proc = spawn(agyPath, buildAcpArgs(profile), {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -306,16 +334,36 @@ async function probeAcpAccount(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (closeTimer) clearTimeout(closeTimer);
+      const emit = () =>
+        resolve({
+          ...(acpCapabilities ? { acpCapabilities } : {}),
+          ...result,
+        });
+      const waitForExit = proc.exitCode === null && proc.signalCode === null;
+      if (waitForExit) {
+        const done = () => {
+          clearTimeout(exitTimer);
+          emit();
+        };
+        const exitTimer = setTimeout(() => {
+          proc.off('exit', done);
+          proc.off('close', done);
+          emit();
+        }, 300);
+        proc.once('exit', done);
+        proc.once('close', done);
+      }
       try {
         proc.stdin.end();
         proc.kill('SIGTERM');
       } catch {
         // already exited
       }
-      resolve(result);
+      if (!waitForExit) emit();
     };
 
-    const timer = setTimeout(() => finish({}), ACP_PROBE_TIMEOUT_MS);
+    const timer = setTimeout(() => finish(pendingResult ?? {}), ACP_PROBE_TIMEOUT_MS);
     proc.stderr.resume();
 
     const send = (id: number, method: string, params?: Record<string, unknown>) => {
@@ -323,7 +371,7 @@ async function probeAcpAccount(
       try {
         proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) })}\n`);
       } catch {
-        finish({});
+        finish(pendingResult ?? {});
       }
     };
 
@@ -343,19 +391,29 @@ async function probeAcpAccount(
       }
       if (!('id' in msg) || 'method' in msg) return;
 
+      if (msg.id === 4) {
+        finish(pendingResult ?? {});
+        return;
+      }
+
       if ('error' in msg && msg.error && typeof msg.error === 'object') {
         const err = msg.error as { code?: number; message?: string };
         const errMsg = String(err.message ?? '');
         if (err.code === -32000 || errMsg.includes('No browser is available here')) {
           finish({ authRequired: true });
         } else {
-          finish({});
+          finish(pendingResult ?? {});
         }
         return;
       }
 
       if (msg.id === 1) {
-        send(2, 'authenticate', { methodId: auth.authMethod });
+        const initResult =
+          msg.result && typeof msg.result === 'object'
+            ? (msg.result as AcpInitializeResult)
+            : undefined;
+        acpCapabilities = extractAcpCapabilitiesSummary(initResult);
+        send(2, 'authenticate', { methodId: resolveAgyWireAuthMethod(auth.authMethod) });
       } else if (msg.id === 2) {
         if (msg.result && typeof msg.result === 'object') {
           authResult = msg.result as Record<string, unknown>;
@@ -367,25 +425,19 @@ async function probeAcpAccount(
             ? (msg.result as AcpSessionNewResult)
             : undefined;
         const discovery = parseAcpModels(sessionResult, authResult);
+        pendingResult = { discovery };
         if (sessionResult?.sessionId) {
-          try {
-            proc.stdin.write(
-              `${JSON.stringify({
-                jsonrpc: '2.0',
-                method: 'session/close',
-                params: { sessionId: sessionResult.sessionId },
-              })}\n`,
-            );
-          } catch {
-            // ignore
-          }
+          probeSessionId = sessionResult.sessionId;
+          send(4, 'session/close', { sessionId: sessionResult.sessionId });
+          closeTimer = setTimeout(() => finish(pendingResult ?? { discovery }), 1_500);
+        } else {
+          finish({ discovery });
         }
-        finish({ discovery });
       }
     });
 
-    proc.on('error', () => finish({}));
-    proc.on('exit', () => finish({}));
+    proc.on('error', () => finish(pendingResult ?? {}));
+    proc.on('exit', () => finish(pendingResult ?? {}));
 
     send(1, 'initialize', {
       protocolVersion: 1,
@@ -396,6 +448,11 @@ async function probeAcpAccount(
       },
     });
   });
+
+  if (probeSessionId) {
+    await cleanupProbeConversationArtifacts(profile.acpDirectory, probeSessionId);
+  }
+  return probeResult;
 }
 
 async function resolveAgyBinary(agyBin: string): Promise<string | undefined> {
@@ -456,6 +513,7 @@ export async function probeAgyRuntime(
   let defaultEffort: ReasoningEffort | undefined;
   let availableModes: string[] | undefined;
   let accountTier: string | undefined;
+  let acpCapabilities: AcpCapabilitiesSummary | undefined;
   let authRequired = false;
 
   const authConfigIssue = agyAuthConfigIssue(auth) ?? undefined;
@@ -489,6 +547,9 @@ export async function probeAgyRuntime(
       }
     } else if (acpSupported && !authConfigIssue) {
       const acpProbe = await probeAcpAccount(agyPath, config.defaultCwd, profile, auth, probeEnv);
+      if (acpProbe.acpCapabilities) {
+        acpCapabilities = acpProbe.acpCapabilities;
+      }
       if (acpProbe.authRequired) {
         authRequired = true;
       }
@@ -593,6 +654,7 @@ export async function probeAgyRuntime(
     ...(defaultEffort ? { defaultEffort } : {}),
     ...(availableModes ? { availableModes } : {}),
     ...(accountTier ? { accountTier } : {}),
+    ...(acpCapabilities ? { acpCapabilities } : {}),
     serverPort: config.port,
     hostname: os.hostname(),
     platform: `${os.platform()} ${os.arch()}`,

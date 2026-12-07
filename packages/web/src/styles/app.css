@@ -2496,6 +2496,190 @@
   gap: 8px;
 }
 
+.permission-filepath {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.permission-filepath code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.permission-autoreview {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.permission-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
+  font-size: 12px;
+  color: var(--warn);
+}
+
+.permission-warning-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  line-height: 1.4;
+}
+
+.permission-warning-row svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.elicitation-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.elicitation-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.elicitation-field-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.elicitation-req {
+  color: var(--danger);
+  margin-left: 3px;
+}
+
+.elicitation-field-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.elicitation-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.elicitation-check-row input[type='checkbox'] {
+  margin-top: 2px;
+}
+
+.elicitation-check-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.elicitation-multiselect {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.elicitation-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.elicitation-chip.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text-primary);
+}
+
+.elicitation-url-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+}
+
+.elicitation-url-text {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.elicitation-error {
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.oc-act-autoreview {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
+  color: var(--text-secondary);
+}
+
+.oc-act-autoreview.auto_approved {
+  background: color-mix(in srgb, var(--success, #22c55e) 14%, transparent);
+  color: var(--success, #22c55e);
+}
+
+.oc-act-autoreview.escalated {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
+}
+
+.oc-act-autoreview.denied {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+
+.oc-act-autoreview-note {
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--foreground) 5%, transparent);
+}
+
+.oc-act-autoreview-note.escalated {
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+}
+
+.oc-act-autoreview-note.denied {
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
 .composer-shell.oc-composer-surface {
   position: relative;
   padding: 12px 12px 8px;
@@ -2703,6 +2887,15 @@
 
 .oc-mode-row.danger.selected {
   background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+
+.oc-mode-row.unavailable {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.oc-mode-row.unavailable:hover {
+  background: transparent;
 }
 
 .oc-mode-row-icon {

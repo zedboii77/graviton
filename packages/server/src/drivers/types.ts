@@ -1,11 +1,14 @@
 import type {
   ContextUsage,
+  ElicitationAnswerPayload,
+  ElicitationRequest,
   ExecutionMode,
   ImageAttachment,
   PermissionRequest,
   PlanStep,
   QuoteContext,
   ReasoningEffort,
+  SlashCommandDescriptor,
   SubagentActivity,
   TokenUsage,
   ToolCallItem,
@@ -25,6 +28,8 @@ export interface DriverSessionConfig {
   systemPromptAppend?: string;
   images?: ImageAttachment[];
   quotes?: QuoteContext[];
+  /** Extra directories granted to the ACP session via `additionalDirectories` (1.5.16+). */
+  additionalDirectories?: string[];
 }
 
 export interface DriverCallbacks {
@@ -40,6 +45,10 @@ export interface DriverCallbacks {
   onSubagentUpdate?: (subagent: SubagentActivity) => void;
   onPlanUpdate?: (plan: PlanStep[]) => void;
   onTitleUpdate?: (title: string) => void;
+  /** Live execution-mode update pushed by the agent (`current_mode_update`). */
+  onModeUpdate?: (mode: ExecutionMode) => void;
+  /** Live session slash commands pushed by the agent (`available_commands_update`). */
+  onAvailableCommands?: (commands: SlashCommandDescriptor[]) => void;
   /** Latest agent-reported context-window occupancy (ACP `usage_update`). */
   onContextUsage?: (usage: ContextUsage) => void;
   /**
@@ -51,6 +60,8 @@ export interface DriverCallbacks {
     optionId: string;
     kind: PermissionRequest['options'][number]['kind'];
   }>;
+  /** Interactive ACP elicitation form/URL request (`elicitation/create`). */
+  onElicitationRequest?: (request: ElicitationRequest) => Promise<ElicitationAnswerPayload>;
   onTurnComplete: (result: {
     status: 'done' | 'error' | 'canceled';
     response?: string;
@@ -74,5 +85,20 @@ export interface CliDriver {
     sessionId: string,
     patch: { model?: string; effort?: ReasoningEffort; mode?: ExecutionMode },
   ): Promise<void>;
+  forkSession?(config: {
+    sourceSessionId: string;
+    sourceCliConversationId: string;
+    newSessionId: string;
+    cwd: string;
+    model: string;
+    effort: ReasoningEffort;
+    mode: ExecutionMode;
+    additionalDirectories?: string[];
+  }): Promise<{
+    cliConversationId: string;
+    mode?: ExecutionMode;
+    model?: string;
+    effort?: ReasoningEffort;
+  } | null>;
   dispose(): Promise<void>;
 }

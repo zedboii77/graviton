@@ -7,6 +7,8 @@ import {
   computeCacheHitRate,
   emptyTokenUsage,
   type ContextUsage,
+  type ElicitationAnswerPayload,
+  type ElicitationRequest,
   type ExecutionMode,
   type ImageAttachment,
   type MessageSearchHit,
@@ -19,6 +21,7 @@ import {
   type ServerEvent,
   type Session,
   type SessionSummary,
+  type SlashCommandDescriptor,
   type SubagentActivity,
   type SubagentUsageRecord,
   type ThinkingBlock,
@@ -31,6 +34,11 @@ import type { CliDriver } from '../drivers/types.js';
 
 interface PendingPermissionResolver {
   resolve: (decision: { optionId: string; kind: PermissionOption['kind'] }) => void;
+  reject: (err: Error) => void;
+}
+
+interface PendingElicitationResolver {
+  resolve: (answer: ElicitationAnswerPayload) => void;
   reject: (err: Error) => void;
 }
 
@@ -177,6 +185,7 @@ function normalizeLoadedSession(s: Session): Session {
   // Recover cleanly if server restarted mid-turn
   s.status = 'idle';
   s.pendingPermissions = [];
+  s.pendingElicitations = [];
   // Live mid-turn telemetry never survives a restart (it is folded into the turn on completion).
   delete s.liveUsage;
   delete s.liveUsageEstimated;
@@ -312,6 +321,9 @@ export class SessionManager {
   private readonly sessions = new Map<string, Session>();
   private readonly deletedSessionStats = new Map<string, DeletedSessionStatsRecord>();
   private readonly pendingPermissions = new Map<string, PendingPermissionResolver>();
+  private readonly pendingElicitations = new Map<string, PendingElicitationResolver>();
+  private readonly activeTurnBySession = new Map<string, string>();
+  private readonly activeTurnPromiseBySession = new Map<string, Promise<void>>();
   private readonly dirtySessionIds = new Set<string>();
   private readonly deltaBatches = new Map<string, DeltaBatch>();
   private readonly sessionsDir: string;
@@ -589,6 +601,9 @@ export class SessionManager {
         | 'cumulativeUsage'
         | 'numTurns'
         | 'pendingPermissions'
+        | 'pendingElicitations'
+        | 'availableCommands'
+        | 'additionalDirectories'
         | 'queuedPrompts'
         | 'updatedAt'
       >
@@ -664,6 +679,7 @@ export class SessionManager {
     mode?: ExecutionMode;
     injectUiGuidance?: boolean;
     parentSessionId?: string;
+    additionalDirectories?: string[];
   }): Promise<Session> {
     const now = Date.now();
     const defaults = this.options?.getDefaultModel?.();
@@ -681,6 +697,10 @@ export class SessionManager {
       status: 'idle',
       turns: [],
       pendingPermissions: [],
+      pendingElicitations: [],
+      ...(opts.additionalDirectories && opts.additionalDirectories.length > 0
+        ? { additionalDirectories: [...opts.additionalDirectories] }
+        : {}),
       cumulativeUsage: { ...EMPTY_USAGE },
       numTurns: 0,
       parentSessionId: opts.parentSessionId,
@@ -702,6 +722,7 @@ export class SessionManager {
       effort: ReasoningEffort;
       mode: ExecutionMode;
       injectUiGuidance: boolean;
+      additionalDirectories: string[];
     }>,
   ): Promise<Session | undefined> {
     const session = this.sessions.get(sessionId);
@@ -750,6 +771,18 @@ export class SessionManager {
     if (patch.injectUiGuidance !== undefined) {
       session.injectUiGuidance = patch.injectUiGuidance;
       sessionPatch.injectUiGuidance = session.injectUiGuidance;
+    }
+    if (patch.additionalDirectories !== undefined && Array.isArray(patch.additionalDirectories)) {
+      const cleaned = [
+        ...new Set(
+          patch.additionalDirectories
+            .filter((d): d is string => typeof d === 'string')
+            .map((d) => d.trim())
+            .filter(Boolean),
+        ),
+      ];
+      session.additionalDirectories = cleaned;
+      sessionPatch.additionalDirectories = cleaned;
     }
 
     // Switching into Turbo mode immediately approves any pending tool permission prompts (never user input).
@@ -803,7 +836,33 @@ export class SessionManager {
       mode: source.mode,
       injectUiGuidance: source.injectUiGuidance,
       parentSessionId: source.id,
+      additionalDirectories: source.additionalDirectories,
     });
+
+    // When forking the full session (no turn truncation), use native ACP `session/fork` (1.5.23+)
+    // so the forked session keeps real backend conversation context instead of starting empty.
+    if (!upToTurnId && source.cliConversationId) {
+      const driver = this.getDriver();
+      if (driver.forkSession) {
+        try {
+          const forkedAcp = await driver.forkSession({
+            sourceSessionId: source.id,
+            sourceCliConversationId: source.cliConversationId,
+            newSessionId: cloned.id,
+            cwd: source.cwd,
+            model: source.model,
+            effort: source.effort,
+            mode: source.mode,
+            additionalDirectories: source.additionalDirectories,
+          });
+          if (forkedAcp?.cliConversationId) {
+            cloned.cliConversationId = forkedAcp.cliConversationId;
+          }
+        } catch {
+          // Graceful fallback: keep local turn transcript fork without backend conversation ID
+        }
+      }
+    }
 
     let turnsToCopy = source.turns;
     if (upToTurnId) {
@@ -841,6 +900,7 @@ export class SessionManager {
       session.turns = session.turns.slice(0, idx + 1);
     }
     session.pendingPermissions = [];
+    session.pendingElicitations = [];
     session.numTurns = session.turns.filter((t) => t.role === 'user').length;
     session.status = 'idle';
     this.emitSession(session);
@@ -1262,7 +1322,6 @@ export class SessionManager {
 
     if (session.status === 'running' || session.status === 'waiting_permission') {
       await this.cancelTurn(sessionId);
-      await new Promise((resolve) => setTimeout(resolve, 120));
     }
 
     return this.sendPrompt(sessionId, trimmed, attachments, images, quotes);
@@ -1339,7 +1398,25 @@ export class SessionManager {
     // Prompts reach agy exactly as typed. Visual-report guidance travels separately, as an
     // Antigravity system-prompt extension at session setup, when the runtime advertises it.
     // Launch asynchronously so HTTP POST returns immediately with streaming state
-    void this.executeTurn(session, assistantTurn, trimmed, attachments, images, quotes, driver);
+    this.activeTurnBySession.set(session.id, assistantTurn.id);
+    const turnPromise = this.executeTurn(
+      session,
+      assistantTurn,
+      trimmed,
+      attachments,
+      images,
+      quotes,
+      driver,
+    ).finally(() => {
+      if (this.activeTurnPromiseBySession.get(session.id) === turnPromise) {
+        this.activeTurnPromiseBySession.delete(session.id);
+      }
+      if (this.activeTurnBySession.get(session.id) === assistantTurn.id) {
+        this.activeTurnBySession.delete(session.id);
+      }
+    });
+    this.activeTurnPromiseBySession.set(session.id, turnPromise);
+    void turnPromise;
     return session;
   }
 
@@ -1542,6 +1619,9 @@ export class SessionManager {
         ...(systemPromptAppend ? { systemPromptAppend } : {}),
         ...(images && images.length > 0 ? { images } : {}),
         ...(quotes && quotes.length > 0 ? { quotes } : {}),
+        ...(session.additionalDirectories && session.additionalDirectories.length > 0
+          ? { additionalDirectories: session.additionalDirectories }
+          : {}),
       },
       prompt,
       attachments,
@@ -1664,6 +1744,16 @@ export class SessionManager {
             this.emitPatch(session, { title: session.title });
           }
         },
+        onModeUpdate: (mode) => {
+          if (mode !== session.mode) {
+            session.mode = mode;
+            this.emitPatch(session, { mode: session.mode });
+          }
+        },
+        onAvailableCommands: (commands: SlashCommandDescriptor[]) => {
+          session.availableCommands = commands;
+          this.emitPatch(session, { availableCommands: session.availableCommands });
+        },
         onContextUsage: (contextUsage) => {
           contextUsageUpdated = true;
           if (turnModel && contextUsage.size > 0) {
@@ -1689,12 +1779,18 @@ export class SessionManager {
           this.flushDelta(session.id, assistantTurn.id);
           return this.requestPermission(session.id, request);
         },
+        onElicitationRequest: (request) => {
+          this.flushDelta(session.id, assistantTurn.id);
+          return this.requestElicitation(session.id, request);
+        },
         onTurnComplete: (result) => {
           closeThinkingBlock();
           if (liveUsageTimer) {
             clearTimeout(liveUsageTimer);
             liveUsageTimer = undefined;
           }
+          const isCurrentActiveTurn =
+            this.activeTurnBySession.get(session.id) === assistantTurn.id;
           const prevCliConvId = session.cliConversationId;
           if (result.cliConversationId) {
             session.cliConversationId = result.cliConversationId;
@@ -1747,14 +1843,19 @@ export class SessionManager {
             session.cumulativeUsage = addTokenUsage(session.cumulativeUsage, reportedLiveUsage);
           }
 
-          // The live mid-turn numbers are now folded into the turn + cumulative totals.
-          const finalContextUsage = session.contextUsage ?? liveContextUsage;
-          clearLiveUsage();
-          if (!session.contextUsage && finalContextUsage && finalContextUsage.size > 0) {
-            session.contextUsage = finalContextUsage;
+          // Only touch session-level running/live state when this turn is still the active turn
+          // (prevents a late-settling canceled turn from clobbering a newer steered turn).
+          if (isCurrentActiveTurn) {
+            const finalContextUsage = session.contextUsage ?? liveContextUsage;
+            clearLiveUsage();
+            if (!session.contextUsage && finalContextUsage && finalContextUsage.size > 0) {
+              session.contextUsage = finalContextUsage;
+            }
+            session.status = result.status === 'error' ? 'error' : 'idle';
+            this.activeTurnBySession.delete(session.id);
+          } else {
+            turnSettled = true;
           }
-
-          session.status = result.status === 'error' ? 'error' : 'idle';
           this.flushDelta(session.id, assistantTurn.id);
 
           if (session.cliConversationId && session.cliConversationId !== prevCliConvId) {
@@ -1773,8 +1874,9 @@ export class SessionManager {
             updatedAt: session.updatedAt,
           });
 
-          // Auto-drain queued prompts when a turn completes cleanly
+          // Auto-drain queued prompts when the active turn completes cleanly
           if (
+            isCurrentActiveTurn &&
             result.status === 'done' &&
             session.queuedPrompts &&
             session.queuedPrompts.length > 0
@@ -1907,7 +2009,9 @@ export class SessionManager {
       resolver.resolve({ optionId: opt.optionId, kind: opt.kind });
     }
 
-    const stillWaiting = session.pendingPermissions.some((p) => !p.resolved);
+    const stillWaiting =
+      session.pendingPermissions.some((p) => !p.resolved) ||
+      (session.pendingElicitations ?? []).some((e) => !e.resolved);
     session.status = stillWaiting ? 'waiting_permission' : 'running';
     this.broadcast({ type: 'permission:resolved', sessionId, permissionId, optionId: opt.optionId });
     this.emitPatch(session, {
@@ -1917,11 +2021,80 @@ export class SessionManager {
     return true;
   }
 
+  requestElicitation(
+    sessionId: string,
+    request: ElicitationRequest,
+  ): Promise<ElicitationAnswerPayload> {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return Promise.reject(new Error(`Session ${sessionId} not found`));
+    }
+    this.flushSessionDeltas(sessionId);
+    session.status = 'waiting_permission';
+    if (!Array.isArray(session.pendingElicitations)) {
+      session.pendingElicitations = [];
+    }
+    session.pendingElicitations.push(request);
+    this.emitPatch(session, {
+      status: session.status,
+      pendingElicitations: session.pendingElicitations,
+    });
+    this.broadcast({
+      type: 'elicitation:requested',
+      sessionId: session.id,
+      elicitation: request,
+    });
+
+    return new Promise((resolve, reject) => {
+      this.pendingElicitations.set(request.id, { resolve, reject });
+    });
+  }
+
+  resolveElicitation(
+    sessionId: string,
+    elicitationId: string,
+    payload: ElicitationAnswerPayload,
+  ): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    const list = session.pendingElicitations ?? [];
+    const req = list.find((e) => e.id === elicitationId);
+    if (!req || req.resolved) return false;
+
+    req.resolved = {
+      action: payload.action,
+      ...(payload.content ? { content: payload.content } : {}),
+      resolvedAt: Date.now(),
+    };
+
+    const resolver = this.pendingElicitations.get(elicitationId);
+    if (resolver) {
+      this.pendingElicitations.delete(elicitationId);
+      resolver.resolve(payload);
+    }
+
+    const stillWaiting =
+      session.pendingPermissions.some((p) => !p.resolved) ||
+      list.some((e) => !e.resolved);
+    session.status = stillWaiting ? 'waiting_permission' : 'running';
+    this.broadcast({
+      type: 'elicitation:resolved',
+      sessionId,
+      elicitationId,
+      action: payload.action,
+    });
+    this.emitPatch(session, {
+      status: session.status,
+      pendingElicitations: list,
+    });
+    return true;
+  }
+
   async cancelTurn(sessionId: string): Promise<boolean> {
     const session = this.sessions.get(sessionId);
     if (!session) return false;
 
-    // Cancel any waiting permission promises so driver unblocks immediately
+    // Cancel any waiting permission and elicitation promises so driver unblocks immediately
     for (const perm of session.pendingPermissions) {
       if (!perm.resolved) {
         const resolver = this.pendingPermissions.get(perm.id);
@@ -1931,11 +2104,37 @@ export class SessionManager {
         }
       }
     }
+    for (const el of session.pendingElicitations ?? []) {
+      if (!el.resolved) {
+        const resolver = this.pendingElicitations.get(el.id);
+        if (resolver) {
+          this.pendingElicitations.delete(el.id);
+          resolver.reject(new Error('Turn canceled'));
+        }
+        el.resolved = { action: 'cancel', resolvedAt: Date.now() };
+      }
+    }
+
+    const inflightTurnId = this.activeTurnBySession.get(sessionId);
+    const inflightPromise = this.activeTurnPromiseBySession.get(sessionId);
 
     this.flushSessionDeltas(sessionId);
     await Promise.resolve(this.options?.onTurnCanceled?.(sessionId)).catch(() => undefined);
     await this.getDriver().cancelTurn(sessionId);
-    session.status = 'idle';
+    if (inflightPromise) {
+      await Promise.race([
+        inflightPromise.catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+      ]);
+    }
+    // Only reset to idle if no newer turn superseded the canceled one while awaiting settlement.
+    if (
+      !inflightTurnId ||
+      this.activeTurnBySession.get(sessionId) === undefined ||
+      this.activeTurnBySession.get(sessionId) === inflightTurnId
+    ) {
+      session.status = 'idle';
+    }
     // Drop any live mid-turn telemetry so a canceled turn never leaves a stale panel behind.
     if (session.liveUsage || session.liveContextUsage || session.liveUsageEstimated) {
       session.liveUsage = undefined;
@@ -1950,6 +2149,7 @@ export class SessionManager {
     this.emitPatch(session, {
       status: session.status,
       pendingPermissions: session.pendingPermissions,
+      pendingElicitations: session.pendingElicitations ?? [],
     });
     return true;
   }

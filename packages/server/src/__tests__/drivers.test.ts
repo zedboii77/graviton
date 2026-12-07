@@ -15,9 +15,13 @@ import {
 } from '@graviton/shared';
 import {
   AcpCliDriver,
+  extractAutoReviewMeta,
+  extractDiffFromAcpContent,
+  formatAcpRpcError,
   mapAntigravitySessionMode,
   parseAcpContextUsage,
   parseAcpTurnUsage,
+  parseElicitationFields,
 } from '../drivers/acp-driver.js';
 import { PERSONAL_AUTH } from '../services/agy-profile.js';
 import {
@@ -276,8 +280,8 @@ describe('Antigravity CLI Drivers', () => {
     }
   });
 
-  it('mapAntigravitySessionMode never emits yolo, auto_edit, or accept-edits and gates auto on advertised modes', () => {
-    const neverModes = ['yolo', 'auto_edit', 'accept-edits', 'turbo'];
+  it('mapAntigravitySessionMode never emits yolo, auto_edit, or turbo and gates accept-edits/auto/plan on advertised modes', () => {
+    const neverModes = ['yolo', 'auto_edit', 'turbo'];
     const inputs = ['default', 'accept-edits', 'auto', 'plan', 'turbo', 'yolo', 'auto_edit'];
 
     for (const input of inputs) {
@@ -285,15 +289,123 @@ describe('Antigravity CLI Drivers', () => {
       assert.ok(!neverModes.includes(mappedEmpty));
       assert.equal(mappedEmpty, 'default');
 
-      const mappedFull = mapAntigravitySessionMode(input, ['default', 'auto', 'plan']);
+      const mappedFull = mapAntigravitySessionMode(input, ['default', 'accept-edits', 'auto', 'plan']);
       assert.ok(!neverModes.includes(mappedFull));
     }
 
     assert.equal(mapAntigravitySessionMode('auto', ['default', 'auto']), 'auto');
     assert.equal(mapAntigravitySessionMode('auto', ['default', 'plan']), 'default');
     assert.equal(mapAntigravitySessionMode('plan', ['default', 'plan']), 'plan');
+    assert.equal(
+      mapAntigravitySessionMode('accept-edits', ['default', 'accept-edits', 'plan']),
+      'accept-edits',
+    );
     assert.equal(mapAntigravitySessionMode('accept-edits', ['default', 'auto', 'plan']), 'default');
-    assert.equal(mapAntigravitySessionMode('turbo', ['default', 'auto', 'plan']), 'default');
+    assert.equal(mapAntigravitySessionMode('turbo', ['default', 'accept-edits', 'auto', 'plan']), 'default');
+  });
+
+  it('extractDiffFromAcpContent groups multi-hunk diffs per file without duplicating headers', () => {
+    const diff = extractDiffFromAcpContent([
+      { type: 'diff', path: 'src/app.ts', oldText: 'const a = 1;', newText: 'const a = 2;' },
+      { type: 'diff', path: 'src/app.ts', oldText: 'const b = 3;', newText: 'const b = 4;' },
+      { type: 'diff', path: 'src/other.ts', oldText: 'old', newText: 'new' },
+    ]);
+    assert.ok(diff);
+    assert.equal(diff.match(/--- a\/src\/app\.ts/g)?.length, 1);
+    assert.equal(diff.match(/\+\+\+ b\/src\/app\.ts/g)?.length, 1);
+    assert.equal(diff.match(/@@ -1 \+1 @@/g)?.length, 3);
+    assert.ok(diff.includes('-const a = 1;\n+const a = 2;'));
+    assert.ok(diff.includes('-const b = 3;\n+const b = 4;'));
+    assert.ok(diff.includes('--- a/src/other.ts\n+++ b/src/other.ts\n@@ -1 +1 @@\n-old\n+new'));
+  });
+
+  it('extractAutoReviewMeta parses _meta.antigravity.autoReview and _meta.autoReview', () => {
+    const approved = extractAutoReviewMeta({
+      antigravity: {
+        autoReview: {
+          decision: 'approved',
+          reason: 'Safe read-only command',
+          trigger: 'shell',
+          mode: 'auto',
+          model: 'gemini-3.8-flash',
+        },
+      },
+    });
+    assert.deepEqual(approved, {
+      decision: 'auto_approved',
+      reason: 'Safe read-only command',
+      trigger: 'shell',
+      mode: 'auto',
+      model: 'gemini-3.8-flash',
+    });
+
+    const escalated = extractAutoReviewMeta({
+      autoReview: { verdict: 'escalate', explanation: 'Modifies system file' },
+    });
+    assert.deepEqual(escalated, {
+      decision: 'escalated',
+      reason: 'Modifies system file',
+    });
+
+    const denied = extractAutoReviewMeta({ autoReview: { decision: 'blocked', message: 'Disallowed' } });
+    assert.deepEqual(denied, { decision: 'denied', reason: 'Disallowed' });
+    assert.equal(extractAutoReviewMeta({}), undefined);
+  });
+
+  it('parseElicitationFields converts JSON Schema properties into flat UI fields', () => {
+    const fields = parseElicitationFields({
+      type: 'object',
+      required: ['env', 'tags'],
+      properties: {
+        env: {
+          type: 'string',
+          title: 'Target environment',
+          enum: ['staging', 'prod'],
+          enumNames: ['Staging', 'Production'],
+        },
+        retries: { type: 'integer', minimum: 1, maximum: 5, default: 3 },
+        dryRun: { type: 'boolean', title: 'Dry run', default: true },
+        tags: {
+          type: 'array',
+          items: { oneOf: [{ const: 'smoke', title: 'Smoke' }, { const: 'e2e', title: 'E2E' }] },
+        },
+      },
+    });
+    assert.equal(fields.length, 4);
+    assert.equal(fields[0]?.name, 'env');
+    assert.equal(fields[0]?.required, true);
+    assert.deepEqual(fields[0]?.options, [
+      { value: 'staging', label: 'Staging' },
+      { value: 'prod', label: 'Production' },
+    ]);
+    assert.equal(fields[1]?.type, 'integer');
+    assert.equal(fields[1]?.minimum, 1);
+    assert.equal(fields[1]?.maximum, 5);
+    assert.equal(fields[1]?.defaultValue, 3);
+    assert.equal(fields[2]?.type, 'boolean');
+    assert.equal(fields[2]?.defaultValue, true);
+    assert.equal(fields[3]?.type, 'array');
+    assert.equal(fields[3]?.multiSelect, true);
+    assert.equal(fields[3]?.required, true);
+    assert.deepEqual(fields[3]?.options, [
+      { value: 'smoke', label: 'Smoke' },
+      { value: 'e2e', label: 'E2E' },
+    ]);
+  });
+
+  it('formatAcpRpcError attaches rpc code and formats -32002, 5h limits, credits, and HTTP 403', () => {
+    const notFound = formatAcpRpcError(-32002, 'Session not found');
+    assert.equal(notFound.code, -32002);
+    assert.match(notFound.message, /no longer active/i);
+
+    const rolling = formatAcpRpcError(-32000, '5-hour rolling quota limit exceeded', 'oauth-personal');
+    assert.match(rolling.message, /5-hour rolling quota/i);
+
+    const credits = formatAcpRpcError(-32000, 'INSUFFICIENT_CREDITS: org prepaid wallet empty', 'oauth-business');
+    assert.match(credits.message, /prepaid|credits/i);
+
+    const forbidden = formatAcpRpcError(-32000, 'HTTP 403 Forbidden: billing disabled', 'gemini-api-key');
+    assert.match(forbidden.message, /403 Forbidden/i);
   });
 
   it('AcpCliDriver auto-approves tool permissions in turbo mode without auto-answering interaction_* prompts', async () => {
@@ -1181,6 +1293,70 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       assert.equal(updated.cumulativeUsage.totalTokens, 6_060);
       assert.equal(updated.cumulativeUsage.cacheReadTokens, 4_500);
       assert.equal(updated.liveUsage, undefined);
+    } finally {
+      await rm(tmpData, { recursive: true, force: true });
+    }
+  });
+
+  it('SessionManager steerPrompt waits for canceled turn and guards against stale onTurnComplete clobbering', async () => {
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'gc-sm-steer-race-'));
+    try {
+      const events: ServerEvent[] = [];
+      let callNum = 0;
+      let finishTurn1!: () => void;
+      let finishTurn2!: () => void;
+      const order: string[] = [];
+
+      const fakeDriver: CliDriver = {
+        async sendPrompt(_cfg, prompt, _attachments, callbacks) {
+          callNum += 1;
+          const n = callNum;
+          order.push(`start-${n}:${prompt}`);
+          if (n === 1) {
+            await new Promise<void>((resolve) => {
+              finishTurn1 = resolve;
+            });
+            callbacks.onTurnComplete({ status: 'canceled' });
+            order.push('end-1');
+          } else {
+            await new Promise<void>((resolve) => {
+              finishTurn2 = resolve;
+            });
+            callbacks.onTextDelta('steered ok');
+            callbacks.onTurnComplete({ status: 'done' });
+            order.push('end-2');
+          }
+        },
+        async cancelTurn() {
+          // Simulate slow ACP settlement after cancel notification
+          setTimeout(() => finishTurn1(), 40);
+        },
+        async closeSession() {},
+        async dispose() {},
+      };
+
+      const sm = new SessionManager(tmpData, () => fakeDriver, (e) => events.push(e));
+      await sm.init();
+      const session = await sm.create({ workspaceId: 'ws-steer', cwd: tmpData });
+
+      await sm.sendPrompt(session.id, 'first prompt');
+      await new Promise((r) => setTimeout(r, 15));
+      await sm.enqueuePrompt(session.id, 'queued-after-steer');
+      await sm.steerPrompt(session.id, 'steered prompt');
+
+      // Turn 1 must have finished before Turn 2 started, and session must still be running Turn 2
+      assert.equal(order[0], 'start-1:first prompt');
+      assert.equal(order[1], 'end-1');
+      assert.equal(order[2], 'start-2:steered prompt');
+      assert.equal(sm.get(session.id)?.status, 'running');
+      assert.equal(sm.get(session.id)?.queuedPrompts?.length, 1);
+
+      // Finish Turn 2 and verify it completes cleanly
+      finishTurn2();
+      for (let i = 0; i < 40 && !order.includes('end-2'); i += 1) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(order.includes('end-2'));
     } finally {
       await rm(tmpData, { recursive: true, force: true });
     }

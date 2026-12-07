@@ -30,6 +30,7 @@ const FALLBACK_IGNORED_DIRS = new Set([
 const TOOLS = [
   {
     name: 'rg_search',
+    _meta: { 'antigravity/alwaysLoad': true },
     description:
       'Primary fast text/regex content search powered by ripgrep (`rg`). Respects `.gitignore` by default, skips binary files and `.git`, and returns `path:line: content` matches (or matching file paths when `filesOnly: true`).',
     inputSchema: {
@@ -91,6 +92,7 @@ const TOOLS = [
   },
   {
     name: 'rg_files',
+    _meta: { 'antigravity/alwaysLoad': true },
     description:
       'Primary fast file discovery powered by ripgrep (`rg --files`). Respects `.gitignore` by default, skips `.git`, and supports substring path filtering and glob patterns.',
     inputSchema: {

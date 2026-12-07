@@ -17,7 +17,7 @@ import {
 } from './openai-bridge.js';
 
 export const MIN_AGY_VERSION = '1.5.1';
-export const RECOMMENDED_AGY_VERSION = '1.5.12';
+export const RECOMMENDED_AGY_VERSION = '1.5.25';
 
 export const AUTH_STDOUT_PREFIX = 'Open the following link to authenticate the ACP server: ';
 
@@ -194,7 +194,8 @@ export function buildAgySpawnEnv(
   }
 
   // The 1.5 CLI ignores AGY_ACP_FORCE_FILE_STORAGE and keeps Google sign-ins in one OS keyring
-  // entry for every profile, unless it believes it runs over SSH. Sign-in then uses `--login`.
+  // entry for every profile, unless it believes it runs over SSH (note: on macOS, agy 1.5.16+
+  // prefers Keychain even over SSH unless per-profile file storage is forced). Sign-in then uses `--login`.
   if (auth.authMethod === 'oauth-personal') {
     env.SSH_CONNECTION = baseEnv.SSH_CONNECTION || '127.0.0.1 0 127.0.0.1 0';
   }
@@ -227,7 +228,7 @@ export function buildProfileSettings(auth: AgyAuthConfig): Record<string, unknow
 
 export async function readProfileSettingsFile(settingsPath: string): Promise<Record<string, unknown>> {
   try {
-    const raw = await fs.readFile(settingsPath, 'utf8');
+    const raw = (await fs.readFile(settingsPath, 'utf8')).replace(/^\uFEFF/, '');
     if (!raw.trim()) return {};
     const parsed: unknown = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {

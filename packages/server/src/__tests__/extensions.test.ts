@@ -9,6 +9,7 @@ import {
   discoverSkills,
   parseSkillFrontmatter,
 } from '../services/extensions-service.js';
+import { readProfileSettingsFile } from '../services/agy-profile.js';
 import { startServer } from '../index.js';
 
 async function createTempEnv() {
@@ -420,6 +421,101 @@ describe('MCP & Skills HTTP API integration', () => {
       );
     } finally {
       await srv.close();
+      await env.cleanup();
+    }
+  });
+
+  it('handles UTF-8 BOM, ~/.agents/skills precedence, versioned skill dirs, plugin mcp.json, and server_url', async () => {
+    const env = await createTempEnv();
+    try {
+      const profileDir = path.join(env.dataDir, 'agy-profile');
+
+      // 1. UTF-8 BOM in settings.json & SKILL.md
+      const settingsPath = path.join(profileDir, 'antigravity-acp', 'settings.json');
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      await writeFile(settingsPath, `\uFEFF${JSON.stringify({ verbosity: 'high' })}`, 'utf8');
+      const parsedSettings = await readProfileSettingsFile(settingsPath);
+      assert.equal(parsedSettings.verbosity, 'high');
+
+      // 2. ~/.agents/skills (lower precedence than ~/.gemini/config/skills)
+      await mkdir(path.join(env.userHome, '.agents', 'skills', 'agents-only'), { recursive: true });
+      await writeFile(
+        path.join(env.userHome, '.agents', 'skills', 'agents-only', 'SKILL.md'),
+        `\uFEFF---\nname: agents-only\ndescription: From ~/.agents/skills with BOM\n---\n`,
+      );
+      await mkdir(path.join(env.userHome, '.agents', 'skills', 'override-me'), { recursive: true });
+      await writeFile(
+        path.join(env.userHome, '.agents', 'skills', 'override-me', 'SKILL.md'),
+        `---\nname: override-me\ndescription: Lower precedence ~/.agents\n---\n`,
+      );
+      await mkdir(path.join(env.userHome, '.gemini', 'config', 'skills', 'override-me'), {
+        recursive: true,
+      });
+      await writeFile(
+        path.join(env.userHome, '.gemini', 'config', 'skills', 'override-me', 'SKILL.md'),
+        `---\nname: override-me\ndescription: Higher precedence ~/.gemini\n---\n`,
+      );
+
+      // 3. Versioned skill directories (<pkg>/<version>/SKILL.md): stable wins, else highest SemVer
+      const versionedStable = path.join(env.workspace, '.agents', 'skills', 'pkg-stable');
+      await mkdir(path.join(versionedStable, '2.0.0'), { recursive: true });
+      await mkdir(path.join(versionedStable, 'stable'), { recursive: true });
+      await writeFile(
+        path.join(versionedStable, '2.0.0', 'SKILL.md'),
+        `---\nname: pkg-stable\ndescription: Numeric v2\n---\n`,
+      );
+      await writeFile(
+        path.join(versionedStable, 'stable', 'SKILL.md'),
+        `---\nname: pkg-stable\ndescription: Stable channel\n---\n`,
+      );
+
+      const versionedSemver = path.join(env.workspace, '.agents', 'skills', 'pkg-semver');
+      for (const [ver, desc] of [
+        ['1.2.0', 'v1.2.0'],
+        ['1.10.0', 'v1.10.0'],
+        ['2.0.0-beta.1', 'v2.0.0-beta.1'],
+        ['2.0.0', 'v2.0.0 release'],
+      ] as const) {
+        await mkdir(path.join(versionedSemver, ver), { recursive: true });
+        await writeFile(
+          path.join(versionedSemver, ver, 'SKILL.md'),
+          `---\nname: pkg-semver\ndescription: ${desc}\n---\n`,
+        );
+      }
+
+      const skills = await discoverSkills(env.workspace, {
+        userHome: env.userHome,
+        profileDir,
+      });
+      const byKey = new Map(skills.map((s) => [`${s.source}:${s.name}`, s]));
+      assert.equal(byKey.get('global:agents-only')?.description, 'From ~/.agents/skills with BOM');
+      assert.equal(byKey.get('global:override-me')?.description, 'Higher precedence ~/.gemini');
+      assert.equal(byKey.get('workspace:pkg-stable')?.description, 'Stable channel');
+      assert.equal(byKey.get('workspace:pkg-semver')?.description, 'v2.0.0 release');
+
+      // 4. Plugin mcp.json + server_url + BOM
+      const pluginDir = path.join(env.workspace, '.agents', 'plugins', 'mcp-kit');
+      await mkdir(pluginDir, { recursive: true });
+      await writeFile(path.join(pluginDir, 'plugin.json'), JSON.stringify({ name: 'mcp-kit' }));
+      await writeFile(
+        path.join(pluginDir, 'mcp.json'),
+        `\uFEFF${JSON.stringify({
+          mcpServers: {
+            'snake-http': { server_url: 'https://snake.example/mcp' },
+          },
+        })}`,
+      );
+      const servers = await discoverMcpServers({
+        profileDir,
+        cwd: env.workspace,
+        userHome: env.userHome,
+      });
+      const snake = servers.find((s) => s.name === 'snake-http');
+      assert.ok(snake);
+      assert.equal(snake?.transport, 'http');
+      assert.equal(snake?.commandOrUrl, 'https://snake.example/mcp');
+      assert.equal(snake?.pluginName, 'mcp-kit');
+    } finally {
       await env.cleanup();
     }
   });

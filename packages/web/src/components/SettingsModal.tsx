@@ -15,6 +15,7 @@ import {
   Globe,
   KeyRound,
   LogIn,
+  LogOut,
   Palette,
   Pencil,
   Plus,
@@ -103,6 +104,7 @@ export interface SettingsModalProps {
   onSignedIn?: () => Promise<void> | void;
   onCreateProfile?: (name: string) => Promise<AccountProfileSummary>;
   onActivateProfile?: (profileId: string) => Promise<void>;
+  onLogoutProfile?: (profileId: string) => Promise<void>;
   onRenameProfile?: (profileId: string, name: string) => Promise<void>;
   onDeleteProfile?: (profileId: string) => Promise<void>;
   onSaveCliSettings: (settings: AntigravityCliSettings) => Promise<void>;
@@ -433,6 +435,7 @@ export function SettingsModal({
   onSignedIn,
   onCreateProfile,
   onActivateProfile,
+  onLogoutProfile,
   onRenameProfile,
   onDeleteProfile,
   onSaveCliSettings,
@@ -1173,6 +1176,23 @@ export function SettingsModal({
     }
   };
 
+  const handleLogoutProfile = async (profile: AccountProfileSummary) => {
+    if (!onLogoutProfile) return;
+    setProfileBusy(true);
+    setFeedback(null);
+    try {
+      await onLogoutProfile(profile.id);
+      setFeedback({ kind: 'ok', text: `Signed out of "${profile.name}".` });
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to sign out of account profile',
+      });
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
   const selectAuth = async (id: AntigravityAuthMethod, label: string) => {
     if (!onSelectAuthMethod) return;
     setApiKeyBusy(true);
@@ -1539,24 +1559,36 @@ export function SettingsModal({
                                         <span>Sign in</span>
                                       </button>
                                     ) : (
-                                      <button
-                                        type="button"
-                                        className={`icon-btn xs${isSignInTarget ? ' active' : ''}`}
-                                        title={`Re-authenticate ${p.name}`}
-                                        aria-label={`Re-authenticate ${p.name}`}
-                                        disabled={profileBusy || !runtime?.agyInstalled}
-                                        onClick={() => {
-                                          if (isSignInTarget && !runtime?.authRequired && !signInFlowActive) {
-                                            setSignInPanelOpen(false);
-                                          } else {
-                                            setSignInProfileId(p.id);
-                                            setSignInPanelOpen(true);
-                                          }
-                                        }}
-                                      >
-                                        <LogIn size={13} />
-                                      </button>
-                                    )}
+                                        <button
+                                          type="button"
+                                          className={`icon-btn xs${isSignInTarget ? ' active' : ''}`}
+                                          title={`Re-authenticate ${p.name}`}
+                                          aria-label={`Re-authenticate ${p.name}`}
+                                          disabled={profileBusy || !runtime?.agyInstalled}
+                                          onClick={() => {
+                                            if (isSignInTarget && !runtime?.authRequired && !signInFlowActive) {
+                                              setSignInPanelOpen(false);
+                                            } else {
+                                              setSignInProfileId(p.id);
+                                              setSignInPanelOpen(true);
+                                            }
+                                          }}
+                                        >
+                                          <LogIn size={13} />
+                                        </button>
+                                      )}
+                                      {signedIn && onLogoutProfile && (
+                                        <button
+                                          type="button"
+                                          className="icon-btn xs"
+                                          title={`Sign out of ${p.name}`}
+                                          aria-label={`Sign out of ${p.name}`}
+                                          disabled={profileBusy || !runtime?.agyInstalled}
+                                          onClick={() => void handleLogoutProfile(p)}
+                                        >
+                                          <LogOut size={13} />
+                                        </button>
+                                      )}
                                     {onRenameProfile && (
                                       <button
                                         type="button"
@@ -2227,6 +2259,31 @@ export function SettingsModal({
                         </select>
                       </SettingsRow>
                       <SettingsRow
+                        label="Default agent mode"
+                        help="Default execution mode (`agentMode`) used by agy CLI/ACP when a session starts."
+                      >
+                        <select
+                          className="field-select"
+                          aria-label="Default agent mode"
+                          value={draftSettings.agentMode ?? ''}
+                          onChange={(e) => {
+                            const nextVal = e.target.value as AntigravityCliSettings['agentMode'];
+                            setDraftSettings((prev) => {
+                              const next = { ...prev };
+                              if (nextVal) next.agentMode = nextVal;
+                              else delete next.agentMode;
+                              return next;
+                            });
+                          }}
+                        >
+                          <option value="">CLI default</option>
+                          <option value="default">Ask (default)</option>
+                          <option value="accept-edits">Accept edits</option>
+                          <option value="auto">Auto</option>
+                          <option value="plan">Plan</option>
+                        </select>
+                      </SettingsRow>
+                      <SettingsRow
                         label="Verbosity"
                         help="How much detail agent responses include."
                       >
@@ -2250,7 +2307,7 @@ export function SettingsModal({
                         <div className="settings-row-text">
                           <div className="settings-row-label">Access files outside workspace</div>
                           <div className="settings-row-help">
-                            Off by default. Enable only when tasks need files outside the project folder.
+                            Off by default. Enable when tasks need files outside the workspace root (agy 1.5.16+ still applies permission checks and also supports per-session <code>additionalDirectories</code>).
                           </div>
                         </div>
                         <div className="settings-row-control">

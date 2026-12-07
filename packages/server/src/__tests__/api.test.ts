@@ -80,7 +80,7 @@ describe('Graviton HTTP API', () => {
       const rt = (await rtRes.json()) as RuntimeStatus;
       assert.equal(rt.agyInstalled, true);
       assert.equal(rt.minAgyVersion, '1.5.1');
-      assert.equal(rt.recommendedAgyVersion, '1.5.12');
+      assert.equal(rt.recommendedAgyVersion, '1.5.25');
       assert.equal(rt.settingsPath, path.join(tmpData, 'agy-profile', 'antigravity-acp', 'settings.json'));
       assert.ok(rt.availableModels.length >= 5);
 

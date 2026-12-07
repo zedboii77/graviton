@@ -5,6 +5,7 @@ import type {
   AntigravityCliSettings,
   ClientEvent,
   DirectoryBrowseResult,
+  ElicitationAnswerPayload,
   ExecutionMode,
   FileTreeNode,
   GoogleSignInStatus,
@@ -362,6 +363,16 @@ export const api = {
       method: 'POST',
       body: '{}',
     }),
+  logoutProfile: (id: string) =>
+    request<{
+      ok: boolean;
+      activeProfileId: string;
+      profiles: AccountProfileSummary[];
+      runtime: RuntimeStatus;
+    }>(`/api/agy/profiles/${encodeURIComponent(id)}/logout`, {
+      method: 'POST',
+      body: '{}',
+    }),
   deleteProfile: (id: string) =>
     request<{
       ok: boolean;
@@ -519,6 +530,18 @@ export const api = {
       {
         method: 'POST',
         body: JSON.stringify({ optionId }),
+      },
+    ),
+  resolveElicitation: (
+    sessionId: string,
+    elicitationId: string,
+    payload: ElicitationAnswerPayload,
+  ) =>
+    request<{ ok: boolean }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/elicitations/${encodeURIComponent(elicitationId)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
       },
     ),
 

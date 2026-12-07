@@ -16,6 +16,7 @@ import {
   type AntigravityCliSettings,
   type ChatWidth,
   type ContextUsage,
+  type ElicitationAnswerPayload,
   type ExecutionMode,
   type ImageAttachment,
   type McpServerDescriptor,
@@ -1698,12 +1699,62 @@ export function App() {
                   }
                 : p,
             );
-            const stillWaiting = pendingPermissions.some((p) => !p.resolved);
+            const stillWaiting =
+              pendingPermissions.some((p) => !p.resolved) ||
+              (s.pendingElicitations ?? []).some((e) => !e.resolved);
             return {
               ...prev,
               [s.id]: {
                 ...s,
                 pendingPermissions,
+                status: stillWaiting ? 'waiting_permission' : 'running',
+              },
+            };
+          });
+          break;
+        }
+        case 'elicitation:requested': {
+          setSessionsById((prev) => {
+            const s = prev[evt.sessionId];
+            const existing = s?.pendingElicitations ?? [];
+            if (!s || existing.some((e) => e.id === evt.elicitation.id)) return prev;
+            return {
+              ...prev,
+              [s.id]: {
+                ...s,
+                status: 'waiting_permission',
+                pendingElicitations: [...existing, evt.elicitation],
+              },
+            };
+          });
+          break;
+        }
+        case 'elicitation:resolved': {
+          setSessionsById((prev) => {
+            const s = prev[evt.sessionId];
+            if (!s) return prev;
+            const list = s.pendingElicitations ?? [];
+            const idx = list.findIndex((e) => e.id === evt.elicitationId);
+            if (idx < 0 || list[idx].resolved) return prev;
+            const pendingElicitations = list.map((e) =>
+              e.id === evt.elicitationId
+                ? {
+                    ...e,
+                    resolved: {
+                      action: evt.action,
+                      resolvedAt: Date.now(),
+                    },
+                  }
+                : e,
+            );
+            const stillWaiting =
+              s.pendingPermissions.some((p) => !p.resolved) ||
+              pendingElicitations.some((e) => !e.resolved);
+            return {
+              ...prev,
+              [s.id]: {
+                ...s,
+                pendingElicitations,
                 status: stillWaiting ? 'waiting_permission' : 'running',
               },
             };
@@ -3289,6 +3340,15 @@ export function App() {
     void api.resolvePermission(id, permissionId, optionId);
   }, []);
 
+  const handleResolveElicitation = useCallback(
+    async (elicitationId: string, payload: ElicitationAnswerPayload) => {
+      const id = activeSessionIdRef.current;
+      if (!id) return;
+      await api.resolveElicitation(id, elicitationId, payload);
+    },
+    [],
+  );
+
   const handleAnswerSecret = useCallback(
     async (requestId: string, payload: SecretAnswerPayload) => {
       await api.answerSecretRequest(requestId, payload);
@@ -3547,6 +3607,7 @@ export function App() {
                     onSendQueuedNow={handleSendQueuedNow}
                     onCancel={handleCancelTurn}
                     onResolvePermission={handleResolvePermission}
+                    onResolveElicitation={handleResolveElicitation}
                     pendingSecrets={activePendingSecrets}
                     onAnswerSecret={handleAnswerSecret}
                     onForgetSavedSecret={handleForgetSavedSecret}
@@ -3967,6 +4028,14 @@ export function App() {
               }}
               onActivateProfile={async (profileId) => {
                 const res = await api.activateProfile(profileId);
+                setRuntime(res.runtime);
+                if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
+                void api.getCliSettings().then(setCliSettings).catch(() => undefined);
+                void refreshExtensions(activeCwd);
+                void refreshQuota(true);
+              }}
+              onLogoutProfile={async (profileId) => {
+                const res = await api.logoutProfile(profileId);
                 setRuntime(res.runtime);
                 if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
                 void api.getCliSettings().then(setCliSettings).catch(() => undefined);

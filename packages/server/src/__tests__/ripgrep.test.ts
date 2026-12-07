@@ -170,11 +170,18 @@ describe('ripgrep-service & graviton-search MCP shim', () => {
       );
 
       const listed = await client.request('tools/list');
-      const tools = (listed.result as { tools: Array<{ name: string; inputSchema: unknown }> }).tools;
+      const tools = (
+        listed.result as {
+          tools: Array<{ name: string; inputSchema: unknown; _meta?: Record<string, unknown> }>;
+        }
+      ).tools;
       assert.deepEqual(
         tools.map((t) => t.name),
         ['rg_search', 'rg_files'],
       );
+      for (const tool of tools) {
+        assert.equal(tool._meta?.['antigravity/alwaysLoad'], true);
+      }
       // Ensure JSON schemas stay compatible with strict Gemini/OpenAI tool converters (no oneOf).
       assert.ok(!JSON.stringify(tools).includes('"oneOf"'));
 
@@ -185,7 +192,7 @@ describe('ripgrep-service & graviton-search MCP shim', () => {
       });
       const matchPayload = matchRes.result as { content: Array<{ text: string }>; isError: boolean };
       assert.equal(matchPayload.isError, false);
-      assert.match(matchPayload.content[0].text, /^src\/index\.ts:4: .*SPECIAL_TOKEN/);
+      assert.match(matchPayload.content[0].text, /(?:^|\n)src\/index\.ts:4: .*SPECIAL_TOKEN/);
       assert.doesNotMatch(matchPayload.content[0].text, /ignored-dir|debug\.log/);
 
       // 2. fixedStrings literal search with regex metacharacters

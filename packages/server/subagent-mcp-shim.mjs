@@ -15,6 +15,7 @@ const SESSION_CWD = process.env.GRAVITON_SESSION_CWD || process.cwd();
 const TOOLS = [
   {
     name: 'subagent_spawn',
+    _meta: { 'antigravity/alwaysLoad': true },
     description:
       'Spawn one or a parallel batch of persistent custom-provider agy subagent workers configured in Graviton Subagent Settings. ' +
       'Supports optional sharding via tasks[] under a base name (<name>-1..k). ' +
@@ -81,6 +82,7 @@ const TOOLS = [
   },
   {
     name: 'subagent_wait',
+    _meta: { 'antigravity/alwaysLoad': true },
     description:
       'Wait until any (mode: "any") or all (mode: "all") target workers complete their active turn. ' +
       'Single calls automatically chunk at <=110s to stay safely under MCP tool-call timeouts and return runningDetails (currentStep, toolCallCount, tokens, recentTools) alongside stillRunning names.',
@@ -110,6 +112,7 @@ const TOOLS = [
   },
   {
     name: 'subagent_inspect',
+    _meta: { 'antigravity/alwaysLoad': true },
     description:
       'Peek into a running or settled worker to inspect its recent tool calls, current step, live token usage, changed files, and latest response/reasoning tail without interrupting it.',
     inputSchema: {
@@ -133,6 +136,7 @@ const TOOLS = [
   },
   {
     name: 'subagent_message',
+    _meta: { 'antigravity/alwaysLoad': true },
     description:
       'Send a follow-up prompt to an existing waiting worker, preserving its full conversation history and worktree state. ' +
       'Set steer: true to cancel a currently running worker turn and immediately redirect it on the same session/worktree.',
@@ -170,6 +174,7 @@ const TOOLS = [
   },
   {
     name: 'subagent_board',
+    _meta: { 'antigravity/alwaysLoad': true },
     description:
       'Shared swarm coordination board and live roster status. ' +
       'Use "status" to inspect workers/presets, "read" to read notes, "post" to record shared decisions for subsequent workers, or "title" to name the swarm.',
@@ -195,6 +200,7 @@ const TOOLS = [
   },
   {
     name: 'subagent_kill',
+    _meta: { 'antigravity/alwaysLoad': true },
     description:
       'Terminate one worker or "all", closing its agy acp process and optionally cleaning up its git worktree and branch.',
     inputSchema: {

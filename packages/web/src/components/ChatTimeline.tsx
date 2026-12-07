@@ -391,6 +391,32 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
           </span>
         )}
         <span className="oc-act-meta">
+          {tool.autoReview && (
+            <span
+              className={`oc-act-autoreview ${tool.autoReview.decision ?? 'unknown'}`}
+              title={[
+                tool.autoReview.decision === 'auto_approved'
+                  ? 'Auto-reviewed: approved'
+                  : tool.autoReview.decision === 'escalated'
+                    ? 'Auto-reviewed: escalated for approval'
+                    : tool.autoReview.decision === 'denied'
+                      ? 'Auto-reviewed: denied'
+                      : 'Auto-reviewed',
+                tool.autoReview.reason,
+                tool.autoReview.model ? `Model: ${tool.autoReview.model}` : undefined,
+              ]
+                .filter(Boolean)
+                .join(' — ')}
+            >
+              {tool.autoReview.decision === 'auto_approved'
+                ? 'Auto-approved'
+                : tool.autoReview.decision === 'escalated'
+                  ? 'Escalated'
+                  : tool.autoReview.decision === 'denied'
+                    ? 'Auto-denied'
+                    : 'Reviewed'}
+            </span>
+          )}
           {tool.durationSeconds !== undefined && formatDuration(tool.durationSeconds)}
           {tool.status === 'running' && <Loader2 size={12} className="spin" />}
           {tool.status === 'done' && <Check size={12} className="oc-act-done-icon" />}
@@ -427,6 +453,12 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
                   {copied ? <Check size={12} /> : <Copy size={12} />}
                 </button>
               )}
+            </div>
+          )}
+
+          {tool.autoReview?.reason && (
+            <div className={`oc-act-autoreview-note ${tool.autoReview.decision ?? 'unknown'}`}>
+              <strong>Auto-review:</strong> {tool.autoReview.reason}
             </div>
           )}
 

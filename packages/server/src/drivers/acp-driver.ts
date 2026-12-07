@@ -1,13 +1,21 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import readline from 'node:readline';
+import { pathToFileURL } from 'node:url';
 import {
   isOpenAiModelId,
   stripOpenAiModelPrefix,
+  type AcpAvailableCommand,
+  type AcpCapabilitiesSummary,
+  type AcpElicitationRequestParams,
   type AcpInitializeResult,
   type AcpSessionNewResult,
   type AntigravityAuthMethod,
   type ContextUsage,
+  type ElicitationFieldOption,
+  type ElicitationFieldSchema,
+  type ElicitationRequest,
   type ExecutionMode,
   type JsonRpcMessage,
   type JsonRpcRequest,
@@ -15,8 +23,10 @@ import {
   type PermissionRequest,
   type PlanStep,
   type ReasoningEffort,
+  type SlashCommandDescriptor,
   type SubagentActivity,
   type TokenUsage,
+  type ToolAutoReview,
   type ToolCallItem,
 } from '@graviton/shared';
 import type { CliDriver, DriverCallbacks, DriverSessionConfig } from './types.js';
@@ -51,6 +61,15 @@ const MAX_PARAM_STRING_CHARS = 2_000;
 const TRUNCATED_PARAM_SUFFIX = '… [truncated]';
 const MAX_TOOL_PARAMS_BYTES = 8_192;
 const MAX_SECURITY_WARNING_CHARS = 512;
+const CLOSE_RPC_TIMEOUT_MS = 1_500;
+const CLOSE_RPC_UNADVERTISED_TIMEOUT_MS = 400;
+const CANCEL_SETTLE_TIMEOUT_MS = 2_000;
+const LOGOUT_RPC_TIMEOUT_MS = 5_000;
+const FORK_RPC_TIMEOUT_MS = 10_000;
+
+export interface AcpRpcError extends Error {
+  code?: number;
+}
 
 const SIGN_IN_HINT = 'Open Settings → Connection and choose "Sign in with Google".';
 const ENTERPRISE_SIGN_IN_HINT =
@@ -64,6 +83,7 @@ interface PendingRpc {
 interface AcpSessionSlot {
   proc: ChildProcessWithoutNullStreams;
   acpSessionId?: string;
+  initResult?: AcpInitializeResult;
   cwd: string;
   mode: ExecutionMode;
   usesOpenAiBridge: boolean;
@@ -72,6 +92,13 @@ interface AcpSessionSlot {
   nextId: number;
   pending: Map<number | string, PendingRpc>;
   activeCallbacks?: DriverCallbacks;
+  sessionHooks?: Pick<
+    DriverCallbacks,
+    'onModeUpdate' | 'onAvailableCommands' | 'onTitleUpdate' | 'onContextUsage'
+  >;
+  activeTurnPromise?: Promise<void>;
+  replaying?: boolean;
+  closing?: boolean;
   toolMap: Map<string, ToolCallItem>;
   subagentMap: Map<string, SubagentActivity>;
   availableModes: string[];
@@ -126,7 +153,56 @@ export function mapAntigravitySessionMode(
   if (mode === 'plan') {
     return availableModes.includes('plan') ? 'plan' : 'default';
   }
+  if (mode === 'accept-edits') {
+    return availableModes.includes('accept-edits') ? 'accept-edits' : 'default';
+  }
   return 'default';
+}
+
+export function mapWireModeToExecutionMode(modeId: string | undefined): ExecutionMode | undefined {
+  switch (modeId) {
+    case 'default':
+      return 'default';
+    case 'accept-edits':
+      return 'accept-edits';
+    case 'plan':
+      return 'plan';
+    case 'auto':
+      return 'auto';
+    default:
+      return undefined;
+  }
+}
+
+function hasAcpCapability(value: unknown): boolean {
+  return value !== undefined && value !== null && value !== false;
+}
+
+export function extractAcpCapabilitiesSummary(
+  init: AcpInitializeResult | undefined,
+): AcpCapabilitiesSummary | undefined {
+  const caps = init?.agentCapabilities;
+  if (!caps) return undefined;
+  const sess = caps.sessionCapabilities;
+  const agyMeta =
+    caps._meta?.antigravity && typeof caps._meta.antigravity === 'object'
+      ? (caps._meta.antigravity as Record<string, unknown>)
+      : undefined;
+  const authLogout = caps.auth?.logout;
+  return {
+    load: caps.loadSession === true || caps.load_session === true || hasAcpCapability(sess?.load),
+    resume: hasAcpCapability(sess?.resume),
+    close: hasAcpCapability(sess?.close),
+    fork: hasAcpCapability(sess?.fork),
+    list: hasAcpCapability(sess?.list),
+    additionalDirectories: hasAcpCapability(sess?.additionalDirectories),
+    embeddedContext: caps.promptCapabilities?.embeddedContext === true,
+    systemPromptAppend: agySupportsSystemPromptAppend(init),
+    logout: hasAcpCapability(authLogout),
+    ...(agyMeta?.autoReview !== undefined
+      ? { autoReview: hasAcpCapability(agyMeta.autoReview) }
+      : {}),
+  };
 }
 
 /** `initialize` advertises `_meta.antigravity.systemPrompt.append === true` when session setup accepts a prompt extension. */
@@ -160,8 +236,14 @@ export function chooseSessionOpenMethod(
 ): SessionOpenMethod {
   if (!hasSavedConversation) return 'session/new';
   const resume = init?.agentCapabilities?.sessionCapabilities?.resume;
-  if (resume !== undefined && resume !== null && resume !== false) return 'session/resume';
-  if (init?.agentCapabilities?.loadSession === true) return 'session/load';
+  if (hasAcpCapability(resume)) return 'session/resume';
+  if (
+    init?.agentCapabilities?.loadSession === true ||
+    init?.agentCapabilities?.load_session === true ||
+    hasAcpCapability(init?.agentCapabilities?.sessionCapabilities?.load)
+  ) {
+    return 'session/load';
+  }
   return 'session/new';
 }
 
@@ -299,43 +381,316 @@ function extractSecurityWarning(rawMeta: unknown): string | undefined {
     : trimmed;
 }
 
+/**
+ * Extracts `autoReview` metadata (agy 1.5.25+) from `_meta.antigravity.autoReview` or `_meta.autoReview`.
+ */
+export function extractAutoReviewMeta(rawMeta: unknown): ToolAutoReview | undefined {
+  if (!rawMeta || typeof rawMeta !== 'object' || Array.isArray(rawMeta)) return undefined;
+  const meta = rawMeta as Record<string, unknown>;
+  const agyMeta =
+    meta.antigravity && typeof meta.antigravity === 'object' && !Array.isArray(meta.antigravity)
+      ? (meta.antigravity as Record<string, unknown>)
+      : undefined;
+  const raw = agyMeta?.autoReview ?? meta.autoReview;
+  if (!raw) return undefined;
+
+  const mapDecision = (val: unknown): ToolAutoReview['decision'] => {
+    if (typeof val === 'boolean') return val ? 'auto_approved' : 'denied';
+    const norm = String(val ?? '').trim().toLowerCase();
+    if (
+      norm === 'auto_approved' ||
+      norm === 'auto-approved' ||
+      norm === 'auto_approve' ||
+      norm === 'approve' ||
+      norm === 'approved' ||
+      norm === 'allow' ||
+      norm === 'allowed' ||
+      norm === 'pass'
+    ) {
+      return 'auto_approved';
+    }
+    if (
+      norm === 'deny' ||
+      norm === 'denied' ||
+      norm === 'reject' ||
+      norm === 'rejected' ||
+      norm === 'block' ||
+      norm === 'blocked'
+    ) {
+      return 'denied';
+    }
+    if (
+      norm === 'escalate' ||
+      norm === 'escalated' ||
+      norm === 'ask' ||
+      norm === 'prompt' ||
+      norm === 'review' ||
+      norm === 'require_approval' ||
+      norm === 'needs_review'
+    ) {
+      return 'escalated';
+    }
+    return 'unknown';
+  };
+
+  if (typeof raw === 'string') {
+    return { decision: mapDecision(raw) };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const decision = mapDecision(obj.decision ?? obj.outcome ?? obj.verdict ?? obj.status ?? obj.approved);
+  const rawReason =
+    typeof obj.reason === 'string'
+      ? obj.reason
+      : typeof obj.explanation === 'string'
+        ? obj.explanation
+        : typeof obj.summary === 'string'
+          ? obj.summary
+          : typeof obj.message === 'string'
+            ? obj.message
+            : undefined;
+  const trimmedReason = rawReason?.trim();
+  const reason = trimmedReason
+    ? trimmedReason.length > MAX_SECURITY_WARNING_CHARS
+      ? `${trimmedReason.slice(0, MAX_SECURITY_WARNING_CHARS - 1)}…`
+      : trimmedReason
+    : undefined;
+  const trigger =
+    typeof obj.trigger === 'string' && obj.trigger.trim() ? obj.trigger.trim() : undefined;
+  const mode = typeof obj.mode === 'string' && obj.mode.trim() ? obj.mode.trim() : undefined;
+  const model =
+    typeof obj.model === 'string' && obj.model.trim()
+      ? obj.model.trim()
+      : typeof obj.reviewerModel === 'string' && obj.reviewerModel.trim()
+        ? obj.reviewerModel.trim()
+        : typeof obj.modelId === 'string' && obj.modelId.trim()
+          ? obj.modelId.trim()
+          : undefined;
+
+  return {
+    decision,
+    ...(trigger ? { trigger } : {}),
+    ...(mode ? { mode } : {}),
+    ...(reason ? { reason } : {}),
+    ...(model ? { model } : {}),
+  };
+}
+
+function extractSchemaOptions(prop: Record<string, unknown>): ElicitationFieldOption[] | undefined {
+  const options: ElicitationFieldOption[] = [];
+  if (Array.isArray(prop.enum)) {
+    const enumNames = Array.isArray(prop.enumNames) ? prop.enumNames : undefined;
+    prop.enum.forEach((val, idx) => {
+      if (typeof val === 'string' || typeof val === 'number') {
+        const label = typeof enumNames?.[idx] === 'string' ? (enumNames[idx] as string) : undefined;
+        options.push({ value: String(val), ...(label ? { label } : {}) });
+      }
+    });
+  } else if (Array.isArray(prop.oneOf) || Array.isArray(prop.anyOf)) {
+    const list = (Array.isArray(prop.oneOf) ? prop.oneOf : prop.anyOf) as unknown[];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const val = obj.const ?? (Array.isArray(obj.enum) ? obj.enum[0] : undefined);
+      if (typeof val === 'string' || typeof val === 'number') {
+        const label = typeof obj.title === 'string' ? obj.title : undefined;
+        options.push({ value: String(val), ...(label ? { label } : {}) });
+      }
+    }
+  }
+  return options.length > 0 ? options : undefined;
+}
+
+/** Converts an ACP `elicitation/create` JSON Schema into flat UI field descriptors. */
+export function parseElicitationFields(
+  requestedSchema: AcpElicitationRequestParams['requestedSchema'] | undefined,
+): ElicitationFieldSchema[] {
+  if (!requestedSchema || typeof requestedSchema !== 'object') return [];
+  const props = requestedSchema.properties;
+  if (!props || typeof props !== 'object' || Array.isArray(props)) return [];
+  const requiredSet = new Set(
+    Array.isArray(requestedSchema.required)
+      ? requestedSchema.required.filter((k): k is string => typeof k === 'string')
+      : [],
+  );
+
+  const fields: ElicitationFieldSchema[] = [];
+  for (const [name, rawProp] of Object.entries(props)) {
+    if (!rawProp || typeof rawProp !== 'object' || Array.isArray(rawProp)) continue;
+    const prop = rawProp as Record<string, unknown>;
+    const rawType = typeof prop.type === 'string' ? prop.type.toLowerCase() : 'string';
+    const title = typeof prop.title === 'string' && prop.title.trim() ? prop.title.trim() : undefined;
+    const description =
+      typeof prop.description === 'string' && prop.description.trim()
+        ? prop.description.trim()
+        : undefined;
+
+    let type: ElicitationFieldSchema['type'] = 'string';
+    let options: ElicitationFieldOption[] | undefined;
+    let multiSelect = false;
+
+    if (rawType === 'boolean') {
+      type = 'boolean';
+    } else if (rawType === 'integer') {
+      type = 'integer';
+    } else if (rawType === 'number') {
+      type = 'number';
+    } else if (rawType === 'array') {
+      const items =
+        prop.items && typeof prop.items === 'object' && !Array.isArray(prop.items)
+          ? (prop.items as Record<string, unknown>)
+          : undefined;
+      options = items ? extractSchemaOptions(items) : undefined;
+      type = 'array';
+      multiSelect = true;
+    } else {
+      options = extractSchemaOptions(prop);
+      type = 'string';
+    }
+
+    fields.push({
+      name,
+      type,
+      ...(title ? { title } : {}),
+      ...(description ? { description } : {}),
+      required: requiredSet.has(name),
+      ...(prop.default !== undefined ? { defaultValue: prop.default } : {}),
+      ...(options ? { options } : {}),
+      ...(multiSelect ? { multiSelect: true } : {}),
+      ...(typeof prop.format === 'string' ? { format: prop.format } : {}),
+      ...(typeof prop.minLength === 'number' ? { minLength: prop.minLength } : {}),
+      ...(typeof prop.maxLength === 'number' ? { maxLength: prop.maxLength } : {}),
+      ...(typeof prop.minimum === 'number' ? { minimum: prop.minimum } : {}),
+      ...(typeof prop.maximum === 'number' ? { maximum: prop.maximum } : {}),
+    });
+  }
+  return fields;
+}
+
+function parseAvailableCommands(rawCommands: unknown): SlashCommandDescriptor[] {
+  if (!Array.isArray(rawCommands)) return [];
+  const seen = new Set<string>();
+  const out: SlashCommandDescriptor[] = [];
+  for (const item of rawCommands as AcpAvailableCommand[]) {
+    if (!item || typeof item !== 'object' || typeof item.name !== 'string') continue;
+    const cleanName = item.name.trim().replace(/^\/+/, '');
+    if (!cleanName) continue;
+    const fullName = `/${cleanName}`;
+    if (seen.has(fullName)) continue;
+    seen.add(fullName);
+    const hint =
+      item.input && typeof item.input === 'object' && typeof item.input.hint === 'string'
+        ? item.input.hint.trim() || undefined
+        : undefined;
+    out.push({
+      command: fullName,
+      category: 'Tools & Tasks',
+      description:
+        typeof item.description === 'string' && item.description.trim()
+          ? item.description.trim()
+          : 'ACP session command',
+      ...(hint ? { argsHint: hint } : {}),
+    });
+  }
+  return out;
+}
+
+function makeRpcError(code: number, message: string): AcpRpcError {
+  const err = new Error(message) as AcpRpcError;
+  err.code = code;
+  return err;
+}
+
 export function formatAcpRpcError(
   code: number,
   message: string,
   authMethod: AntigravityAuthMethod = 'oauth-personal',
-): Error {
+): AcpRpcError {
   const upper = message.toUpperCase();
   const usesBrowser = authMethod === 'oauth-personal' || authMethod === 'oauth-business';
   const hint = authMethod === 'oauth-business' ? ENTERPRISE_SIGN_IN_HINT : SIGN_IN_HINT;
   if (upper.includes('SUBSCRIPTION_REQUIRED')) {
-    return new Error(
+    return makeRpcError(
+      code,
       usesBrowser
         ? `This Google account has no eligible Antigravity subscription or quota (SUBSCRIPTION_REQUIRED). Check your plan, or sign in with a different account. ${hint}`
         : 'Antigravity reports that this account has no eligible subscription or quota (SUBSCRIPTION_REQUIRED). Check the plan behind your API key or Google Cloud project.',
     );
   }
+  if (
+    upper.includes('INSUFFICIENT_CREDITS') ||
+    upper.includes('PREPAID') ||
+    upper.includes('WALLET') ||
+    upper.includes('OUT OF CREDITS') ||
+    upper.includes('AI CREDITS') ||
+    upper.includes('CREDIT_BALANCE') ||
+    upper.includes('CREDIT BALANCE')
+  ) {
+    return makeRpcError(
+      code,
+      `Insufficient prepaid / organization AI credits (${message}). Add credits or enable overage billing in your Google Cloud / Antigravity account, or switch profiles in Settings → Connection.`,
+    );
+  }
+  if (
+    (upper.includes('5H') ||
+      upper.includes('5-HOUR') ||
+      upper.includes('5 HOUR') ||
+      upper.includes('FIVE HOUR') ||
+      upper.includes('ROLLING')) &&
+    (upper.includes('LIMIT') || upper.includes('QUOTA') || upper.includes('EXHAUSTED') || upper.includes('WINDOW'))
+  ) {
+    return makeRpcError(
+      code,
+      authMethod === 'oauth-personal'
+        ? `5-hour rolling quota limit reached (${message}). Wait for the rolling window to reset, enable AI credit overages in Settings → Agent & tools, or switch profiles in Settings → Connection.`
+        : `5-hour rolling quota limit reached (${message}). Wait for the rolling window to reset or check billing in Settings → Connection.`,
+    );
+  }
   if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('QUOTA_EXCEEDED')) {
-    return new Error(
+    return makeRpcError(
+      code,
       authMethod === 'oauth-personal'
         ? `Account quota reached (${message}). Enable AI credit overages in Settings → Agent & tools, switch to another signed-in profile in Settings → Connection, or use a Gemini API key / Pay As You Go.`
         : `Quota or rate limit reached (${message}). Wait for the window to reset or check billing in Settings → Connection.`,
     );
   }
+  if (
+    upper.includes('403') ||
+    upper.includes('FORBIDDEN') ||
+    upper.includes('PERMISSION_DENIED') ||
+    upper.includes('ACCOUNT_SUSPENDED') ||
+    upper.includes('BILLING_DISABLED')
+  ) {
+    return makeRpcError(
+      code,
+      usesBrowser
+        ? `Account access or billing error (403 Forbidden: ${message}). Verify your Antigravity account standing, organization policy, or billing status, or re-sign in via Settings → Connection.`
+        : `Access or billing error (403 Forbidden: ${message}). Check API key permissions, IAM roles, and Google Cloud billing status in Settings → Connection.`,
+    );
+  }
   if (code === -32000) {
-    return new Error(
+    return makeRpcError(
+      code,
       usesBrowser
         ? `Antigravity is not signed in. ${hint}`
         : 'Antigravity rejected the configured credentials. Check the API key or Google Cloud settings in Settings → Connection.',
     );
   }
+  if (code === -32002) {
+    return makeRpcError(
+      code,
+      `ACP session is no longer active on the backend (${message}). Graviton will start a fresh ACP session on retry.`,
+    );
+  }
   if (code === -32603 && message.includes('No browser is available here')) {
-    return new Error(
+    return makeRpcError(
+      code,
       authMethod === 'oauth-business'
         ? `agy could not open a browser on this server to sign in. ${hint}`
         : `agy could not open a browser on this server to sign in. ${SIGN_IN_HINT} You will get a link to open on any device.`,
     );
   }
-  return new Error(`${message} (code ${code})`);
+  return makeRpcError(code, `${message} (code ${code})`);
 }
 
 function inferToolKind(name: string): ToolCallItem['kind'] {
@@ -422,9 +777,10 @@ function mapToolStatus(raw?: string): ToolCallItem['status'] {
   }
 }
 
-function extractDiffFromAcpContent(content: unknown): string | undefined {
+export function extractDiffFromAcpContent(content: unknown): string | undefined {
   if (!Array.isArray(content)) return undefined;
-  const parts: string[] = [];
+  const order: string[] = [];
+  const byPath = new Map<string, string[]>();
   for (const item of content) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
@@ -433,10 +789,20 @@ function extractDiffFromAcpContent(content: unknown): string | undefined {
       const newText = typeof obj.newText === 'string' ? obj.newText : '';
       const oldLines = oldText ? oldText.split('\n').map((l) => `-${l}`).join('\n') : '';
       const newLines = newText ? newText.split('\n').map((l) => `+${l}`).join('\n') : '';
-      parts.push(`--- a/${obj.path}\n+++ b/${obj.path}\n@@ -1 +1 @@\n${oldLines}${oldLines && newLines ? '\n' : ''}${newLines}`);
+      const hunk = `@@ -1 +1 @@\n${oldLines}${oldLines && newLines ? '\n' : ''}${newLines}`;
+      let list = byPath.get(obj.path);
+      if (!list) {
+        list = [];
+        byPath.set(obj.path, list);
+        order.push(obj.path);
+      }
+      list.push(hunk);
     }
   }
-  return parts.length > 0 ? parts.join('\n') : undefined;
+  if (order.length === 0) return undefined;
+  return order
+    .map((filePath) => `--- a/${filePath}\n+++ b/${filePath}\n${byPath.get(filePath)!.join('\n')}`)
+    .join('\n');
 }
 
 /**
@@ -631,7 +997,7 @@ export class AcpCliDriver implements CliDriver {
     const existing = this.slots.get(config.sessionId);
     if (existing && !existing.closed) {
       if (existing.usesOpenAiBridge === usesOpenAiBridge) {
-        existing.activeCallbacks = callbacks;
+        existing.sessionHooks = callbacks;
         return existing;
       }
       // Provider changed between primary account and OpenAI-compatible bridge: recycle slot cleanly.
@@ -696,7 +1062,9 @@ export class AcpCliDriver implements CliDriver {
       currentEffort: config.effort,
       nextId: 1,
       pending: new Map(),
-      activeCallbacks: callbacks,
+      // Do not bind activeCallbacks until sendPrompt dispatches session/prompt,
+      // so session/load replay and startup notifications cannot leak into a turn.
+      sessionHooks: callbacks,
       toolMap: new Map(),
       subagentMap: new Map(),
       availableModes: [],
@@ -758,9 +1126,11 @@ export class AcpCliDriver implements CliDriver {
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
+        elicitation: { form: {} },
       },
     })) as AcpInitializeResult;
 
+    slot.initResult = initResult;
     slot.initialized = true;
 
     // The configured method is authoritative: agy accepts methods (API key, Vertex) it does not list.
@@ -770,9 +1140,19 @@ export class AcpCliDriver implements CliDriver {
 
     const sessionMeta = agySessionMeta(initResult, config.systemPromptAppend);
     const mcpServers = this.options.getSessionMcpServers?.(config.sessionId, config.cwd) ?? [];
+    const supportsAdditionalDirs = hasAcpCapability(
+      initResult.agentCapabilities?.sessionCapabilities?.additionalDirectories,
+    );
+    const additionalDirs =
+      supportsAdditionalDirs &&
+      Array.isArray(config.additionalDirectories) &&
+      config.additionalDirectories.length > 0
+        ? config.additionalDirectories
+        : undefined;
     const baseSessionParams = {
       cwd: config.cwd,
       mcpServers,
+      ...(additionalDirs ? { additionalDirectories: additionalDirs } : {}),
     };
     const newSessionParams = {
       ...baseSessionParams,
@@ -782,6 +1162,9 @@ export class AcpCliDriver implements CliDriver {
     let sessionResult: AcpSessionNewResult | undefined;
     const openMethod = chooseSessionOpenMethod(initResult, Boolean(config.cliConversationId));
     if (openMethod !== 'session/new' && config.cliConversationId) {
+      if (openMethod === 'session/load') {
+        slot.replaying = true;
+      }
       try {
         // Do not re-send `_meta.antigravity.systemPrompt.append` on resume/load: agy persists the
         // initial append on the conversation and appends again on top of it, causing duplicates.
@@ -794,6 +1177,8 @@ export class AcpCliDriver implements CliDriver {
         // A conversation agy no longer has falls back to a fresh one; auth failures surface as-is.
         if (slot.closed) throw err;
         sessionResult = undefined;
+      } finally {
+        slot.replaying = false;
       }
     }
     if (!sessionResult && !slot.acpSessionId) {
@@ -1014,6 +1399,14 @@ export class AcpCliDriver implements CliDriver {
             : undefined;
       const toolCallId = typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : undefined;
       const isUserInput = typeof toolCallId === 'string' && toolCallId.startsWith('interaction_');
+      const autoReview =
+        extractAutoReviewMeta(params._meta) ?? extractAutoReviewMeta(toolCall._meta);
+
+      // Never auto-approve or prompt while replaying history or when no turn is active.
+      if (slot.replaying || !slot.activeCallbacks) {
+        this.sendResponse(slot, req.id, { outcome: { outcome: 'cancelled' } });
+        return;
+      }
 
       // Turbo mode: auto-approve tool permission requests without prompting (never auto-answer user questions).
       if (slot.mode === 'turbo' && !isUserInput) {
@@ -1047,14 +1440,10 @@ export class AcpCliDriver implements CliDriver {
         filePath,
         diffPreview: truncateToolDiff(extractDiffFromAcpContent(toolCall.content)),
         ...(isUserInput ? { isUserInput: true } : {}),
+        ...(autoReview ? { autoReview } : {}),
         options,
         createdAt: Date.now(),
       };
-
-      if (!slot.activeCallbacks) {
-        this.sendResponse(slot, req.id, { outcome: { outcome: 'cancelled' } });
-        return;
-      }
 
       try {
         const decision = await slot.activeCallbacks.onPermissionRequest(permissionReq);
@@ -1066,6 +1455,41 @@ export class AcpCliDriver implements CliDriver {
         });
       } catch {
         this.sendResponse(slot, req.id, { outcome: { outcome: 'cancelled' } });
+      }
+      return;
+    }
+
+    if (req.method === 'elicitation/create') {
+      if (slot.replaying || !slot.activeCallbacks?.onElicitationRequest) {
+        this.sendResponse(slot, req.id, { action: 'cancel' });
+        return;
+      }
+      const params = (req.params ?? {}) as unknown as Partial<AcpElicitationRequestParams>;
+      const mode: ElicitationRequest['mode'] = params.mode === 'url' ? 'url' : 'form';
+      const elicitationReq: ElicitationRequest = {
+        id: randomUUID(),
+        sessionId,
+        ...(typeof params.elicitationId === 'string' && params.elicitationId
+          ? { elicitationId: params.elicitationId }
+          : {}),
+        mode,
+        message:
+          typeof params.message === 'string' && params.message.trim()
+            ? params.message.trim()
+            : 'Additional information is needed to continue.',
+        ...(typeof params.url === 'string' && params.url.trim() ? { url: params.url.trim() } : {}),
+        fields: parseElicitationFields(params.requestedSchema),
+        createdAt: Date.now(),
+      };
+
+      try {
+        const answer = await slot.activeCallbacks.onElicitationRequest(elicitationReq);
+        this.sendResponse(slot, req.id, {
+          action: answer.action,
+          ...(answer.action === 'accept' && answer.content ? { content: answer.content } : {}),
+        });
+      } catch {
+        this.sendResponse(slot, req.id, { action: 'cancel' });
       }
       return;
     }
@@ -1116,11 +1540,60 @@ export class AcpCliDriver implements CliDriver {
     method: string,
     params: Record<string, unknown>,
   ): void {
-    const callbacks = slot.activeCallbacks;
-    if (!callbacks || method !== 'session/update') return;
+    if (method !== 'session/update') return;
 
     const update = (params.update ?? params) as Record<string, unknown>;
     const updateType = String(update.sessionUpdate ?? update.type ?? '');
+    const sessionHooks = slot.activeCallbacks ?? slot.sessionHooks;
+
+    // Session-level updates remain valid outside an active prompt turn and during session/load setup.
+    if (updateType === 'config_option_update' && Array.isArray(update.configOptions)) {
+      slot.configOptions = update.configOptions as AcpConfigOptionEntry[];
+      if (!slot.usesOpenAiBridge) {
+        const discovery = parseAcpModels({
+          sessionId: slot.acpSessionId ?? '',
+          configOptions: slot.configOptions,
+          ...(slot.sessionModels ? { models: slot.sessionModels } : {}),
+        });
+        if (discovery.models.length > 0) {
+          this.options.onAccountModels?.({ ...discovery, fromConfigUpdate: true });
+        }
+      }
+      return;
+    }
+
+    if (updateType === 'current_mode_update') {
+      const modeId =
+        typeof update.currentModeId === 'string'
+          ? update.currentModeId
+          : typeof update.modeId === 'string'
+            ? update.modeId
+            : undefined;
+      const mapped = mapWireModeToExecutionMode(modeId);
+      if (mapped) {
+        // Turbo is a client-side auto-approve overlay on wire mode 'default'; don't clobber it.
+        if (!(slot.mode === 'turbo' && mapped === 'default')) {
+          slot.mode = mapped;
+          sessionHooks?.onModeUpdate?.(mapped);
+        }
+      }
+      return;
+    }
+
+    if (updateType === 'available_commands_update') {
+      const commands = parseAvailableCommands(update.availableCommands ?? update.commands);
+      sessionHooks?.onAvailableCommands?.(commands);
+      return;
+    }
+
+    if (updateType === 'session_info_update' && typeof update.title === 'string') {
+      sessionHooks?.onTitleUpdate?.(update.title);
+      return;
+    }
+
+    // Turn-scoped updates: ignore during session/load replay or when no turn is active.
+    const callbacks = slot.activeCallbacks;
+    if (!callbacks || slot.replaying) return;
 
     // Mid-turn usage: agents may attach `usage` (per-message/per-step token counts) and/or a
     // context occupancy to any session update. Forward it immediately so the UI can update live.
@@ -1159,6 +1632,7 @@ export class AcpCliDriver implements CliDriver {
       const filePath = extractToolFilePath(update, rawParameters) ?? prev?.filePath;
       const rawOutput = outputText || extractRawOutputText(update.rawOutput);
       const output = rawOutput !== undefined ? truncateToolOutput(rawOutput) : prev?.output;
+      const autoReview = extractAutoReviewMeta(update._meta) ?? prev?.autoReview;
 
       const tool: ToolCallItem = {
         id,
@@ -1170,6 +1644,7 @@ export class AcpCliDriver implements CliDriver {
         parameters,
         output,
         diff,
+        ...(autoReview ? { autoReview } : {}),
         startedAt,
         finishedAt,
         durationSeconds: finishedAt ? (finishedAt - startedAt) / 1000 : undefined,
@@ -1239,24 +1714,65 @@ export class AcpCliDriver implements CliDriver {
       }
       return;
     }
-    if (updateType === 'config_option_update' && Array.isArray(update.configOptions)) {
-      slot.configOptions = update.configOptions as AcpConfigOptionEntry[];
-      if (!slot.usesOpenAiBridge) {
-        const discovery = parseAcpModels({
-          sessionId: slot.acpSessionId ?? '',
-          configOptions: slot.configOptions,
-          ...(slot.sessionModels ? { models: slot.sessionModels } : {}),
-        });
-        if (discovery.models.length > 0) {
-          this.options.onAccountModels?.(discovery);
-        }
-      }
-      return;
-    }
+  }
 
-    if (updateType === 'session_info_update' && typeof update.title === 'string') {
-      callbacks.onTitleUpdate?.(update.title);
+  private buildPromptBlocks(
+    config: DriverSessionConfig,
+    prompt: string,
+    attachments: string[] | undefined,
+    supportsEmbeddedContext: boolean,
+  ): Array<Record<string, unknown>> {
+    const blocks: Array<Record<string, unknown>> = [{ type: 'text', text: prompt }];
+    if (config.quotes && config.quotes.length > 0) {
+      for (const q of config.quotes) {
+        if (supportsEmbeddedContext && q.kind === 'file' && q.filePath) {
+          const absPath = path.isAbsolute(q.filePath)
+            ? q.filePath
+            : path.resolve(config.cwd, q.filePath);
+          const baseUri = pathToFileURL(absPath).href;
+          const uri = q.lineRange ? `${baseUri}#L${q.lineRange}` : baseUri;
+          blocks.push({
+            type: 'resource',
+            resource: {
+              uri,
+              mimeType: 'text/plain',
+              text: q.text,
+            },
+          });
+          continue;
+        }
+        const loc = q.filePath
+          ? `${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`
+          : q.source;
+        const backtickRuns = q.text.match(/`+/g);
+        const maxRun = backtickRuns ? Math.max(...backtickRuns.map((m) => m.length)) : 0;
+        const fence = '`'.repeat(Math.max(3, maxRun + 1));
+        blocks.push({
+          type: 'text',
+          text: `\n\nContext from \`${loc}\`:\n${fence}\n${q.text}\n${fence}`,
+        });
+      }
     }
+    if (attachments && attachments.length > 0) {
+      for (const relPath of attachments) {
+        const absPath = path.isAbsolute(relPath) ? relPath : path.resolve(config.cwd, relPath);
+        blocks.push({
+          type: 'resource_link',
+          uri: pathToFileURL(absPath).href,
+          name: relPath,
+        });
+      }
+    }
+    if (config.images && config.images.length > 0) {
+      for (const img of config.images) {
+        blocks.push({
+          type: 'image',
+          mimeType: img.mimeType,
+          data: img.dataBase64,
+        });
+      }
+    }
+    return blocks;
   }
 
   async sendPrompt(
@@ -1266,6 +1782,12 @@ export class AcpCliDriver implements CliDriver {
     callbacks: DriverCallbacks,
   ): Promise<void> {
     const startedAt = Date.now();
+    let activeSlot: AcpSessionSlot | undefined;
+    let resolveTurnDone!: () => void;
+    const turnDone = new Promise<void>((resolve) => {
+      resolveTurnDone = resolve;
+    });
+
     try {
       const { usesOpenAiBridge } = this.resolveSessionAuth(config.model);
       if (usesOpenAiBridge) {
@@ -1274,48 +1796,51 @@ export class AcpCliDriver implements CliDriver {
           effort: config.effort,
         });
       }
-      const slot = await this.ensureSlot(config, callbacks);
-      slot.toolMap.clear();
-      slot.subagentMap.clear();
 
-      const blocks: Array<Record<string, unknown>> = [{ type: 'text', text: prompt }];
-      if (config.quotes && config.quotes.length > 0) {
-        for (const q of config.quotes) {
-          const loc = q.filePath
-            ? `${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`
-            : q.source;
-          const backtickRuns = q.text.match(/`+/g);
-          const maxRun = backtickRuns ? Math.max(...backtickRuns.map((m) => m.length)) : 0;
-          const fence = '`'.repeat(Math.max(3, maxRun + 1));
-          blocks.push({
-            type: 'text',
-            text: `\n\nContext from \`${loc}\`:\n${fence}\n${q.text}\n${fence}`,
-          });
-        }
-      }
-      if (attachments && attachments.length > 0) {
-        for (const relPath of attachments) {
-          blocks.push({
-            type: 'resource_link',
-            uri: `file://${config.cwd}/${relPath}`,
-            name: relPath,
-          });
-        }
-      }
-      if (config.images && config.images.length > 0) {
-        for (const img of config.images) {
-          blocks.push({
-            type: 'image',
-            mimeType: img.mimeType,
-            data: img.dataBase64,
-          });
-        }
-      }
+      const dispatchPrompt = async (
+        promptConfig: DriverSessionConfig,
+      ): Promise<{ slot: AcpSessionSlot; result: Record<string, unknown> | undefined }> => {
+        const slot = await this.ensureSlot(promptConfig, callbacks);
+        activeSlot = slot;
+        slot.toolMap.clear();
+        slot.subagentMap.clear();
+        slot.activeCallbacks = callbacks;
+        slot.activeTurnPromise = turnDone;
 
-      const result = (await this.sendRpc(slot, 'session/prompt', {
-        sessionId: slot.acpSessionId,
-        prompt: blocks,
-      })) as Record<string, unknown> | undefined;
+        const supportsEmbeddedContext =
+          slot.initResult?.agentCapabilities?.promptCapabilities?.embeddedContext === true;
+        const blocks = this.buildPromptBlocks(
+          promptConfig,
+          prompt,
+          attachments,
+          supportsEmbeddedContext,
+        );
+
+        const result = (await this.sendRpc(slot, 'session/prompt', {
+          sessionId: slot.acpSessionId,
+          prompt: blocks,
+        })) as Record<string, unknown> | undefined;
+        return { slot, result };
+      };
+
+      let result: Record<string, unknown> | undefined;
+      let slot: AcpSessionSlot;
+      try {
+        const dispatched = await dispatchPrompt(config);
+        slot = dispatched.slot;
+        result = dispatched.result;
+      } catch (err) {
+        const rpcCode = (err as AcpRpcError | undefined)?.code;
+        if (rpcCode === -32002) {
+          // Stale or evaporated ACP session mid-conversation: recycle slot and retry once fresh.
+          await this.closeSession(config.sessionId);
+          const retried = await dispatchPrompt({ ...config, cliConversationId: undefined });
+          slot = retried.slot;
+          result = retried.result;
+        } else {
+          throw err;
+        }
+      }
 
       const stopReason = String(result?.stopReason ?? 'end_turn');
       const rawUsage = result?.usage as Record<string, unknown> | undefined;
@@ -1353,6 +1878,16 @@ export class AcpCliDriver implements CliDriver {
         error: err instanceof Error ? err.message : String(err),
         durationSeconds: (Date.now() - startedAt) / 1000,
       });
+    } finally {
+      if (activeSlot) {
+        if (activeSlot.activeCallbacks === callbacks) {
+          activeSlot.activeCallbacks = undefined;
+        }
+        if (activeSlot.activeTurnPromise === turnDone) {
+          activeSlot.activeTurnPromise = undefined;
+        }
+      }
+      resolveTurnDone();
     }
   }
 
@@ -1368,8 +1903,210 @@ export class AcpCliDriver implements CliDriver {
   async cancelTurn(sessionId: string): Promise<void> {
     const slot = this.slots.get(sessionId);
     if (!slot || slot.closed || !slot.acpSessionId) return;
+    const inflight = slot.activeTurnPromise;
     this.sendNotification(slot, 'session/cancel', {
       sessionId: slot.acpSessionId,
+    });
+    if (inflight) {
+      await Promise.race([
+        inflight.catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, CANCEL_SETTLE_TIMEOUT_MS)),
+      ]);
+    }
+  }
+
+  async forkSession(config: {
+    sourceSessionId: string;
+    sourceCliConversationId: string;
+    newSessionId: string;
+    cwd: string;
+    model: string;
+    effort: ReasoningEffort;
+    mode: ExecutionMode;
+    additionalDirectories?: string[];
+  }): Promise<{
+    cliConversationId: string;
+    mode?: ExecutionMode;
+    model?: string;
+    effort?: ReasoningEffort;
+  } | null> {
+    const mcpServers = this.options.getSessionMcpServers?.(config.newSessionId, config.cwd) ?? [];
+
+    // Fast path: reuse an open live slot for the source session if it advertises session/fork.
+    const existing = this.slots.get(config.sourceSessionId);
+    if (
+      existing &&
+      !existing.closed &&
+      hasAcpCapability(existing.initResult?.agentCapabilities?.sessionCapabilities?.fork)
+    ) {
+      const supportsAdditionalDirs = hasAcpCapability(
+        existing.initResult?.agentCapabilities?.sessionCapabilities?.additionalDirectories,
+      );
+      const additionalDirs =
+        supportsAdditionalDirs && config.additionalDirectories?.length
+          ? config.additionalDirectories
+          : undefined;
+      try {
+        const res = (await Promise.race([
+          this.sendRpc(existing, 'session/fork', {
+            sessionId: config.sourceCliConversationId,
+            cwd: config.cwd,
+            mcpServers,
+            ...(additionalDirs ? { additionalDirectories: additionalDirs } : {}),
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('session/fork timed out')), FORK_RPC_TIMEOUT_MS),
+          ),
+        ])) as AcpSessionNewResult | undefined;
+        if (res?.sessionId) {
+          // Close the newly created handle in the source process so memory is released;
+          // the forked conversation stays persisted on disk for session/resume on first turn.
+          if (hasAcpCapability(existing.initResult?.agentCapabilities?.sessionCapabilities?.close)) {
+            await Promise.race([
+              this.sendRpc(existing, 'session/close', { sessionId: res.sessionId }).catch(
+                () => undefined,
+              ),
+              new Promise<void>((resolve) => setTimeout(resolve, CLOSE_RPC_TIMEOUT_MS)),
+            ]);
+          }
+          const mappedMode = mapWireModeToExecutionMode(res.modes?.currentModeId);
+          return {
+            cliConversationId: res.sessionId,
+            ...(mappedMode ? { mode: mappedMode } : {}),
+          };
+        }
+      } catch {
+        return null;
+      }
+    }
+
+    // Fallback path: spawn a short-lived ACP process to execute session/fork cleanly.
+    const { baseAuth, auth, usesOpenAiBridge } = this.resolveSessionAuth(config.model);
+    if (agyAuthConfigIssue(auth)) return null;
+    const baseEnv = this.options.baseEnv ?? process.env;
+    const primaryProfileDir =
+      typeof this.options.profileDir === 'function' ? this.options.profileDir() : this.options.profileDir;
+    const useDedicatedOpenAiProfile =
+      usesOpenAiBridge &&
+      baseAuth.authMethod !== 'openai-compatible' &&
+      Boolean(this.options.openaiProfileDir);
+    const rawProfileDir = useDedicatedOpenAiProfile ? this.options.openaiProfileDir! : primaryProfileDir;
+    const profile = resolveAgyProfile(rawProfileDir, baseEnv);
+    await prepareAgyProfile({ profile, auth, userHome: this.options.userHome });
+
+    const bridgeBaseUrl = usesOpenAiBridge
+      ? this.options.getSessionBridgeBaseUrl?.(config.newSessionId)
+      : undefined;
+    const spawnEnv = buildAgySpawnEnv(baseEnv, profile, auth, bridgeBaseUrl);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let forkResult: { cliConversationId: string; mode?: ExecutionMode } | null = null;
+      let initCaps: AcpInitializeResult | undefined;
+
+      const proc = spawn(this.agyBin, buildAcpArgs(profile), {
+        cwd: config.cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        shell: false,
+        env: spawnEnv,
+      });
+
+      const finish = (value: { cliConversationId: string; mode?: ExecutionMode } | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          proc.stdin.end();
+          proc.kill('SIGTERM');
+        } catch {
+          // already exited
+        }
+        resolve(value);
+      };
+
+      const timer = setTimeout(() => finish(forkResult), FORK_RPC_TIMEOUT_MS);
+      proc.stderr.resume();
+
+      const send = (id: number, method: string, params?: Record<string, unknown>) => {
+        if (settled) return;
+        try {
+          proc.stdin.write(
+            `${JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) })}\n`,
+          );
+        } catch {
+          finish(forkResult);
+        }
+      };
+
+      const rl = readline.createInterface({ input: proc.stdout });
+      rl.on('line', (line) => {
+        const trimmed = line.trim();
+        if (!trimmed || settled) return;
+        if (trimmed.startsWith(AUTH_STDOUT_PREFIX)) {
+          finish(null);
+          return;
+        }
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(trimmed) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (!('id' in msg) || 'method' in msg) return;
+        if ('error' in msg && msg.error) {
+          finish(forkResult);
+          return;
+        }
+        if (msg.id === 1) {
+          initCaps = msg.result as AcpInitializeResult | undefined;
+          if (!hasAcpCapability(initCaps?.agentCapabilities?.sessionCapabilities?.fork)) {
+            finish(null);
+            return;
+          }
+          send(2, 'authenticate', { methodId: resolveAgyWireAuthMethod(auth.authMethod) });
+        } else if (msg.id === 2) {
+          const supportsAdditionalDirs = hasAcpCapability(
+            initCaps?.agentCapabilities?.sessionCapabilities?.additionalDirectories,
+          );
+          const additionalDirs =
+            supportsAdditionalDirs && config.additionalDirectories?.length
+              ? config.additionalDirectories
+              : undefined;
+          send(3, 'session/fork', {
+            sessionId: config.sourceCliConversationId,
+            cwd: config.cwd,
+            mcpServers,
+            ...(additionalDirs ? { additionalDirectories: additionalDirs } : {}),
+          });
+        } else if (msg.id === 3) {
+          const res = msg.result as AcpSessionNewResult | undefined;
+          if (!res?.sessionId) {
+            finish(null);
+            return;
+          }
+          const mappedMode = mapWireModeToExecutionMode(res.modes?.currentModeId);
+          forkResult = {
+            cliConversationId: res.sessionId,
+            ...(mappedMode ? { mode: mappedMode } : {}),
+          };
+          send(4, 'session/close', { sessionId: res.sessionId });
+          setTimeout(() => finish(forkResult), CLOSE_RPC_TIMEOUT_MS);
+        } else if (msg.id === 4) {
+          finish(forkResult);
+        }
+      });
+
+      proc.on('error', () => finish(forkResult));
+      proc.on('exit', () => finish(forkResult));
+
+      send(1, 'initialize', {
+        protocolVersion: 1,
+        clientInfo: { name: 'graviton', title: 'Graviton', version: SERVER_VERSION },
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+        },
+      });
     });
   }
 
@@ -1377,20 +2114,180 @@ export class AcpCliDriver implements CliDriver {
     this.options.onSessionClosed?.(sessionId);
     const slot = this.slots.get(sessionId);
     if (!slot) return;
-    slot.closed = true;
+    this.slots.delete(sessionId);
+    if (slot.closing) return;
+    slot.closing = true;
+    slot.activeCallbacks = undefined;
     try {
-      if (slot.acpSessionId) {
-        this.sendNotification(slot, 'session/close', { sessionId: slot.acpSessionId });
+      if (!slot.closed && slot.acpSessionId) {
+        const closeAdvertised = hasAcpCapability(
+          slot.initResult?.agentCapabilities?.sessionCapabilities?.close,
+        );
+        const timeoutMs = closeAdvertised
+          ? CLOSE_RPC_TIMEOUT_MS
+          : CLOSE_RPC_UNADVERTISED_TIMEOUT_MS;
+        await Promise.race([
+          this.sendRpc(slot, 'session/close', { sessionId: slot.acpSessionId }).catch(
+            () => undefined,
+          ),
+          new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+        ]);
       }
+    } catch {
+      // ignore close RPC errors
+    }
+    slot.closed = true;
+    for (const [, pending] of slot.pending) {
+      pending.reject(new Error('ACP session closed'));
+    }
+    slot.pending.clear();
+    try {
+      const waitExit =
+        slot.proc.exitCode === null && slot.proc.signalCode === null
+          ? new Promise<void>((resolve) => {
+              const onExit = () => {
+                clearTimeout(exitTimer);
+                resolve();
+              };
+              const exitTimer = setTimeout(() => {
+                slot.proc.off('exit', onExit);
+                slot.proc.off('close', onExit);
+                resolve();
+              }, 500);
+              slot.proc.once('exit', onExit);
+              slot.proc.once('close', onExit);
+            })
+          : undefined;
       slot.proc.stdin.end();
       slot.proc.kill('SIGTERM');
+      if (waitExit) {
+        await waitExit;
+      }
     } catch {
       // ignore cleanup errors
     }
-    this.slots.delete(sessionId);
   }
 
   async dispose(): Promise<void> {
     await Promise.all([...this.slots.keys()].map((id) => this.closeSession(id)));
   }
+}
+
+/**
+ * Invokes the native ACP `logout` JSON-RPC request (`method: "logout"`, introduced in agy 1.5.16+)
+ * against a specific isolated profile directory.
+ */
+export async function runAcpLogout(input: {
+  agyBin: string;
+  profileDir: string;
+  auth: AgyAuthConfig;
+  cwd: string;
+  userHome?: string;
+  baseEnv?: NodeJS.ProcessEnv;
+}): Promise<{ ok: boolean; unsupported?: boolean; error?: string }> {
+  const baseEnv = input.baseEnv ?? process.env;
+  const profile = resolveAgyProfile(input.profileDir, baseEnv);
+  await prepareAgyProfile({ profile, auth: input.auth, userHome: input.userHome });
+  const spawnEnv = buildAgySpawnEnv(baseEnv, profile, input.auth);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const proc = spawn(input.agyBin, buildAcpArgs(profile), {
+      cwd: input.cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
+      env: spawnEnv,
+    });
+
+    const finish = (result: { ok: boolean; unsupported?: boolean; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        proc.stdin.end();
+        proc.kill('SIGTERM');
+      } catch {
+        // already exited
+      }
+      resolve(result);
+    };
+
+    const timer = setTimeout(
+      () => finish({ ok: false, error: 'ACP logout request timed out.' }),
+      LOGOUT_RPC_TIMEOUT_MS,
+    );
+    proc.stderr.resume();
+
+    const send = (id: number, method: string, params?: Record<string, unknown>) => {
+      if (settled) return;
+      try {
+        proc.stdin.write(
+          `${JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) })}\n`,
+        );
+      } catch (err) {
+        finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    };
+
+    const rl = readline.createInterface({ input: proc.stdout });
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed || settled) return;
+      if (trimmed.startsWith(AUTH_STDOUT_PREFIX)) {
+        // Already logged out
+        finish({ ok: true });
+        return;
+      }
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (!('id' in msg) || 'method' in msg) return;
+
+      if ('error' in msg && msg.error && typeof msg.error === 'object') {
+        const err = msg.error as { code?: number; message?: string };
+        if (err.code === -32601) {
+          finish({
+            ok: false,
+            unsupported: true,
+            error:
+              'Installed agy CLI does not support native ACP logout (requires agy 1.5.16+).',
+          });
+          return;
+        }
+        finish({
+          ok: false,
+          error: typeof err.message === 'string' ? err.message : `ACP error (${err.code})`,
+        });
+        return;
+      }
+
+      if (msg.id === 1) {
+        send(2, 'logout', {});
+      } else if (msg.id === 2) {
+        finish({ ok: true });
+      }
+    });
+
+    proc.on('error', (err) => finish({ ok: false, error: err.message }));
+    proc.on('exit', (code) => {
+      if (!settled) {
+        finish({
+          ok: false,
+          error: `agy acp exited before completing logout (code=${code ?? 'null'}).`,
+        });
+      }
+    });
+
+    send(1, 'initialize', {
+      protocolVersion: 1,
+      clientInfo: { name: 'graviton', title: 'Graviton', version: SERVER_VERSION },
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      },
+    });
+  });
 }

@@ -12,6 +12,7 @@ import {
   type AntigravityAuthMethod,
   type AntigravityCliSettings,
   type ClientEvent,
+  type ElicitationAnswerPayload,
   type ExecutionMode,
   type ImageAttachment,
   type ModelDescriptor,
@@ -42,7 +43,7 @@ import {
   writeAgySettings,
   type ServerConfig,
 } from './config.js';
-import { AcpCliDriver } from './drivers/acp-driver.js';
+import { AcpCliDriver, runAcpLogout } from './drivers/acp-driver.js';
 import type { CliDriver } from './drivers/types.js';
 import {
   VALID_AUTH_METHODS,
@@ -756,6 +757,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     defaultEffort?: ReasoningEffort;
     availableModes?: string[];
     accountTier?: string;
+    fromConfigUpdate?: boolean;
   }) => {
     if (discovery.models.length === 0) return;
     const prevKey = JSON.stringify({
@@ -769,6 +771,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       modelsSource: runtime.modelsSource,
       defaultModelId: runtime.defaultModelId,
       defaultEffort: runtime.defaultEffort,
+      availableModes: runtime.availableModes,
       accountTier: runtime.accountTier,
     });
     if (discovery.accountTier) {
@@ -776,13 +779,26 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         .recordAccountTier(profileRegistry.getActiveProfileId(), discovery.accountTier)
         .catch(() => undefined);
     }
+    // Incremental `config_option_update` reflects a single session's chosen model/effort,
+    // not the account-wide default. Keep global defaults intact unless unset or no longer listed.
+    const preserveGlobalDefault =
+      discovery.fromConfigUpdate === true &&
+      Boolean(runtime.defaultModelId) &&
+      Boolean(findModelDescriptor(discovery.models, runtime.defaultModelId));
+    const nextDefaultModelId = preserveGlobalDefault
+      ? runtime.defaultModelId
+      : (discovery.defaultModelId ?? runtime.defaultModelId);
+    const nextDefaultEffort = preserveGlobalDefault
+      ? runtime.defaultEffort
+      : (discovery.defaultEffort ?? runtime.defaultEffort);
+
     runtime = attachProfileMeta({
       ...runtime,
       authRequired: false,
       availableModels: discovery.models,
       modelsSource: 'account',
-      ...(discovery.defaultModelId ? { defaultModelId: discovery.defaultModelId } : {}),
-      ...(discovery.defaultEffort ? { defaultEffort: discovery.defaultEffort } : {}),
+      ...(nextDefaultModelId ? { defaultModelId: nextDefaultModelId } : {}),
+      ...(nextDefaultEffort ? { defaultEffort: nextDefaultEffort } : {}),
       ...(discovery.availableModes?.length ? { availableModes: discovery.availableModes } : {}),
       ...(discovery.accountTier ? { accountTier: discovery.accountTier } : {}),
     });
@@ -797,6 +813,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       modelsSource: runtime.modelsSource,
       defaultModelId: runtime.defaultModelId,
       defaultEffort: runtime.defaultEffort,
+      availableModes: runtime.availableModes,
       accountTier: runtime.accountTier,
     });
     if (prevKey !== nextKey) {
@@ -1993,6 +2010,49 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           return;
         }
 
+        const profileLogoutMatch = pathname.match(/^\/api\/agy\/profiles\/([^/]+)\/logout$/);
+        if (profileLogoutMatch && method === 'POST') {
+          const profileId = decodeURIComponent(profileLogoutMatch[1]);
+          const { profileDir } = profileRegistry.resolveProfileDir(profileId);
+          googleSignIn.cancelIfProfile(profileId);
+          const isActiveProfile = profileId === profileRegistry.getActiveProfileId();
+          if (isActiveProfile) {
+            await driver.dispose();
+          }
+          const logoutResult = await runAcpLogout({
+            agyBin: config.agyBin,
+            profileDir,
+            auth: getAuth(),
+            cwd: config.defaultCwd,
+            userHome: config.userHome,
+          });
+          if (!logoutResult.ok) {
+            if (isActiveProfile) {
+              driver = createDriver();
+            }
+            sendJson(res, logoutResult.unsupported ? 501 : 500, {
+              ok: false,
+              unsupported: Boolean(logoutResult.unsupported),
+              error: logoutResult.error ?? 'Failed to sign out of Antigravity profile.',
+            });
+            return;
+          }
+          await profileRegistry.clearSignIn(profileId);
+          if (isActiveProfile) {
+            await refreshRuntime();
+          } else {
+            runtime = attachProfileMeta(runtime);
+            broadcast({ type: 'connected', runtime });
+          }
+          sendJson(res, 200, {
+            ok: true,
+            activeProfileId: profileRegistry.getActiveProfileId(),
+            profiles: profileRegistry.list(),
+            runtime,
+          });
+          return;
+        }
+
         const profileItemMatch = pathname.match(/^\/api\/agy\/profiles\/([^/]+)$/);
         if (profileItemMatch) {
           const profileId = decodeURIComponent(profileItemMatch[1]);
@@ -2224,11 +2284,18 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             effort?: ReasoningEffort;
             mode?: ExecutionMode;
             injectUiGuidance?: boolean;
+            additionalDirectories?: string[];
           }>(req);
           const workspaces = await workspaceService.list();
           const ws =
             workspaces.find((w) => w.id === body.workspaceId) ??
             workspaces[0];
+          const additionalDirectories = Array.isArray(body.additionalDirectories)
+            ? body.additionalDirectories
+                .filter((d): d is string => typeof d === 'string')
+                .map((d) => d.trim())
+                .filter(Boolean)
+            : undefined;
           const created = await sessionManager.create({
             workspaceId: ws?.id ?? 'default',
             cwd: body.cwd ?? ws?.path ?? config.defaultCwd,
@@ -2237,6 +2304,9 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             effort: body.effort,
             mode: body.mode,
             injectUiGuidance: body.injectUiGuidance,
+            ...(additionalDirectories && additionalDirectories.length > 0
+              ? { additionalDirectories }
+              : {}),
           });
           sendJson(res, 201, created);
           return;
@@ -2839,6 +2909,30 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           const permissionId = decodeURIComponent(permMatch[2]);
           const body = await readJsonBody<{ optionId: string }>(req);
           const ok = sessionManager.resolvePermission(sessionId, permissionId, body.optionId);
+          sendJson(res, ok ? 200 : 404, { ok });
+          return;
+        }
+
+        const elicitationMatch = pathname.match(
+          /^\/api\/sessions\/([^/]+)\/elicitations\/([^/]+)$/,
+        );
+        if (elicitationMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(elicitationMatch[1]);
+          const elicitationId = decodeURIComponent(elicitationMatch[2]);
+          const body = await readJsonBody<ElicitationAnswerPayload>(req);
+          const action = body?.action;
+          if (action !== 'accept' && action !== 'decline' && action !== 'cancel') {
+            sendJson(res, 400, { error: 'action must be accept, decline, or cancel' });
+            return;
+          }
+          const content =
+            action === 'accept' && body.content && typeof body.content === 'object' && !Array.isArray(body.content)
+              ? body.content
+              : undefined;
+          const ok = sessionManager.resolveElicitation(sessionId, elicitationId, {
+            action,
+            ...(content ? { content } : {}),
+          });
           sendJson(res, ok ? 200 : 404, { ok });
           return;
         }

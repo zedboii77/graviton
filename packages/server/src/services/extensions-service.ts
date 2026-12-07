@@ -98,7 +98,8 @@ export function parseSkillFrontmatter(
   content: string,
   fallbackName: string,
 ): ParsedSkillFrontmatter {
-  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  const cleanContent = content.replace(/^\uFEFF/, '');
+  const match = cleanContent.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   let name = fallbackName;
   let description = '';
   let disableSlashCommand = false;
@@ -150,7 +151,7 @@ export function parseSkillFrontmatter(
 
   if (!description) {
     // Fallback to first non-empty, non-heading prose line after frontmatter
-    const body = match ? content.slice(match[0].length) : content;
+    const body = match ? cleanContent.slice(match[0].length) : cleanContent;
     const firstLine = body
       .split(/\r?\n/)
       .map((l) => l.trim())
@@ -180,7 +181,7 @@ async function safeRealpath(filePath: string): Promise<string> {
 
 async function readJsonObject(filePath: string): Promise<Record<string, unknown> | undefined> {
   try {
-    const raw = await readFile(filePath, 'utf8');
+    const raw = (await readFile(filePath, 'utf8')).replace(/^\uFEFF/, '');
     if (!raw.trim()) return undefined;
     const parsed: unknown = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -351,6 +352,70 @@ async function loadManifestDirs(
   return specs;
 }
 
+interface ParsedVersionTag {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string;
+}
+
+function parseVersionDirName(name: string): ParsedVersionTag | undefined {
+  const match = name.match(/^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$/);
+  if (!match) return undefined;
+  return {
+    major: Number.parseInt(match[1], 10),
+    minor: Number.parseInt(match[2], 10),
+    patch: match[3] ? Number.parseInt(match[3], 10) : 0,
+    prerelease: match[4] ?? '',
+  };
+}
+
+function compareVersionDirNames(a: string, b: string): number {
+  if (a === 'stable' && b !== 'stable') return 1;
+  if (b === 'stable' && a !== 'stable') return -1;
+  const va = parseVersionDirName(a);
+  const vb = parseVersionDirName(b);
+  if (va && vb) {
+    if (va.major !== vb.major) return va.major - vb.major;
+    if (va.minor !== vb.minor) return va.minor - vb.minor;
+    if (va.patch !== vb.patch) return va.patch - vb.patch;
+    if (!va.prerelease && vb.prerelease) return 1;
+    if (va.prerelease && !vb.prerelease) return -1;
+    return va.prerelease.localeCompare(vb.prerelease);
+  }
+  if (va && !vb) return 1;
+  if (!va && vb) return -1;
+  return a.localeCompare(b);
+}
+
+/**
+ * Resolves either `<pkg>/SKILL.md` or versioned `<pkg>/<version>/SKILL.md` (agy 1.5.21+),
+ * preferring `stable` and otherwise choosing the highest SemVer directory.
+ */
+async function resolveSkillMarkdownPath(entryDir: string): Promise<string | undefined> {
+  const direct = path.join(entryDir, 'SKILL.md');
+  if (await exists(direct)) return direct;
+
+  let subEntries;
+  try {
+    subEntries = await readdir(entryDir, { withFileTypes: true });
+  } catch {
+    return undefined;
+  }
+
+  const versionCandidates: Array<{ name: string; filePath: string }> = [];
+  for (const sub of subEntries) {
+    if (!sub.isDirectory() && !sub.isSymbolicLink()) continue;
+    const candidate = path.join(entryDir, sub.name, 'SKILL.md');
+    if (await exists(candidate)) {
+      versionCandidates.push({ name: sub.name, filePath: candidate });
+    }
+  }
+  if (versionCandidates.length === 0) return undefined;
+  versionCandidates.sort((a, b) => compareVersionDirNames(b.name, a.name));
+  return versionCandidates[0]?.filePath;
+}
+
 async function scanSkillsDir(
   dirPath: string,
   source: 'builtin' | 'global' | 'workspace',
@@ -372,7 +437,8 @@ async function scanSkillsDir(
   for (const entry of entries) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
     if (!passesManifestFilters(entry.name, options?.includeOnly, options?.exclude)) continue;
-    const skillFile = path.join(dirPath, entry.name, 'SKILL.md');
+    const skillFile = await resolveSkillMarkdownPath(path.join(dirPath, entry.name));
+    if (!skillFile) continue;
     try {
       const raw = await readFile(skillFile, 'utf8');
       const parsed = parseSkillFrontmatter(raw, entry.name);
@@ -612,6 +678,7 @@ export async function discoverSkills(
   }
 
   const globalSkillDirs = [
+    path.join(home, '.agents', 'skills'),
     path.join(home, '.gemini', 'antigravity-cli', 'skills'),
     ...(profileDir ? [path.join(profileDir, 'antigravity-cli', 'skills')] : []),
     path.join(home, '.gemini', 'config', 'skills'),
@@ -695,7 +762,9 @@ function parseMcpServerEntry(
         ? cfg.httpUrl
         : typeof cfg.serverUrl === 'string'
           ? cfg.serverUrl
-          : undefined;
+          : typeof cfg.server_url === 'string'
+            ? cfg.server_url
+            : undefined;
 
   if (url) {
     return {
@@ -763,13 +832,19 @@ export async function discoverMcpServers(
   const ingestFile = async (
     filePath: string | undefined,
     meta: { source: McpServerDescriptor['source']; pluginName?: string },
+    allowTopLevelMap = false,
   ) => {
     if (!filePath) return;
     const obj = await readJsonObject(filePath);
     if (!obj) return;
-    const mcpServers = obj.mcpServers;
-    if (!mcpServers || typeof mcpServers !== 'object' || Array.isArray(mcpServers)) return;
-    for (const [name, cfg] of Object.entries(mcpServers as Record<string, unknown>)) {
+    const rawMap =
+      obj.mcpServers && typeof obj.mcpServers === 'object' && !Array.isArray(obj.mcpServers)
+        ? (obj.mcpServers as Record<string, unknown>)
+        : allowTopLevelMap
+          ? obj
+          : undefined;
+    if (!rawMap) return;
+    for (const [name, cfg] of Object.entries(rawMap)) {
       const parsed = parseMcpServerEntry(name, cfg, { ...meta, filePath });
       if (parsed) {
         merged.set(name, parsed);
@@ -780,13 +855,18 @@ export async function discoverMcpServers(
   // 1. Legacy profile settings.json (lowest precedence)
   await ingestFile(profileSettingsPath, { source: 'legacy' });
 
-  // 2. Enabled profile + workspace plugins' mcp_config.json
+  // 2. Enabled profile + workspace plugins' mcp.json and mcp_config.json
   const plugins = await discoverEnabledPlugins({
     profileDir,
     cwd: opts.cwd,
     userHome: home,
   });
   for (const plugin of plugins) {
+    await ingestFile(
+      path.join(plugin.dirPath, 'mcp.json'),
+      { source: 'plugin', pluginName: plugin.name },
+      true,
+    );
     await ingestFile(path.join(plugin.dirPath, 'mcp_config.json'), {
       source: 'plugin',
       pluginName: plugin.name,

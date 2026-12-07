@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUp,
   AtSign,
   Brain,
@@ -9,6 +10,7 @@ import {
   Compass,
   FileCheck2,
   FileText,
+  HelpCircle,
   MoreHorizontal,
   Paperclip,
   Quote,
@@ -29,6 +31,8 @@ import {
   ANTIGRAVITY_SLASH_COMMANDS,
   findModelDescriptor,
   type ChatWidth,
+  type ElicitationAnswerPayload,
+  type ElicitationRequest,
   type ExecutionMode,
   type ImageAttachment,
   type ModelDescriptor,
@@ -45,6 +49,7 @@ import type { SettingsTab } from './SettingsModal';
 import { formatTokens } from '../lib/format';
 import { FileTypeIcon } from '../lib/file-icons';
 import { draftKeyForSession, getComposerDraft, setComposerDraft } from '../lib/composer-drafts';
+import { ElicitationCard } from './ElicitationCard';
 import { SecretRequestCard } from './SecretRequestCard';
 import { ModelIcon } from './ModelIcon';
 
@@ -78,6 +83,10 @@ export interface ComposerProps {
   ) => void;
   onCancel: () => void;
   onResolvePermission: (permissionId: string, optionId: string) => void;
+  onResolveElicitation?: (
+    elicitationId: string,
+    payload: ElicitationAnswerPayload,
+  ) => Promise<void> | void;
   pendingSecrets?: PendingSecretRequest[];
   onAnswerSecret?: (requestId: string, payload: SecretAnswerPayload) => Promise<void>;
   onForgetSavedSecret?: (requestId: string, env: string) => Promise<void>;
@@ -242,6 +251,7 @@ export const Composer = memo(function Composer({
   onSendQueuedNow,
   onCancel,
   onResolvePermission,
+  onResolveElicitation,
   pendingSecrets = [],
   onAnswerSecret,
   onForgetSavedSecret,
@@ -298,11 +308,19 @@ export const Composer = memo(function Composer({
   const isRunning = session?.status === 'running' || session?.status === 'waiting_permission';
   const activePermissions: PermissionRequest[] =
     session?.pendingPermissions.filter((p) => !p.resolved) ?? [];
+  const activeElicitations: ElicitationRequest[] =
+    (session?.pendingElicitations ?? []).filter((e) => !e.resolved);
   const queuedPrompts = session?.queuedPrompts ?? [];
   const hasPayload = Boolean(
     draft.trim() || quotes.length > 0 || images.length > 0,
   );
 
+  const availableWireModes = runtime?.availableModes;
+  const isModeSupported = (mode: ExecutionMode): boolean => {
+    if (mode === 'turbo' || mode === 'default') return true;
+    if (!availableWireModes || availableWireModes.length === 0) return true;
+    return availableWireModes.includes(mode);
+  };
   const currentMode: ExecutionMode = session?.mode ?? 'auto';
   const currentModeMeta =
     MODE_OPTIONS.find((m) => m.value === currentMode) ?? MODE_OPTIONS[0];
@@ -430,7 +448,8 @@ export const Composer = memo(function Composer({
     }
   };
 
-  // `/` slash commands & slash-invocable skills
+  // `/` slash commands (static + live ACP session commands) & slash-invocable skills
+  const sessionCommands = session?.availableCommands;
   const slashMatches = useMemo(() => {
     if (!draft.startsWith('/') || draft.includes(' ')) return [];
     const q = draft.toLowerCase();
@@ -447,6 +466,22 @@ export const Composer = memo(function Composer({
       seen.add(key);
       if (key.startsWith(q)) {
         combined.push({ command: c.command, argsHint: c.argsHint, description: c.description });
+      }
+    }
+
+    if (sessionCommands && sessionCommands.length > 0) {
+      for (const c of sessionCommands) {
+        const key = c.command.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (key.startsWith(q)) {
+          combined.push({
+            command: c.command,
+            argsHint: c.argsHint,
+            description: c.description,
+            badge: 'session',
+          });
+        }
       }
     }
 
@@ -483,7 +518,7 @@ export const Composer = memo(function Composer({
     }
 
     return combined.slice(0, 10);
-  }, [draft, skills]);
+  }, [draft, skills, sessionCommands]);
 
   // `$` skills trigger (convenience alias that inserts `/<skill>`)
   const skillMatches = useMemo(() => {
@@ -663,8 +698,10 @@ export const Composer = memo(function Composer({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Tab' && e.shiftKey) {
       e.preventDefault();
-      const idx = MODE_OPTIONS.findIndex((m) => m.value === currentMode);
-      const next = MODE_OPTIONS[(idx + 1) % MODE_OPTIONS.length];
+      const supportedModes = MODE_OPTIONS.filter((m) => isModeSupported(m.value));
+      const pool = supportedModes.length > 0 ? supportedModes : MODE_OPTIONS;
+      const idx = pool.findIndex((m) => m.value === currentMode);
+      const next = pool[(idx + 1) % pool.length];
       if (next) onUpdateSessionConfig({ mode: next.value });
       return;
     }
@@ -711,48 +748,114 @@ export const Composer = memo(function Composer({
           </div>
         )}
 
-        {/* Permission requests */}
-        {activePermissions.length > 0 && (
+        {/* Permission & elicitation requests */}
+        {(activePermissions.length > 0 || (activeElicitations.length > 0 && onResolveElicitation)) && (
           <div className="oc-permission-dock" role="alert">
-            {activePermissions.map((perm) => (
-              <div key={perm.id} className="permission-card">
-                <div className="permission-card-head">
-                  <ShieldAlert size={16} className="text-warn" />
-                  <div className="permission-card-meta">
-                    <div className="permission-card-title">
-                      Permission required <span className="oc-badge">{perm.toolName}</span>
+            {activePermissions.map((perm) => {
+              const optionWarnings = perm.options.filter((o) => Boolean(o.warning));
+              const heading = perm.isUserInput
+                ? perm.title && perm.title !== 'Permission required'
+                  ? perm.title
+                  : 'Question from agent'
+                : perm.title && perm.title !== 'Permission required'
+                  ? perm.title
+                  : 'Permission required';
+              return (
+                <div
+                  key={perm.id}
+                  className={`permission-card ${perm.isUserInput ? 'user-input' : ''}`}
+                >
+                  <div className="permission-card-head">
+                    {perm.isUserInput ? (
+                      <HelpCircle size={16} className="text-accent" />
+                    ) : (
+                      <ShieldAlert size={16} className="text-warn" />
+                    )}
+                    <div className="permission-card-meta">
+                      <div className="permission-card-title">
+                        <span>{heading}</span>
+                        {perm.isUserInput ? (
+                          <span className="oc-badge">Question</span>
+                        ) : (
+                          <span className="oc-badge">{perm.toolName}</span>
+                        )}
+                        {perm.autoReview && (
+                          <span
+                            className={`oc-act-autoreview ${perm.autoReview.decision ?? 'unknown'}`}
+                          >
+                            {perm.autoReview.decision === 'escalated'
+                              ? 'Auto-review escalated'
+                              : perm.autoReview.decision === 'denied'
+                                ? 'Auto-review flagged'
+                                : 'Auto-reviewed'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="permission-card-desc">{perm.description}</div>
+                      {perm.filePath && (
+                        <div className="permission-filepath" title={perm.filePath}>
+                          <FileTypeIcon path={perm.filePath} size={12.5} />
+                          <code>{perm.filePath}</code>
+                        </div>
+                      )}
+                      {perm.autoReview?.reason && (
+                        <div className="permission-autoreview">
+                          <strong>Auto-review:</strong> {perm.autoReview.reason}
+                        </div>
+                      )}
                     </div>
-                    <div className="permission-card-desc">{perm.description}</div>
+                  </div>
+                  {perm.command && (
+                    <pre className="permission-command">
+                      <code>$ {perm.command}</code>
+                    </pre>
+                  )}
+                  {perm.diffPreview && (
+                    <pre className="permission-command">
+                      <code>{perm.diffPreview}</code>
+                    </pre>
+                  )}
+                  {optionWarnings.length > 0 && (
+                    <div className="permission-warnings">
+                      {optionWarnings.map((opt) => (
+                        <div key={opt.optionId} className="permission-warning-row">
+                          <AlertTriangle size={13} />
+                          <span>
+                            <strong>{opt.label}:</strong> {opt.warning}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="permission-actions">
+                    {perm.options.map((opt) => {
+                      const isReject = opt.kind === 'reject_once' || opt.kind === 'reject_always';
+                      const isPrimary = opt.kind === 'allow_once';
+                      return (
+                        <button
+                          key={opt.optionId}
+                          type="button"
+                          title={opt.warning}
+                          className={`btn ${isPrimary ? 'btn-primary' : isReject ? 'btn-danger' : 'btn-ghost'}`}
+                          onClick={() => onResolvePermission(perm.id, opt.optionId)}
+                        >
+                          {opt.warning && <AlertTriangle size={12} />}
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
-                {perm.command && (
-                  <pre className="permission-command">
-                    <code>$ {perm.command}</code>
-                  </pre>
-                )}
-                {perm.diffPreview && (
-                  <pre className="permission-command">
-                    <code>{perm.diffPreview}</code>
-                  </pre>
-                )}
-                <div className="permission-actions">
-                  {perm.options.map((opt) => {
-                    const isReject = opt.kind === 'reject_once' || opt.kind === 'reject_always';
-                    const isPrimary = opt.kind === 'allow_once';
-                    return (
-                      <button
-                        key={opt.optionId}
-                        type="button"
-                        className={`btn ${isPrimary ? 'btn-primary' : isReject ? 'btn-danger' : 'btn-ghost'}`}
-                        onClick={() => onResolvePermission(perm.id, opt.optionId)}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
+              );
+            })}
+            {onResolveElicitation &&
+              activeElicitations.map((req) => (
+                <ElicitationCard
+                  key={req.id}
+                  request={req}
+                  onResolve={onResolveElicitation}
+                />
+              ))}
           </div>
         )}
 
@@ -888,14 +991,23 @@ export const Composer = memo(function Composer({
               <div className="oc-mode-list" role="radiogroup" aria-label="Execution mode">
                 {MODE_OPTIONS.map((opt) => {
                   const selected = opt.value === currentMode;
+                  const supported = isModeSupported(opt.value);
                   return (
                     <button
                       key={opt.value}
                       type="button"
                       role="radio"
                       aria-checked={selected}
-                      className={`oc-mode-row ${selected ? 'selected' : ''} ${opt.danger ? 'danger' : ''}`}
+                      aria-disabled={!supported}
+                      disabled={!supported}
+                      title={
+                        !supported
+                          ? 'Not advertised by the active Antigravity account or CLI'
+                          : undefined
+                      }
+                      className={`oc-mode-row ${selected ? 'selected' : ''} ${opt.danger ? 'danger' : ''} ${!supported ? 'unavailable' : ''}`}
                       onClick={() => {
+                        if (!supported) return;
                         onUpdateSessionConfig({ mode: opt.value });
                         setModePickerOpen(false);
                       }}
@@ -906,10 +1018,14 @@ export const Composer = memo(function Composer({
                       <span className="oc-mode-row-body">
                         <span className="oc-mode-row-top">
                           <span className="oc-mode-row-label">{opt.label}</span>
-                          {opt.badge && (
-                            <span className={`oc-mode-badge ${opt.danger ? 'warn' : ''}`}>
-                              {opt.badge}
-                            </span>
+                          {!supported ? (
+                            <span className="oc-mode-badge">Unavailable</span>
+                          ) : (
+                            opt.badge && (
+                              <span className={`oc-mode-badge ${opt.danger ? 'warn' : ''}`}>
+                                {opt.badge}
+                              </span>
+                            )
                           )}
                         </span>
                         <span className="oc-mode-row-desc">{opt.description}</span>

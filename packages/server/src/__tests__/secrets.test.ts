@@ -285,14 +285,18 @@ describe('Secret Ask HTTP API & stdio MCP shim (integration)', () => {
         assert.ok((initRes.result as Record<string, unknown>)?.capabilities);
 
         const listRes = await rpc(2, 'tools/list', {});
-        const tools = ((listRes.result as { tools: Array<{ name: string }> }).tools ?? []).map(
-          (t) => t.name,
-        );
+        const listedTools =
+          (listRes.result as { tools: Array<{ name: string; _meta?: Record<string, unknown> }> })
+            .tools ?? [];
+        const tools = listedTools.map((t) => t.name);
         assert.deepEqual(tools, [
           'graviton_secret_run',
           'graviton_secret_request',
           'graviton_secret_forget',
         ]);
+        for (const tool of listedTools) {
+          assert.equal(tool._meta?.['antigravity/alwaysLoad'], true);
+        }
 
         // Call graviton_secret_run over MCP
         const callPromise = rpc(3, 'tools/call', {

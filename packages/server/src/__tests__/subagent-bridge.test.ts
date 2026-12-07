@@ -713,7 +713,15 @@ test('Stdio subagent-mcp-shim exposes tools without raw model arg and forwards t
     assert.equal((init.result as { serverInfo: { name: string } }).serverInfo.name, 'graviton-subagents');
 
     const listed = await rpc(2, 'tools/list');
-    const tools = (listed.result as { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }> }).tools;
+    const tools = (
+      listed.result as {
+        tools: Array<{
+          name: string;
+          _meta?: Record<string, unknown>;
+          inputSchema: { properties: Record<string, unknown> };
+        }>;
+      }
+    ).tools;
     assert.deepEqual(
       tools.map((t) => t.name),
       [
@@ -725,6 +733,9 @@ test('Stdio subagent-mcp-shim exposes tools without raw model arg and forwards t
         'subagent_kill',
       ],
     );
+    for (const tool of tools) {
+      assert.equal(tool._meta?.['antigravity/alwaysLoad'], true);
+    }
     const spawnSchema = tools[0]!.inputSchema as {
       properties: { workers: { items: { properties: Record<string, unknown> } } };
     };

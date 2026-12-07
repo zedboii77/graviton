@@ -169,6 +169,15 @@ export interface DirectoryBrowseResult {
 
 export type ToolCallStatus = 'running' | 'waiting_permission' | 'done' | 'error' | 'denied';
 
+/** Metadata reported by agy 1.5.25+ `_meta.antigravity.autoReview` on tool calls and permissions. */
+export interface ToolAutoReview {
+  decision?: 'auto_approved' | 'escalated' | 'denied' | 'unknown';
+  trigger?: string;
+  reason?: string;
+  mode?: string;
+  model?: string;
+}
+
 export interface ToolCallItem {
   id: string;
   name: string;
@@ -183,6 +192,7 @@ export interface ToolCallItem {
   hasDiff?: boolean;
   hasParameters?: boolean;
   filePath?: string;
+  autoReview?: ToolAutoReview;
   error?: { type: string; message: string };
   startedAt: number;
   finishedAt?: number;
@@ -524,6 +534,7 @@ export interface PermissionRequest {
   filePath?: string;
   diffPreview?: string;
   isUserInput?: boolean;
+  autoReview?: ToolAutoReview;
   options: PermissionOption[];
   createdAt: number;
   resolved?: {
@@ -531,6 +542,48 @@ export interface PermissionRequest {
     kind: PermissionOption['kind'];
     resolvedAt: number;
   };
+}
+
+export interface ElicitationFieldOption {
+  value: string;
+  label?: string;
+}
+
+export interface ElicitationFieldSchema {
+  name: string;
+  type: 'string' | 'number' | 'integer' | 'boolean' | 'array';
+  title?: string;
+  description?: string;
+  required?: boolean;
+  defaultValue?: unknown;
+  options?: ElicitationFieldOption[];
+  multiSelect?: boolean;
+  format?: string;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+}
+
+export interface ElicitationRequest {
+  id: string;
+  sessionId: string;
+  elicitationId?: string;
+  mode: 'form' | 'url';
+  message: string;
+  url?: string;
+  fields: ElicitationFieldSchema[];
+  createdAt: number;
+  resolved?: {
+    action: ElicitationAnswerPayload['action'];
+    content?: Record<string, unknown>;
+    resolvedAt: number;
+  };
+}
+
+export interface ElicitationAnswerPayload {
+  action: 'accept' | 'decline' | 'cancel';
+  content?: Record<string, unknown>;
 }
 
 export type SecretRequestKind = 'run' | 'request' | 'forget';
@@ -637,6 +690,11 @@ export interface Session {
   status: SessionStatus;
   turns: MessageTurn[];
   pendingPermissions: PermissionRequest[];
+  pendingElicitations?: ElicitationRequest[];
+  /** Live slash commands advertised by ACP `available_commands_update` for this session. */
+  availableCommands?: SlashCommandDescriptor[];
+  /** Optional extra workspace directories forwarded via ACP `additionalDirectories`. */
+  additionalDirectories?: string[];
   queuedPrompts?: QueuedPrompt[];
   /** Live context-window occupancy reported by ACP `usage_update`. */
   contextUsage?: ContextUsage;
@@ -686,6 +744,8 @@ export interface FileTreeNode {
 
 export interface AntigravityCliSettings {
   toolPermission?: ToolPermissionPreset;
+  /** Default execution mode used by agy CLI/ACP (`default`, `accept-edits`, `auto`, `plan`). */
+  agentMode?: '' | 'default' | 'accept-edits' | 'auto' | 'plan';
   allowNonWorkspaceAccess?: boolean;
   enableTerminalSandbox?: boolean;
   /** Official Antigravity setting: draw from purchased AI credits after plan quota runs out. */
@@ -716,6 +776,19 @@ export interface AccountProfileSummary {
   /** Timestamp of the last completed remote Google sign-in for this profile, if any. */
   lastSignedInAt?: number;
   createdAt: number;
+}
+
+export interface AcpCapabilitiesSummary {
+  load?: boolean;
+  resume?: boolean;
+  fork?: boolean;
+  autoReview?: boolean;
+  logout?: boolean;
+  embeddedContext?: boolean;
+  additionalDirectories?: boolean;
+  systemPromptAppend?: boolean;
+  close?: boolean;
+  list?: boolean;
 }
 
 export interface RuntimeStatus {
@@ -760,6 +833,8 @@ export interface RuntimeStatus {
   defaultEffort?: ReasoningEffort;
   /** Execution modes advertised by the current agy runtime (e.g. default, accept-edits, auto, plan). */
   availableModes?: string[];
+  /** Optional ACP capabilities discovered from `initialize` on the active agy runtime. */
+  acpCapabilities?: AcpCapabilitiesSummary;
   /** Plan / subscription tier name reported by agy (e.g. "Google AI Pro"), when available. */
   accountTier?: string;
   serverPort: number;
@@ -894,6 +969,9 @@ export type ServerEvent =
           | 'cumulativeUsage'
           | 'numTurns'
           | 'pendingPermissions'
+          | 'pendingElicitations'
+          | 'availableCommands'
+          | 'additionalDirectories'
           | 'queuedPrompts'
           | 'updatedAt'
         >
@@ -957,6 +1035,13 @@ export type ServerEvent =
   | { type: 'swarm:updated'; sessionId: string; snapshot: SwarmSnapshot }
   | { type: 'permission:requested'; sessionId: string; permission: PermissionRequest }
   | { type: 'permission:resolved'; sessionId: string; permissionId: string; optionId: string }
+  | { type: 'elicitation:requested'; sessionId: string; elicitation: ElicitationRequest }
+  | {
+      type: 'elicitation:resolved';
+      sessionId: string;
+      elicitationId: string;
+      action: ElicitationAnswerPayload['action'];
+    }
   | { type: 'secret:requested'; request: PendingSecretRequest }
   | { type: 'secret:updated'; request: PendingSecretRequest }
   | { type: 'secret:resolved'; sessionId: string; requestId: string }

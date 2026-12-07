@@ -7,9 +7,12 @@ import {
   OPENUI_GUIDANCE,
   type AccountProfileSummary,
   type AccountQuotaSnapshot,
+  type ElicitationRequest,
   type GoogleSignInStatus,
   type RuntimeStatus,
+  type Session,
 } from '@graviton/shared';
+import { loadServerConfig, probeAgyRuntime } from '../config.js';
 import {
   AcpCliDriver,
   agySessionMeta,
@@ -37,7 +40,7 @@ import {
   parseAgyModelsCliOutput,
   resolveAcpModelSelection,
 } from '../services/model-catalog.js';
-import { parseAgyUsageOutput } from '../services/quota-service.js';
+import { QuotaService, parseAgyUsageOutput } from '../services/quota-service.js';
 import { SERVER_VERSION } from '../version.js';
 import { startServer } from '../index.js';
 import { readFakeAgyLog, writeFakeAgy } from './fake-agy.js';
@@ -95,7 +98,13 @@ function sessionConfig(h: Harness, extra: Partial<DriverSessionConfig> = {}): Dr
   };
 }
 
-function driverFor(h: Harness, caps: unknown, auth: AgyAuthConfig = PERSONAL, errorSpec?: unknown): AcpCliDriver {
+function driverFor(
+  h: Harness,
+  caps: unknown,
+  auth: AgyAuthConfig = PERSONAL,
+  errorSpec?: unknown,
+  extraEnv?: Record<string, string>,
+): AcpCliDriver {
   return new AcpCliDriver(h.bin, {
     profileDir: h.profileDir,
     userHome: h.userHome,
@@ -105,6 +114,7 @@ function driverFor(h: Harness, caps: unknown, auth: AgyAuthConfig = PERSONAL, er
       FAKE_AGY_LOG: h.log,
       FAKE_AGY_CAPS: JSON.stringify(caps ?? {}),
       ...(errorSpec ? { FAKE_AGY_ERROR: JSON.stringify(errorSpec) } : {}),
+      ...(extraEnv ?? {}),
     },
   });
 }
@@ -173,8 +183,8 @@ describe('prompts and the system-prompt extension', () => {
 describe('spawn arguments, identity and environment', () => {
   it('spawns exactly `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp` with honest clientInfo', async () => {
     const h = await harness();
+    const driver = driverFor(h, {});
     try {
-      const driver = driverFor(h, {});
       await driver.sendPrompt(sessionConfig(h), 'hi', undefined, callbacks());
       const [spawned] = (await readFakeAgyLog(h.log)).filter((e) => e.kind === 'spawn');
       assert.deepEqual(spawned.args, [
@@ -199,11 +209,12 @@ describe('spawn arguments, identity and environment', () => {
       assert.deepEqual(init.params?.clientCapabilities, {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
+        elicitation: { form: {} },
       });
       const [auth] = await rpcs(h, 'authenticate');
       assert.deepEqual(auth.params, { methodId: 'oauth-personal' });
-      await driver.dispose();
     } finally {
+      await driver.dispose();
       await h.cleanup();
     }
   });
@@ -1476,6 +1487,478 @@ describe('isolated fallback Google account profiles (ToS-friendly)', () => {
       else process.env.FAKE_AGY_SESSION_NEW = prevSessionNew;
       if (prevUsageUpdate === undefined) delete process.env.FAKE_AGY_USAGE_UPDATE;
       else process.env.FAKE_AGY_USAGE_UPDATE = prevUsageUpdate;
+      await h.cleanup();
+    }
+  });
+});
+
+describe('newest agy ACP fixes and 1.5.16–1.5.25 capabilities', () => {
+  it('sends session/close as a JSON-RPC request and cleans up probe conversation artifacts', async () => {
+    const h = await harness();
+    const prevLog = process.env.FAKE_AGY_LOG;
+    const prevCaps = process.env.FAKE_AGY_CAPS;
+    const prevCreateDb = process.env.FAKE_AGY_CREATE_PROBE_DB;
+    try {
+      process.env.FAKE_AGY_LOG = h.log;
+      process.env.FAKE_AGY_CAPS = JSON.stringify({
+        loadSession: true,
+        promptCapabilities: { embeddedContext: true },
+        sessionCapabilities: {
+          resume: {},
+          close: {},
+          fork: {},
+          list: {},
+          additionalDirectories: {},
+        },
+        auth: { logout: {} },
+        _meta: { antigravity: { systemPrompt: { append: true }, autoReview: true } },
+      });
+      process.env.FAKE_AGY_CREATE_PROBE_DB = '1';
+
+      const cfg = loadServerConfig({
+        agyBin: h.bin,
+        dataDir: h.dir,
+        defaultCwd: h.dir,
+        userHome: h.userHome,
+      });
+      const rt = await probeAgyRuntime(cfg, PERSONAL, h.profileDir);
+      assert.deepEqual(rt.acpCapabilities, {
+        load: true,
+        resume: true,
+        close: true,
+        fork: true,
+        list: true,
+        additionalDirectories: true,
+        embeddedContext: true,
+        systemPromptAppend: true,
+        logout: true,
+        autoReview: true,
+      });
+
+      const closeRpcs = await rpcs(h, 'session/close');
+      assert.equal(closeRpcs.length, 1);
+      assert.notEqual(closeRpcs[0]?.id, undefined, 'session/close must include JSON-RPC id');
+
+      // Probe conversation artifacts must have been deleted
+      const acpDir = path.join(h.profileDir, 'antigravity-acp');
+      await assert.rejects(() => lstat(path.join(acpDir, 'conversations', 'fake-sess-1.db')));
+      await assert.rejects(() => lstat(path.join(acpDir, 'brain', 'fake-sess-1')));
+
+      // Also verify AcpCliDriver.closeSession sends session/close with an id
+      const driver = driverFor(h, { sessionCapabilities: { close: {} } });
+      await driver.sendPrompt(sessionConfig(h), 'hello', undefined, callbacks());
+      await driver.closeSession('s1');
+      const allCloseRpcs = await rpcs(h, 'session/close');
+      assert.equal(allCloseRpcs.length, 2);
+      assert.notEqual(allCloseRpcs[1]?.id, undefined);
+    } finally {
+      if (prevLog === undefined) delete process.env.FAKE_AGY_LOG;
+      else process.env.FAKE_AGY_LOG = prevLog;
+      if (prevCaps === undefined) delete process.env.FAKE_AGY_CAPS;
+      else process.env.FAKE_AGY_CAPS = prevCaps;
+      if (prevCreateDb === undefined) delete process.env.FAKE_AGY_CREATE_PROBE_DB;
+      else process.env.FAKE_AGY_CREATE_PROBE_DB = prevCreateDb;
+      await h.cleanup();
+    }
+  });
+
+  it('isolates session/load replay notifications from active turn callbacks', async () => {
+    const h = await harness();
+    const driver = driverFor(h, { loadSession: true }, PERSONAL, undefined, {
+      FAKE_AGY_LOAD_REPLAY: '1',
+    });
+    try {
+      const cb = callbacks();
+      const toolIds: string[] = [];
+      cb.onToolUpdate = (t) => toolIds.push(t.id);
+      await driver.sendPrompt(
+        sessionConfig(h, { cliConversationId: 'old-conv-1' }),
+        'new turn',
+        undefined,
+        cb,
+      );
+      assert.equal(cb.text(), 'ok');
+      assert.ok(!cb.text().includes('REPLAYED_OLD_TEXT'));
+      assert.deepEqual(toolIds, []);
+    } finally {
+      await driver.dispose();
+      await h.cleanup();
+    }
+  });
+
+  it('encodes resource_link URIs with spaces, uses embeddedContext resources, and passes additionalDirectories', async () => {
+    const h = await harness();
+    const driver = driverFor(h, {
+      promptCapabilities: { embeddedContext: true },
+      sessionCapabilities: { additionalDirectories: {} },
+    });
+    try {
+      const extraDir = path.join(h.dir, 'extra-lib');
+      await driver.sendPrompt(
+        sessionConfig(h, {
+          additionalDirectories: [extraDir],
+          quotes: [
+            {
+              id: 'q1',
+              kind: 'file',
+              source: 'docs/my file #1.md',
+              filePath: 'docs/my file #1.md',
+              lineRange: '10-20',
+              text: 'hello embedded context',
+            },
+          ],
+        }),
+        'inspect',
+        ['notes/dir with space/file #2.txt'],
+        callbacks(),
+      );
+
+      const [sessionNew] = await rpcs(h, 'session/new');
+      assert.deepEqual(sessionNew?.params?.additionalDirectories, [extraDir]);
+
+      const [promptRpc] = await rpcs(h, 'session/prompt');
+      const blocks = (promptRpc?.params?.prompt ?? []) as Array<Record<string, unknown>>;
+      const resourceBlock = blocks.find((b) => b.type === 'resource') as
+        | { resource?: { uri?: string; text?: string } }
+        | undefined;
+      assert.ok(resourceBlock?.resource);
+      assert.match(resourceBlock!.resource!.uri!, /^file:\/\/.*my%20file%20%231\.md#L10-20$/);
+      assert.equal(resourceBlock!.resource!.text, 'hello embedded context');
+
+      const linkBlock = blocks.find((b) => b.type === 'resource_link') as
+        | { uri?: string; name?: string }
+        | undefined;
+      assert.ok(linkBlock?.uri);
+      assert.match(linkBlock!.uri!, /^file:\/\/.*dir%20with%20space\/file%20%232\.txt$/);
+    } finally {
+      await driver.dispose();
+      await h.cleanup();
+    }
+  });
+
+  it('recovers automatically from mid-session -32002 by opening a fresh session', async () => {
+    const h = await harness();
+    const marker = path.join(h.dir, '32002-once');
+    const driver = driverFor(h, {}, PERSONAL, undefined, {
+      FAKE_AGY_FAIL_FIRST_PROMPT_32002: '1',
+      FAKE_AGY_32002_MARKER: marker,
+    });
+    try {
+      const cb = callbacks();
+      await driver.sendPrompt(sessionConfig(h), 'retry me', undefined, cb);
+      assert.equal(cb.result().status, 'done');
+      assert.equal(cb.text(), 'ok');
+      const prompts = await rpcs(h, 'session/prompt');
+      assert.equal(prompts.length, 2);
+      const news = await rpcs(h, 'session/new');
+      assert.equal(news.length, 2);
+    } finally {
+      await driver.dispose();
+      await h.cleanup();
+    }
+  });
+
+  it('supports native session/fork, elicitation/create, autoReview, live mode/commands, config_option_update default preservation, and ACP logout over HTTP', async () => {
+    const h = await harness();
+    const workspace = path.join(h.dir, 'repo');
+    const dataDir = path.join(h.dir, 'data');
+    await mkdir(workspace, { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+
+    const prevLog = process.env.FAKE_AGY_LOG;
+    const prevCaps = process.env.FAKE_AGY_CAPS;
+    const prevSessionNew = process.env.FAKE_AGY_SESSION_NEW;
+    const prevPromptEmit = process.env.FAKE_AGY_PROMPT_EMIT;
+    const prevError = process.env.FAKE_AGY_ERROR;
+
+    process.env.FAKE_AGY_LOG = h.log;
+    process.env.FAKE_AGY_CAPS = JSON.stringify({
+      sessionCapabilities: { resume: {}, close: {}, fork: {} },
+      auth: { logout: {} },
+    });
+    process.env.FAKE_AGY_SESSION_NEW = JSON.stringify({
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          currentValue: 'gemini-4-neon',
+          options: [
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+            { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thinking',
+          category: 'thought_level',
+          currentValue: 'high',
+          options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }],
+        },
+      ],
+    });
+    process.env.FAKE_AGY_PROMPT_EMIT = JSON.stringify([
+      {
+        method: 'session/update',
+        params: {
+          sessionId: 'fake-sess-1',
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: [
+              { name: 'review-pr', description: 'Review current pull request', input: { hint: '<pr-number>' } },
+            ],
+          },
+        },
+      },
+      {
+        method: 'session/update',
+        params: {
+          sessionId: 'fake-sess-1',
+          update: { sessionUpdate: 'current_mode_update', currentModeId: 'accept-edits' },
+        },
+      },
+      {
+        method: 'session/update',
+        params: {
+          sessionId: 'fake-sess-1',
+          update: {
+            sessionUpdate: 'config_option_update',
+            configOptions: [
+              {
+                id: 'model',
+                name: 'Model',
+                category: 'model',
+                currentValue: 'gemini-4-hydrogen',
+                options: [
+                  { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+                  { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+                ],
+              },
+              {
+                id: 'thought_level',
+                name: 'Thinking',
+                category: 'thought_level',
+                currentValue: 'low',
+                options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }],
+              },
+            ],
+          },
+        },
+      },
+      {
+        method: 'session/update',
+        params: {
+          sessionId: 'fake-sess-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-auto-1',
+            kind: 'command',
+            title: 'Run tests',
+            status: 'completed',
+            _meta: {
+              antigravity: {
+                autoReview: { decision: 'auto_approved', reason: 'Safe test command' },
+              },
+            },
+          },
+        },
+      },
+      {
+        id: 777,
+        method: 'elicitation/create',
+        params: {
+          elicitationId: 'el-1',
+          mode: 'form',
+          message: 'Choose deploy target',
+          requestedSchema: {
+            type: 'object',
+            required: ['target'],
+            properties: {
+              target: { type: 'string', enum: ['staging', 'prod'] },
+            },
+          },
+        },
+      },
+    ]);
+
+    const srv = await startServer({
+      port: 0,
+      host: '127.0.0.1',
+      defaultCwd: workspace,
+      dataDir,
+      agyBin: h.bin,
+      userHome: h.userHome,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+      const rtBefore = (await (await fetch(`${base}/api/runtime`)).json()) as RuntimeStatus;
+      assert.equal(rtBefore.defaultModelId, 'gemini-4-neon');
+      assert.equal(rtBefore.defaultEffort, 'high');
+
+      // Start session & run prompt triggering commands, mode, config update, autoReview, and elicitation
+      const created = (await (
+        await fetch(`${base}/api/sessions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cwd: workspace, mode: 'default' }),
+        })
+      ).json()) as Session;
+
+      const sendRes = await fetch(`${base}/api/sessions/${created.id}/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: 'deploy' }),
+      });
+      assert.equal(sendRes.status, 200);
+
+      // Wait for elicitation card to appear on session
+      let pendingEl: ElicitationRequest | undefined;
+      for (let i = 0; i < 60; i++) {
+        const s = (await (await fetch(`${base}/api/sessions/${created.id}`)).json()) as Session;
+        pendingEl = (s.pendingElicitations ?? []).find((e) => !e.resolved);
+        if (pendingEl) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(pendingEl, 'expected pending elicitation on session');
+      assert.equal(pendingEl!.message, 'Choose deploy target');
+      assert.equal(pendingEl!.fields[0]?.name, 'target');
+
+      // Answer the elicitation over HTTP
+      const ansRes = await fetch(
+        `${base}/api/sessions/${created.id}/elicitations/${pendingEl!.id}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'accept', content: { target: 'staging' } }),
+        },
+      );
+      assert.equal(ansRes.status, 200);
+
+      // Wait for turn to finish
+      let finishedSession: Session | undefined;
+      for (let i = 0; i < 60; i++) {
+        const s = (await (await fetch(`${base}/api/sessions/${created.id}`)).json()) as Session;
+        if (s.status === 'idle') {
+          finishedSession = s;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(finishedSession);
+      assert.equal(finishedSession!.mode, 'accept-edits');
+      assert.equal(finishedSession!.availableCommands?.[0]?.command, '/review-pr');
+      assert.equal(finishedSession!.availableCommands?.[0]?.argsHint, '<pr-number>');
+      const assistantTurn = finishedSession!.turns.find((t) => t.role === 'assistant');
+      assert.match(assistantTurn?.content ?? '', /elicited:\{"action":"accept","content":\{"target":"staging"\}\}/);
+      assert.equal(assistantTurn?.toolCalls[0]?.autoReview?.decision, 'auto_approved');
+      assert.equal(assistantTurn?.toolCalls[0]?.autoReview?.reason, 'Safe test command');
+
+      // config_option_update must NOT have clobbered global defaultModelId / defaultEffort
+      const rtAfter = (await (await fetch(`${base}/api/runtime`)).json()) as RuntimeStatus;
+      assert.equal(rtAfter.defaultModelId, 'gemini-4-neon');
+      assert.equal(rtAfter.defaultEffort, 'high');
+
+      // Native session/fork without upToTurnId preserves forked cliConversationId
+      const forkFull = (await (
+        await fetch(`${base}/api/sessions/${created.id}/fork`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        })
+      ).json()) as Session;
+      assert.equal(forkFull.cliConversationId, 'fork-fake-sess-1');
+      assert.equal((await rpcs(h, 'session/fork')).length, 1);
+
+      // Fork WITH upToTurnId stays local and does NOT invoke session/fork
+      const firstTurnId = finishedSession!.turns[0]!.id;
+      const forkPartial = (await (
+        await fetch(`${base}/api/sessions/${created.id}/fork`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ upToTurnId: firstTurnId }),
+        })
+      ).json()) as Session;
+      assert.equal(forkPartial.cliConversationId, undefined);
+      assert.equal((await rpcs(h, 'session/fork')).length, 1);
+
+      // Native ACP logout via POST /api/agy/profiles/:id/logout
+      const logoutRes = await fetch(`${base}/api/agy/profiles/default/logout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(logoutRes.status, 200);
+      const logoutRpcs = await rpcs(h, 'logout');
+      assert.equal(logoutRpcs.length, 1);
+      assert.notEqual(logoutRpcs[0]?.id, undefined);
+
+      // Unsupported logout (-32601) returns 501 cleanly
+      process.env.FAKE_AGY_ERROR = JSON.stringify({
+        method: 'logout',
+        code: -32601,
+        message: 'Method not found',
+      });
+      const unsupportedRes = await fetch(`${base}/api/agy/profiles/default/logout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(unsupportedRes.status, 501);
+    } finally {
+      await srv.close();
+      if (prevLog === undefined) delete process.env.FAKE_AGY_LOG;
+      else process.env.FAKE_AGY_LOG = prevLog;
+      if (prevCaps === undefined) delete process.env.FAKE_AGY_CAPS;
+      else process.env.FAKE_AGY_CAPS = prevCaps;
+      if (prevSessionNew === undefined) delete process.env.FAKE_AGY_SESSION_NEW;
+      else process.env.FAKE_AGY_SESSION_NEW = prevSessionNew;
+      if (prevPromptEmit === undefined) delete process.env.FAKE_AGY_PROMPT_EMIT;
+      else process.env.FAKE_AGY_PROMPT_EMIT = prevPromptEmit;
+      if (prevError === undefined) delete process.env.FAKE_AGY_ERROR;
+      else process.env.FAKE_AGY_ERROR = prevError;
+      await h.cleanup();
+    }
+  });
+
+  it('QuotaService prefers `agy usage --json` and falls back to `agy -p /usage --output-format json`', async () => {
+    const h = await harness();
+    try {
+      // 1. Primary path: `agy usage --json`
+      const svc1 = new QuotaService({
+        agyBin: () => h.bin,
+        isAgyInstalled: () => true,
+        profileDir: h.profileDir,
+        getAuth: () => PERSONAL,
+        userHome: h.userHome,
+        baseEnv: { ...process.env, FAKE_AGY_LOG: h.log },
+      });
+      const snap1 = await svc1.getQuota(true);
+      assert.equal(snap1.available, true);
+      assert.equal(snap1.groups[0]?.name, 'Gemini Models');
+      const spawns1 = (await readFakeAgyLog(h.log)).filter((e) => e.kind === 'spawn');
+      assert.deepEqual(spawns1[0]?.args, ['usage', '--json']);
+
+      // 2. Fallback path when `usage` subcommand is rejected on older CLI
+      const log2 = path.join(h.dir, 'fake-agy-fallback.log');
+      const svc2 = new QuotaService({
+        agyBin: () => h.bin,
+        isAgyInstalled: () => true,
+        profileDir: h.profileDir,
+        getAuth: () => PERSONAL,
+        userHome: h.userHome,
+        baseEnv: {
+          ...process.env,
+          FAKE_AGY_LOG: log2,
+          FAKE_AGY_USAGE_SUBCMD_UNSUPPORTED: '1',
+        },
+      });
+      const snap2 = await svc2.getQuota(true);
+      assert.equal(snap2.available, true);
+      const spawns2 = (await readFakeAgyLog(log2)).filter((e) => e.kind === 'spawn');
+      assert.deepEqual(spawns2[0]?.args, ['usage', '--json']);
+      assert.deepEqual(spawns2[1]?.args, ['-p', '/usage', '--output-format', 'json']);
+    } finally {
       await h.cleanup();
     }
   });

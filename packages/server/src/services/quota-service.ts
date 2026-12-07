@@ -62,15 +62,15 @@ function stripAnsi(text: string): string {
 }
 
 /**
- * Parses `agy -p /usage --output-format json` (preferred) or plain TSV `/usage` output
- * into a normalized `AccountQuotaSnapshot`.
+ * Parses `agy usage --json` (1.5.22+), `agy -p /usage --output-format json`, or plain TSV
+ * `/usage` output into a normalized `AccountQuotaSnapshot`.
  */
 export function parseAgyUsageOutput(
   stdout: string,
   accountTier?: string,
   now: number = Date.now(),
 ): AccountQuotaSnapshot {
-  const clean = stripAnsi(stdout).trim();
+  const clean = stripAnsi(stdout).replace(/^\uFEFF/, '').trim();
   if (!clean) {
     return {
       available: false,
@@ -81,31 +81,38 @@ export function parseAgyUsageOutput(
     };
   }
 
-  // 1. Structured JSON envelope from `agy -p /usage --output-format json`
+  // 1. Structured JSON envelope from `agy usage --json` or `agy -p /usage --output-format json`
   if (clean.startsWith('{')) {
     try {
+      type RawQuotaGroup = {
+        name?: string;
+        description?: string;
+        buckets?: Array<{
+          id?: string;
+          name?: string;
+          description?: string;
+          window?: string;
+          remaining_fraction?: number;
+          remainingFraction?: number;
+          reset_time?: string;
+          resetTime?: string;
+        }>;
+      };
       const parsed = JSON.parse(clean) as {
         status?: string;
         error?: string;
         response?: string;
+        description?: string;
+        groups?: RawQuotaGroup[];
+        data?: {
+          description?: string;
+          groups?: RawQuotaGroup[];
+        };
         command?: {
           name?: string;
           data?: {
             description?: string;
-            groups?: Array<{
-              name?: string;
-              description?: string;
-              buckets?: Array<{
-                id?: string;
-                name?: string;
-                description?: string;
-                window?: string;
-                remaining_fraction?: number;
-                remainingFraction?: number;
-                reset_time?: string;
-                resetTime?: string;
-              }>;
-            }>;
+            groups?: RawQuotaGroup[];
           };
         };
       };
@@ -120,7 +127,9 @@ export function parseAgyUsageOutput(
         };
       }
 
-      const rawGroups = parsed.command?.data?.groups;
+      const rawGroups = parsed.command?.data?.groups ?? parsed.data?.groups ?? parsed.groups;
+      const rawDescription =
+        parsed.command?.data?.description ?? parsed.data?.description ?? parsed.description;
       if (Array.isArray(rawGroups) && rawGroups.length > 0) {
         const groups: QuotaGroup[] = [];
         for (const g of rawGroups) {
@@ -165,9 +174,8 @@ export function parseAgyUsageOutput(
           return {
             available: true,
             ...(accountTier ? { accountTier } : {}),
-            ...(typeof parsed.command?.data?.description === 'string' &&
-            parsed.command.data.description.trim()
-              ? { description: parsed.command.data.description.trim() }
+            ...(typeof rawDescription === 'string' && rawDescription.trim()
+              ? { description: rawDescription.trim() }
               : {}),
             groups,
             fetchedAt: now,
@@ -372,42 +380,68 @@ export class QuotaService {
     spawnEnv.NO_COLOR = '1';
     spawnEnv.FORCE_COLOR = '0';
 
-    try {
-      const { stdout } = await execFileAsync(
-        this.options.agyBin(),
-        ['-p', '/usage', '--output-format', 'json'],
-        {
-          timeout: this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-          maxBuffer: 1024 * 1024,
-          env: spawnEnv,
-        },
-      );
-      return parseAgyUsageOutput(stdout ?? '', accountTier, Date.now());
-    } catch (err: unknown) {
-      const execErr = err as { stdout?: string; stderr?: string; message?: string };
-      const stdout = typeof execErr?.stdout === 'string' ? execErr.stdout : '';
-      const stderr = typeof execErr?.stderr === 'string' ? execErr.stderr : '';
-      if (stdout.trim()) {
-        const parsed = parseAgyUsageOutput(stdout, accountTier, Date.now());
-        if (parsed.available) return parsed;
+    const execOpts = {
+      timeout: this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      maxBuffer: 1024 * 1024,
+      env: spawnEnv,
+    };
+
+    const runUsageArgs = async (
+      args: string[],
+    ): Promise<{ snapshot?: AccountQuotaSnapshot; authError?: boolean }> => {
+      try {
+        const { stdout } = await execFileAsync(this.options.agyBin(), args, execOpts);
+        const parsed = parseAgyUsageOutput(stdout ?? '', accountTier, Date.now());
+        return { snapshot: parsed };
+      } catch (err: unknown) {
+        const execErr = err as { stdout?: string; stderr?: string; message?: string };
+        const stdout = typeof execErr?.stdout === 'string' ? execErr.stdout : '';
+        const stderr = typeof execErr?.stderr === 'string' ? execErr.stderr : '';
+        if (stdout.trim()) {
+          const parsed = parseAgyUsageOutput(stdout, accountTier, Date.now());
+          if (parsed.available) return { snapshot: parsed };
+        }
+        const combined = `${stderr}\n${execErr?.message ?? ''}`;
+        if (/authentication required|not signed in|sign in|login|oauth/i.test(combined)) {
+          return { authError: true };
+        }
+        return {};
       }
-      const combined = `${stderr}\n${execErr?.message ?? ''}`;
-      if (/authentication required|not signed in|sign in|login|oauth/i.test(combined)) {
-        return {
-          available: false,
-          ...(accountTier ? { accountTier } : {}),
-          groups: [],
-          fetchedAt: Date.now(),
-          error: 'Sign in with Google to view account quota.',
-        };
-      }
+    };
+
+    // Prefer native `agy usage --json` (1.5.22+); automatically fall back to legacy
+    // `agy -p /usage --output-format json` when the subcommand is absent or unsupported.
+    const primary = await runUsageArgs(['usage', '--json']);
+    if (primary.snapshot?.available) return primary.snapshot;
+    if (primary.authError) {
       return {
         available: false,
         ...(accountTier ? { accountTier } : {}),
         groups: [],
         fetchedAt: Date.now(),
-        error: 'Unable to load account quota right now.',
+        error: 'Sign in with Google to view account quota.',
       };
     }
+
+    const fallback = await runUsageArgs(['-p', '/usage', '--output-format', 'json']);
+    if (fallback.snapshot) return fallback.snapshot;
+    if (fallback.authError) {
+      return {
+        available: false,
+        ...(accountTier ? { accountTier } : {}),
+        groups: [],
+        fetchedAt: Date.now(),
+        error: 'Sign in with Google to view account quota.',
+      };
+    }
+    return (
+      primary.snapshot ?? {
+        available: false,
+        ...(accountTier ? { accountTier } : {}),
+        groups: [],
+        fetchedAt: Date.now(),
+        error: 'Unable to load account quota right now.',
+      }
+    );
   }
 }
