@@ -57,6 +57,7 @@ import {
   type OpenAiDraftState,
 } from './CustomProviderPanel';
 import { SubagentSettingsPanel } from './SubagentSettingsPanel';
+import { AutoCompactionSettingsCard } from './AutoCompactionSettingsCard';
 
 export type SettingsTab =
   | 'account'
@@ -1934,6 +1935,7 @@ export function SettingsModal({
 
             {/* ===================== AGENT & TOOLS ===================== */}
             {activeTab === 'cli' && (
+              <div className="settings-section-stack">
               <form className="settings-section" onSubmit={handleSaveCliSettings}>
                 <SettingsPageHeader
                   title="Agent & Tools"
@@ -2285,6 +2287,12 @@ export function SettingsModal({
                   </div>
                 </div>
               </form>
+              <AutoCompactionSettingsCard
+                runtime={runtime}
+                onRuntimeChange={onRuntimeChange}
+                onFeedback={setFeedback}
+              />
+              </div>
             )}
 
             {/* ===================== SUBAGENTS (/cswarm) ===================== */}

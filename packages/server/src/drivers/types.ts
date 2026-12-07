@@ -66,6 +66,8 @@ export interface DriverCallbacks {
     status: 'done' | 'error' | 'canceled';
     response?: string;
     error?: string;
+    errorKind?: 'context_overflow';
+    observedContextWindow?: number;
     usage?: TokenUsage;
     durationSeconds?: number;
     cliConversationId?: string;

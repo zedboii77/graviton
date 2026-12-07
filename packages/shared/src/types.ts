@@ -105,13 +105,19 @@ export interface TokenUsage {
   totalTokens: number;
 }
 
+export type ContextUsageSource = 'acp' | 'bridge' | 'turn_usage' | 'estimate';
+
 export interface ContextUsage {
-  /** Tokens currently occupying the active model context window (from ACP `usage_update`). */
+  /** Tokens currently occupying the active model context window (from ACP `usage_update` or bridge). */
   used: number;
   /** Active model context window capacity in tokens. */
   size: number;
   /** True when `used` was derived from streamed characters instead of an agent-reported count. */
   estimated?: boolean;
+  /** Authoritative source that produced this occupancy reading. */
+  source?: ContextUsageSource;
+  /** Timestamp (ms) when this occupancy reading was recorded. */
+  updatedAt?: number;
 }
 
 export interface ModelDescriptor {
@@ -412,6 +418,10 @@ export interface SwarmWorker {
   turnCount?: number;
   postCount?: number;
   usage?: TokenUsage;
+  /** Live context-window occupancy for this worker, when available. */
+  contextUsage?: ContextUsage;
+  /** Number of auto-compactions completed for this worker. */
+  compactionCount?: number;
   /** Native swarm telemetry */
   phase?: string;
   wakeMode?: string;
@@ -639,11 +649,61 @@ export interface ThinkingBlock {
   finishedAt?: number;
 }
 
+export type AutoCompactionTiming = 'both' | 'post_turn' | 'pre_turn';
+export type SessionAutoCompactionOverride = 'inherit' | 'on' | 'off';
+
+export interface AutoCompactionSettings {
+  /** Master toggle for proactive auto-compaction (default: true). */
+  enabled: boolean;
+  /** Trigger when context usage reaches this percentage of the model window (50..95, default: 80). */
+  thresholdPercent: number;
+  /** Reserve headroom tokens for compaction + next reply (4_000..128_000, default: 24_000). */
+  reserveTokens: number;
+  /** Optional absolute soft token ceiling (e.g. 250_000 on 1M models). */
+  maxContextTokens?: number;
+  /** When proactive compaction runs (default: 'both' — post-turn + pre-turn guard). */
+  timing: AutoCompactionTiming;
+  /** Automatically attempt compaction & recovery when a turn fails with context overflow (default: true). */
+  recoverOnOverflow: boolean;
+  /** Auto-retry the failed user prompt after overflow recovery when 0 mutating tools ran (default: true). */
+  autoRetryOnOverflow: boolean;
+  /** Include structured preservation hints (plan, edited files, active subagents) in /compact prompt (default: true). */
+  preserveWorkContext: boolean;
+  /** Optional user-defined instructions appended to auto-compaction prompts (max 1000 chars). */
+  customInstructions?: string;
+  /** Also apply auto-compaction to custom-provider subagent workers (/cswarm) (default: true). */
+  applyToSubagents: boolean;
+  /** Optional separate threshold percentage for OpenAI-compatible bridge models (50..95). */
+  openaiThresholdPercent?: number;
+}
+
+export type CompactionTrigger =
+  | 'manual'
+  | 'auto_post_turn'
+  | 'auto_pre_turn'
+  | 'auto_overflow'
+  | 'subagent_auto';
+
+export type CompactionStrategy =
+  | 'native_acp'
+  | 'bridge_trimmed_compact'
+  | 'session_handoff';
+
 export interface CompactionSummary {
+  trigger?: CompactionTrigger;
+  strategy?: CompactionStrategy;
+  reason?: string;
   beforeTokens?: number;
   afterTokens?: number;
   contextSize?: number;
   summaryTokens?: number;
+  thresholdPercent?: number;
+  /** True when overflow recovery also auto-retried the failed user prompt. */
+  retriedPrompt?: boolean;
+  /** True when overflow occurred after mutating tools ran and user confirmation is required before retrying. */
+  needsManualContinue?: boolean;
+  /** Original prompt text that hit overflow (enables one-click retry/continue in the UI). */
+  failedPrompt?: string;
 }
 
 export interface MessageTurn {
@@ -672,7 +732,7 @@ export interface MessageTurn {
   finishedAt?: number;
 }
 
-export type SessionStatus = 'idle' | 'running' | 'waiting_permission' | 'error';
+export type SessionStatus = 'idle' | 'running' | 'compacting' | 'waiting_permission' | 'error';
 
 export interface Session {
   id: string;
@@ -687,6 +747,12 @@ export interface Session {
   mode: ExecutionMode;
   /** Ask agy to render visual reports (sent as a system-prompt extension, never in the prompt). */
   injectUiGuidance?: boolean;
+  /** Per-session auto-compaction override (`inherit` follows global settings). */
+  autoCompaction?: SessionAutoCompactionOverride;
+  /** Optional per-session compaction threshold percentage override (50..95). */
+  autoCompactionThresholdPercent?: number;
+  /** Non-empty when the anti-loop circuit breaker paused auto-compaction for this session. */
+  compactionPausedReason?: string;
   status: SessionStatus;
   turns: MessageTurn[];
   pendingPermissions: PermissionRequest[];
@@ -806,6 +872,8 @@ export interface RuntimeStatus {
   openaiProvider?: OpenAiProviderPublicConfig;
   /** Custom-provider subagent bridge (/cswarm) settings. */
   subagentBridge?: SubagentBridgeConfig;
+  /** Global Graviton auto-compaction settings. */
+  autoCompaction?: AutoCompactionSettings;
   /** Why the configured sign-in method cannot start yet (missing key, project, ...). */
   authConfigIssue?: string;
   /** Isolated agy profile directory owned by Graviton for the active profile. */
@@ -963,6 +1031,9 @@ export type ServerEvent =
           | 'effort'
           | 'mode'
           | 'injectUiGuidance'
+          | 'autoCompaction'
+          | 'autoCompactionThresholdPercent'
+          | 'compactionPausedReason'
           | 'status'
           | 'cliConversationId'
           | 'contextUsage'
@@ -1046,6 +1117,14 @@ export type ServerEvent =
   | { type: 'secret:updated'; request: PendingSecretRequest }
   | { type: 'secret:resolved'; sessionId: string; requestId: string }
   | { type: 'updates:status'; updates: UpdatesStatus }
+  | { type: 'compaction:settings'; settings: AutoCompactionSettings }
+  | {
+      type: 'compaction:notice';
+      sessionId: string;
+      level: 'info' | 'warning' | 'error';
+      message: string;
+      action?: 'compact_now' | 'reset_breaker' | 'continue';
+    }
   | { type: 'pong'; ts?: number }
   | { type: 'terminal:output'; terminalId: string; data: string; stream: 'stdout' | 'stderr' | 'system' }
   | { type: 'terminal:exit'; terminalId: string; code: number | null };

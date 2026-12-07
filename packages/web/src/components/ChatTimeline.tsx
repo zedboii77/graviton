@@ -64,6 +64,8 @@ export interface ChatTimelineProps {
   onPickStarter?: (prompt: string) => void;
   onLoadToolDetails?: (sessionId: string, turnId: string, toolId: string) => Promise<ToolCallDetails | null>;
   onOpenInSwarmBoard?: (workerId: string) => void;
+  onCancelCompaction?: () => void;
+  onSendQuickPrompt?: (prompt: string) => void;
 }
 
 const INITIAL_VISIBLE_TURNS = 24;
@@ -791,6 +793,28 @@ function TurnError({ message }: { message: string }) {
   );
 }
 
+function compactionTriggerLabel(info: CompactionSummary): string {
+  switch (info.trigger) {
+    case 'auto_post_turn':
+      return 'Auto-compacted';
+    case 'auto_pre_turn':
+      return 'Pre-turn auto-compacted';
+    case 'auto_overflow':
+      return 'Overflow recovery checkpoint';
+    case 'subagent_auto':
+      return 'Worker compacted';
+    default:
+      return 'Conversation compacted';
+  }
+}
+
+function compactionStrategyBadge(info: CompactionSummary): string | undefined {
+  if (info.strategy === 'bridge_trimmed_compact') return 'Bridge-trimmed';
+  if (info.strategy === 'session_handoff') return 'Fresh handoff';
+  if (info.trigger && info.trigger !== 'manual') return 'Auto';
+  return undefined;
+}
+
 function formatCompactionDetail(info: CompactionSummary): string {
   const { beforeTokens, afterTokens, summaryTokens } = info;
   if (
@@ -827,6 +851,8 @@ const TurnView = React.memo(function TurnView({
   onOpenQuote,
   onLoadToolDetails,
   onOpenInSwarmBoard,
+  onCancelCompaction,
+  onSendQuickPrompt,
 }: {
   sessionId: string;
   turn: MessageTurn;
@@ -842,6 +868,8 @@ const TurnView = React.memo(function TurnView({
   onOpenQuote: (quote: QuoteContext) => void;
   onLoadToolDetails?: (sessionId: string, turnId: string, toolId: string) => Promise<ToolCallDetails | null>;
   onOpenInSwarmBoard?: (workerId: string) => void;
+  onCancelCompaction?: () => void;
+  onSendQuickPrompt?: (prompt: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
@@ -986,6 +1014,96 @@ const TurnView = React.memo(function TurnView({
             </button>
           </div>
         )}
+      </article>
+    );
+  }
+
+  if (turn.role === 'system' && turn.compaction) {
+    const info = turn.compaction;
+    const badge = compactionStrategyBadge(info);
+    const isAuto = Boolean(info.trigger && info.trigger !== 'manual');
+    return (
+      <article className="turn turn-system-compaction">
+        <div
+          className={`turn-compaction${turn.status === 'streaming' ? ' is-streaming' : ''}${turn.status === 'error' ? ' is-error' : ''}${turn.status === 'canceled' ? ' is-canceled' : ''}`}
+          role="status"
+        >
+          <span className="turn-compaction-icon" aria-hidden="true">
+            {turn.status === 'streaming' ? (
+              <Loader2 size={14} className="spin" />
+            ) : (
+              <Minimize2 size={14} />
+            )}
+          </span>
+          <div className="turn-compaction-body">
+            <div className="turn-compaction-head">
+              <span className="turn-compaction-title">
+                {turn.status === 'streaming'
+                  ? isAuto
+                    ? 'Auto-compacting context…'
+                    : 'Compacting conversation…'
+                  : turn.status === 'canceled'
+                    ? 'Compaction canceled'
+                    : turn.status === 'error'
+                      ? 'Auto-compaction failed'
+                      : compactionTriggerLabel(info)}
+              </span>
+              {badge && turn.status === 'done' && (
+                <span className="turn-compaction-badge">{badge}</span>
+              )}
+              {info.retriedPrompt && turn.status === 'done' && (
+                <span className="turn-compaction-badge">Retrying prompt</span>
+              )}
+            </div>
+            <span className="turn-compaction-detail">
+              {turn.status === 'streaming'
+                ? info.reason || 'Summarizing earlier turns into a compact checkpoint…'
+                : turn.status === 'error'
+                  ? turn.error || 'Could not compact conversation context.'
+                  : turn.status === 'canceled'
+                    ? 'Earlier history was left unchanged.'
+                    : formatCompactionDetail(info)}
+            </span>
+            {turn.status === 'done' && info.reason && isAuto && (
+              <span className="turn-compaction-sub">{info.reason}</span>
+            )}
+            {turn.status === 'streaming' && onCancelCompaction && (
+              <div className="turn-compaction-actions">
+                <button
+                  type="button"
+                  className="btn btn-ghost xs"
+                  onClick={onCancelCompaction}
+                >
+                  Cancel compaction
+                </button>
+              </div>
+            )}
+            {turn.status === 'done' && info.needsManualContinue && onSendQuickPrompt && (
+              <div className="turn-compaction-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary xs"
+                  onClick={() =>
+                    onSendQuickPrompt(
+                      'Continue from the compaction checkpoint and finish the remaining work without repeating already-applied edits.',
+                    )
+                  }
+                >
+                  Continue from checkpoint
+                </button>
+                {info.failedPrompt && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost xs"
+                    onClick={() => onSendQuickPrompt(info.failedPrompt!)}
+                  >
+                    Retry original prompt
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
       </article>
     );
   }
@@ -1241,6 +1359,8 @@ export const ChatTimeline = React.memo(function ChatTimeline({
   onPickStarter,
   onLoadToolDetails,
   onOpenInSwarmBoard,
+  onCancelCompaction,
+  onSendQuickPrompt,
 }: ChatTimelineProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const topSentinelRef = useRef<HTMLDivElement>(null);
@@ -1287,7 +1407,10 @@ export const ChatTimeline = React.memo(function ChatTimeline({
     }
     return null;
   }, [turns]);
-  const isStreaming = session?.status === 'running' || session?.status === 'waiting_permission';
+  const isStreaming =
+    session?.status === 'running' ||
+    session?.status === 'compacting' ||
+    session?.status === 'waiting_permission';
 
   const updateScrollIndicator = useCallback(() => {
     const el = scrollRef.current;
@@ -1517,6 +1640,8 @@ export const ChatTimeline = React.memo(function ChatTimeline({
                   onOpenQuote={handleOpenQuote}
                   onLoadToolDetails={onLoadToolDetails}
                   onOpenInSwarmBoard={onOpenInSwarmBoard}
+                  onCancelCompaction={onCancelCompaction}
+                  onSendQuickPrompt={onSendQuickPrompt}
                 />
               </ErrorBoundary>
             );

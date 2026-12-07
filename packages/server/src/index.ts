@@ -9,8 +9,10 @@ import { WebSocketServer, WebSocket } from 'ws';
 import {
   findModelDescriptor,
   isOpenAiModelId,
+  sanitizeAutoCompactionSettings,
   type AntigravityAuthMethod,
   type AntigravityCliSettings,
+  type AutoCompactionSettings,
   type ClientEvent,
   type ElicitationAnswerPayload,
   type ExecutionMode,
@@ -256,6 +258,8 @@ interface PersistedRuntimeSettings {
   gcpLocation?: string;
   openaiProvider?: PersistedOpenAiSettings;
   subagentBridge?: SubagentBridgeConfig;
+  /** Persisted Graviton auto-compaction preferences. */
+  autoCompaction?: Partial<AutoCompactionSettings>;
   /** Live ACP-observed model context windows keyed by scope (`<authMethod>:<profileId>`) then canonical model ID. */
   observedContextWindows?: Record<string, Record<string, number>>;
   /** Persisted auto-update preferences for Antigravity CLI and Graviton. */
@@ -400,6 +404,9 @@ async function loadRuntimeSettings(dataDir: string): Promise<PersistedRuntimeSet
     if (parsed.subagentBridge && typeof parsed.subagentBridge === 'object' && !Array.isArray(parsed.subagentBridge)) {
       out.subagentBridge = sanitizeSubagentBridgeConfig(parsed.subagentBridge);
     }
+    if (parsed.autoCompaction && typeof parsed.autoCompaction === 'object' && !Array.isArray(parsed.autoCompaction)) {
+      out.autoCompaction = sanitizeAutoCompactionSettings(parsed.autoCompaction);
+    }
     if (parsed.updates && typeof parsed.updates === 'object' && !Array.isArray(parsed.updates)) {
       const u = parsed.updates as Record<string, unknown>;
       const cleanUpdates: Partial<UpdateSettings> = {};
@@ -537,6 +544,9 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   let subagentBridgeConfig: SubagentBridgeConfig = sanitizeSubagentBridgeConfig(
     persisted.subagentBridge,
   );
+  let autoCompactionSettings: AutoCompactionSettings = sanitizeAutoCompactionSettings(
+    persisted.autoCompaction,
+  );
   const observedContextWindows: Record<string, Record<string, number>> =
     persisted.observedContextWindows ?? {};
 
@@ -562,9 +572,20 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   });
 
   let subagentServiceRef: SubagentBridgeService | undefined;
+  let sessionManagerEarlyRef: SessionManager | undefined;
+  let recordObservedContextWindowRef: ((modelId: string, contextWindow: number) => void) | undefined;
   const openaiBridge = new OpenAiGeminiBridge(getOpenAiConfig, {
-    onSessionUsage: (slotId, usage) => {
-      subagentServiceRef?.recordLiveUsageDelta(slotId, usage);
+    onSessionUsage: (slotId, usage, meta) => {
+      subagentServiceRef?.recordLiveUsageDelta(slotId, usage, meta);
+      if (!isSubagentSlotId(slotId)) {
+        sessionManagerEarlyRef?.recordBridgeStepUsage(slotId, usage, meta.isAuxCall);
+      }
+    },
+    onObservedContextWindow: (slotId, model, contextWindow) => {
+      recordObservedContextWindowRef?.(model, contextWindow);
+      if (slotId && !isSubagentSlotId(slotId)) {
+        sessionManagerEarlyRef?.recordObservedContextWindow(slotId, model, contextWindow);
+      }
     },
   });
   await openaiBridge.start();
@@ -617,6 +638,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       availableModels,
       ...(hasOpenAiMeta ? { openaiProvider: toPublicOpenAiConfig(oaiCfg) } : { openaiProvider: undefined }),
       subagentBridge: subagentBridgeConfig,
+      autoCompaction: autoCompactionSettings,
       activeProfileId: active.id,
       activeProfileName: active.name,
       profiles: profileRegistry.list(),
@@ -686,6 +708,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       ...(gcpLocation ? { gcpLocation } : {}),
       ...(Object.keys(openaiPersisted).length > 0 ? { openaiProvider: openaiPersisted } : {}),
       ...(hasSubagentConfig ? { subagentBridge: subagentBridgeConfig } : {}),
+      autoCompaction: autoCompactionSettings,
       ...(hasObserved
         ? {
             observedContextWindows: Object.fromEntries(
@@ -920,6 +943,11 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     getConfig: () => subagentBridgeConfig,
     getOpenAiConfig,
     getPrimaryModels: getSubagentPrimaryModels,
+    getAutoCompactionSettings: () => autoCompactionSettings,
+    armBridgeEmergencyCompactTrim: (slotId, targetInputTokens) =>
+      openaiBridge.armEmergencyCompactTrim(slotId, { targetInputTokens }),
+    disarmBridgeEmergencyCompactTrim: (slotId) =>
+      openaiBridge.disarmEmergencyCompactTrim(slotId),
     getDriver,
     setSessionTarget: (sessionId, target) => openaiBridge.setSessionTarget(sessionId, target),
     clearSessionTarget: (sessionId) => openaiBridge.clearSessionTarget(sessionId),
@@ -1384,6 +1412,13 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       }
       return undefined;
     },
+    getAutoCompactionSettings: () => autoCompactionSettings,
+    isOpenAiModel: isOpenAiSessionModel,
+    armBridgeEmergencyCompactTrim: (sessionId, targetInputTokens) =>
+      openaiBridge.armEmergencyCompactTrim(sessionId, { targetInputTokens }),
+    disarmBridgeEmergencyCompactTrim: (sessionId) =>
+      openaiBridge.disarmEmergencyCompactTrim(sessionId),
+    getActiveSubagentSummary: (sessionId) => subagentService.getCompactWorkerSummary(sessionId),
     getWorkspaceNote: async (workspaceId) => (await notesService.getNote(workspaceId)).content,
     getSubagentGuidance: (session) => subagentService.getCoordinatorGuidance(session.id),
     getSearchGuidance: () => getSearchToolGuidance(),
@@ -1405,6 +1440,8 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     },
   });
   sessionManagerRef = sessionManager;
+  sessionManagerEarlyRef = sessionManager;
+  recordObservedContextWindowRef = recordObservedContextWindow;
   await sessionManager.init();
   const updateService = new UpdateService({
     getAgyBin: () => runtime.agyPath ?? config.agyBin,
@@ -1413,7 +1450,12 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     isBusy: () =>
       sessionManager
         .listSummaries()
-        .some((s) => s.status === 'running' || s.status === 'waiting_permission'),
+        .some(
+          (s) =>
+            s.status === 'running' ||
+            s.status === 'compacting' ||
+            s.status === 'waiting_permission',
+        ),
     onAgyUpdated: async () => {
       await refreshRuntime();
     },
@@ -1909,6 +1951,24 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
               error: err instanceof Error ? err.message : 'Failed to fetch models from provider.',
             });
           }
+          return;
+        }
+
+        // ---- Auto-Compaction Settings ----
+        if (pathname === '/api/settings/compaction' && method === 'GET') {
+          await sendJson(res, 200, autoCompactionSettings);
+          return;
+        }
+
+        if (pathname === '/api/settings/compaction' && method === 'PUT') {
+          const body = await readJsonBody<Record<string, unknown>>(req);
+          autoCompactionSettings = sanitizeAutoCompactionSettings(body, autoCompactionSettings);
+          await persistRuntimeSettings();
+          runtime = attachProfileMeta(runtime);
+          runtime.serverPort = actualPortRef.value ?? runtime.serverPort;
+          broadcast({ type: 'compaction:settings', settings: autoCompactionSettings });
+          broadcast({ type: 'connected', runtime });
+          await sendJson(res, 200, { settings: autoCompactionSettings, runtime });
           return;
         }
 
@@ -2452,6 +2512,33 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           secretService.cancelSession(sessionId);
           const ok = await sessionManager.cancelTurn(sessionId);
           await sendJson(res, ok ? 200 : 404, { ok });
+          return;
+        }
+
+        const compactMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/compact$/);
+        if (compactMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(compactMatch[1]);
+          const body = await readJsonBody<{ instructions?: string }>(req);
+          try {
+            const updated = await sessionManager.requestManualCompaction(
+              sessionId,
+              typeof body.instructions === 'string' ? body.instructions : undefined,
+            );
+            await sendJson(res, 200, projectSession(updated));
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const code = /not found/i.test(msg) ? 404 : /busy/i.test(msg) ? 409 : 400;
+            await sendJson(res, code, { error: msg });
+          }
+          return;
+        }
+
+        const resetCompactionMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/compaction\/reset$/);
+        if (resetCompactionMatch && method === 'POST') {
+          const sessionId = decodeURIComponent(resetCompactionMatch[1]);
+          const updated = sessionManager.resetCompactionBreaker(sessionId);
+          if (!updated) await sendJson(res, 404, { error: 'Session not found' });
+          else await sendJson(res, 200, projectSession(updated));
           return;
         }
 

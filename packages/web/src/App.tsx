@@ -28,6 +28,7 @@ import {
   type SecretAnswerPayload,
   type ServerEvent,
   type Session,
+  type SessionAutoCompactionOverride,
   type SessionStatus,
   type SessionSummary,
   type SkillDescriptor,
@@ -1202,6 +1203,17 @@ export function App() {
         case 'updates:status':
           setUpdatesStatus(evt.updates);
           break;
+        case 'compaction:settings':
+          setRuntime((prev) => (prev ? { ...prev, autoCompaction: evt.settings } : prev));
+          break;
+        case 'compaction:notice':
+          if (evt.sessionId === activeSessionIdRef.current) {
+            pushToast(
+              evt.message,
+              evt.level === 'error' ? 'error' : 'info',
+            );
+          }
+          break;
         case 'session:updated': {
           flushDeltaBuffer();
           const prevStatus = sessionsRef.current[evt.session.id]?.status;
@@ -1462,12 +1474,21 @@ export function App() {
           });
 
           if (
-            (prevStatus === 'running' || prevStatus === 'waiting_permission') &&
+            (prevStatus === 'running' ||
+              prevStatus === 'compacting' ||
+              prevStatus === 'waiting_permission') &&
             evt.status === 'idle'
           ) {
             void refreshQuota(true);
             if (evt.turn.compaction && evt.sessionId === activeSessionIdRef.current) {
-              pushToast('Conversation compacted into a context checkpoint.', 'success');
+              const trigger = evt.turn.compaction.trigger;
+              const toastText =
+                trigger === 'auto_overflow'
+                  ? 'Recovered from context limit via compaction checkpoint.'
+                  : trigger === 'auto_post_turn' || trigger === 'auto_pre_turn'
+                    ? 'Context automatically compacted into a checkpoint.'
+                    : 'Conversation compacted into a context checkpoint.';
+              pushToast(toastText, 'success');
             }
           }
           break;
@@ -2303,6 +2324,7 @@ export function App() {
       const needsRefresh =
         !cached ||
         cached.status === 'running' ||
+        cached.status === 'compacting' ||
         cached.status === 'waiting_permission' ||
         Boolean(
           summary &&
@@ -2743,6 +2765,8 @@ export function App() {
       effort?: ReasoningEffort;
       mode?: ExecutionMode;
       injectUiGuidance?: boolean;
+      autoCompaction?: SessionAutoCompactionOverride;
+      autoCompactionThresholdPercent?: number | null;
     }) => {
       const targetId = activeSessionIdRef.current;
       if (!targetId) return;
@@ -2760,6 +2784,15 @@ export function App() {
         ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
         ...(patch.injectUiGuidance !== undefined
           ? { injectUiGuidance: patch.injectUiGuidance }
+          : {}),
+        ...(patch.autoCompaction !== undefined ? { autoCompaction: patch.autoCompaction } : {}),
+        ...(patch.autoCompactionThresholdPercent !== undefined
+          ? {
+              autoCompactionThresholdPercent:
+                patch.autoCompactionThresholdPercent === null
+                  ? undefined
+                  : patch.autoCompactionThresholdPercent,
+            }
           : {}),
       };
 
@@ -2947,7 +2980,9 @@ export function App() {
     return {
       pct: ctx.size > 0 ? Math.min(100, (ctx.used / ctx.size) * 100) : 0,
       live:
-        activeSession.status === 'running' || activeSession.status === 'waiting_permission',
+        activeSession.status === 'running' ||
+        activeSession.status === 'compacting' ||
+        activeSession.status === 'waiting_permission',
     };
   }, [activeSession, models]);
   const archivedSessions = useMemo(
@@ -3381,6 +3416,43 @@ export function App() {
     [handleUpdateSessionConfig],
   );
 
+  const handleCompactNow = useCallback(async () => {
+    const id = activeSessionIdRef.current;
+    if (!id) return;
+    try {
+      const updated = await api.compactSession(id);
+      reconcileSessionFromServer(updated);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Could not compact session', 'error');
+    }
+  }, [reconcileSessionFromServer, pushToast]);
+
+  const handleChangeAutoCompaction = useCallback(
+    (mode: SessionAutoCompactionOverride) => {
+      void handleUpdateSessionConfig({ autoCompaction: mode });
+    },
+    [handleUpdateSessionConfig],
+  );
+
+  const handleResetCompactionBreaker = useCallback(async () => {
+    const id = activeSessionIdRef.current;
+    if (!id) return;
+    try {
+      const updated = await api.resetCompactionBreaker(id);
+      reconcileSessionFromServer(updated);
+      pushToast('Auto-compaction resumed for this session.', 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Could not resume auto-compaction', 'error');
+    }
+  }, [reconcileSessionFromServer, pushToast]);
+
+  const handleSendQuickPrompt = useCallback(
+    (text: string) => {
+      void handleComposerSend('send', text);
+    },
+    [handleComposerSend],
+  );
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (authSubmitting) return;
@@ -3553,6 +3625,7 @@ export function App() {
           showSessionTabs={uiPrefs.showSessionTabs}
           showContextUsage={uiPrefs.showContextUsage}
           models={models}
+          runtime={runtime}
           rightPanelOpen={rightSurface !== null}
           onToggleRightPanel={handleToggleRightPanel}
           onOpenSidebar={openSidebar}
@@ -3578,6 +3651,8 @@ export function App() {
                       onPickStarter={handlePickStarter}
                       onLoadToolDetails={handleLoadToolDetails}
                       onOpenInSwarmBoard={handleOpenSwarmBoard}
+                      onCancelCompaction={handleCancelTurn}
+                      onSendQuickPrompt={handleSendQuickPrompt}
                     />
                   </ErrorBoundary>
 
@@ -3759,6 +3834,9 @@ export function App() {
                         runtime={runtime}
                         models={models}
                         onToggleUiGuidance={handleToggleUiGuidance}
+                        onCompactNow={() => void handleCompactNow()}
+                        onChangeAutoCompaction={handleChangeAutoCompaction}
+                        onResetCompactionBreaker={() => void handleResetCompactionBreaker()}
                         onOpenSettings={handleOpenSettings}
                         onOpenSwarmBoard={handleOpenSwarmBoard}
                       />

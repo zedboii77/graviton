@@ -407,7 +407,13 @@ export function CommandPalette({
         label: s.title || 'Untitled session',
         subtitle: `${ws?.name ?? s.cwd} · ${s.numTurns} turns · ${formatRelativeTime(s.updatedAt)}`,
         keywords: `${s.model} ${s.archived ? 'archived' : 'active'}`,
-        badge: s.archived ? 'Archived' : s.status === 'running' ? 'Running' : undefined,
+        badge: s.archived
+          ? 'Archived'
+          : s.status === 'compacting'
+            ? 'Compacting'
+            : s.status === 'running'
+              ? 'Running'
+              : undefined,
         icon: s.archived ? <Archive size={14} /> : <MessageSquare size={16} strokeWidth={1.75} />,
         onSelect: () => {
           onSelectSession(s.id);

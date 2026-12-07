@@ -223,8 +223,12 @@ export const Sidebar = memo(function Sidebar({
           }
         }}
       >
-        {s.status === 'running' ? (
-          <Loader2 size={12} className="spin session-run-icon" aria-label="Running" />
+        {s.status === 'running' || s.status === 'compacting' ? (
+          <Loader2
+            size={12}
+            className="spin session-run-icon"
+            aria-label={s.status === 'compacting' ? 'Compacting' : 'Running'}
+          />
         ) : s.status === 'waiting_permission' ? (
           <span
             className="status-dot status-waiting_permission"

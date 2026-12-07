@@ -7,8 +7,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  DEFAULT_AUTO_COMPACTION_SETTINGS,
+  computeEffectiveCompactionBudget,
   stripOpenAiModelPrefix,
   toOpenAiModelId,
+  type AutoCompactionSettings,
+  type ContextUsage,
   type ExecutionMode,
   type ModelDescriptor,
   type PermissionOption,
@@ -34,12 +38,15 @@ import {
 } from '@graviton/shared';
 import type { CliDriver } from '../drivers/types.js';
 import {
+  getOpenAiModelContextWindow,
   getOpenAiProviderDisplayName,
   isOpenAiProviderEnabled,
   normalizeOpenAiModelCatalog,
   validateOpenAiProviderConfig,
   type OpenAiProviderConfig,
+  type OpenAiSessionUsageMeta,
 } from './openai-bridge.js';
+import { classifyContextOverflowError } from './compaction-service.js';
 import type { AcpMcpServerSpec } from './secret-service.js';
 
 const execFileAsync = promisify(execFile);
@@ -914,6 +921,12 @@ interface ManagedWorker {
   usage: TokenUsage;
   /** Live in-flight token usage accumulated during the currently running turn (zeroed on turn complete). */
   liveUsage: TokenUsage;
+  /** Latest known context-window occupancy for this worker. */
+  contextUsage?: ContextUsage;
+  /** Number of auto-compactions completed on this worker. */
+  compactionCount: number;
+  lastCompactedTurnCount?: number;
+  compactionFailures: number;
   turns: SubagentWorkerTurn[];
   /** Number of turns already returned to the coordinator via `subagent_wait`. */
   lastCollectedTurn: number;
@@ -969,6 +982,8 @@ interface PersistedSwarmWorker {
   finishedAt?: number;
   toolCallCount: number;
   usage: TokenUsage;
+  contextUsage?: ContextUsage;
+  compactionCount?: number;
   gitSummary?: WorktreeGitSummary;
   turns: SubagentWorkerTurn[];
 }
@@ -994,6 +1009,11 @@ export interface SubagentBridgeServiceOptions {
   getOpenAiConfig: () => OpenAiProviderConfig;
   /** Optional primary Google/Gemini model catalog provider (enables Google models in /cswarm presets). */
   getPrimaryModels?: () => PrimaryModelsInfo;
+  /** Global Graviton auto-compaction settings (applied to workers when `applyToSubagents` is true). */
+  getAutoCompactionSettings?: () => AutoCompactionSettings;
+  /** Arms one-shot emergency bridge trimming on a worker slot during Tier-2 overflow compaction. */
+  armBridgeEmergencyCompactTrim?: (slotId: string, targetInputTokens: number) => void;
+  disarmBridgeEmergencyCompactTrim?: (slotId: string) => void;
   getDriver: () => CliDriver;
   setSessionTarget: (sessionId: string, target: { model: string; effort?: ReasoningEffort }) => void;
   clearSessionTarget: (sessionId: string) => void;
@@ -1333,6 +1353,11 @@ export class SubagentBridgeService {
         toolCallCount: typeof pw.toolCallCount === 'number' ? pw.toolCallCount : 0,
         usage: pw.usage && typeof pw.usage === 'object' ? { ...emptyUsage(), ...pw.usage } : emptyUsage(),
         liveUsage: emptyUsage(),
+        ...(pw.contextUsage && typeof pw.contextUsage === 'object'
+          ? { contextUsage: pw.contextUsage }
+          : {}),
+        compactionCount: typeof pw.compactionCount === 'number' ? pw.compactionCount : 0,
+        compactionFailures: 0,
         turns,
         lastCollectedTurn: turns.length,
         ...(pw.gitSummary && typeof pw.gitSummary === 'object'
@@ -1415,6 +1440,8 @@ export class SubagentBridgeService {
       ...(w.finishedAt !== undefined ? { finishedAt: w.finishedAt } : {}),
       toolCallCount: w.toolCallCount,
       usage: this.effectiveUsage(w),
+      ...(w.contextUsage ? { contextUsage: w.contextUsage } : {}),
+      ...(w.compactionCount > 0 ? { compactionCount: w.compactionCount } : {}),
       ...(w.gitSummary
         ? {
             gitSummary: {
@@ -1509,11 +1536,60 @@ export class SubagentBridgeService {
     return { ...w.usage };
   }
 
+  private resolveWorkerContextWindow(worker: ManagedWorker): number {
+    if (worker.contextUsage && worker.contextUsage.size > 0) return worker.contextUsage.size;
+    if (worker.modelProvider === 'google') {
+      const primary = this.getPrimaryModelsInfo();
+      const found = primary.models.find((m) => m.id === worker.model);
+      return found?.contextWindow ?? 1_000_000;
+    }
+    return getOpenAiModelContextWindow(this.options.getOpenAiConfig(), worker.model) ?? 128_000;
+  }
+
+  /** Concise summary of live workers for a parent session (used to preserve swarm context during parent auto-compaction). */
+  getCompactWorkerSummary(parentSessionId: string): string | undefined {
+    const parent = this.parents.get(parentSessionId);
+    if (!parent) return undefined;
+    const active = [...parent.byName.values()].filter(
+      (w) => !w.killed && (w.status === 'running' || w.status === 'waiting'),
+    );
+    if (active.length === 0) return undefined;
+    return active
+      .slice(0, 6)
+      .map((w) => {
+        const branch = w.worktreeBranch ? `, branch ${w.worktreeBranch}` : '';
+        return `${w.name} (${w.status}${branch})`;
+      })
+      .join('; ');
+  }
+
   /** Called by OpenAiGeminiBridge after each streaming/non-streaming LLM step so live tokens tick up while running. */
-  recordLiveUsageDelta(slotId: string, delta: TokenUsage): void {
+  recordLiveUsageDelta(
+    slotId: string,
+    delta: TokenUsage,
+    meta?: Partial<OpenAiSessionUsageMeta>,
+  ): void {
     const worker = this.bySlotId.get(slotId);
     if (!worker || worker.killed || !worker.activeTurnPromise) return;
     worker.liveUsage = addUsage(worker.liveUsage, delta);
+    if (!meta?.isAuxCall) {
+      const stepOccupied =
+        (delta.inputTokens || 0) +
+        (delta.cacheReadTokens || 0) +
+        (delta.outputTokens || 0) +
+        (delta.thinkingTokens || 0);
+      if (stepOccupied > 0) {
+        const size = this.resolveWorkerContextWindow(worker);
+        if (size > 0) {
+          worker.contextUsage = {
+            used: stepOccupied,
+            size,
+            source: 'bridge',
+            updatedAt: Date.now(),
+          };
+        }
+      }
+    }
     const activeTurn = worker.turns[worker.turns.length - 1];
     if (activeTurn && activeTurn.status === 'running') {
       activeTurn.usage = { ...worker.liveUsage };
@@ -2014,9 +2090,12 @@ export class SubagentBridgeService {
               }
             },
             onContextUsage: (ctx) => {
+              // Track live context occupancy (both ACP and OpenAI bridge workers) for auto-compaction & Swarm UI.
+              if (worker.killed) return;
+              worker.contextUsage = { ...ctx, updatedAt: Date.now() };
               // Primary Google workers (and OpenAI gateways without stream_options usage) emit
               // ACP `usage_update` context counts; mirror as live totalTokens floor while running.
-              if (worker.killed || worker.status !== 'running') return;
+              if (worker.status !== 'running') return;
               if (ctx.used > worker.liveUsage.totalTokens) {
                 const diff = ctx.used - worker.liveUsage.totalTokens;
                 worker.liveUsage = {
@@ -2133,6 +2212,137 @@ export class SubagentBridgeService {
           }
           worker.liveUsage = emptyUsage();
         }
+
+        // Subagent auto-compaction (post-turn threshold OR reactive overflow recovery with Tier-2 bridge trim)
+        if (!worker.killed && !worker.steering) {
+          const compactSettings =
+            this.options.getAutoCompactionSettings?.() ?? DEFAULT_AUTO_COMPACTION_SETTINGS;
+          if (compactSettings.applyToSubagents && worker.compactionFailures < 2) {
+            const isOpenAiWorker = worker.modelProvider !== 'google';
+            const overflow =
+              turn.status === 'error' ? classifyContextOverflowError(turn.error) : { isOverflow: false };
+            const effectiveWindow =
+              overflow.observedContextWindow ?? this.resolveWorkerContextWindow(worker);
+            const budget = computeEffectiveCompactionBudget({
+              contextWindow: effectiveWindow,
+              settings: compactSettings,
+              isOpenAiModel: isOpenAiWorker,
+            });
+            const shouldProactive =
+              turn.status === 'done' &&
+              compactSettings.enabled &&
+              Boolean(worker.contextUsage && worker.contextUsage.used >= budget.thresholdTokens) &&
+              worker.turns.length > (worker.lastCompactedTurnCount ?? 0);
+            const shouldRecoverOverflow =
+              turn.status === 'error' && compactSettings.recoverOnOverflow && overflow.isOverflow;
+
+            if (shouldProactive || shouldRecoverOverflow) {
+              const compacted = await this.compactWorkerSlot(
+                worker,
+                driver,
+                driverModelId,
+                parentMode,
+                effectiveWindow,
+                isOpenAiWorker,
+              );
+              // Safe auto-retry once if overflow happened with 0 mutating tool calls.
+              const hadMutatingTools = turn.toolCalls.some(
+                (tc) =>
+                  tc.status !== 'denied' &&
+                  (tc.diff ||
+                    tc.hasDiff ||
+                    tc.kind === 'edit' ||
+                    tc.kind === 'command' ||
+                    tc.kind === 'mcp' ||
+                    tc.kind === 'subagent'),
+              );
+              if (
+                shouldRecoverOverflow &&
+                compacted &&
+                compactSettings.autoRetryOnOverflow &&
+                !hadMutatingTools &&
+                !worker.killed &&
+                !worker.steering
+              ) {
+                worker.currentStep = 'Retrying turn after compaction…';
+                this.emitWorkerUpdate(worker);
+                const retryState: {
+                  status: 'done' | 'error' | 'canceled';
+                  response: string;
+                  error?: string;
+                  usage?: TokenUsage;
+                } = { status: 'error', response: '' };
+                try {
+                  await driver.sendPrompt(
+                    {
+                      sessionId: worker.slotId,
+                      cwd: worker.workerCwd,
+                      model: driverModelId,
+                      effort: worker.effort ?? 'medium',
+                      mode: parentMode,
+                    },
+                    prompt,
+                    undefined,
+                    {
+                      onTextDelta: (delta) => {
+                        retryState.response = appendBoundedString(
+                          retryState.response,
+                          delta,
+                          SUBAGENT_MAX_RESPONSE_CHARS,
+                        );
+                      },
+                      onToolUpdate: (tool) => {
+                        const idx = turn.toolCalls.findIndex((t) => t.id === tool.id);
+                        if (idx >= 0) turn.toolCalls[idx] = tool;
+                        else {
+                          turn.toolCalls.push(tool);
+                          worker.toolCallCount += 1;
+                        }
+                      },
+                      onContextUsage: (ctx) => {
+                        worker.contextUsage = { ...ctx, updatedAt: Date.now() };
+                      },
+                      onPermissionRequest: async (request) =>
+                        this.options.requestParentPermission(worker.parentSessionId, {
+                          ...request,
+                          sessionId: worker.parentSessionId,
+                          title: `[${worker.name} · ${worker.model}] ${request.title}`,
+                        }),
+                      onTurnComplete: (res) => {
+                        retryState.status = res.status;
+                        if (!retryState.response && res.response) retryState.response = res.response;
+                        retryState.error = res.error;
+                        retryState.usage = res.usage;
+                      },
+                    },
+                  );
+                } catch (retryErr) {
+                  retryState.status = 'error';
+                  retryState.error = retryErr instanceof Error ? retryErr.message : String(retryErr);
+                }
+                turn.status = retryState.status;
+                if (retryState.response) turn.response = retryState.response;
+                turn.error = retryState.status === 'done' ? undefined : retryState.error;
+                turn.finishedAt = Date.now();
+                if (retryState.usage && retryState.usage.totalTokens > 0) {
+                  worker.usage = addUsage(worker.usage, retryState.usage);
+                  turn.usage = turn.usage ? addUsage(turn.usage, retryState.usage) : retryState.usage;
+                  this.options.onWorkerUsage?.(worker.parentSessionId, {
+                    model: worker.model,
+                    inputTokens: retryState.usage.inputTokens,
+                    outputTokens: retryState.usage.outputTokens,
+                    thinkingTokens: retryState.usage.thinkingTokens,
+                    cacheReadTokens: retryState.usage.cacheReadTokens,
+                    totalTokens: retryState.usage.totalTokens,
+                    toolCalls: turn.toolCalls.length,
+                    timestamp: turn.finishedAt,
+                  });
+                }
+              }
+            }
+          }
+        }
+
         if (worker.workspaceMode === 'worktree' && worker.worktreePath && !worker.killed && !worker.steering) {
           worker.gitSummary = await this.worktrees
             .inspectGitSummary(worker.worktreePath, worker.worktreeBranch, worker.baseCommit)
@@ -2172,6 +2382,109 @@ export class SubagentBridgeService {
 
     worker.activeTurnPromise = turnPromise;
     return turnPromise;
+  }
+
+  private async compactWorkerSlot(
+    worker: ManagedWorker,
+    driver: CliDriver,
+    driverModelId: string,
+    parentMode: ExecutionMode,
+    effectiveWindow: number,
+    isOpenAiWorker: boolean,
+  ): Promise<boolean> {
+    worker.currentStep = 'Auto-compacting context…';
+    this.emitWorkerUpdate(worker);
+    const compactPrompt =
+      '/compact Preserve the original task brief, modified files, worktree branch state, key findings, and remaining verification steps.';
+
+    const runAttempt = async (): Promise<{
+      ok: boolean;
+      isOverflow: boolean;
+      usage?: TokenUsage;
+    }> => {
+      const attemptState: {
+        status: 'done' | 'error' | 'canceled';
+        error?: string;
+        errorKind?: 'context_overflow';
+        usage?: TokenUsage;
+      } = { status: 'error' };
+      try {
+        await driver.sendPrompt(
+          {
+            sessionId: worker.slotId,
+            cwd: worker.workerCwd,
+            model: driverModelId,
+            effort: worker.effort ?? 'medium',
+            mode: parentMode,
+          },
+          compactPrompt,
+          undefined,
+          {
+            onTextDelta: () => {},
+            onToolUpdate: () => {},
+            onContextUsage: (ctx) => {
+              worker.contextUsage = { ...ctx, updatedAt: Date.now() };
+            },
+            onPermissionRequest: async (req) => {
+              const deny = req.options.find((o) => o.kind === 'reject_once') ?? req.options[0];
+              return { optionId: deny?.optionId ?? 'reject_once', kind: deny?.kind ?? 'reject_once' };
+            },
+            onTurnComplete: (res) => {
+              attemptState.status = res.status;
+              attemptState.error = res.error;
+              attemptState.errorKind = res.errorKind;
+              attemptState.usage = res.usage;
+            },
+          },
+        );
+      } catch (err) {
+        attemptState.status = 'error';
+        attemptState.error = err instanceof Error ? err.message : String(err);
+      }
+      if (attemptState.usage && attemptState.usage.totalTokens > 0) {
+        worker.usage = addUsage(worker.usage, attemptState.usage);
+        this.options.onWorkerUsage?.(worker.parentSessionId, {
+          model: worker.model,
+          inputTokens: attemptState.usage.inputTokens,
+          outputTokens: attemptState.usage.outputTokens,
+          thinkingTokens: attemptState.usage.thinkingTokens,
+          cacheReadTokens: attemptState.usage.cacheReadTokens,
+          totalTokens: attemptState.usage.totalTokens,
+          toolCalls: 0,
+          timestamp: Date.now(),
+        });
+      }
+      const isOverflow =
+        attemptState.errorKind === 'context_overflow' ||
+        classifyContextOverflowError(attemptState.error).isOverflow;
+      return { ok: attemptState.status === 'done', isOverflow, usage: attemptState.usage };
+    };
+
+    let attempt = await runAttempt();
+    if (
+      !attempt.ok &&
+      attempt.isOverflow &&
+      isOpenAiWorker &&
+      this.options.armBridgeEmergencyCompactTrim &&
+      !worker.killed
+    ) {
+      const targetInputTokens = Math.max(4_096, Math.floor(effectiveWindow * 0.72));
+      this.options.armBridgeEmergencyCompactTrim(worker.slotId, targetInputTokens);
+      try {
+        attempt = await runAttempt();
+      } finally {
+        this.options.disarmBridgeEmergencyCompactTrim?.(worker.slotId);
+      }
+    }
+
+    if (attempt.ok) {
+      worker.compactionCount += 1;
+      worker.lastCompactedTurnCount = worker.turns.length;
+      worker.compactionFailures = 0;
+      return true;
+    }
+    worker.compactionFailures += 1;
+    return false;
   }
 
   private formatWorkerTurnResult(worker: ManagedWorker): Record<string, unknown> {
@@ -2407,6 +2720,8 @@ export class SubagentBridgeService {
           toolCallCount: 0,
           usage: emptyUsage(),
           liveUsage: emptyUsage(),
+          compactionCount: 0,
+          compactionFailures: 0,
           turns: [],
           lastCollectedTurn: 0,
           lastProgressEmitAt: 0,
@@ -2623,6 +2938,8 @@ export class SubagentBridgeService {
       turnCount: worker.turns.length,
       tokens: usage.totalTokens,
       usage,
+      ...(worker.contextUsage ? { contextUsage: worker.contextUsage } : {}),
+      ...(worker.compactionCount > 0 ? { compactionCount: worker.compactionCount } : {}),
       recentTools: summarizeRecentTools(worker, maxTools),
       changedFiles: worker.gitSummary?.changedFiles ?? [],
       ...(worker.gitSummary?.diffStat ? { diffStat: worker.gitSummary.diffStat } : {}),
@@ -3041,6 +3358,8 @@ export class SubagentBridgeService {
       toolCallCount: w.toolCallCount,
       turnCount: w.turns.length,
       ...(usage.totalTokens > 0 ? { usage } : {}),
+      ...(w.contextUsage ? { contextUsage: w.contextUsage } : {}),
+      ...(w.compactionCount > 0 ? { compactionCount: w.compactionCount } : {}),
       canMessage: !w.killed && (w.status === 'waiting' || w.status === 'running'),
       canKill: !w.killed,
       canRespawn:

@@ -11,9 +11,12 @@ import {
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_AUTO_COMPACTION_SETTINGS,
+  computeEffectiveCompactionBudget,
   estimateSessionContextUsage,
   findModelDescriptor,
   type ModelDescriptor,
+  type RuntimeStatus,
   type Session,
   type SessionSummary,
 } from '@graviton/shared';
@@ -34,17 +37,19 @@ export interface TopBarProps {
   showSessionTabs?: boolean;
   showContextUsage?: boolean;
   models: ModelDescriptor[];
+  runtime?: RuntimeStatus | null;
   rightPanelOpen: boolean;
   onToggleRightPanel: () => void;
   onOpenSidebar: () => void;
   onOpenCommandPalette: () => void;
 }
 
-function ContextRing({ pct }: { pct: number }) {
+function ContextRing({ pct, thresholdPct = 80 }: { pct: number; thresholdPct?: number }) {
   const r = 6;
   const c = 2 * Math.PI * r;
   const offset = c * (1 - Math.min(100, Math.max(0, pct)) / 100);
-  const tone = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : 'ok';
+  const warnStart = Math.max(50, thresholdPct - 10);
+  const tone = pct >= Math.max(90, thresholdPct + 5) ? 'danger' : pct >= warnStart ? 'warn' : 'ok';
   return (
     <svg width="16" height="16" viewBox="0 0 16 16" className={`oc-context-ring tone-${tone}`}>
       <circle cx="8" cy="8" r={r} fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="1.75" />
@@ -78,6 +83,7 @@ export const TopBar = memo(function TopBar({
   showSessionTabs = true,
   showContextUsage = true,
   models,
+  runtime,
   rightPanelOpen,
   onToggleRightPanel,
   onOpenSidebar,
@@ -96,8 +102,21 @@ export const TopBar = memo(function TopBar({
     modelMeta?.contextWindow ?? 1_000_000,
   );
   const ctxPct = Math.min(100, (usedTokens / ctxWindow) * 100);
+  const ctxCompacting = activeSession?.status === 'compacting';
   const ctxLive =
-    activeSession?.status === 'running' || activeSession?.status === 'waiting_permission';
+    activeSession?.status === 'running' ||
+    activeSession?.status === 'compacting' ||
+    activeSession?.status === 'waiting_permission';
+  const compactSettings = runtime?.autoCompaction ?? DEFAULT_AUTO_COMPACTION_SETTINGS;
+  const compactBudget = computeEffectiveCompactionBudget({
+    contextWindow: ctxWindow,
+    settings: compactSettings,
+    isOpenAiModel: modelMeta?.provider === 'openai-compatible',
+    sessionThresholdPercent: activeSession?.autoCompactionThresholdPercent,
+  });
+  const autoCompactActive =
+    activeSession?.autoCompaction === 'on' ||
+    (activeSession?.autoCompaction !== 'off' && compactSettings.enabled);
 
   const activeId = activeSession?.id;
   useEffect(() => {
@@ -237,8 +256,12 @@ export const TopBar = memo(function TopBar({
                     }
                   }}
                 >
-                  {tab.status === 'running' ? (
-                    <Loader2 size={12} className="spin tab-run-icon" aria-label="Running" />
+                  {tab.status === 'running' || tab.status === 'compacting' ? (
+                    <Loader2
+                      size={12}
+                      className="spin tab-run-icon"
+                      aria-label={tab.status === 'compacting' ? 'Compacting' : 'Running'}
+                    />
                   ) : tab.status === 'waiting_permission' ? (
                     <span className="status-dot status-waiting_permission" aria-label="Needs approval" />
                   ) : null}
@@ -289,8 +312,12 @@ export const TopBar = memo(function TopBar({
           <div className="topbar-session-header">
             {activeSession ? (
               <>
-                {activeSession.status === 'running' ? (
-                  <Loader2 size={13} className="spin tab-run-icon" aria-label="Running" />
+                {activeSession.status === 'running' || activeSession.status === 'compacting' ? (
+                  <Loader2
+                    size={13}
+                    className="spin tab-run-icon"
+                    aria-label={activeSession.status === 'compacting' ? 'Compacting' : 'Running'}
+                  />
                 ) : activeSession.status === 'waiting_permission' ? (
                   <span className="status-dot status-waiting_permission" aria-label="Needs approval" />
                 ) : null}
@@ -339,13 +366,30 @@ export const TopBar = memo(function TopBar({
         {activeSession && showContextUsage && (
           <button
             type="button"
-            className="context-ring-pill"
+            className={`context-ring-pill${ctxCompacting ? ' is-compacting' : ''}`}
             onClick={onToggleRightPanel}
-            title={`Context used: ${formatTokens(usedTokens)} of ${formatTokens(ctxWindow)} (${ctxPct.toFixed(1)}%)${ctxLive ? (ctxEstimated ? ' — live estimate' : ' — live') : ''}`}
-            aria-label={`Context used ${ctxPct.toFixed(0)} percent${ctxLive ? ' (live)' : ''}`}
+            title={
+              ctxCompacting
+                ? `Compacting conversation context (${formatTokens(usedTokens)} / ${formatTokens(ctxWindow)})…`
+                : `Context used: ${formatTokens(usedTokens)} of ${formatTokens(ctxWindow)} (${ctxPct.toFixed(1)}%)${ctxLive ? (ctxEstimated ? ' — live estimate' : ' — live') : ''}${autoCompactActive ? ` · Auto-compact at ${compactBudget.effectiveThresholdPercent}% (${formatTokens(compactBudget.thresholdTokens)})` : ''}`
+            }
+            aria-label={
+              ctxCompacting
+                ? 'Compacting context'
+                : `Context used ${ctxPct.toFixed(0)} percent${ctxLive ? ' (live)' : ''}`
+            }
           >
-            <ContextRing pct={ctxPct} />
-            <span>{ctxPct < 10 ? ctxPct.toFixed(1) : Math.round(ctxPct)}%</span>
+            {ctxCompacting ? (
+              <>
+                <Loader2 size={13} className="spin" aria-hidden="true" />
+                <span>Compacting…</span>
+              </>
+            ) : (
+              <>
+                <ContextRing pct={ctxPct} thresholdPct={compactBudget.effectiveThresholdPercent} />
+                <span>{ctxPct < 10 ? ctxPct.toFixed(1) : Math.round(ctxPct)}%</span>
+              </>
+            )}
           </button>
         )}
 

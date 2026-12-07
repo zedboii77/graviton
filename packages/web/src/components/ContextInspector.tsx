@@ -1,7 +1,9 @@
 import { memo } from 'react';
-import { ChevronRight, Network, Settings } from 'lucide-react';
+import { AlertTriangle, ChevronRight, Loader2, Minimize2, Network, RotateCcw, Settings } from 'lucide-react';
 import {
+  DEFAULT_AUTO_COMPACTION_SETTINGS,
   computeCacheHitRate,
+  computeEffectiveCompactionBudget,
   effectiveSessionUsage,
   estimateSessionContextUsage,
   findModelDescriptor,
@@ -10,6 +12,7 @@ import {
   type ModelDescriptor,
   type RuntimeStatus,
   type Session,
+  type SessionAutoCompactionOverride,
 } from '@graviton/shared';
 import { formatDuration, formatTokens } from '../lib/format';
 import { ModelIcon } from './ModelIcon';
@@ -35,6 +38,9 @@ export interface ContextInspectorProps {
   runtime: RuntimeStatus | null;
   models: ModelDescriptor[];
   onToggleUiGuidance: (enabled: boolean) => void;
+  onCompactNow?: () => void;
+  onChangeAutoCompaction?: (mode: SessionAutoCompactionOverride) => void;
+  onResetCompactionBreaker?: () => void;
   onOpenSettings: () => void;
   /** Jump to the Swarm Board side panel, optionally focused on one worker. */
   onOpenSwarmBoard?: (workerId?: string) => void;
@@ -45,6 +51,9 @@ export const ContextInspector = memo(function ContextInspector({
   runtime,
   models,
   onToggleUiGuidance,
+  onCompactNow,
+  onChangeAutoCompaction,
+  onResetCompactionBreaker,
   onOpenSettings,
   onOpenSwarmBoard,
 }: ContextInspectorProps) {
@@ -64,8 +73,29 @@ export const ContextInspector = memo(function ContextInspector({
   } = estimateSessionContextUsage(session, modelMeta?.contextWindow ?? 1_000_000);
   // Live totals = settled cumulative usage + the in-flight turn's streamed usage.
   const usage = effectiveSessionUsage(session);
-  const isLive = session.status === 'running' || session.status === 'waiting_permission';
+  const isCompacting = session.status === 'compacting';
+  const isLive =
+    session.status === 'running' ||
+    session.status === 'compacting' ||
+    session.status === 'waiting_permission';
   const pct = Math.min(100, (ctxUsed / ctxWindow) * 100);
+  const compactSettings = runtime?.autoCompaction ?? DEFAULT_AUTO_COMPACTION_SETTINGS;
+  const compactBudget = computeEffectiveCompactionBudget({
+    contextWindow: ctxWindow,
+    settings: compactSettings,
+    isOpenAiModel: modelMeta?.provider === 'openai-compatible',
+    sessionThresholdPercent: session.autoCompactionThresholdPercent,
+  });
+  const sessionCompactOverride: SessionAutoCompactionOverride = session.autoCompaction ?? 'inherit';
+  const autoCompactActive =
+    sessionCompactOverride === 'on' ||
+    (sessionCompactOverride === 'inherit' && compactSettings.enabled);
+  const completedCompactions = session.turns.filter((t) => t.compaction && t.status === 'done');
+  const lastCompaction = completedCompactions[completedCompactions.length - 1]?.compaction;
+  const canCompactNow =
+    Boolean(onCompactNow) &&
+    !isLive &&
+    session.turns.some((t) => t.role === 'user' && t.status === 'done');
   const totalInputTokens = usage.inputTokens + usage.cacheReadTokens;
   const cacheHit = computeCacheHitRate(usage.inputTokens, usage.cacheReadTokens) * 100;
 
@@ -146,14 +176,95 @@ export const ContextInspector = memo(function ContextInspector({
         </div>
         <div className="progress-track ci-track" title="Context window used">
           <div
-            className={`progress-fill ${pct >= 80 ? 'warn' : ''} ${isLive ? 'live' : ''}`}
+            className={`progress-fill ${pct >= compactBudget.effectiveThresholdPercent ? 'warn' : ''} ${isLive ? 'live' : ''}`}
             style={{ width: `${pct > 0 ? Math.max(1.5, pct) : 0}%` }}
           />
+          {autoCompactActive && (
+            <span
+              className="ci-threshold-tick"
+              style={{ left: `${compactBudget.effectiveThresholdPercent}%` }}
+              title={`Auto-compact threshold: ${compactBudget.effectiveThresholdPercent}% (${formatTokens(compactBudget.thresholdTokens)})`}
+              aria-hidden="true"
+            />
+          )}
         </div>
         <div className="ci-quiet">
           User {segUser}% · Assistant {segAssistant}% · Tools {segTools}% · System {segSystem}%
           {ctxEstimated && isLive ? ' · estimated live' : ''}
         </div>
+
+        {(onCompactNow || onChangeAutoCompaction) && (
+          <div className="ci-compact-bar">
+            {onCompactNow && (
+              <button
+                type="button"
+                className="btn btn-ghost xs ci-compact-btn"
+                disabled={!canCompactNow}
+                onClick={onCompactNow}
+                title={
+                  isCompacting
+                    ? 'Compacting conversation…'
+                    : canCompactNow
+                      ? 'Summarize conversation into a checkpoint now'
+                      : 'Send at least one message and wait for idle to compact'
+                }
+              >
+                {isCompacting ? (
+                  <Loader2 size={12} className="spin" />
+                ) : (
+                  <Minimize2 size={12} />
+                )}
+                <span>{isCompacting ? 'Compacting…' : 'Compact now'}</span>
+              </button>
+            )}
+            {onChangeAutoCompaction && (
+              <select
+                className="field-select xs ci-compact-select"
+                aria-label="Session auto-compaction mode"
+                value={sessionCompactOverride}
+                onChange={(e) =>
+                  onChangeAutoCompaction(e.target.value as SessionAutoCompactionOverride)
+                }
+              >
+                <option value="inherit">
+                  Auto: {compactSettings.enabled ? `On (${compactBudget.effectiveThresholdPercent}%)` : 'Off'}
+                </option>
+                <option value="on">Auto: Always on ({compactBudget.effectiveThresholdPercent}%)</option>
+                <option value="off">Auto: Off for chat</option>
+              </select>
+            )}
+          </div>
+        )}
+
+        {completedCompactions.length > 0 && (
+          <div className="ci-quiet ci-compact-history">
+            Compacted {completedCompactions.length}×
+            {lastCompaction?.beforeTokens &&
+            lastCompaction?.afterTokens !== undefined &&
+            lastCompaction.afterTokens < lastCompaction.beforeTokens
+              ? ` · last freed ${Math.max(1, Math.round(((lastCompaction.beforeTokens - lastCompaction.afterTokens) / lastCompaction.beforeTokens) * 100))}%`
+              : ''}
+          </div>
+        )}
+
+        {session.compactionPausedReason && (
+          <div className="ci-compact-breaker" role="alert">
+            <AlertTriangle size={13} className="ci-compact-breaker-ico" />
+            <div className="ci-compact-breaker-text">
+              <span>{session.compactionPausedReason}</span>
+              {onResetCompactionBreaker && (
+                <button
+                  type="button"
+                  className="btn btn-ghost xs"
+                  onClick={onResetCompactionBreaker}
+                >
+                  <RotateCcw size={11} />
+                  <span>Resume auto-compact</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         <dl className="ci-stats">
           <div>

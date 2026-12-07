@@ -2252,6 +2252,66 @@
   color: var(--text-secondary);
 }
 
+.turn-system-compaction {
+  display: flex;
+  justify-content: center;
+  margin: 4px 0;
+}
+
+.turn-compaction-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.turn-compaction-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.turn-compaction-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.turn-compaction-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.turn-compaction.is-streaming {
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.turn-compaction.is-error {
+  background: color-mix(in srgb, var(--danger) 10%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
+}
+
+.turn-compaction.is-error .turn-compaction-icon {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+
+.turn-compaction.is-canceled {
+  background: color-mix(in srgb, var(--foreground) 6%, var(--bg-surface));
+}
+
+.context-ring-pill.is-compacting {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
 /* Errors: calm, red-tinted, inline */
 .tool-error-box {
   padding: 8px 12px;

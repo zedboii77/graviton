@@ -305,7 +305,10 @@ export const Composer = memo(function Composer({
     }
   });
 
-  const isRunning = session?.status === 'running' || session?.status === 'waiting_permission';
+  const isRunning =
+    session?.status === 'running' ||
+    session?.status === 'compacting' ||
+    session?.status === 'waiting_permission';
   const activePermissions: PermissionRequest[] =
     session?.pendingPermissions.filter((p) => !p.resolved) ?? [];
   const activeElicitations: ElicitationRequest[] =

@@ -52,6 +52,7 @@ import {
   type AcpConfigOptionEntry,
 } from '../services/model-catalog.js';
 import { SERVER_VERSION } from '../version.js';
+import { classifyContextOverflowError } from '../services/compaction-service.js';
 
 const MAX_TOOL_OUTPUT_CHARS = 16_000;
 const TRUNCATED_OUTPUT_PREFIX = '[Earlier output truncated]\n\n';
@@ -69,6 +70,8 @@ const FORK_RPC_TIMEOUT_MS = 10_000;
 
 export interface AcpRpcError extends Error {
   code?: number;
+  kind?: 'context_overflow';
+  observedContextWindow?: number;
 }
 
 const SIGN_IN_HINT = 'Open Settings → Connection and choose "Sign in with Google".';
@@ -689,6 +692,18 @@ export function formatAcpRpcError(
         ? `agy could not open a browser on this server to sign in. ${hint}`
         : `agy could not open a browser on this server to sign in. ${SIGN_IN_HINT} You will get a link to open on any device.`,
     );
+  }
+  const overflow = classifyContextOverflowError(message);
+  if (overflow.isOverflow) {
+    const err = makeRpcError(
+      code,
+      `Context window limit reached (${message}). Compacting the conversation frees space to continue.`,
+    );
+    err.kind = 'context_overflow';
+    if (overflow.observedContextWindow) {
+      err.observedContextWindow = overflow.observedContextWindow;
+    }
+    return err;
   }
   return makeRpcError(code, `${message} (code ${code})`);
 }
@@ -1873,9 +1888,14 @@ export class AcpCliDriver implements CliDriver {
         cliConversationId: slot.acpSessionId,
       });
     } catch (err) {
+      const rpcErr = err as AcpRpcError | undefined;
       callbacks.onTurnComplete({
         status: 'error',
         error: err instanceof Error ? err.message : String(err),
+        ...(rpcErr?.kind ? { errorKind: rpcErr.kind } : {}),
+        ...(rpcErr?.observedContextWindow
+          ? { observedContextWindow: rpcErr.observedContextWindow }
+          : {}),
         durationSeconds: (Date.now() - startedAt) / 1000,
       });
     } finally {

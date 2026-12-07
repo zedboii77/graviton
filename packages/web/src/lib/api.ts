@@ -3,6 +3,7 @@ import type {
   AccountQuotaSnapshot,
   AntigravityAuthMethod,
   AntigravityCliSettings,
+  AutoCompactionSettings,
   ClientEvent,
   DirectoryBrowseResult,
   ElicitationAnswerPayload,
@@ -22,6 +23,7 @@ import type {
   SecretAnswerPayload,
   ServerEvent,
   Session,
+  SessionAutoCompactionOverride,
   SessionSummary,
   SkillDescriptor,
   SubagentActivity,
@@ -463,6 +465,8 @@ export const api = {
       effort: ReasoningEffort;
       mode: ExecutionMode;
       injectUiGuidance: boolean;
+      autoCompaction: SessionAutoCompactionOverride;
+      autoCompactionThresholdPercent: number | null;
     }>,
   ) =>
     request<Session>(`/api/sessions/${encodeURIComponent(id)}?compact=1`, {
@@ -524,6 +528,26 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
+  compactSession: (id: string, instructions?: string) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/compact?compact=1`, {
+      method: 'POST',
+      body: JSON.stringify(instructions ? { instructions } : {}),
+    }),
+  resetCompactionBreaker: (id: string) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/compaction/reset?compact=1`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  getAutoCompactionSettings: () =>
+    request<AutoCompactionSettings>('/api/settings/compaction'),
+  saveAutoCompactionSettings: (settings: Partial<AutoCompactionSettings>) =>
+    request<{ settings: AutoCompactionSettings; runtime: RuntimeStatus }>(
+      '/api/settings/compaction',
+      {
+        method: 'PUT',
+        body: JSON.stringify(settings),
+      },
+    ),
   resolvePermission: (sessionId: string, permissionId: string, optionId: string) =>
     request<{ ok: boolean }>(
       `/api/sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(permissionId)}`,

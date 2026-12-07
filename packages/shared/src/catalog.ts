@@ -1,4 +1,6 @@
 import type {
+  AutoCompactionSettings,
+  AutoCompactionTiming,
   ContextUsage,
   ModelDescriptor,
   ReasoningEffort,
@@ -6,6 +8,151 @@ import type {
   SlashCommandDescriptor,
   TokenUsage,
 } from './types.js';
+
+export const DEFAULT_AUTO_COMPACTION_SETTINGS: AutoCompactionSettings = {
+  enabled: true,
+  thresholdPercent: 80,
+  reserveTokens: 24_000,
+  timing: 'both',
+  recoverOnOverflow: true,
+  autoRetryOnOverflow: true,
+  preserveWorkContext: true,
+  applyToSubagents: true,
+};
+
+const VALID_COMPACTION_TIMINGS: ReadonlySet<AutoCompactionTiming> = new Set([
+  'both',
+  'post_turn',
+  'pre_turn',
+]);
+
+/** Validates and clamps partial auto-compaction settings onto safe defaults. */
+export function sanitizeAutoCompactionSettings(
+  raw: unknown,
+  base: AutoCompactionSettings = DEFAULT_AUTO_COMPACTION_SETTINGS,
+): AutoCompactionSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...base };
+  }
+  const obj = raw as Record<string, unknown>;
+  const clampInt = (val: unknown, min: number, max: number, fallback: number): number => {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(val)));
+  };
+
+  const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : base.enabled;
+  const thresholdPercent = clampInt(obj.thresholdPercent, 50, 95, base.thresholdPercent);
+  const reserveTokens = clampInt(obj.reserveTokens, 4_000, 128_000, base.reserveTokens);
+  const timing: AutoCompactionTiming =
+    typeof obj.timing === 'string' && VALID_COMPACTION_TIMINGS.has(obj.timing as AutoCompactionTiming)
+      ? (obj.timing as AutoCompactionTiming)
+      : base.timing;
+  const recoverOnOverflow =
+    typeof obj.recoverOnOverflow === 'boolean' ? obj.recoverOnOverflow : base.recoverOnOverflow;
+  const autoRetryOnOverflow =
+    typeof obj.autoRetryOnOverflow === 'boolean'
+      ? obj.autoRetryOnOverflow
+      : base.autoRetryOnOverflow;
+  const preserveWorkContext =
+    typeof obj.preserveWorkContext === 'boolean'
+      ? obj.preserveWorkContext
+      : base.preserveWorkContext;
+  const applyToSubagents =
+    typeof obj.applyToSubagents === 'boolean' ? obj.applyToSubagents : base.applyToSubagents;
+
+  let maxContextTokens = base.maxContextTokens;
+  if (obj.maxContextTokens === null || obj.maxContextTokens === '' || obj.maxContextTokens === 0) {
+    maxContextTokens = undefined;
+  } else if (typeof obj.maxContextTokens === 'number' && Number.isFinite(obj.maxContextTokens)) {
+    maxContextTokens = clampInt(obj.maxContextTokens, 16_000, 10_000_000, 250_000);
+  }
+
+  let openaiThresholdPercent = base.openaiThresholdPercent;
+  if (obj.openaiThresholdPercent === null || obj.openaiThresholdPercent === '') {
+    openaiThresholdPercent = undefined;
+  } else if (
+    typeof obj.openaiThresholdPercent === 'number' &&
+    Number.isFinite(obj.openaiThresholdPercent)
+  ) {
+    openaiThresholdPercent = clampInt(obj.openaiThresholdPercent, 50, 95, thresholdPercent);
+  }
+
+  let customInstructions = base.customInstructions;
+  if (obj.customInstructions === null) {
+    customInstructions = undefined;
+  } else if (typeof obj.customInstructions === 'string') {
+    const trimmed = obj.customInstructions.trim().slice(0, 1_000);
+    customInstructions = trimmed || undefined;
+  }
+
+  return {
+    enabled,
+    thresholdPercent,
+    reserveTokens,
+    ...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
+    timing,
+    recoverOnOverflow,
+    autoRetryOnOverflow,
+    preserveWorkContext,
+    ...(customInstructions ? { customInstructions } : {}),
+    applyToSubagents,
+    ...(openaiThresholdPercent !== undefined ? { openaiThresholdPercent } : {}),
+  };
+}
+
+export interface EffectiveCompactionBudget {
+  contextWindow: number;
+  reserveTokens: number;
+  safeCeilingTokens: number;
+  thresholdPercent: number;
+  thresholdTokens: number;
+  effectiveThresholdPercent: number;
+}
+
+/**
+ * Computes the effective compaction threshold in tokens and percent, factoring in:
+ * - model window size (W)
+ * - reserve headroom (clamped to <= 35% of W for smaller local models)
+ * - percentage threshold (with optional OpenAI or per-session override)
+ * - optional absolute soft token ceiling
+ */
+export function computeEffectiveCompactionBudget(input: {
+  contextWindow: number;
+  settings: AutoCompactionSettings;
+  isOpenAiModel?: boolean;
+  sessionThresholdPercent?: number;
+}): EffectiveCompactionBudget {
+  const contextWindow = Math.max(1_024, Math.round(input.contextWindow));
+  const rawPct =
+    input.sessionThresholdPercent ??
+    (input.isOpenAiModel ? input.settings.openaiThresholdPercent : undefined) ??
+    input.settings.thresholdPercent;
+  const thresholdPercent = Math.min(95, Math.max(50, Math.round(rawPct)));
+  const maxReserve = Math.floor(contextWindow * 0.35);
+  const reserveTokens = Math.min(Math.max(0, Math.round(input.settings.reserveTokens)), maxReserve);
+  const safeCeilingTokens = Math.max(1, contextWindow - reserveTokens);
+  const pctTokens = Math.floor((contextWindow * thresholdPercent) / 100);
+  const absCap =
+    input.settings.maxContextTokens && input.settings.maxContextTokens > 0
+      ? Math.round(input.settings.maxContextTokens)
+      : undefined;
+  const thresholdTokens = Math.max(
+    1,
+    Math.min(safeCeilingTokens, pctTokens, ...(absCap !== undefined ? [absCap] : [])),
+  );
+  const effectiveThresholdPercent = Math.min(
+    99,
+    Math.max(1, Math.round((thresholdTokens / contextWindow) * 100)),
+  );
+  return {
+    contextWindow,
+    reserveTokens,
+    safeCeilingTokens,
+    thresholdPercent,
+    thresholdTokens,
+    effectiveThresholdPercent,
+  };
+}
 
 export function emptyTokenUsage(): TokenUsage {
   return {
@@ -65,6 +212,8 @@ export function estimateSessionContextUsage(
           used: Math.max(0, session.contextUsage.used),
           size: session.contextUsage.size,
           ...(session.contextUsage.estimated ? { estimated: true } : {}),
+          ...(session.contextUsage.source ? { source: session.contextUsage.source } : {}),
+          ...(session.contextUsage.updatedAt ? { updatedAt: session.contextUsage.updatedAt } : {}),
         }
       : undefined;
 
@@ -74,12 +223,19 @@ export function estimateSessionContextUsage(
     session.liveContextUsage && session.liveContextUsage.size > 0
       ? session.liveContextUsage
       : undefined;
-  if (live && (session.status === 'running' || session.status === 'waiting_permission')) {
+  if (
+    live &&
+    (session.status === 'running' ||
+      session.status === 'waiting_permission' ||
+      session.status === 'compacting')
+  ) {
     if (!reported || live.used > reported.used) {
       return {
         used: Math.max(0, live.used),
         size: live.size,
         ...(live.estimated ? { estimated: true } : {}),
+        ...(live.source ? { source: live.source } : {}),
+        ...(live.updatedAt ? { updatedAt: live.updatedAt } : {}),
       };
     }
   }
@@ -90,18 +246,40 @@ export function estimateSessionContextUsage(
       used: Math.max(0, live.used),
       size: live.size,
       ...(live.estimated ? { estimated: true } : {}),
+      ...(live.source ? { source: live.source } : {}),
+      ...(live.updatedAt ? { updatedAt: live.updatedAt } : {}),
     };
   }
   if (session.turns.length === 0) return { used: 0, size: safeWindow };
+
+  // Start character estimation strictly after the most recent completed compaction checkpoint
+  // so earlier compacted turns do not double-count into estimated context usage.
+  let startIndex = 0;
+  let baseTokens = 2_500;
+  for (let i = session.turns.length - 1; i >= 0; i -= 1) {
+    const turn = session.turns[i];
+    if (turn && turn.compaction && turn.status === 'done') {
+      startIndex = i + 1;
+      baseTokens =
+        turn.compaction.afterTokens && turn.compaction.afterTokens > 0
+          ? turn.compaction.afterTokens
+          : turn.compaction.summaryTokens && turn.compaction.summaryTokens > 0
+            ? turn.compaction.summaryTokens + 2_500
+            : 2_500;
+      break;
+    }
+  }
+
   let chars = 0;
-  for (const t of session.turns) {
+  for (let i = startIndex; i < session.turns.length; i += 1) {
+    const t = session.turns[i]!;
     chars += (t.content?.length ?? 0) + (t.thinking?.length ?? 0);
     for (const tc of t.toolCalls) {
       chars += (tc.output?.length ?? 0) + (tc.diff?.length ?? 0) + 120;
     }
   }
-  const estimated = Math.min(safeWindow, Math.round(chars / 4) + 2500);
-  return { used: estimated, size: safeWindow };
+  const estimated = Math.min(safeWindow, Math.round(chars / 4) + baseTokens);
+  return { used: estimated, size: safeWindow, estimated: true, source: 'estimate' };
 }
 
 const EFFORT_SUFFIX_RE = /^(.+)-(low|medium|high|xhigh|max)$/i;

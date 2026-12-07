@@ -2,10 +2,17 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promise
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
+  DEFAULT_AUTO_COMPACTION_SETTINGS,
   OPENUI_GUIDANCE,
   addTokenUsage,
   computeCacheHitRate,
+  computeEffectiveCompactionBudget,
   emptyTokenUsage,
+  estimateSessionContextUsage,
+  isOpenAiModelId,
+  type AutoCompactionSettings,
+  type CompactionStrategy,
+  type CompactionTrigger,
   type ContextUsage,
   type ElicitationAnswerPayload,
   type ElicitationRequest,
@@ -20,6 +27,7 @@ import {
   type ReasoningEffort,
   type ServerEvent,
   type Session,
+  type SessionAutoCompactionOverride,
   type SessionSummary,
   type SlashCommandDescriptor,
   type SubagentActivity,
@@ -31,6 +39,20 @@ import {
   type WorkspaceStats,
 } from '@graviton/shared';
 import type { CliDriver } from '../drivers/types.js';
+import {
+  buildAutoCompactionPrompt,
+  buildSyntheticHandoffSummary,
+  classifyContextOverflowError,
+  createInitialCompactionState,
+  estimateIncomingPromptTokens,
+  evaluateProactiveCompaction,
+  isExcludedFromAutoCompaction,
+  recordCompactionOutcome,
+  recordNativeCompactionDrop,
+  resetCompactionBreaker as resetSessionCompactionBreaker,
+  turnHasMutatingToolCalls,
+  type SessionCompactionState,
+} from './compaction-service.js';
 
 interface PendingPermissionResolver {
   resolve: (decision: { optionId: string; kind: PermissionOption['kind'] }) => void;
@@ -304,6 +326,11 @@ function extractDeletedSessionStats(s: Session): DeletedSessionStatsRecord | nul
 export interface SessionManagerOptions {
   getDefaultModel?: () => { model?: string; effort?: ReasoningEffort };
   getModelContextWindow?: (modelId: string) => number | undefined;
+  getAutoCompactionSettings?: () => AutoCompactionSettings;
+  isOpenAiModel?: (modelId: string) => boolean;
+  armBridgeEmergencyCompactTrim?: (sessionId: string, targetInputTokens: number) => void;
+  disarmBridgeEmergencyCompactTrim?: (sessionId: string) => void;
+  getActiveSubagentSummary?: (sessionId: string) => string | undefined;
   getWorkspaceNote?: (workspaceId: string) => Promise<string | undefined> | string | undefined;
   getSubagentGuidance?: (session: Session) => string | undefined;
   getSearchGuidance?: (session: Session) => string | undefined;
@@ -324,6 +351,10 @@ export class SessionManager {
   private readonly pendingElicitations = new Map<string, PendingElicitationResolver>();
   private readonly activeTurnBySession = new Map<string, string>();
   private readonly activeTurnPromiseBySession = new Map<string, Promise<void>>();
+  private readonly compactionStateBySession = new Map<string, SessionCompactionState>();
+  private readonly pendingHandoffBySession = new Map<string, string>();
+  private readonly overflowRetriedTurnIds = new Set<string>();
+  private readonly compactionCancelBySession = new Map<string, boolean>();
   private readonly dirtySessionIds = new Set<string>();
   private readonly deltaBatches = new Map<string, DeltaBatch>();
   private readonly sessionsDir: string;
@@ -595,6 +626,9 @@ export class SessionManager {
         | 'effort'
         | 'mode'
         | 'injectUiGuidance'
+        | 'autoCompaction'
+        | 'autoCompactionThresholdPercent'
+        | 'compactionPausedReason'
         | 'status'
         | 'cliConversationId'
         | 'contextUsage'
@@ -722,6 +756,8 @@ export class SessionManager {
       effort: ReasoningEffort;
       mode: ExecutionMode;
       injectUiGuidance: boolean;
+      autoCompaction: SessionAutoCompactionOverride;
+      autoCompactionThresholdPercent: number | null;
       additionalDirectories: string[];
     }>,
   ): Promise<Session | undefined> {
@@ -771,6 +807,33 @@ export class SessionManager {
     if (patch.injectUiGuidance !== undefined) {
       session.injectUiGuidance = patch.injectUiGuidance;
       sessionPatch.injectUiGuidance = session.injectUiGuidance;
+    }
+    if (
+      patch.autoCompaction === 'inherit' ||
+      patch.autoCompaction === 'on' ||
+      patch.autoCompaction === 'off'
+    ) {
+      session.autoCompaction = patch.autoCompaction;
+      sessionPatch.autoCompaction = session.autoCompaction;
+      if (patch.autoCompaction !== 'off' && session.compactionPausedReason) {
+        const st = this.getCompactionState(session.id);
+        resetSessionCompactionBreaker(st);
+        session.compactionPausedReason = undefined;
+        sessionPatch.compactionPausedReason = undefined;
+      }
+    }
+    if (patch.autoCompactionThresholdPercent !== undefined) {
+      if (patch.autoCompactionThresholdPercent === null) {
+        session.autoCompactionThresholdPercent = undefined;
+        sessionPatch.autoCompactionThresholdPercent = undefined;
+      } else if (
+        typeof patch.autoCompactionThresholdPercent === 'number' &&
+        Number.isFinite(patch.autoCompactionThresholdPercent)
+      ) {
+        const clamped = Math.min(95, Math.max(50, Math.round(patch.autoCompactionThresholdPercent)));
+        session.autoCompactionThresholdPercent = clamped;
+        sessionPatch.autoCompactionThresholdPercent = clamped;
+      }
     }
     if (patch.additionalDirectories !== undefined && Array.isArray(patch.additionalDirectories)) {
       const cleaned = [
@@ -1115,6 +1178,9 @@ export class SessionManager {
     }
 
     this.sessions.delete(sessionId);
+    this.compactionStateBySession.delete(sessionId);
+    this.pendingHandoffBySession.delete(sessionId);
+    this.compactionCancelBySession.delete(sessionId);
     this.dirtySessionIds.delete(sessionId);
     this.indexDirty = true;
     // Persist the deleted-session usage snapshot before removing the session file so a crash cannot lose stats.
@@ -1307,6 +1373,571 @@ export class SessionManager {
     return session;
   }
 
+  private getCompactionState(sessionId: string): SessionCompactionState {
+    let state = this.compactionStateBySession.get(sessionId);
+    if (!state) {
+      state = createInitialCompactionState();
+      const session = this.sessions.get(sessionId);
+      if (session?.compactionPausedReason) {
+        state.pausedReason = session.compactionPausedReason;
+      }
+      this.compactionStateBySession.set(sessionId, state);
+    }
+    return state;
+  }
+
+  private getEffectiveCompactionSettings(): AutoCompactionSettings {
+    return this.options?.getAutoCompactionSettings?.() ?? DEFAULT_AUTO_COMPACTION_SETTINGS;
+  }
+
+  private isSessionOpenAiModel(modelId: string | undefined): boolean {
+    if (!modelId) return false;
+    return this.options?.isOpenAiModel
+      ? this.options.isOpenAiModel(modelId)
+      : isOpenAiModelId(modelId);
+  }
+
+  private resolveSessionContextWindow(session: Session): number {
+    if (session.contextUsage && session.contextUsage.size > 0) return session.contextUsage.size;
+    const fromModel = session.model
+      ? this.options?.getModelContextWindow?.(session.model)
+      : undefined;
+    if (fromModel && fromModel > 0) return fromModel;
+    return this.isSessionOpenAiModel(session.model) ? 128_000 : 1_000_000;
+  }
+
+  /**
+   * Feeds exact per-step upstream token occupancy from the OpenAI bridge back into main sessions.
+   * Ignores aux helper calls (e.g. title generation via fastModel) so they never reset context.
+   */
+  recordBridgeStepUsage(sessionId: string, stepUsage: TokenUsage, isAuxCall = false): void {
+    if (isAuxCall) return;
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    if (
+      session.status !== 'running' &&
+      session.status !== 'compacting' &&
+      session.status !== 'waiting_permission'
+    ) {
+      return;
+    }
+    const promptTokens = (stepUsage.inputTokens || 0) + (stepUsage.cacheReadTokens || 0);
+    const stepOccupied =
+      promptTokens + (stepUsage.outputTokens || 0) + (stepUsage.thinkingTokens || 0);
+    if (stepOccupied <= 0) return;
+    const size = this.resolveSessionContextWindow(session);
+    if (size <= 0) return;
+    const next: ContextUsage = {
+      used: stepOccupied,
+      size,
+      source: 'bridge',
+      updatedAt: Date.now(),
+    };
+    if (session.contextUsage?.used !== next.used || session.contextUsage?.size !== next.size) {
+      session.contextUsage = next;
+      this.emitPatch(session, { contextUsage: next });
+    }
+  }
+
+  /** Updates the active session's known context window when an overflow error discloses the true limit. */
+  recordObservedContextWindow(
+    sessionId: string | undefined,
+    modelId: string,
+    contextWindow: number,
+  ): void {
+    if (!Number.isFinite(contextWindow) || contextWindow < 4_096) return;
+    const rounded = Math.round(contextWindow);
+    this.options?.onModelContextWindow?.(modelId, rounded);
+    if (!sessionId) return;
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    const nextUsed = session.contextUsage?.used ?? rounded;
+    session.contextUsage = {
+      ...(session.contextUsage ?? { used: nextUsed }),
+      used: nextUsed,
+      size: rounded,
+    };
+    this.emitPatch(session, { contextUsage: session.contextUsage });
+  }
+
+  /** Resets a tripped auto-compaction circuit breaker for a session. */
+  resetCompactionBreaker(sessionId: string): Session | undefined {
+    const session = this.sessions.get(sessionId);
+    if (!session) return undefined;
+    const state = this.getCompactionState(sessionId);
+    resetSessionCompactionBreaker(state);
+    if (session.compactionPausedReason) {
+      session.compactionPausedReason = undefined;
+      this.emitPatch(session, { compactionPausedReason: undefined });
+    }
+    return session;
+  }
+
+  /** First-class manual compaction (e.g. "Compact now" button -> POST /api/sessions/:id/compact). */
+  async requestManualCompaction(
+    sessionId: string,
+    instructions?: string,
+  ): Promise<Session> {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error(`Session ${sessionId} not found`);
+    if (
+      session.status === 'running' ||
+      session.status === 'compacting' ||
+      session.status === 'waiting_permission'
+    ) {
+      throw new Error('Session is currently busy; wait for the active turn or stop it first.');
+    }
+    const state = this.getCompactionState(sessionId);
+    resetSessionCompactionBreaker(state);
+    if (session.compactionPausedReason) {
+      session.compactionPausedReason = undefined;
+      this.emitPatch(session, { compactionPausedReason: undefined });
+    }
+    this.startCompactionTurn(session, {
+      trigger: 'manual',
+      reason: 'Manually triggered compaction',
+      instructions,
+    });
+    return session;
+  }
+
+  private drainQueuedPrompts(session: Session, opts?: { skipPreTurnCompact?: boolean }): void {
+    if (!session.queuedPrompts || session.queuedPrompts.length === 0) return;
+    const next = session.queuedPrompts.shift();
+    if (!next) return;
+    this.emitPatch(session, { queuedPrompts: session.queuedPrompts });
+    setTimeout(() => {
+      void this.sendPrompt(
+        session.id,
+        next.prompt,
+        next.attachments,
+        next.images,
+        next.quotes,
+        opts,
+      );
+    }, 100);
+  }
+
+  private startCompactionTurn(
+    session: Session,
+    opts: {
+      trigger: CompactionTrigger;
+      reason?: string;
+      instructions?: string;
+      retriedPrompt?: boolean;
+      needsManualContinue?: boolean;
+      failedPrompt?: string;
+      skipDrain?: boolean;
+    },
+  ): Promise<void> {
+    const settings = this.getEffectiveCompactionSettings();
+    const isOpenAi = this.isSessionOpenAiModel(session.model);
+    const occupancy = estimateSessionContextUsage(
+      session,
+      this.resolveSessionContextWindow(session),
+    );
+    const contextWindow = occupancy.size > 0 ? occupancy.size : this.resolveSessionContextWindow(session);
+    const budget = computeEffectiveCompactionBudget({
+      contextWindow,
+      settings,
+      isOpenAiModel: isOpenAi,
+      sessionThresholdPercent: session.autoCompactionThresholdPercent,
+    });
+
+    const compactionTurn: MessageTurn = {
+      id: randomUUID(),
+      role: 'system',
+      content: '',
+      toolCalls: [],
+      subagents: [],
+      model: session.model,
+      effort: session.effort,
+      mode: session.mode,
+      status: 'streaming',
+      compaction: {
+        trigger: opts.trigger,
+        strategy: 'native_acp',
+        ...(opts.reason ? { reason: opts.reason } : {}),
+        ...(occupancy.used > 0 ? { beforeTokens: occupancy.used } : {}),
+        contextSize: contextWindow,
+        thresholdPercent: budget.effectiveThresholdPercent,
+        ...(opts.retriedPrompt ? { retriedPrompt: true } : {}),
+        ...(opts.needsManualContinue ? { needsManualContinue: true } : {}),
+        ...(opts.failedPrompt ? { failedPrompt: opts.failedPrompt } : {}),
+      },
+      createdAt: Date.now(),
+    };
+
+    session.turns.push(compactionTurn);
+    session.status = 'compacting';
+    session.updatedAt = Date.now();
+    this.compactionCancelBySession.delete(session.id);
+    this.scheduleSave(session.id);
+    this.broadcast({
+      type: 'turn:added',
+      sessionId: session.id,
+      turns: [toCompactTurn(compactionTurn)],
+      status: session.status,
+      numTurns: session.numTurns,
+      updatedAt: session.updatedAt,
+    });
+
+    this.activeTurnBySession.set(session.id, compactionTurn.id);
+    const compactPromise = this.executeCompaction(
+      session,
+      compactionTurn,
+      opts,
+      settings,
+      isOpenAi,
+      occupancy.used,
+      contextWindow,
+      budget.thresholdTokens,
+    ).finally(() => {
+      if (this.activeTurnPromiseBySession.get(session.id) === compactPromise) {
+        this.activeTurnPromiseBySession.delete(session.id);
+      }
+      if (this.activeTurnBySession.get(session.id) === compactionTurn.id) {
+        this.activeTurnBySession.delete(session.id);
+      }
+    });
+    this.activeTurnPromiseBySession.set(session.id, compactPromise);
+    void compactPromise;
+    return compactPromise;
+  }
+
+  private async executeCompaction(
+    session: Session,
+    compactionTurn: MessageTurn,
+    opts: {
+      trigger: CompactionTrigger;
+      reason?: string;
+      instructions?: string;
+      retriedPrompt?: boolean;
+      needsManualContinue?: boolean;
+      failedPrompt?: string;
+      skipDrain?: boolean;
+    },
+    settings: AutoCompactionSettings,
+    isOpenAi: boolean,
+    beforeTokens: number,
+    initialWindow: number,
+    thresholdTokens: number,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    // Yield one microtask so startCompactionTurn finishes storing activeTurnPromiseBySession
+    // and any preceding turn's driver finally-block settles before invoking driver.sendPrompt.
+    await Promise.resolve();
+    const driver = this.getDriver();
+    const state = this.getCompactionState(session.id);
+    let effectiveWindow = initialWindow;
+    let totalUsage: TokenUsage | undefined;
+    let finalStrategy: CompactionStrategy = 'native_acp';
+    let afterTokens: number | undefined;
+    let succeeded = false;
+    let canceled = false;
+    let lastError: string | undefined;
+
+    const activeSubagentSummary = this.options?.getActiveSubagentSummary?.(session.id);
+    const compactPrompt = buildAutoCompactionPrompt({
+      session,
+      settings,
+      activeSubagentSummary,
+      explicitInstructions: opts.instructions,
+    });
+
+    const runDriverCompactAttempt = async (): Promise<{
+      status: 'done' | 'error' | 'canceled';
+      error?: string;
+      isOverflow: boolean;
+      observedContextWindow?: number;
+      usage?: TokenUsage;
+      afterTokens?: number;
+      cliConversationId?: string;
+    }> => {
+      let attemptAfterTokens: number | undefined;
+      let attemptResult: {
+        status: 'done' | 'error' | 'canceled';
+        error?: string;
+        errorKind?: 'context_overflow';
+        observedContextWindow?: number;
+        usage?: TokenUsage;
+        cliConversationId?: string;
+      } = { status: 'error', error: 'Compaction did not settle.' };
+
+      await driver.sendPrompt(
+        {
+          sessionId: session.id,
+          cwd: session.cwd,
+          model: session.model,
+          effort: session.effort,
+          mode: session.mode,
+          cliConversationId: session.cliConversationId,
+          ...(session.additionalDirectories && session.additionalDirectories.length > 0
+            ? { additionalDirectories: session.additionalDirectories }
+            : {}),
+        },
+        compactPrompt,
+        undefined,
+        {
+          onInit: (info) => {
+            if (info.cliConversationId && info.cliConversationId !== session.cliConversationId) {
+              session.cliConversationId = info.cliConversationId;
+              this.emitPatch(session, { cliConversationId: session.cliConversationId });
+            }
+          },
+          onTextDelta: () => {},
+          onToolUpdate: () => {},
+          onContextUsage: (ctx) => {
+            attemptAfterTokens = ctx.used;
+            if (ctx.size > 0) effectiveWindow = ctx.size;
+            session.contextUsage = ctx;
+            this.emitPatch(session, { contextUsage: ctx });
+          },
+          onPermissionRequest: async (req) => {
+            const deny =
+              req.options.find((o) => o.kind === 'reject_once') ?? req.options[0];
+            return {
+              optionId: deny?.optionId ?? 'reject_once',
+              kind: deny?.kind ?? 'reject_once',
+            };
+          },
+          onTurnComplete: (res) => {
+            attemptResult = res;
+          },
+        },
+      );
+
+      if (attemptResult.usage) {
+        totalUsage = totalUsage ? addTokenUsage(totalUsage, attemptResult.usage) : attemptResult.usage;
+      }
+      if (attemptResult.cliConversationId) {
+        session.cliConversationId = attemptResult.cliConversationId;
+      }
+
+      const overflowCheck =
+        attemptResult.errorKind === 'context_overflow'
+          ? {
+              isOverflow: true,
+              observedContextWindow: attemptResult.observedContextWindow,
+            }
+          : classifyContextOverflowError(attemptResult.error);
+
+      if (overflowCheck.observedContextWindow) {
+        effectiveWindow = overflowCheck.observedContextWindow;
+        this.recordObservedContextWindow(
+          session.id,
+          session.model,
+          overflowCheck.observedContextWindow,
+        );
+      }
+
+      return {
+        status: attemptResult.status,
+        error: attemptResult.error,
+        isOverflow: overflowCheck.isOverflow,
+        observedContextWindow: overflowCheck.observedContextWindow,
+        usage: attemptResult.usage,
+        afterTokens: attemptAfterTokens,
+        cliConversationId: attemptResult.cliConversationId,
+      };
+    };
+
+    try {
+      // Tier 1: Native ACP /compact
+      const tier1 = await runDriverCompactAttempt();
+      if (tier1.status === 'canceled' || this.compactionCancelBySession.get(session.id)) {
+        canceled = true;
+      } else if (tier1.status === 'done') {
+        succeeded = true;
+        finalStrategy = 'native_acp';
+        afterTokens = tier1.afterTokens;
+      } else {
+        lastError = tier1.error;
+        // Tier 2: Bridge-Assisted Emergency Trim (OpenAI-compatible overflow fallback)
+        if (
+          tier1.isOverflow &&
+          isOpenAi &&
+          this.options?.armBridgeEmergencyCompactTrim &&
+          !this.compactionCancelBySession.get(session.id)
+        ) {
+          const targetInputTokens = Math.max(4_096, Math.floor(effectiveWindow * 0.72));
+          this.options.armBridgeEmergencyCompactTrim(session.id, targetInputTokens);
+          let tier2: Awaited<ReturnType<typeof runDriverCompactAttempt>>;
+          try {
+            tier2 = await runDriverCompactAttempt();
+          } finally {
+            this.options.disarmBridgeEmergencyCompactTrim?.(session.id);
+          }
+          if (tier2.status === 'canceled' || this.compactionCancelBySession.get(session.id)) {
+            canceled = true;
+          } else if (tier2.status === 'done') {
+            succeeded = true;
+            finalStrategy = 'bridge_trimmed_compact';
+            afterTokens = tier2.afterTokens;
+          } else {
+            lastError = tier2.error ?? lastError;
+          }
+        }
+
+        // Tier 3: Synthetic Session Handoff — ONLY when Tier 1/2 failed due to context overflow
+        // or unsupported /compact (never destroy cliConversationId on auth/quota/network errors).
+        const compactUnsupported =
+          Boolean(lastError) &&
+          /(?:unknown command|unsupported|not implemented|-32601|cannot compact)/i.test(lastError ?? '');
+        const shouldUseHandoff =
+          tier1.isOverflow || opts.trigger === 'auto_overflow' || compactUnsupported;
+        if (
+          !succeeded &&
+          !canceled &&
+          shouldUseHandoff &&
+          !this.compactionCancelBySession.get(session.id)
+        ) {
+          const handoff = buildSyntheticHandoffSummary(session, {
+            customInstructions: opts.instructions ?? settings.customInstructions,
+            activeSubagentSummary,
+          });
+          await driver.closeSession(session.id).catch(() => undefined);
+          session.cliConversationId = undefined;
+          this.pendingHandoffBySession.set(session.id, handoff);
+          const handoffTokens = Math.round(handoff.length / CHARS_PER_TOKEN) + CONTEXT_ESTIMATE_BASE_TOKENS;
+          afterTokens = handoffTokens;
+          session.contextUsage = {
+            used: handoffTokens,
+            size: effectiveWindow,
+            estimated: true,
+            source: 'estimate',
+            updatedAt: Date.now(),
+          };
+          finalStrategy = 'session_handoff';
+          succeeded = true;
+          lastError = undefined;
+        }
+      }
+    } catch (err) {
+      if (this.compactionCancelBySession.get(session.id)) {
+        canceled = true;
+      } else {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const isCurrentActiveTurn =
+      this.activeTurnBySession.get(session.id) === compactionTurn.id;
+    const completedUserTurns = session.turns.filter(
+      (t) => t.role === 'user' && t.status === 'done',
+    ).length;
+
+    if (totalUsage) {
+      session.cumulativeUsage = addTokenUsage(session.cumulativeUsage, totalUsage);
+      compactionTurn.usage = totalUsage;
+    }
+
+    compactionTurn.durationSeconds = (Date.now() - startedAt) / 1000;
+    compactionTurn.finishedAt = Date.now();
+
+    if (canceled) {
+      compactionTurn.status = 'canceled';
+      state.suppressUntilUserTurns = completedUserTurns + 1;
+      if (opts.trigger === 'auto_pre_turn') {
+        this.broadcast({
+          type: 'compaction:notice',
+          sessionId: session.id,
+          level: 'info',
+          message:
+            'Auto-compaction was canceled. Your message remains queued below so you can send or edit it.',
+        });
+      }
+    } else if (succeeded) {
+      compactionTurn.status = 'done';
+      const summaryTokens =
+        totalUsage?.outputTokens && totalUsage.outputTokens > 0
+          ? totalUsage.outputTokens
+          : undefined;
+      compactionTurn.compaction = {
+        ...compactionTurn.compaction,
+        trigger: opts.trigger,
+        strategy: finalStrategy,
+        ...(opts.reason ? { reason: opts.reason } : {}),
+        ...(beforeTokens > 0 ? { beforeTokens } : {}),
+        ...(afterTokens !== undefined ? { afterTokens } : {}),
+        contextSize: effectiveWindow,
+        ...(summaryTokens !== undefined ? { summaryTokens } : {}),
+        ...(opts.retriedPrompt ? { retriedPrompt: true } : {}),
+        ...(opts.needsManualContinue ? { needsManualContinue: true } : {}),
+        ...(opts.failedPrompt ? { failedPrompt: opts.failedPrompt } : {}),
+      };
+
+      const outcome = recordCompactionOutcome(state, {
+        succeeded: true,
+        beforeTokens,
+        afterTokens,
+        thresholdTokens,
+        contextWindow: effectiveWindow,
+        userTurnCount: completedUserTurns,
+      });
+      if (outcome.breakerTripped && outcome.pausedReason) {
+        session.compactionPausedReason = outcome.pausedReason;
+        this.broadcast({
+          type: 'compaction:notice',
+          sessionId: session.id,
+          level: 'warning',
+          message: outcome.pausedReason,
+          action: 'reset_breaker',
+        });
+      } else if (session.compactionPausedReason) {
+        session.compactionPausedReason = undefined;
+      }
+    } else {
+      compactionTurn.status = 'error';
+      compactionTurn.error = lastError || 'Auto-compaction failed.';
+      const outcome = recordCompactionOutcome(state, {
+        succeeded: false,
+        beforeTokens,
+        thresholdTokens,
+        contextWindow: effectiveWindow,
+        userTurnCount: completedUserTurns,
+        error: lastError,
+      });
+      if (outcome.breakerTripped && outcome.pausedReason) {
+        session.compactionPausedReason = outcome.pausedReason;
+        this.broadcast({
+          type: 'compaction:notice',
+          sessionId: session.id,
+          level: 'warning',
+          message: outcome.pausedReason,
+          action: 'reset_breaker',
+        });
+      }
+    }
+
+    if (isCurrentActiveTurn) {
+      session.status = compactionTurn.status === 'error' ? 'error' : 'idle';
+      this.activeTurnBySession.delete(session.id);
+    }
+
+    session.updatedAt = Date.now();
+    this.scheduleSave(session.id);
+    this.emitPatch(session, {
+      cliConversationId: session.cliConversationId,
+      ...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
+      compactionPausedReason: session.compactionPausedReason,
+    });
+    this.broadcast({
+      type: 'turn:finished',
+      sessionId: session.id,
+      turn: toCompactTurn(compactionTurn),
+      status: session.status,
+      cumulativeUsage: session.cumulativeUsage,
+      ...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
+      updatedAt: session.updatedAt,
+    });
+
+    // Drain queued prompts (including staged pre-turn prompts or overflow auto-retries) when compaction succeeds.
+    if (isCurrentActiveTurn && succeeded && !opts.skipDrain) {
+      this.drainQueuedPrompts(session, { skipPreTurnCompact: true });
+    }
+  }
+
   async steerPrompt(
     sessionId: string,
     prompt: string,
@@ -1320,11 +1951,17 @@ export class SessionManager {
     const trimmed = prompt.trim();
     if (!trimmed) throw new Error('Prompt cannot be empty');
 
-    if (session.status === 'running' || session.status === 'waiting_permission') {
+    if (
+      session.status === 'running' ||
+      session.status === 'compacting' ||
+      session.status === 'waiting_permission'
+    ) {
       await this.cancelTurn(sessionId);
     }
 
-    return this.sendPrompt(sessionId, trimmed, attachments, images, quotes);
+    return this.sendPrompt(sessionId, trimmed, attachments, images, quotes, {
+      skipPreTurnCompact: true,
+    });
   }
 
   async sendPrompt(
@@ -1333,12 +1970,65 @@ export class SessionManager {
     attachments?: string[],
     images?: ImageAttachment[],
     quotes?: QuoteContext[],
+    internalOpts?: { skipPreTurnCompact?: boolean },
   ): Promise<Session> {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error(`Session ${sessionId} not found`);
 
     const trimmed = prompt.trim();
     if (!trimmed) throw new Error('Prompt cannot be empty');
+
+    // Serialize cleanly if an auto-compaction is already in progress on this session.
+    if (session.status === 'compacting') {
+      return this.enqueuePrompt(sessionId, trimmed, attachments, images, quotes);
+    }
+
+    // Pre-turn auto-compaction guard (e.g. smaller model switch, large attachment, or pre_turn timing)
+    if (!internalOpts?.skipPreTurnCompact && !isExcludedFromAutoCompaction(trimmed)) {
+      const settings = this.getEffectiveCompactionSettings();
+      const state = this.getCompactionState(session.id);
+      const contextWindow = this.resolveSessionContextWindow(session);
+      const isOpenAi = this.isSessionOpenAiModel(session.model);
+      const incomingTokens = estimateIncomingPromptTokens({
+        prompt: trimmed,
+        attachments,
+        quotes,
+        images,
+      });
+      const decision = evaluateProactiveCompaction({
+        session,
+        settings,
+        state,
+        contextWindow,
+        isOpenAiModel: isOpenAi,
+        incomingTokens,
+        phase: 'pre_turn',
+      });
+      if (decision.incomingTooLargeForEmptySession) {
+        this.broadcast({
+          type: 'compaction:notice',
+          sessionId: session.id,
+          level: 'warning',
+          message: `This message and its attachments (~${incomingTokens.toLocaleString('en-US')} tokens) approach or exceed the model's safe context headroom (${decision.budget.safeCeilingTokens.toLocaleString('en-US')} tokens).`,
+        });
+      } else if (decision.shouldCompact) {
+        const staged: QueuedPrompt = {
+          id: randomUUID(),
+          prompt: trimmed,
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
+          ...(images && images.length > 0 ? { images } : {}),
+          ...(quotes && quotes.length > 0 ? { quotes } : {}),
+          createdAt: Date.now(),
+        };
+        session.queuedPrompts = [staged, ...(session.queuedPrompts ?? [])];
+        this.emitPatch(session, { queuedPrompts: session.queuedPrompts });
+        this.startCompactionTurn(session, {
+          trigger: 'auto_pre_turn',
+          reason: decision.reason,
+        });
+        return session;
+      }
+    }
 
     // Auto-title on first prompt
     let titleUpdated: string | undefined;
@@ -1401,6 +2091,7 @@ export class SessionManager {
     this.activeTurnBySession.set(session.id, assistantTurn.id);
     const turnPromise = this.executeTurn(
       session,
+      userTurn.id,
       assistantTurn,
       trimmed,
       attachments,
@@ -1422,6 +2113,7 @@ export class SessionManager {
 
   private async executeTurn(
     session: Session,
+    userTurnId: string,
     assistantTurn: MessageTurn,
     prompt: string,
     attachments: string[] | undefined,
@@ -1465,7 +2157,7 @@ export class SessionManager {
     };
 
     // Occupancy at the start of the turn: the agent's last reported count when available,
-    // otherwise a bounded char-based estimate of the conversation so far.
+    // otherwise a bounded checkpoint-aware char-based estimate of the conversation so far.
     const contextBaseTokens = (() => {
       if (session.contextUsage && session.contextUsage.used > 0) {
         // The reported count is a snapshot from before this prompt, so add the prompt itself.
@@ -1474,15 +2166,31 @@ export class SessionManager {
         const promptChars = promptTurn?.content?.length ?? 0;
         return session.contextUsage.used + Math.round(promptChars / CHARS_PER_TOKEN);
       }
+      let startIdx = 0;
+      let base = CONTEXT_ESTIMATE_BASE_TOKENS;
+      for (let i = session.turns.length - 1; i >= 0; i -= 1) {
+        const t = session.turns[i];
+        if (t && t.id !== assistantTurn.id && t.compaction && t.status === 'done') {
+          startIdx = i + 1;
+          base =
+            t.compaction.afterTokens && t.compaction.afterTokens > 0
+              ? t.compaction.afterTokens
+              : t.compaction.summaryTokens && t.compaction.summaryTokens > 0
+                ? t.compaction.summaryTokens + CONTEXT_ESTIMATE_BASE_TOKENS
+                : CONTEXT_ESTIMATE_BASE_TOKENS;
+          break;
+        }
+      }
       let chars = 0;
-      for (const t of session.turns) {
+      for (let i = startIdx; i < session.turns.length; i += 1) {
+        const t = session.turns[i]!;
         if (t.id === assistantTurn.id) continue;
         chars += (t.content?.length ?? 0) + (t.thinking?.length ?? 0);
         for (const tc of t.toolCalls) {
           chars += (tc.output?.length ?? 0) + (tc.diff?.length ?? 0) + 120;
         }
       }
-      return Math.round(chars / CHARS_PER_TOKEN) + CONTEXT_ESTIMATE_BASE_TOKENS;
+      return Math.round(chars / CHARS_PER_TOKEN) + base;
     })();
 
     const streamedTurnChars = (): number => {
@@ -1604,6 +2312,10 @@ export class SessionManager {
     const searchGuidance = this.options?.getSearchGuidance?.(session);
     if (searchGuidance) {
       systemPromptParts.push(searchGuidance);
+    }
+    const pendingHandoff = this.pendingHandoffBySession.get(session.id);
+    if (pendingHandoff) {
+      systemPromptParts.push(pendingHandoff);
     }
     const systemPromptAppend =
       systemPromptParts.length > 0 ? systemPromptParts.join('\n\n') : undefined;
@@ -1759,6 +2471,24 @@ export class SessionManager {
           if (turnModel && contextUsage.size > 0) {
             this.options?.onModelContextWindow?.(turnModel, contextUsage.size);
           }
+          // Detect native agy mid-turn auto-compaction drop so Graviton does not double-compact.
+          const prevUsed = session.contextUsage?.used ?? 0;
+          const prevSize = session.contextUsage?.size ?? 0;
+          if (
+            !isCompactCommand &&
+            prevUsed >= 50_000 &&
+            prevSize === contextUsage.size &&
+            contextUsage.used < prevUsed * 0.6
+          ) {
+            const completedUserTurns = session.turns.filter(
+              (t) => t.role === 'user' && t.status === 'done',
+            ).length;
+            recordNativeCompactionDrop(
+              this.getCompactionState(session.id),
+              contextUsage.used,
+              completedUserTurns,
+            );
+          }
           if (
             session.contextUsage?.used !== contextUsage.used ||
             session.contextUsage?.size !== contextUsage.size
@@ -1798,7 +2528,7 @@ export class SessionManager {
           if (!assistantTurn.content && result.response) {
             assistantTurn.content = result.response;
           }
-          if (isCompactCommand && result.status === 'done' && !assistantTurn.content.trim()) {
+          if (isCompactCommand && result.status === 'done') {
             const usageBefore = result.usage
               ? (result.usage.inputTokens || 0) + (result.usage.cacheReadTokens || 0)
               : 0;
@@ -1823,6 +2553,22 @@ export class SessionManager {
               ...(contextSize !== undefined ? { contextSize } : {}),
               ...(summaryTokens !== undefined ? { summaryTokens } : {}),
             };
+            // Manual /compact resets any paused auto-compaction circuit breaker.
+            const st = this.getCompactionState(session.id);
+            resetSessionCompactionBreaker(st);
+            const completedUsers = session.turns.filter(
+              (t) => t.role === 'user' && t.status === 'done',
+            ).length;
+            st.lastCompactedAt = Date.now();
+            st.lastCompactedUserTurns = completedUsers;
+            if (afterTokens !== undefined) st.lastAfterTokens = afterTokens;
+            if (session.compactionPausedReason) {
+              session.compactionPausedReason = undefined;
+              this.emitPatch(session, { compactionPausedReason: undefined });
+            }
+          }
+          if (pendingHandoff && result.status === 'done') {
+            this.pendingHandoffBySession.delete(session.id);
           }
           assistantTurn.status = result.status;
           assistantTurn.error = result.error;
@@ -1874,25 +2620,87 @@ export class SessionManager {
             updatedAt: session.updatedAt,
           });
 
-          // Auto-drain queued prompts when the active turn completes cleanly
-          if (
-            isCurrentActiveTurn &&
-            result.status === 'done' &&
-            session.queuedPrompts &&
-            session.queuedPrompts.length > 0
-          ) {
-            const next = session.queuedPrompts.shift();
-            if (next) {
-              this.emitPatch(session, { queuedPrompts: session.queuedPrompts });
-              setTimeout(() => {
-                void this.sendPrompt(
+          // Post-turn proactive auto-compaction OR reactive overflow recovery OR queue drain
+          if (isCurrentActiveTurn && result.status === 'done') {
+            let triggeredAutoCompact = false;
+            if (!isCompactCommand && !isExcludedFromAutoCompaction(prompt)) {
+              const settings = this.getEffectiveCompactionSettings();
+              const state = this.getCompactionState(session.id);
+              const decision = evaluateProactiveCompaction({
+                session,
+                settings,
+                state,
+                contextWindow: this.resolveSessionContextWindow(session),
+                isOpenAiModel: this.isSessionOpenAiModel(session.model),
+                phase: 'post_turn',
+              });
+              if (decision.shouldCompact) {
+                triggeredAutoCompact = true;
+                this.startCompactionTurn(session, {
+                  trigger: 'auto_post_turn',
+                  reason: decision.reason,
+                });
+              }
+            }
+            if (!triggeredAutoCompact) {
+              this.drainQueuedPrompts(session);
+            }
+          } else if (isCurrentActiveTurn && result.status === 'error' && !isCompactCommand) {
+            const overflow =
+              result.errorKind === 'context_overflow'
+                ? {
+                    isOverflow: true,
+                    observedContextWindow: result.observedContextWindow,
+                    reason: result.error,
+                  }
+                : classifyContextOverflowError(result.error);
+            if (overflow.isOverflow) {
+              if (overflow.observedContextWindow) {
+                this.recordObservedContextWindow(
                   session.id,
-                  next.prompt,
-                  next.attachments,
-                  next.images,
-                  next.quotes,
+                  session.model,
+                  overflow.observedContextWindow,
                 );
-              }, 150);
+              }
+              const settings = this.getEffectiveCompactionSettings();
+              const state = this.getCompactionState(session.id);
+              if (
+                settings.recoverOnOverflow &&
+                session.autoCompaction !== 'off' &&
+                !state.pausedReason &&
+                !this.overflowRetriedTurnIds.has(userTurnId)
+              ) {
+                this.overflowRetriedTurnIds.add(userTurnId);
+                const hasSideEffects = turnHasMutatingToolCalls(assistantTurn);
+                if (!hasSideEffects && settings.autoRetryOnOverflow) {
+                  const retryItem: QueuedPrompt = {
+                    id: randomUUID(),
+                    prompt,
+                    ...(attachments && attachments.length > 0 ? { attachments } : {}),
+                    ...(images && images.length > 0 ? { images } : {}),
+                    ...(quotes && quotes.length > 0 ? { quotes } : {}),
+                    createdAt: Date.now(),
+                  };
+                  session.queuedPrompts = [retryItem, ...(session.queuedPrompts ?? [])];
+                  this.emitPatch(session, { queuedPrompts: session.queuedPrompts });
+                  this.startCompactionTurn(session, {
+                    trigger: 'auto_overflow',
+                    reason: 'Context window limit exceeded — recovering and retrying prompt',
+                    retriedPrompt: true,
+                    failedPrompt: prompt,
+                  });
+                } else {
+                  this.startCompactionTurn(session, {
+                    trigger: 'auto_overflow',
+                    reason: hasSideEffects
+                      ? 'Context window limit exceeded after tool actions — compacted into a checkpoint'
+                      : 'Context window limit exceeded — compacted into a checkpoint',
+                    needsManualContinue: true,
+                    failedPrompt: prompt,
+                    skipDrain: hasSideEffects,
+                  });
+                }
+              }
             }
           }
         },
@@ -2093,6 +2901,11 @@ export class SessionManager {
   async cancelTurn(sessionId: string): Promise<boolean> {
     const session = this.sessions.get(sessionId);
     if (!session) return false;
+
+    if (session.status === 'compacting') {
+      this.compactionCancelBySession.set(sessionId, true);
+      this.options?.disarmBridgeEmergencyCompactTrim?.(sessionId);
+    }
 
     // Cancel any waiting permission and elicitation promises so driver unblocks immediately
     for (const perm of session.pendingPermissions) {
