@@ -1565,6 +1565,152 @@ label.settings-row { cursor: pointer; }
   padding: 10px 0 12px;
 }
 
+/* OpenAI bridge system prompt editor */
+.oai-sp-banner {
+  margin: 4px 0 10px;
+}
+.oai-sp-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+.oai-sp-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.oai-sp-count {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.oai-sp-count.is-invalid {
+  color: var(--danger);
+}
+.oai-sp-textarea {
+  width: 100%;
+  min-height: 112px;
+  padding: 9px 11px;
+  resize: vertical;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.oai-sp-paused-row {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.oai-sp-rules-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+.oai-sp-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.oai-sp-preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--foreground) 3.5%, transparent);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+.oai-sp-preset-chip:hover:not(:disabled) {
+  border-color: var(--border-default);
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.oai-sp-preset-chip:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.oai-sp-rule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+.oai-sp-rule-list.is-paused {
+  opacity: 0.72;
+}
+.oai-sp-rule-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.oai-sp-rule-item.is-disabled .oai-sp-rule-input {
+  opacity: 0.55;
+}
+.oai-sp-rule-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+.oai-sp-rule-check {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.oai-sp-rule-input {
+  width: 100%;
+  min-width: 0;
+}
+.oai-sp-rule-input.is-mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.oai-sp-rule-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.oai-sp-regex-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+.oai-sp-regex-btn:hover:not(:disabled) {
+  border-color: var(--border-default);
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.oai-sp-regex-btn.active {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.oai-sp-regex-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 @media (max-width: 860px) {
   .settings-gcp-grid { grid-template-columns: minmax(0, 1fr); }
   .settings-gcp-grid .btn { width: 100%; justify-content: center; }
@@ -1584,6 +1730,27 @@ label.settings-row { cursor: pointer; }
   .oai-add-row { flex-wrap: wrap; }
   .oai-add-ctx { flex: 1 1 120px; width: auto; }
   .oai-editor-grid { grid-template-columns: minmax(0, 1fr); }
+  .oai-sp-textarea,
+  .oai-sp-rule-input.is-mono {
+    font-size: 16px;
+  }
+  .oai-sp-rules-head { flex-direction: column; align-items: stretch; gap: 8px; }
+  .oai-sp-rule-item {
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--foreground) 2.5%, transparent);
+  }
+  .oai-sp-rule-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .oai-sp-rule-replace {
+    grid-column: 2 / -1;
+  }
+  .oai-sp-rule-actions {
+    grid-row: 1;
+    grid-column: 3;
+  }
 }
 
 .settings-empty {

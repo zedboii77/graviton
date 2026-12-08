@@ -19,6 +19,7 @@ import {
   type ImageAttachment,
   type ModelDescriptor,
   type OpenAiModelConfig,
+  type OpenAiSystemPromptConfig,
   type OpenAiWebSearchProvider,
   type QuoteContext,
   type ReasoningEffort,
@@ -70,6 +71,7 @@ import {
   normalizeOpenAiBaseUrl,
   normalizeOpenAiModelCatalog,
   sanitizeOpenAiModelCatalog,
+  sanitizeOpenAiSystemPromptConfig,
   toPublicOpenAiConfig,
   type OpenAiProviderConfig,
 } from './services/openai-bridge.js';
@@ -246,6 +248,7 @@ interface PersistedOpenAiSettings {
   extraHeaders?: Record<string, string>;
   maxTokens?: number;
   sendReasoningEffort?: boolean;
+  systemPrompt?: OpenAiSystemPromptConfig;
   webSearch?: {
     provider?: OpenAiWebSearchProvider;
     baseUrl?: string;
@@ -382,6 +385,10 @@ async function loadRuntimeSettings(dataDir: string): Promise<PersistedRuntimeSet
       if (o.sendReasoningEffort === true) {
         oa.sendReasoningEffort = true;
       }
+      const sysPrompt = sanitizeOpenAiSystemPromptConfig(o.systemPrompt);
+      if (sysPrompt) {
+        oa.systemPrompt = sysPrompt;
+      }
       if (o.webSearch && typeof o.webSearch === 'object' && !Array.isArray(o.webSearch)) {
         const ws = o.webSearch as Record<string, unknown>;
         const cleanWs: NonNullable<PersistedOpenAiSettings['webSearch']> = {};
@@ -516,6 +523,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   let openaiExtraHeaders = persisted.openaiProvider?.extraHeaders;
   let openaiMaxTokens = persisted.openaiProvider?.maxTokens;
   let openaiSendReasoningEffort = Boolean(persisted.openaiProvider?.sendReasoningEffort);
+  let openaiSystemPrompt = persisted.openaiProvider?.systemPrompt;
   let openaiWebSearchProvider: OpenAiWebSearchProvider = normalizeWebSearchProvider(
     persisted.openaiProvider?.webSearch?.provider,
   );
@@ -564,6 +572,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     ...(openaiExtraHeaders ? { extraHeaders: openaiExtraHeaders } : {}),
     ...(openaiMaxTokens !== undefined ? { maxTokens: openaiMaxTokens } : {}),
     ...(openaiSendReasoningEffort ? { sendReasoningEffort: true } : {}),
+    ...(openaiSystemPrompt ? { systemPrompt: openaiSystemPrompt } : {}),
     webSearch: {
       provider: openaiWebSearchProvider,
       ...(openaiWebSearchBaseUrl ? { baseUrl: openaiWebSearchBaseUrl } : {}),
@@ -631,6 +640,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         oaiCfg.model ||
         oaiCfg.apiKey ||
         (oaiCfg.modelCatalog && oaiCfg.modelCatalog.length > 0) ||
+        oaiCfg.systemPrompt ||
         authMethod === 'openai-compatible',
     );
     return {
@@ -656,6 +666,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         openaiFastModel ||
         openaiMaxTokens !== undefined ||
         openaiSendReasoningEffort ||
+        Boolean(openaiSystemPrompt) ||
         openaiWebSearchProvider !== 'auto' ||
         openaiWebSearchBaseUrl ||
         !openaiEnabled ||
@@ -682,6 +693,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             : {}),
           ...(openaiMaxTokens !== undefined ? { maxTokens: openaiMaxTokens } : {}),
           ...(openaiSendReasoningEffort ? { sendReasoningEffort: true } : {}),
+          ...(openaiSystemPrompt ? { systemPrompt: openaiSystemPrompt } : {}),
           ...(hasCustomWebSearch
             ? {
                 webSearch: {
@@ -1768,6 +1780,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             extraHeaders?: Record<string, string>;
             maxTokens?: number | null;
             sendReasoningEffort?: boolean;
+            systemPrompt?: OpenAiSystemPromptConfig | null;
             webSearch?: {
               provider?: OpenAiWebSearchProvider;
               baseUrl?: string;
@@ -1775,6 +1788,25 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             };
             activate?: boolean;
           }>(req);
+
+          let hasSystemPromptUpdate = false;
+          let nextSystemPrompt: OpenAiSystemPromptConfig | undefined;
+          if (body.systemPrompt === null) {
+            hasSystemPromptUpdate = true;
+            nextSystemPrompt = undefined;
+          } else if (body.systemPrompt !== undefined) {
+            try {
+              nextSystemPrompt = sanitizeOpenAiSystemPromptConfig(body.systemPrompt, {
+                strict: true,
+              });
+              hasSystemPromptUpdate = true;
+            } catch (err) {
+              sendJson(res, 400, {
+                error: err instanceof Error ? err.message : 'Invalid system prompt configuration.',
+              });
+              return;
+            }
+          }
 
           if (typeof body.enabled === 'boolean') {
             openaiEnabled = body.enabled;
@@ -1855,6 +1887,9 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           }
           if (typeof body.sendReasoningEffort === 'boolean') {
             openaiSendReasoningEffort = body.sendReasoningEffort;
+          }
+          if (hasSystemPromptUpdate) {
+            openaiSystemPrompt = nextSystemPrompt;
           }
           if (body.webSearch && typeof body.webSearch === 'object' && !Array.isArray(body.webSearch)) {
             if (body.webSearch.provider !== undefined) {

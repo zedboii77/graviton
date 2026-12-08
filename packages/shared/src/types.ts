@@ -47,6 +47,31 @@ export type OpenAiWebSearchProvider =
   | 'searxng'
   | 'passthrough';
 
+/** How custom text modifies Antigravity's incoming system prompt on the OpenAI bridge. */
+export type OpenAiSystemPromptMode = 'off' | 'append' | 'prepend' | 'replace';
+
+/** Find-and-replace rule applied to Antigravity's incoming system prompt on the OpenAI bridge. */
+export interface OpenAiSystemPromptReplaceRule {
+  /** Text or regular expression pattern to match inside the incoming system prompt. */
+  find: string;
+  /** Replacement string (empty string removes matches). */
+  replace: string;
+  /** Interpret `find` as a JavaScript regular expression (`gm` flags). */
+  regex?: boolean;
+  /** Whether this rule is active (defaults to true). */
+  enabled?: boolean;
+}
+
+/** System prompt modification configuration for Graviton's localhost Gemini→OpenAI bridge. */
+export interface OpenAiSystemPromptConfig {
+  /** How custom `text` modifies Antigravity's incoming system prompt (`'off'` keeps original text before rules). */
+  mode: OpenAiSystemPromptMode;
+  /** Custom system prompt text appended, prepended, or replacing Antigravity's system prompt. */
+  text?: string;
+  /** Optional ordered find-and-replace rules applied to Antigravity's incoming system prompt. */
+  replacements?: OpenAiSystemPromptReplaceRule[];
+}
+
 /** Non-secret web search configuration powering `agy`'s `search_web` tool on OpenAI-compatible models. */
 export interface OpenAiWebSearchPublicConfig {
   /** Search backend (`'auto'` uses built-in zero-config Exa + Bing RSS fallback). */
@@ -85,6 +110,8 @@ export interface OpenAiProviderPublicConfig {
   maxTokens?: number;
   /** Forward reasoning effort as OpenAI `reasoning_effort` (auto-retries without if unsupported). */
   sendReasoningEffort?: boolean;
+  /** Optional system prompt modification rules applied by the Gemini→OpenAI bridge. */
+  systemPrompt?: OpenAiSystemPromptConfig;
   /** Web search backend configuration powering `search_web` for custom provider models. */
   webSearch?: OpenAiWebSearchPublicConfig;
 }

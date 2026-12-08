@@ -22,6 +22,9 @@ import {
   type OpenAiModelCapabilities,
   type OpenAiModelConfig,
   type OpenAiProviderPublicConfig,
+  type OpenAiSystemPromptConfig,
+  type OpenAiSystemPromptMode,
+  type OpenAiSystemPromptReplaceRule,
   type ReasoningEffort,
   type TokenUsage,
 } from '@graviton/shared';
@@ -51,7 +54,177 @@ export interface OpenAiProviderConfig {
   extraHeaders?: Record<string, string>;
   maxTokens?: number;
   sendReasoningEffort?: boolean;
+  systemPrompt?: OpenAiSystemPromptConfig;
   webSearch?: OpenAiWebSearchConfig;
+}
+
+export const MAX_OPENAI_SYSTEM_PROMPT_TEXT_CHARS = 32_000;
+export const MAX_OPENAI_SYSTEM_PROMPT_RULES = 30;
+export const MAX_OPENAI_SYSTEM_PROMPT_FIND_CHARS = 2_000;
+export const MAX_OPENAI_SYSTEM_PROMPT_REPLACE_CHARS = 8_000;
+const VALID_OPENAI_SYSTEM_PROMPT_MODES = new Set<OpenAiSystemPromptMode>([
+  'off',
+  'append',
+  'prepend',
+  'replace',
+]);
+
+/** Sanitizes (and optionally strictly validates) OpenAI bridge system prompt modification settings. */
+export function sanitizeOpenAiSystemPromptConfig(
+  raw: unknown,
+  opts?: { strict?: boolean },
+): OpenAiSystemPromptConfig | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    if (opts?.strict) throw new Error('systemPrompt must be an object.');
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  let mode: OpenAiSystemPromptMode = 'off';
+  if (obj.mode !== undefined) {
+    const rawMode = typeof obj.mode === 'string' ? obj.mode.trim().toLowerCase() : '';
+    if (!VALID_OPENAI_SYSTEM_PROMPT_MODES.has(rawMode as OpenAiSystemPromptMode)) {
+      if (opts?.strict) {
+        throw new Error(`Unknown system prompt mode '${String(obj.mode)}'.`);
+      }
+    } else {
+      mode = rawMode as OpenAiSystemPromptMode;
+    }
+  }
+
+  let text: string | undefined;
+  if (typeof obj.text === 'string') {
+    const trimmed = obj.text.trim();
+    if (trimmed) {
+      if (opts?.strict && trimmed.length > MAX_OPENAI_SYSTEM_PROMPT_TEXT_CHARS) {
+        throw new Error(
+          `System prompt text must be at most ${MAX_OPENAI_SYSTEM_PROMPT_TEXT_CHARS.toLocaleString('en-US')} characters.`,
+        );
+      }
+      text = trimmed.slice(0, MAX_OPENAI_SYSTEM_PROMPT_TEXT_CHARS);
+    }
+  }
+
+  const replacements: OpenAiSystemPromptReplaceRule[] = [];
+  if (obj.replacements !== undefined) {
+    if (!Array.isArray(obj.replacements)) {
+      if (opts?.strict) throw new Error('systemPrompt.replacements must be an array.');
+    } else {
+      if (opts?.strict && obj.replacements.length > MAX_OPENAI_SYSTEM_PROMPT_RULES) {
+        throw new Error(
+          `At most ${MAX_OPENAI_SYSTEM_PROMPT_RULES} system prompt replacement rules are allowed.`,
+        );
+      }
+      const limit = Math.min(obj.replacements.length, MAX_OPENAI_SYSTEM_PROMPT_RULES);
+      for (let i = 0; i < limit; i++) {
+        const item = obj.replacements[i];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          if (opts?.strict) throw new Error(`System prompt rule #${i + 1} must be an object.`);
+          continue;
+        }
+        const rec = item as Record<string, unknown>;
+        const rawFind = typeof rec.find === 'string' ? rec.find : '';
+        const rawReplace = typeof rec.replace === 'string' ? rec.replace : '';
+        const regex = rec.regex === true;
+        const enabled = typeof rec.enabled === 'boolean' ? rec.enabled : true;
+
+        if (rawFind.length === 0) {
+          if (rawReplace.length > 0 && opts?.strict) {
+            throw new Error(
+              `System prompt rule #${i + 1}: enter text or regex to find, or clear the replacement.`,
+            );
+          }
+          continue;
+        }
+        if (opts?.strict && rawFind.length > MAX_OPENAI_SYSTEM_PROMPT_FIND_CHARS) {
+          throw new Error(
+            `System prompt rule #${i + 1}: find pattern must be at most ${MAX_OPENAI_SYSTEM_PROMPT_FIND_CHARS.toLocaleString('en-US')} characters.`,
+          );
+        }
+        if (opts?.strict && rawReplace.length > MAX_OPENAI_SYSTEM_PROMPT_REPLACE_CHARS) {
+          throw new Error(
+            `System prompt rule #${i + 1}: replacement must be at most ${MAX_OPENAI_SYSTEM_PROMPT_REPLACE_CHARS.toLocaleString('en-US')} characters.`,
+          );
+        }
+        const find = rawFind.slice(0, MAX_OPENAI_SYSTEM_PROMPT_FIND_CHARS);
+        const replace = rawReplace.slice(0, MAX_OPENAI_SYSTEM_PROMPT_REPLACE_CHARS);
+
+        if (regex) {
+          try {
+            new RegExp(find, 'gm');
+          } catch (err) {
+            if (opts?.strict) {
+              throw new Error(
+                `System prompt rule #${i + 1} has an invalid regex: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+            continue;
+          }
+        }
+
+        replacements.push({
+          find,
+          replace,
+          ...(regex ? { regex: true } : {}),
+          ...(enabled === false ? { enabled: false } : {}),
+        });
+      }
+    }
+  }
+
+  if (mode === 'off' && !text && replacements.length === 0) {
+    return undefined;
+  }
+
+  return {
+    mode,
+    ...(text ? { text } : {}),
+    ...(replacements.length > 0 ? { replacements } : {}),
+  };
+}
+
+/** Applies user-configured system prompt modifications to Antigravity's incoming system prompt. */
+export function applyOpenAiSystemPromptModification(
+  baseSystemPrompt: string,
+  config?: OpenAiSystemPromptConfig,
+): string {
+  if (!config) return baseSystemPrompt;
+  const custom = (config.text ?? '').trim();
+
+  if (config.mode === 'replace') {
+    return custom;
+  }
+
+  let current = baseSystemPrompt;
+  if (current && Array.isArray(config.replacements) && config.replacements.length > 0) {
+    for (const rule of config.replacements) {
+      if (rule.enabled === false || !rule.find) continue;
+      if (rule.regex) {
+        try {
+          const re = new RegExp(rule.find, 'gm');
+          current = current.replace(re, rule.replace);
+        } catch {
+          // Ignore malformed regex defensively at request time
+        }
+      } else {
+        current = current.split(rule.find).join(rule.replace);
+      }
+    }
+  }
+
+  if (config.mode === 'append') {
+    if (!custom) return current;
+    if (!current.trim()) return custom;
+    return `${current.trimEnd()}\n\n${custom}`;
+  }
+
+  if (config.mode === 'prepend') {
+    if (!custom) return current;
+    if (!current.trim()) return custom;
+    return `${custom}\n\n${current.trimStart()}`;
+  }
+
+  return current;
 }
 
 export interface SessionModelTarget {
@@ -376,6 +549,7 @@ export function getOpenAiModelContextWindow(
 export function toPublicOpenAiConfig(cfg: OpenAiProviderConfig): OpenAiProviderPublicConfig {
   const catalog = normalizeOpenAiModelCatalog(cfg);
   const visibleIds = catalog.filter((m) => m.visible).map((m) => m.id);
+  const systemPrompt = sanitizeOpenAiSystemPromptConfig(cfg.systemPrompt);
   return {
     enabled: cfg.enabled !== false,
     ...(cfg.name?.trim() ? { name: cfg.name.trim() } : {}),
@@ -392,6 +566,7 @@ export function toPublicOpenAiConfig(cfg: OpenAiProviderConfig): OpenAiProviderP
       : {}),
     ...(cfg.maxTokens !== undefined ? { maxTokens: cfg.maxTokens } : {}),
     ...(cfg.sendReasoningEffort ? { sendReasoningEffort: true } : {}),
+    ...(systemPrompt ? { systemPrompt } : {}),
     webSearch: toPublicWebSearchConfig(cfg.webSearch),
   };
 }
@@ -948,6 +1123,7 @@ export function convertGeminiRequestToOpenAi(
     includeReasoningContent?: boolean;
     omitTemperature?: boolean;
     omitTopP?: boolean;
+    systemPrompt?: OpenAiSystemPromptConfig;
   },
 ): OpenAiChatRequest {
   const messages: OpenAiMessage[] = [];
@@ -955,24 +1131,26 @@ export function convertGeminiRequestToOpenAi(
   const preserveReasoning = opts.includeReasoningContent !== false;
 
   // 1. System instruction
+  let baseSystemText = '';
   if (body.systemInstruction) {
-    if (typeof body.systemInstruction === 'string' && body.systemInstruction.trim()) {
-      messages.push({
-        role: 'system',
-        content: rewriteModelSettingsNotice(body.systemInstruction, modelIdentity),
-      });
+    if (typeof body.systemInstruction === 'string') {
+      baseSystemText = rewriteModelSettingsNotice(body.systemInstruction, modelIdentity);
     } else if (typeof body.systemInstruction === 'object' && Array.isArray(body.systemInstruction.parts)) {
       const sysText = body.systemInstruction.parts
         .map((p) => (typeof p?.text === 'string' ? p.text : ''))
         .filter(Boolean)
         .join('\n\n');
-      if (sysText.trim()) {
-        messages.push({
-          role: 'system',
-          content: rewriteModelSettingsNotice(sysText, modelIdentity),
-        });
-      }
+      baseSystemText = rewriteModelSettingsNotice(sysText, modelIdentity);
     }
+  }
+  const finalSystemText = opts.systemPrompt
+    ? applyOpenAiSystemPromptModification(baseSystemText, opts.systemPrompt)
+    : baseSystemText;
+  if (finalSystemText.trim()) {
+    messages.push({
+      role: 'system',
+      content: finalSystemText,
+    });
   }
 
   // 2. Conversation contents
@@ -2835,6 +3013,7 @@ export class OpenAiGeminiBridge {
         includeReasoningContent: flags.includeReasoningContent,
         omitTemperature: flags.omitTemperature,
         omitTopP: flags.omitTopP,
+        ...(isAuxCall ? {} : { systemPrompt: config.systemPrompt }),
       });
       if (emergencyTargetTokens !== undefined) {
         openAiReq = trimOpenAiRequestForEmergencyCompact(openAiReq, emergencyTargetTokens).request;

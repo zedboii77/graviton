@@ -36,6 +36,7 @@ import {
   type ChatWidth,
   type OpenAiModelConfig,
   type OpenAiProviderPublicConfig,
+  type OpenAiSystemPromptConfig,
   type OpenAiWebSearchProvider,
   type RuntimeStatus,
   type TelemetryStatus,
@@ -80,6 +81,7 @@ export interface OpenAiProviderDraftPayload {
   apiKey?: string;
   maxTokens?: number | null;
   sendReasoningEffort?: boolean;
+  systemPrompt?: OpenAiSystemPromptConfig | null;
   webSearch?: {
     provider?: OpenAiWebSearchProvider;
     baseUrl?: string;
@@ -1059,6 +1061,23 @@ export function SettingsModal({
                   : draft.catalog[0]?.id) ||
                 '');
       const maxTokNum = draft.maxTokens.trim() ? Number.parseInt(draft.maxTokens.trim(), 10) : null;
+      const cleanedRules = draft.systemPromptRules
+        .filter((r) => r.find.length > 0)
+        .map((r) => ({
+          find: r.find,
+          replace: r.replace,
+          ...(r.regex ? { regex: true } : {}),
+          ...(r.enabled === false ? { enabled: false } : {}),
+        }));
+      const trimmedSysPrompt = draft.systemPromptText.trim();
+      const systemPromptPayload: OpenAiSystemPromptConfig | null =
+        draft.systemPromptMode === 'off' && !trimmedSysPrompt && cleanedRules.length === 0
+          ? null
+          : {
+              mode: draft.systemPromptMode,
+              ...(trimmedSysPrompt ? { text: trimmedSysPrompt } : {}),
+              ...(cleanedRules.length > 0 ? { replacements: cleanedRules } : {}),
+            };
       const saved = await onSaveOpenAiProvider({
         enabled: draft.enabled,
         name: draft.name.trim(),
@@ -1071,6 +1090,7 @@ export function SettingsModal({
         ...(draft.apiKey.trim() ? { apiKey: draft.apiKey.trim() } : {}),
         maxTokens: maxTokNum && Number.isFinite(maxTokNum) && maxTokNum > 0 ? maxTokNum : null,
         sendReasoningEffort: draft.sendEffort,
+        systemPrompt: systemPromptPayload,
         webSearch: {
           provider: draft.webSearchProvider,
           baseUrl: draft.webSearchBaseUrl.trim(),

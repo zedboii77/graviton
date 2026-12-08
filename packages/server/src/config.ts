@@ -637,6 +637,7 @@ export async function probeAgyRuntime(
       auth.openai.model ||
       auth.openai.apiKey ||
       (auth.openai.modelCatalog && auth.openai.modelCatalog.length > 0) ||
+      auth.openai.systemPrompt ||
       auth.authMethod === 'openai-compatible')
       ? { openaiProvider: toPublicOpenAiConfig(auth.openai) }
       : {}),

@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import type { OpenAiModelConfig, OpenAiProviderPublicConfig, RuntimeStatus } from '@graviton/shared';
 import {
   OpenAiGeminiBridge,
+  applyOpenAiSystemPromptModification,
   buildOpenAiModelDescriptors,
   convertGeminiRequestToOpenAi,
   convertGeminiSchemaToJsonSchema,
@@ -22,6 +23,7 @@ import {
   mergeFetchedOpenAiModels,
   normalizeOpenAiBaseUrl,
   rewriteModelSettingsNotice,
+  sanitizeOpenAiSystemPromptConfig,
   type OpenAiProviderConfig,
 } from '../services/openai-bridge.js';
 import { buildAgySpawnEnv, resolveAgyProfile } from '../services/agy-profile.js';
@@ -1417,6 +1419,312 @@ describe('OpenAI-compatible localhost Gemini bridge (Option B)', () => {
     } finally {
       await bridge.close();
       await new Promise<void>((r) => mockUpstream.close(() => r()));
+    }
+  });
+
+  it('sanitizes and applies system prompt modifications (append, prepend, replace, literal & regex rules)', () => {
+    // 1. Sanitization & strict validation
+    assert.equal(sanitizeOpenAiSystemPromptConfig({ mode: 'off', text: '   ', replacements: [] }), undefined);
+    assert.throws(
+      () => sanitizeOpenAiSystemPromptConfig({ mode: 'bogus' }, { strict: true }),
+      /Unknown system prompt mode/,
+    );
+    assert.throws(
+      () =>
+        sanitizeOpenAiSystemPromptConfig(
+          { mode: 'off', replacements: [{ find: '[unclosed', replace: '', regex: true }] },
+          { strict: true },
+        ),
+      /invalid regex/i,
+    );
+    assert.throws(
+      () =>
+        sanitizeOpenAiSystemPromptConfig(
+          { mode: 'off', replacements: [{ find: '', replace: 'non-empty' }] },
+          { strict: true },
+        ),
+      /find/i,
+    );
+
+    // Preserves intentional leading/trailing whitespace in find/replace and skips blank rules
+    const cleaned = sanitizeOpenAiSystemPromptConfig(
+      {
+        mode: 'append',
+        text: '  Always respond concisely.  ',
+        replacements: [
+          { find: '', replace: '' },
+          { find: ' Antigravity ', replace: ' CustomBot ' },
+          { find: '<identity>[\\s\\S]*?</identity>', replace: '', regex: true, enabled: false },
+        ],
+      },
+      { strict: true },
+    );
+    assert.deepEqual(cleaned, {
+      mode: 'append',
+      text: 'Always respond concisely.',
+      replacements: [
+        { find: ' Antigravity ', replace: ' CustomBot ' },
+        { find: '<identity>[\\s\\S]*?</identity>', replace: '', regex: true, enabled: false },
+      ],
+    });
+
+    // 2. Append, Prepend, Replace, and Rules via applyOpenAiSystemPromptModification + convertGeminiRequestToOpenAi
+    const basePrompt =
+      '<identity>\nYou are Antigravity by Google Deepmind.\n</identity>\nFollow project rules ($1 literal).';
+
+    // Regex strip + literal replace (with $& / $1 safety) + append
+    const patchedAndAppended = applyOpenAiSystemPromptModification(basePrompt, {
+      mode: 'append',
+      text: 'Prefer TypeScript strict mode.',
+      replacements: [
+        { find: '<identity>[\\s\\S]*?</identity>\\n?', replace: '', regex: true },
+        { find: 'project rules', replace: 'team $& rules', regex: false },
+        { find: 'team', replace: 'IGNORED', enabled: false },
+      ],
+    });
+    assert.equal(
+      patchedAndAppended,
+      'Follow team $& rules ($1 literal).\n\nPrefer TypeScript strict mode.',
+    );
+
+    // Prepend with existing systemInstruction
+    const prepended = convertGeminiRequestToOpenAi(
+      {
+        systemInstruction: { parts: [{ text: 'Original instructions.' }] },
+        contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      },
+      {
+        model: 'deepseek-chat',
+        stream: false,
+        systemPrompt: { mode: 'prepend', text: 'Top priority rule.' },
+      },
+    );
+    assert.equal(prepended.messages[0]?.role, 'system');
+    assert.equal(prepended.messages[0]?.content, 'Top priority rule.\n\nOriginal instructions.');
+
+    // Append when incoming Gemini request has no systemInstruction still injects system message
+    const injected = convertGeminiRequestToOpenAi(
+      { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      {
+        model: 'deepseek-chat',
+        stream: false,
+        systemPrompt: { mode: 'append', text: 'Injected rule.' },
+      },
+    );
+    assert.equal(injected.messages[0]?.role, 'system');
+    assert.equal(injected.messages[0]?.content, 'Injected rule.');
+
+    // Replace with custom text ignores incoming system prompt and rules
+    const replaced = convertGeminiRequestToOpenAi(
+      {
+        systemInstruction: { parts: [{ text: 'Huge Antigravity system prompt' }] },
+        contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      },
+      {
+        model: 'deepseek-chat',
+        stream: false,
+        systemPrompt: {
+          mode: 'replace',
+          text: 'Minimal custom prompt.',
+          replacements: [{ find: 'Minimal', replace: 'SHOULD_NOT_RUN' }],
+        },
+      },
+    );
+    assert.equal(replaced.messages[0]?.role, 'system');
+    assert.equal(replaced.messages[0]?.content, 'Minimal custom prompt.');
+
+    // Replace with blank text omits system message entirely
+    const stripped = convertGeminiRequestToOpenAi(
+      {
+        systemInstruction: { parts: [{ text: 'Huge Antigravity system prompt' }] },
+        contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      },
+      {
+        model: 'deepseek-chat',
+        stream: false,
+        systemPrompt: { mode: 'replace', text: '   ' },
+      },
+    );
+    assert.equal(stripped.messages.length, 1);
+    assert.equal(stripped.messages[0]?.role, 'user');
+  });
+
+  it('applies system prompt modification on bridge chat calls while skipping auxiliary title calls, and persists via /api/runtime/openai', async () => {
+    const capturedBodies: Array<{ model: string; system?: string }> = [];
+    const mockUpstream = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        model: string;
+        messages: Array<{ role: string; content: string }>;
+      };
+      const sysMsg = parsed.messages.find((m) => m.role === 'system');
+      capturedBodies.push({
+        model: parsed.model,
+        ...(sysMsg ? { system: sysMsg.content } : {}),
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }],
+        }),
+      );
+    });
+    await new Promise<void>((r) => mockUpstream.listen(0, '127.0.0.1', () => r()));
+    const upstreamPort = (mockUpstream.address() as { port: number }).port;
+
+    // 1. Bridge skips systemPrompt modification on auxiliary flash-lite non-tool calls
+    const bridge = new OpenAiGeminiBridge(() => ({
+      enabled: true,
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+      apiKey: 'k',
+      model: 'main-model',
+      models: ['main-model'],
+      fastModel: 'fast-title-model',
+      systemPrompt: {
+        mode: 'replace',
+        text: 'Custom bridge system prompt.',
+      },
+    }));
+    await bridge.start();
+    try {
+      // Main turn (non-lite model) -> receives custom system prompt
+      const mainRes = await fetch(
+        `${bridge.getBaseUrl('s1')}/v1beta/models/gemini-3.1-pro-preview:generateContent`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': bridge.token },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: 'Original agy system prompt' }] },
+            contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+          }),
+        },
+      );
+      assert.equal(mainRes.status, 200);
+
+      // Auxiliary title call (flash-lite + no tools) -> keeps original title prompt untouched
+      const auxRes = await fetch(
+        `${bridge.getBaseUrl('s1')}/v1beta/models/gemini-2.5-flash-lite:generateContent`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': bridge.token },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: 'Generate a 3-word title.' }] },
+            contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+          }),
+        },
+      );
+      assert.equal(auxRes.status, 200);
+
+      assert.deepEqual(capturedBodies, [
+        { model: 'main-model', system: 'Custom bridge system prompt.' },
+        { model: 'fast-title-model', system: 'Generate a 3-word title.' },
+      ]);
+    } finally {
+      await bridge.close();
+      await new Promise<void>((r) => mockUpstream.close(() => r()));
+    }
+
+    // 2. Server HTTP API validation, partial-update preservation, restart persistence, and clear
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'graviton-oai-sysprompt-'));
+    try {
+      const server1 = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir: tmpDir,
+        agyBin: '/nonexistent/agy',
+      });
+      try {
+        const base = `http://127.0.0.1:${server1.port}`;
+        const saveRes = await fetch(`${base}/api/runtime/openai`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            enabled: true,
+            baseUrl: 'https://api.example.com/v1',
+            model: 'demo-model',
+            models: ['demo-model'],
+            systemPrompt: {
+              mode: 'append',
+              text: 'Always write unit tests.',
+              replacements: [
+                { find: '<identity>[\\s\\S]*?</identity>\\n?', replace: '', regex: true },
+              ],
+            },
+          }),
+        });
+        assert.equal(saveRes.status, 200);
+        const saved = (await saveRes.json()) as { openaiProvider: OpenAiProviderPublicConfig };
+        assert.deepEqual(saved.openaiProvider.systemPrompt, {
+          mode: 'append',
+          text: 'Always write unit tests.',
+          replacements: [
+            { find: '<identity>[\\s\\S]*?</identity>\\n?', replace: '', regex: true },
+          ],
+        });
+
+        // Invalid regex is rejected with 400 and does NOT clobber saved state
+        const badRes = await fetch(`${base}/api/runtime/openai`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: 'ShouldNotApply',
+            systemPrompt: {
+              mode: 'off',
+              replacements: [{ find: '(broken', replace: '', regex: true }],
+            },
+          }),
+        });
+        assert.equal(badRes.status, 400);
+
+        // Partial update without systemPrompt preserves existing systemPrompt
+        const toggleRes = await fetch(`${base}/api/runtime/openai`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: false }),
+        });
+        assert.equal(toggleRes.status, 200);
+        const toggled = (await toggleRes.json()) as { openaiProvider: OpenAiProviderPublicConfig };
+        assert.equal(toggled.openaiProvider.name, undefined);
+        assert.deepEqual(toggled.openaiProvider.systemPrompt, saved.openaiProvider.systemPrompt);
+      } finally {
+        await server1.close();
+      }
+
+      // Reload from disk on fresh server startup
+      const server2 = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        dataDir: tmpDir,
+        agyBin: '/nonexistent/agy',
+      });
+      try {
+        const base2 = `http://127.0.0.1:${server2.port}`;
+        const getRes = await fetch(`${base2}/api/runtime/openai`);
+        assert.equal(getRes.status, 200);
+        const reloaded = (await getRes.json()) as OpenAiProviderPublicConfig;
+        assert.deepEqual(reloaded.systemPrompt, {
+          mode: 'append',
+          text: 'Always write unit tests.',
+          replacements: [
+            { find: '<identity>[\\s\\S]*?</identity>\\n?', replace: '', regex: true },
+          ],
+        });
+
+        // Explicit null clears systemPrompt cleanly
+        const clearRes = await fetch(`${base2}/api/runtime/openai`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ systemPrompt: null }),
+        });
+        assert.equal(clearRes.status, 200);
+        const cleared = (await clearRes.json()) as { openaiProvider: OpenAiProviderPublicConfig };
+        assert.equal(cleared.openaiProvider.systemPrompt, undefined);
+      } finally {
+        await server2.close();
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

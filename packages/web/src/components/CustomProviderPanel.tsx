@@ -5,25 +5,37 @@ import {
   Check,
   Eye,
   EyeOff,
+  FileText,
   Globe,
   KeyRound,
   Layers,
   Link2,
+  Plus,
   RefreshCw,
   Sliders,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
   AntigravityAuthMethod,
   OpenAiModelConfig,
   OpenAiProviderPublicConfig,
+  OpenAiSystemPromptMode,
   OpenAiWebSearchProvider,
 } from '@graviton/shared';
 import { ModelIcon } from './ModelIcon';
 import { OpenAiModelManager } from './OpenAiModelManager';
 
 export type CustomProviderSubTab = 'connection' | 'models' | 'advanced';
+
+export interface OpenAiSystemPromptDraftRule {
+  key: string;
+  find: string;
+  replace: string;
+  regex: boolean;
+  enabled: boolean;
+}
 
 export interface OpenAiDraftState {
   enabled: boolean;
@@ -37,10 +49,84 @@ export interface OpenAiDraftState {
   apiKey: string;
   maxTokens: string;
   sendEffort: boolean;
+  systemPromptMode: OpenAiSystemPromptMode;
+  systemPromptText: string;
+  systemPromptRules: OpenAiSystemPromptDraftRule[];
   webSearchProvider: OpenAiWebSearchProvider;
   webSearchBaseUrl: string;
   webSearchApiKey: string;
 }
+
+const MAX_SYSTEM_PROMPT_TEXT_CHARS = 32_000;
+const MAX_SYSTEM_PROMPT_RULES = 30;
+const MAX_SYSTEM_PROMPT_FIND_CHARS = 2_000;
+const MAX_SYSTEM_PROMPT_REPLACE_CHARS = 8_000;
+
+let nextSystemPromptRuleSeq = 1;
+function createSystemPromptRuleKey(): string {
+  return `sp-rule-${nextSystemPromptRuleSeq++}`;
+}
+
+export const SYSTEM_PROMPT_MODE_OPTIONS: Array<{
+  id: OpenAiSystemPromptMode;
+  label: string;
+  help: string;
+  placeholder: string;
+}> = [
+  {
+    id: 'off',
+    label: 'Off',
+    help: 'Pass Antigravity’s system prompt through unchanged. Enabled find & replace rules below still apply.',
+    placeholder: '',
+  },
+  {
+    id: 'append',
+    label: 'Append',
+    help: 'Adds your instructions to the end of Antigravity’s system prompt while keeping built-in tools, skills, and project notes.',
+    placeholder:
+      'e.g. Prefer concise diffs, cite file paths with line numbers, and explain tradeoffs before refactoring…',
+  },
+  {
+    id: 'prepend',
+    label: 'Prepend',
+    help: 'Places your instructions at the start of the system prompt before Antigravity’s built-in instructions.',
+    placeholder:
+      'e.g. You are a senior staff engineer. Follow strict TypeScript types and keep edits minimal…',
+  },
+  {
+    id: 'replace',
+    label: 'Replace',
+    help: 'Replaces Antigravity’s entire system prompt with your custom text (leave blank to omit the system message).',
+    placeholder:
+      'Write the full system prompt sent to your OpenAI-compatible model (leave blank to send no system message)…',
+  },
+];
+
+const SYSTEM_PROMPT_RULE_PRESETS: Array<{
+  label: string;
+  find: string;
+  replace: string;
+  regex: boolean;
+}> = [
+  {
+    label: 'Strip <identity>',
+    find: '<identity>[\\s\\S]*?</identity>\\n?',
+    replace: '',
+    regex: true,
+  },
+  {
+    label: 'Strip <artifacts>',
+    find: '<artifacts>[\\s\\S]*?</artifacts>\\n?',
+    replace: '',
+    regex: true,
+  },
+  {
+    label: 'Strip <slash_commands>',
+    find: '<slash_commands>[\\s\\S]*?</slash_commands>\\n?',
+    replace: '',
+    regex: true,
+  },
+];
 
 export interface OpenAiConnectionTestResult {
   kind: 'ok' | 'err';
@@ -197,6 +283,15 @@ export function buildOpenAiDraftFromSaved(cfg?: OpenAiProviderPublicConfig): Ope
     apiKey: '',
     maxTokens: cfg?.maxTokens ? String(cfg.maxTokens) : '',
     sendEffort: Boolean(cfg?.sendReasoningEffort),
+    systemPromptMode: cfg?.systemPrompt?.mode ?? 'off',
+    systemPromptText: cfg?.systemPrompt?.text ?? '',
+    systemPromptRules: (cfg?.systemPrompt?.replacements ?? []).map((rule, idx) => ({
+      key: `saved-${idx}`,
+      find: rule.find,
+      replace: rule.replace,
+      regex: Boolean(rule.regex),
+      enabled: rule.enabled !== false,
+    })),
     webSearchProvider: cfg?.webSearch?.provider ?? 'auto',
     webSearchBaseUrl: cfg?.webSearch?.baseUrl ?? '',
     webSearchApiKey: '',
@@ -214,6 +309,14 @@ export function serializeOpenAiDraftSnapshot(draft: OpenAiDraftState): string {
     fastModel: draft.fastModel.trim(),
     maxTokens: draft.maxTokens.trim(),
     sendEffort: draft.sendEffort,
+    spMode: draft.systemPromptMode,
+    spText: draft.systemPromptText.trim(),
+    spRules: draft.systemPromptRules.map(({ find, replace, regex, enabled }) => ({
+      find,
+      replace,
+      regex,
+      enabled,
+    })),
     wsProvider: draft.webSearchProvider,
     wsBaseUrl: draft.webSearchBaseUrl.trim(),
   });
@@ -333,6 +436,53 @@ export function validateMaxTokens(raw: string): string | null {
   return null;
 }
 
+export function validateSystemPromptText(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length > MAX_SYSTEM_PROMPT_TEXT_CHARS) {
+    return `System prompt text must be at most ${MAX_SYSTEM_PROMPT_TEXT_CHARS.toLocaleString('en-US')} characters.`;
+  }
+  return null;
+}
+
+export function validateSystemPromptRules(
+  rules: OpenAiSystemPromptDraftRule[],
+): Map<string, string> {
+  const errors = new Map<string, string>();
+  for (const rule of rules) {
+    if (rule.find.length === 0) {
+      if (rule.replace.length > 0) {
+        errors.set(rule.key, 'Enter text or regex to find, or clear the replacement.');
+      }
+      continue;
+    }
+    if (rule.find.length > MAX_SYSTEM_PROMPT_FIND_CHARS) {
+      errors.set(
+        rule.key,
+        `Find pattern must be at most ${MAX_SYSTEM_PROMPT_FIND_CHARS.toLocaleString('en-US')} characters.`,
+      );
+      continue;
+    }
+    if (rule.replace.length > MAX_SYSTEM_PROMPT_REPLACE_CHARS) {
+      errors.set(
+        rule.key,
+        `Replacement must be at most ${MAX_SYSTEM_PROMPT_REPLACE_CHARS.toLocaleString('en-US')} characters.`,
+      );
+      continue;
+    }
+    if (rule.regex) {
+      try {
+        new RegExp(rule.find, 'gm');
+      } catch (err) {
+        errors.set(
+          rule.key,
+          `Invalid regex: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+  return errors;
+}
+
 function extractHostLabel(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
@@ -400,10 +550,101 @@ export function CustomProviderPanel({
     [draft.webSearchBaseUrl],
   );
   const maxTokensError = useMemo(() => validateMaxTokens(draft.maxTokens), [draft.maxTokens]);
+  const systemPromptTextError = useMemo(
+    () => validateSystemPromptText(draft.systemPromptText),
+    [draft.systemPromptText],
+  );
+  const systemPromptRuleErrors = useMemo(
+    () => validateSystemPromptRules(draft.systemPromptRules),
+    [draft.systemPromptRules],
+  );
+  const hasSystemPromptIssue = Boolean(systemPromptTextError || systemPromptRuleErrors.size > 0);
 
   const activeWsOpt =
     OPENAI_WEB_SEARCH_OPTIONS.find((o) => o.id === draft.webSearchProvider) ??
     OPENAI_WEB_SEARCH_OPTIONS[0];
+  const activeSpModeOpt =
+    SYSTEM_PROMPT_MODE_OPTIONS.find((o) => o.id === draft.systemPromptMode) ??
+    SYSTEM_PROMPT_MODE_OPTIONS[0];
+
+  const activeSpRuleCount = useMemo(
+    () => draft.systemPromptRules.filter((r) => r.enabled && r.find.length > 0).length,
+    [draft.systemPromptRules],
+  );
+
+  const systemPromptStatus = useMemo(() => {
+    const hasText = draft.systemPromptText.trim().length > 0;
+    if (draft.systemPromptMode === 'replace') {
+      return {
+        active: true,
+        label: hasText ? 'Replace' : 'Omit prompt',
+      };
+    }
+    const parts: string[] = [];
+    if (draft.systemPromptMode === 'append' && hasText) parts.push('Append');
+    if (draft.systemPromptMode === 'prepend' && hasText) parts.push('Prepend');
+    if (activeSpRuleCount > 0) {
+      parts.push(`${activeSpRuleCount} rule${activeSpRuleCount === 1 ? '' : 's'}`);
+    }
+    return {
+      active: parts.length > 0,
+      label: parts.length > 0 ? parts.join(' + ') : 'Default',
+    };
+  }, [draft.systemPromptMode, draft.systemPromptText, activeSpRuleCount]);
+
+  const bridgeHighlights = useMemo(() => {
+    const items: string[] = [];
+    if (systemPromptStatus.active) items.push(`Prompt: ${systemPromptStatus.label}`);
+    if (draft.fastModel.trim()) items.push(`Fast: ${draft.fastModel.trim()}`);
+    if (draft.sendEffort) items.push('Reasoning effort on');
+    return items;
+  }, [systemPromptStatus, draft.fastModel, draft.sendEffort]);
+
+  const handleAddSystemPromptRule = (preset?: (typeof SYSTEM_PROMPT_RULE_PRESETS)[number]) => {
+    onChangeDraft((prev) => {
+      if (prev.systemPromptRules.length >= MAX_SYSTEM_PROMPT_RULES) return prev;
+      if (
+        preset &&
+        prev.systemPromptRules.some(
+          (r) => r.find === preset.find && r.replace === preset.replace && r.regex === preset.regex,
+        )
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        systemPromptRules: [
+          ...prev.systemPromptRules,
+          {
+            key: createSystemPromptRuleKey(),
+            find: preset?.find ?? '',
+            replace: preset?.replace ?? '',
+            regex: preset?.regex ?? false,
+            enabled: true,
+          },
+        ],
+      };
+    });
+  };
+
+  const handleUpdateSystemPromptRule = (
+    key: string,
+    patch: Partial<Omit<OpenAiSystemPromptDraftRule, 'key'>>,
+  ) => {
+    onChangeDraft((prev) => ({
+      ...prev,
+      systemPromptRules: prev.systemPromptRules.map((rule) =>
+        rule.key === key ? { ...rule, ...patch } : rule,
+      ),
+    }));
+  };
+
+  const handleRemoveSystemPromptRule = (key: string) => {
+    onChangeDraft((prev) => ({
+      ...prev,
+      systemPromptRules: prev.systemPromptRules.filter((rule) => rule.key !== key),
+    }));
+  };
 
   const baseUrlMissingError =
     (isSoleProvider || draft.enabled) && !draft.baseUrl.trim()
@@ -438,7 +679,7 @@ export function CustomProviderPanel({
     !baseUrlValidation.valid || ((isSoleProvider || draft.enabled) && !draft.baseUrl.trim()),
   );
   const hasModelsIssue = Boolean(draft.baseUrl.trim() && draft.catalog.length > 0 && visibleCount === 0);
-  const hasAdvancedIssue = Boolean(wsUrlError || maxTokensError);
+  const hasAdvancedIssue = Boolean(wsUrlError || maxTokensError || hasSystemPromptIssue);
 
   const statusSummary = useMemo(() => {
     if (!isSoleProvider && !draft.enabled) {
@@ -518,7 +759,7 @@ export function CustomProviderPanel({
       onChangeSubTab('connection');
       return;
     }
-    if (wsUrlError || maxTokensError) {
+    if (wsUrlError || maxTokensError || hasSystemPromptIssue) {
       onChangeSubTab('advanced');
       return;
     }
@@ -595,11 +836,7 @@ export function CustomProviderPanel({
           <span className="oai-summary-label">Web search</span>
           <strong>{activeWsOpt.shortLabel}</strong>
           <span className="oai-summary-sub">
-            {draft.fastModel.trim()
-              ? `Fast: ${draft.fastModel.trim()}`
-              : draft.sendEffort
-                ? 'Reasoning effort on'
-                : 'Default bridge'}
+            {bridgeHighlights.length > 0 ? bridgeHighlights.join(' · ') : 'Default bridge'}
           </span>
         </button>
       </div>
@@ -1082,6 +1319,283 @@ export function CustomProviderPanel({
                   </div>
                 </div>
               )}
+            </div>
+          </section>
+
+          <section className="settings-group">
+            <header className="settings-group-head">
+              <div>
+                <h4>System prompt</h4>
+                <p>
+                  Modify Antigravity’s system instruction before requests reach your OpenAI-compatible provider. Skipped on auxiliary calls such as title generation.
+                </p>
+              </div>
+              <span className={`badge${systemPromptStatus.active ? ' badge-ok' : ''}`}>
+                <FileText size={11} />
+                <span>{systemPromptStatus.label}</span>
+              </span>
+            </header>
+            <div className="settings-group-body">
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <div className="settings-row-label">Modification mode</div>
+                  <div className="settings-row-help">{activeSpModeOpt.help}</div>
+                </div>
+                <div className="settings-row-control">
+                  <div
+                    className="settings-segmented"
+                    role="radiogroup"
+                    aria-label="OpenAI bridge system prompt modification mode"
+                  >
+                    {SYSTEM_PROMPT_MODE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={draft.systemPromptMode === opt.id}
+                        className={draft.systemPromptMode === opt.id ? 'active' : ''}
+                        disabled={busy}
+                        onClick={() => patchDraft({ systemPromptMode: opt.id })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {draft.systemPromptMode === 'replace' && (
+                <div className="settings-banner warn oai-sp-banner" role="status">
+                  <AlertTriangle size={15} />
+                  <span>
+                    Replace mode discards Antigravity’s built-in system instructions (tool usage guidance, workspace notes, UI blocks, and subagent role prompts). Leave the text blank to omit the system message completely.
+                  </span>
+                </div>
+              )}
+
+              {draft.systemPromptMode !== 'off' ? (
+                <div className="settings-row stacked">
+                  <div className="oai-sp-label-row">
+                    <div className="settings-row-label">
+                      {draft.systemPromptMode === 'append'
+                        ? 'Instructions to append'
+                        : draft.systemPromptMode === 'prepend'
+                          ? 'Instructions to prepend'
+                          : 'Replacement system prompt'}
+                    </div>
+                    <div className="oai-sp-meta">
+                      <span
+                        className={`oai-sp-count${systemPromptTextError ? ' is-invalid' : ''}`}
+                      >
+                        {draft.systemPromptText.trim().length.toLocaleString('en-US')} /{' '}
+                        {MAX_SYSTEM_PROMPT_TEXT_CHARS.toLocaleString('en-US')}
+                      </span>
+                      {draft.systemPromptText && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost xs"
+                          disabled={busy}
+                          onClick={() => patchDraft({ systemPromptText: '' })}
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <textarea
+                    className={`field-input oai-sp-textarea${systemPromptTextError ? ' is-invalid' : ''}`}
+                    rows={5}
+                    aria-label="OpenAI bridge custom system prompt"
+                    aria-invalid={Boolean(systemPromptTextError) || undefined}
+                    placeholder={activeSpModeOpt.placeholder}
+                    value={draft.systemPromptText}
+                    onChange={(e) => patchDraft({ systemPromptText: e.target.value })}
+                    disabled={busy}
+                  />
+                  {systemPromptTextError ? (
+                    <span className="oai-field-error" role="alert">
+                      {systemPromptTextError}
+                    </span>
+                  ) : (
+                    <span className="oai-field-hint">
+                      Takes effect on the next OpenAI-bridge request after saving — no session restart required.
+                    </span>
+                  )}
+                </div>
+              ) : draft.systemPromptText.trim() ? (
+                <div className="settings-row oai-sp-paused-row">
+                  <div className="settings-row-text">
+                    <div className="settings-row-help">
+                      Saved custom prompt ({draft.systemPromptText.trim().length.toLocaleString('en-US')} chars) is paused while mode is Off.
+                    </div>
+                  </div>
+                  <div className="settings-row-control">
+                    <button
+                      type="button"
+                      className="btn btn-ghost xs"
+                      disabled={busy}
+                      onClick={() => patchDraft({ systemPromptText: '' })}
+                    >
+                      Clear saved text
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {draft.systemPromptMode !== 'replace' ||
+              draft.systemPromptRules.length > 0 ? (
+                <div className="settings-row stacked">
+                  <div className="oai-sp-rules-head">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Find &amp; replace rules (optional)</div>
+                      <div className="settings-row-help">
+                        {draft.systemPromptMode === 'replace'
+                          ? 'Rules are paused while Replace mode is active and kept for when you switch back.'
+                          : 'Patch or strip sections of Antigravity’s incoming system prompt in order before sending to your provider.'}
+                      </div>
+                    </div>
+                    {draft.systemPromptMode !== 'replace' && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost xs"
+                        disabled={busy || draft.systemPromptRules.length >= MAX_SYSTEM_PROMPT_RULES}
+                        onClick={() => handleAddSystemPromptRule()}
+                      >
+                        <Plus size={13} />
+                        <span>Add rule</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {draft.systemPromptMode !== 'replace' && (
+                    <div className="oai-sp-presets" aria-label="Quick system prompt strip presets">
+                      {SYSTEM_PROMPT_RULE_PRESETS.map((preset) => {
+                        const alreadyAdded = draft.systemPromptRules.some(
+                          (r) =>
+                            r.find === preset.find &&
+                            r.replace === preset.replace &&
+                            r.regex === preset.regex,
+                        );
+                        return (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            className="oai-sp-preset-chip"
+                            disabled={
+                              busy ||
+                              alreadyAdded ||
+                              draft.systemPromptRules.length >= MAX_SYSTEM_PROMPT_RULES
+                            }
+                            onClick={() => handleAddSystemPromptRule(preset)}
+                          >
+                            <Plus size={11} />
+                            <span>{preset.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {draft.systemPromptRules.length > 0 && (
+                    <div
+                      className={`oai-sp-rule-list${draft.systemPromptMode === 'replace' ? ' is-paused' : ''}`}
+                    >
+                      {draft.systemPromptRules.map((rule, idx) => {
+                        const ruleErr = systemPromptRuleErrors.get(rule.key);
+                        return (
+                          <div
+                            key={rule.key}
+                            className={`oai-sp-rule-item${!rule.enabled ? ' is-disabled' : ''}${ruleErr ? ' has-error' : ''}`}
+                          >
+                            <div className="oai-sp-rule-row">
+                              <input
+                                type="checkbox"
+                                className="oai-sp-rule-check"
+                                aria-label={`Enable system prompt rule ${idx + 1}`}
+                                title={rule.enabled ? 'Rule enabled' : 'Rule disabled'}
+                                checked={rule.enabled}
+                                disabled={busy}
+                                onChange={(e) =>
+                                  handleUpdateSystemPromptRule(rule.key, {
+                                    enabled: e.target.checked,
+                                  })
+                                }
+                              />
+                              <input
+                                type="text"
+                                className={`field-input oai-sp-rule-input oai-sp-rule-find${rule.regex ? ' is-mono' : ''}${ruleErr ? ' is-invalid' : ''}`}
+                                placeholder={
+                                  rule.regex
+                                    ? 'Regex pattern (gm), e.g. <identity>[\\s\\S]*?</identity>'
+                                    : 'Find exact text…'
+                                }
+                                aria-label={`Rule ${idx + 1} find pattern`}
+                                aria-invalid={Boolean(ruleErr) || undefined}
+                                value={rule.find}
+                                disabled={busy}
+                                onChange={(e) =>
+                                  handleUpdateSystemPromptRule(rule.key, {
+                                    find: e.target.value,
+                                  })
+                                }
+                                autoComplete="off"
+                                spellCheck={false}
+                              />
+                              <input
+                                type="text"
+                                className={`field-input oai-sp-rule-input oai-sp-rule-replace${rule.regex ? ' is-mono' : ''}`}
+                                placeholder="Replace with (blank removes)"
+                                aria-label={`Rule ${idx + 1} replacement text`}
+                                value={rule.replace}
+                                disabled={busy}
+                                onChange={(e) =>
+                                  handleUpdateSystemPromptRule(rule.key, {
+                                    replace: e.target.value,
+                                  })
+                                }
+                                autoComplete="off"
+                                spellCheck={false}
+                              />
+                              <div className="oai-sp-rule-actions">
+                                <button
+                                  type="button"
+                                  className={`oai-sp-regex-btn${rule.regex ? ' active' : ''}`}
+                                  aria-pressed={rule.regex}
+                                  aria-label={`Toggle regular expression for rule ${idx + 1}`}
+                                  title="Use regular expression (global + multiline)"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    handleUpdateSystemPromptRule(rule.key, {
+                                      regex: !rule.regex,
+                                    })
+                                  }
+                                >
+                                  .*
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-btn xs"
+                                  aria-label={`Remove system prompt rule ${idx + 1}`}
+                                  title="Remove rule"
+                                  disabled={busy}
+                                  onClick={() => handleRemoveSystemPromptRule(rule.key)}
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              </div>
+                            </div>
+                            {ruleErr && (
+                              <span className="oai-field-error" role="alert">
+                                {ruleErr}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : null}
             </div>
           </section>
 
