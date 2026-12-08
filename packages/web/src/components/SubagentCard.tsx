@@ -24,16 +24,43 @@ import type { SubagentActivity, SubagentWorkerDetail, ToolCallItem } from '@grav
 import { api } from '../lib/api';
 import { formatDuration, formatTokens } from '../lib/format';
 import { MarkdownView } from '../lib/markdown';
+import { useTimelineExpanded } from '../lib/timeline-ui-state';
 import { ModelIcon } from './ModelIcon';
 
+function WorkerTurnThinking({
+  sessionId,
+  itemKey,
+  thinking,
+}: {
+  sessionId: string;
+  itemKey: string;
+  thinking: string;
+}) {
+  const [open, setOpen] = useTimelineExpanded(sessionId, itemKey);
+  return (
+    <details
+      className="sw-turn-thinking"
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
+      <summary>Reasoning</summary>
+      <pre className="oc-act-pre oc-act-thinking-pre">{thinking}</pre>
+    </details>
+  );
+}
+
 function WorkerToolRow({
+  sessionId,
+  itemKey,
   tool,
   onOpenFile,
 }: {
+  sessionId: string;
+  itemKey: string;
   tool: ToolCallItem;
   onOpenFile: (path: string, line?: number) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useTimelineExpanded(sessionId, itemKey);
   const hasDetails = Boolean(tool.diff || tool.output || tool.error);
 
   const icon =
@@ -119,6 +146,7 @@ function WorkerToolRow({
 
 export interface SubagentCardProps {
   sessionId: string;
+  turnId?: string;
   subagent: SubagentActivity;
   onOpenFile: (path: string, line?: number) => void;
   /** Jump to this worker in the Swarm Board side panel. */
@@ -127,11 +155,13 @@ export interface SubagentCardProps {
 
 export const SubagentCard = React.memo(function SubagentCard({
   sessionId,
+  turnId,
   subagent: sa,
   onOpenFile,
   onOpenInSwarmBoard,
 }: SubagentCardProps) {
-  const [expanded, setExpanded] = useState(false);
+  const scopeKey = turnId ? `subagent:${turnId}:${sa.id}` : `subagent:${sa.id}`;
+  const [expanded, setExpanded] = useTimelineExpanded(sessionId, scopeKey);
   const [detail, setDetail] = useState<SubagentWorkerDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -432,16 +462,23 @@ export const SubagentCard = React.memo(function SubagentCard({
                 </div>
 
                 {turn.thinking && turn.thinking.trim() && (
-                  <details className="sw-turn-thinking">
-                    <summary>Reasoning</summary>
-                    <pre className="oc-act-pre oc-act-thinking-pre">{turn.thinking.trim()}</pre>
-                  </details>
+                  <WorkerTurnThinking
+                    sessionId={sessionId}
+                    itemKey={`${scopeKey}:t${idx}:thinking`}
+                    thinking={turn.thinking.trim()}
+                  />
                 )}
 
                 {turn.toolCalls.length > 0 && (
                   <div className="sw-turn-tools">
                     {turn.toolCalls.map((tc) => (
-                      <WorkerToolRow key={tc.id} tool={tc} onOpenFile={onOpenFile} />
+                      <WorkerToolRow
+                        key={tc.id}
+                        sessionId={sessionId}
+                        itemKey={`${scopeKey}:t${idx}:tool:${tc.id}`}
+                        tool={tc}
+                        onOpenFile={onOpenFile}
+                      />
                     ))}
                   </div>
                 )}
@@ -452,6 +489,8 @@ export const SubagentCard = React.memo(function SubagentCard({
                       content={turn.response}
                       streaming={turn.status === 'running'}
                       onOpenFile={onOpenFile}
+                      persistenceSessionId={sessionId}
+                      persistencePrefix={`${scopeKey}:t${idx}`}
                     />
                   </div>
                 )}

@@ -12,6 +12,7 @@ import {
   StickyNote,
 } from 'lucide-react';
 import { MarkdownView } from '../markdown';
+import { useTimelineExpanded } from '../timeline-ui-state';
 import { isUiElementNode, parseOpenUiLang, type UiElementNode, type UiValue } from './parser';
 
 export interface UiBlockProps {
@@ -20,6 +21,8 @@ export interface UiBlockProps {
   streaming?: boolean;
   onSubmitAnswer?: (summary: string, data: Record<string, unknown>) => void;
   onOpenFile?: (path: string, line?: number) => void;
+  persistenceSessionId?: string;
+  persistencePrefix?: string;
 }
 
 type Tone = 'neutral' | 'info' | 'success' | 'warning' | 'error';
@@ -1308,6 +1311,31 @@ const InCardContext = React.createContext(false);
 const CardTitleContext = React.createContext('');
 const FileOpenerContext = React.createContext<((path: string, line?: number) => void) | undefined>(undefined);
 
+interface UiPersistenceValue {
+  sessionId: string;
+  prefix: string;
+  detailsPaths: ReadonlyMap<UiElementNode, string>;
+}
+const UiPersistenceContext = React.createContext<UiPersistenceValue | null>(null);
+
+function collectDetailsPaths(root: UiElementNode): Map<UiElementNode, string> {
+  const paths = new Map<UiElementNode, string>();
+  const visit = (value: UiValue, path: string) => {
+    if (Array.isArray(value)) {
+      value.forEach((item, idx) => visit(item, `${path}.${idx}`));
+      return;
+    }
+    if (isUiElementNode(value)) {
+      if (value.typeName === 'Details') {
+        paths.set(value, path);
+      }
+      value.args.forEach((arg, idx) => visit(arg, `${path}.${idx}`));
+    }
+  };
+  visit(root, '0');
+  return paths;
+}
+
 interface CardNoteControls {
   trailing: React.ReactNode;
 }
@@ -1556,11 +1584,33 @@ function TabsNode({ node }: { node: UiElementNode }) {
 }
 
 function DetailsNode({ node }: { node: UiElementNode }) {
+  const persistence = useContext(UiPersistenceContext);
   const title = asString(node.args[0]);
   const children = asNodes(node.args[1]);
+  const itemKey = persistence
+    ? `${persistence.prefix}:details:${persistence.detailsPaths.get(node) ?? title}`
+    : '';
+  const [open, setOpen] = useTimelineExpanded(persistence?.sessionId, itemKey);
   if (children.length === 0) return null;
+  if (!persistence) {
+    return (
+      <details className="oc-ui-details">
+        <summary>
+          <ChevronRight size={15} className="oc-ui-details-chevron" />
+          <span>{title}</span>
+        </summary>
+        <div className="oc-ui-details-body">
+          <ChildrenList nodes={children} />
+        </div>
+      </details>
+    );
+  }
   return (
-    <details className="oc-ui-details">
+    <details
+      className="oc-ui-details"
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
       <summary>
         <ChevronRight size={15} className="oc-ui-details-chevron" />
         <span>{title}</span>
@@ -2629,11 +2679,25 @@ export function UiBlock({
   streaming = false,
   onSubmitAnswer,
   onOpenFile,
+  persistenceSessionId,
+  persistencePrefix,
 }: UiBlockProps) {
   useInsertionEffect(injectKitStyles, []);
 
   const parsed = useMemo(() => parseOpenUiLang(source, { streaming }), [source, streaming]);
   const root = parsed.kind === 'ready' || parsed.kind === 'streaming' ? parsed.root : null;
+
+  const persistenceContext = useMemo<UiPersistenceValue | null>(
+    () =>
+      persistenceSessionId && root
+        ? {
+            sessionId: persistenceSessionId,
+            prefix: persistencePrefix ?? 'ui',
+            detailsPaths: collectDetailsPaths(root),
+          }
+        : null,
+    [persistenceSessionId, persistencePrefix, root],
+  );
 
   const fields = useMemo(() => (root ? collectFields(root) : []), [root]);
   const uniqueTitles = useMemo(() => (root ? collectUniqueCardTitles(root) : new Set<string>()), [root]);
@@ -2725,11 +2789,13 @@ export function UiBlock({
 
     return (
       <div className="oc-ui-block is-streaming" data-oc-ui-block="">
-        <FileOpenerContext.Provider value={onOpenFile}>
-          <FormContext.Provider value={formContext}>
-            <NodeRenderer node={parsed.root} />
-          </FormContext.Provider>
-        </FileOpenerContext.Provider>
+        <UiPersistenceContext.Provider value={persistenceContext}>
+          <FileOpenerContext.Provider value={onOpenFile}>
+            <FormContext.Provider value={formContext}>
+              <NodeRenderer node={parsed.root} />
+            </FormContext.Provider>
+          </FileOpenerContext.Provider>
+        </UiPersistenceContext.Provider>
         <div className="oc-ui-streaming-footer" role="status" aria-live="polite">
           <Loader2 size={12} className="spin" />
           <span>Rendering visual…</span>
@@ -2766,11 +2832,13 @@ export function UiBlock({
 
   return (
     <div className="oc-ui-block" data-oc-ui-block="">
-      <FileOpenerContext.Provider value={onOpenFile}>
-        <FormContext.Provider value={formContext}>
-          <NodeRenderer node={parsed.root} />
-        </FormContext.Provider>
-      </FileOpenerContext.Provider>
+      <UiPersistenceContext.Provider value={persistenceContext}>
+        <FileOpenerContext.Provider value={onOpenFile}>
+          <FormContext.Provider value={formContext}>
+            <NodeRenderer node={parsed.root} />
+          </FormContext.Provider>
+        </FileOpenerContext.Provider>
+      </UiPersistenceContext.Provider>
 
       {formOnly && !sent && interactive && onSubmitAnswer ? (
         <div>

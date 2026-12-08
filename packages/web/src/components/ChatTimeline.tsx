@@ -51,6 +51,13 @@ import {
 import { MarkdownView } from '../lib/markdown';
 import { FileTypeIcon } from '../lib/file-icons';
 import { formatDuration, formatTokens } from '../lib/format';
+import {
+  getTimelineScrollTop,
+  getTimelineVisibleCount,
+  setTimelineScrollTop,
+  setTimelineVisibleCount,
+  useTimelineExpanded,
+} from '../lib/timeline-ui-state';
 
 export interface ChatTimelineProps {
   session: Session | null;
@@ -244,8 +251,12 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
   onLoadToolDetails?: (sessionId: string, turnId: string, toolId: string) => Promise<ToolCallDetails | null>;
 }) {
   // OpenChamber 1:1: never auto-expand tool rows (even for diffs or errors).
-  const [expanded, setExpanded] = useState(false);
-  const [paramsOpen, setParamsOpen] = useState(false);
+  // User-expanded state is persisted per session so switching sessions does not collapse it.
+  const [expanded, setExpanded] = useTimelineExpanded(sessionId, `tool:${turnId}:${tool.id}`);
+  const [paramsOpen, setParamsOpen] = useTimelineExpanded(
+    sessionId,
+    `tool-params:${turnId}:${tool.id}`,
+  );
   const [copied, setCopied] = useState(false);
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [loadedDetails, setLoadedDetails] = useState<ToolCallDetails | null>(null);
@@ -318,6 +329,15 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
         }
       });
   }, [onLoadToolDetails, sessionId, turnId, tool.id]);
+
+  // Ensure restored-open tool rows load full output/diff/parameters on remount (e.g. after
+  // switching back to a session whose tool completed while away, or after a tab reload).
+  useEffect(() => {
+    if (!expanded) return;
+    if (needsDetails || (paramsOpen && tool.hasParameters && !loadedDetails)) {
+      requestDetailsOnce();
+    }
+  }, [expanded, needsDetails, paramsOpen, tool.hasParameters, loadedDetails, requestDetailsOnce]);
 
   // If the user expanded a tool call while it was running (e.g. before backgrounding) and it
   // later completes with compact output/diff, fetch the final details automatically.
@@ -464,7 +484,7 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
             </div>
           )}
 
-          {loadingDetails && (
+          {loadingDetails && (needsDetails || !hasParams) && (
             <div className="oc-act-loading">
               <Loader2 size={12} className="spin" />
               <span>Loading…</span>
@@ -529,13 +549,17 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
 });
 
 const ThinkingRow = React.memo(function ThinkingRow({
+  sessionId,
+  turnId,
   block,
   isStreaming,
 }: {
+  sessionId: string;
+  turnId: string;
   block: ThinkingBlock;
   isStreaming: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useTimelineExpanded(sessionId, `thinking:${turnId}:${block.id}`);
   const trimmed = block.content.trim();
   if (!trimmed) return null;
 
@@ -594,8 +618,8 @@ const ActivityFold = React.memo(function ActivityFold({
   onOpenInSwarmBoard?: (workerId: string) => void;
 }) {
   const summary = useMemo(() => summarizeTurnActivity(turn), [turn]);
-  // Always collapsed by default — never auto-expand.
-  const [expanded, setExpanded] = useState(false);
+  // Always collapsed by default — never auto-expand, but preserve user-expanded state across session switches.
+  const [expanded, setExpanded] = useTimelineExpanded(sessionId, `fold:${turn.id}`);
 
   const thinkingBlocks = useMemo<ThinkingBlock[]>(() => {
     if (turn.thinkingBlocks && turn.thinkingBlocks.length > 0) {
@@ -738,6 +762,8 @@ const ActivityFold = React.memo(function ActivityFold({
               return (
                 <ThinkingRow
                   key={item.id}
+                  sessionId={sessionId}
+                  turnId={turn.id}
                   block={item.block}
                   isStreaming={isBlockStreaming}
                 />
@@ -748,6 +774,7 @@ const ActivityFold = React.memo(function ActivityFold({
                 <SubagentCard
                   key={item.id}
                   sessionId={sessionId}
+                  turnId={turn.id}
                   subagent={item.subagent}
                   onOpenFile={onOpenFile}
                   onOpenInSwarmBoard={onOpenInSwarmBoard}
@@ -771,7 +798,16 @@ const ActivityFold = React.memo(function ActivityFold({
   );
 });
 
-function TurnError({ message }: { message: string }) {
+function TurnError({
+  sessionId,
+  turnId,
+  message,
+}: {
+  sessionId: string;
+  turnId: string;
+  message: string;
+}) {
+  const [detailsOpen, setDetailsOpen] = useTimelineExpanded(sessionId, `error:${turnId}`);
   const missingCli = /ENOENT/.test(message) && /agy/i.test(message);
   const summary = missingCli
     ? 'Could not start the Antigravity CLI. Check that agy is installed.'
@@ -783,7 +819,11 @@ function TurnError({ message }: { message: string }) {
       <div className="turn-error-body">
         <span>{summary}</span>
         {hasDetails && (
-          <details className="turn-error-details">
+          <details
+            className="turn-error-details"
+            open={detailsOpen}
+            onToggle={(e) => setDetailsOpen(e.currentTarget.open)}
+          >
             <summary>Details</summary>
             <pre>{message}</pre>
           </details>
@@ -872,7 +912,7 @@ const TurnView = React.memo(function TurnView({
   onSendQuickPrompt?: (prompt: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
-  const [statsOpen, setStatsOpen] = useState(false);
+  const [statsOpen, setStatsOpen] = useTimelineExpanded(sessionId, `stats:${turn.id}`);
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
@@ -1145,6 +1185,8 @@ const TurnView = React.memo(function TurnView({
             onSubmitUiAnswer={onSubmitUiAnswer}
             onRunCommand={onRunShellCommand}
             onOpenFile={onOpenFile}
+            persistenceSessionId={sessionId}
+            persistencePrefix={`turn:${turn.id}`}
           />
         </div>
       )}
@@ -1170,7 +1212,7 @@ const TurnView = React.memo(function TurnView({
         </div>
       )}
 
-      {turn.error && <TurnError message={turn.error} />}
+      {turn.error && <TurnError sessionId={sessionId} turnId={turn.id} message={turn.error} />}
 
       {turn.status !== 'streaming' && (
         <footer className={`turn-footer${menuPos ? ' menu-open' : ''}`}>
@@ -1365,7 +1407,7 @@ export const ChatTimeline = React.memo(function ChatTimeline({
   const scrollRef = useRef<HTMLDivElement>(null);
   const topSentinelRef = useRef<HTMLDivElement>(null);
   const lastUserTurnRef = useRef<HTMLElement>(null);
-  const savedScrollRef = useRef<Map<string, number>>(new Map());
+  const scrollRestoreRafRef = useRef<number | null>(null);
   const prevSessionIdRef = useRef<string | null>(null);
   const prevUserTurnCountRef = useRef<number>(0);
   const readySessionIdRef = useRef<string | null>(null);
@@ -1382,12 +1424,13 @@ export const ChatTimeline = React.memo(function ChatTimeline({
   const [quoteCopied, setQuoteCopied] = useState(false);
 
   const sessionId = session?.id ?? null;
-  const [windowState, setWindowState] = useState<{ sessionId: string | null; count: number }>({
+  const savedVisibleCount = getTimelineVisibleCount(sessionId, INITIAL_VISIBLE_TURNS);
+  const [windowState, setWindowState] = useState<{ sessionId: string | null; count: number }>(() => ({
     sessionId,
-    count: INITIAL_VISIBLE_TURNS,
-  });
+    count: savedVisibleCount,
+  }));
   const visibleCount =
-    windowState.sessionId === sessionId ? windowState.count : INITIAL_VISIBLE_TURNS;
+    windowState.sessionId === sessionId ? windowState.count : savedVisibleCount;
 
   const turns = session?.turns ?? [];
   const totalTurns = turns.length;
@@ -1418,8 +1461,8 @@ export const ChatTimeline = React.memo(function ChatTimeline({
       setShowScrollBottom(false);
       return;
     }
-    if (sessionId) {
-      savedScrollRef.current.set(sessionId, el.scrollTop);
+    if (sessionId && readySessionIdRef.current === sessionId) {
+      setTimelineScrollTop(sessionId, el.scrollTop);
     }
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     setShowScrollBottom(distanceFromBottom > 120);
@@ -1436,8 +1479,15 @@ export const ChatTimeline = React.memo(function ChatTimeline({
       };
     }
     setWindowState((prev) => {
-      const base = prev.sessionId === sessionId ? prev.count : INITIAL_VISIBLE_TURNS;
-      return { sessionId, count: base + VISIBLE_TURNS_STEP };
+      const base =
+        prev.sessionId === sessionId
+          ? prev.count
+          : getTimelineVisibleCount(sessionId, INITIAL_VISIBLE_TURNS);
+      const nextCount = base + VISIBLE_TURNS_STEP;
+      if (sessionId) {
+        setTimelineVisibleCount(sessionId, nextCount);
+      }
+      return { sessionId, count: nextCount };
     });
   }, [hiddenTurnCount, sessionId]);
 
@@ -1482,6 +1532,15 @@ export const ChatTimeline = React.memo(function ChatTimeline({
     return () => observer.disconnect();
   }, [hiddenTurnCount, sessionId, loadEarlier]);
 
+  useEffect(() => {
+    return () => {
+      if (scrollRestoreRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRestoreRafRef.current);
+        scrollRestoreRafRef.current = null;
+      }
+    };
+  }, []);
+
   // OpenChamber 1:1 scroll handling:
   // - Restore saved scroll position on session switch (or land at bottom once on first open).
   // - Scroll to the new user prompt ONCE when the user sends a message.
@@ -1489,6 +1548,10 @@ export const ChatTimeline = React.memo(function ChatTimeline({
   useEffect(() => {
     const el = scrollRef.current;
     if (!sessionId || !el) {
+      if (scrollRestoreRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRestoreRafRef.current);
+        scrollRestoreRafRef.current = null;
+      }
       prevSessionIdRef.current = sessionId;
       prevUserTurnCountRef.current = userTurnCount;
       readySessionIdRef.current = null;
@@ -1497,22 +1560,29 @@ export const ChatTimeline = React.memo(function ChatTimeline({
     }
 
     if (prevSessionIdRef.current !== sessionId) {
+      if (scrollRestoreRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRestoreRafRef.current);
+        scrollRestoreRafRef.current = null;
+      }
       prevSessionIdRef.current = sessionId;
       prevUserTurnCountRef.current = userTurnCount;
       readySessionIdRef.current = null;
       pendingPrependRef.current = null;
+      const restoredCount = getTimelineVisibleCount(sessionId, INITIAL_VISIBLE_TURNS);
       setWindowState((prev) =>
-        prev.sessionId === sessionId ? prev : { sessionId, count: INITIAL_VISIBLE_TURNS },
+        prev.sessionId === sessionId ? prev : { sessionId, count: restoredCount },
       );
-      const saved = savedScrollRef.current.get(sessionId);
-      window.requestAnimationFrame(() => {
-        if (!scrollRef.current) return;
+      const saved = getTimelineScrollTop(sessionId);
+      const targetSessionId = sessionId;
+      scrollRestoreRafRef.current = window.requestAnimationFrame(() => {
+        scrollRestoreRafRef.current = null;
+        if (!scrollRef.current || prevSessionIdRef.current !== targetSessionId) return;
         if (saved !== undefined) {
           scrollRef.current.scrollTop = saved;
         } else {
           scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
         }
-        readySessionIdRef.current = sessionId;
+        readySessionIdRef.current = targetSessionId;
         updateScrollIndicator();
       });
       return;
@@ -1620,10 +1690,10 @@ export const ChatTimeline = React.memo(function ChatTimeline({
               /^\/compact(?:\s|$)/i.test(prevTurn.content.trim());
             return (
               <ErrorBoundary
-                key={turn.id}
+                key={`${session.id}:${turn.id}`}
                 variant="inline"
                 title="Message"
-                resetKeys={[turn.id, turn.status]}
+                resetKeys={[session.id, turn.id, turn.status]}
               >
                 <TurnView
                   sessionId={session.id}

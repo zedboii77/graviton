@@ -54,6 +54,7 @@ import {
 import { api, HarnessSocket, subscribeUnauthorized } from './lib/api';
 import { useAppResume } from './lib/page-lifecycle';
 import { clearComposerDraft, draftKeyForSession, getComposerDraft } from './lib/composer-drafts';
+import { clearTimelineSessionState } from './lib/timeline-ui-state';
 import { applyThemePalette } from './lib/theme';
 import {
   DEFAULT_UI_PREFS,
@@ -1517,6 +1518,7 @@ export function App() {
           delete swarmReqSeqRef.current[evt.sessionId];
           delete swarmFallbackAtRef.current[evt.sessionId];
           clearComposerDraft(evt.sessionId);
+          clearTimelineSessionState(evt.sessionId);
           setSwarmBySession((prev) => {
             if (!(evt.sessionId in prev)) return prev;
             const copy = { ...prev };
@@ -1991,6 +1993,7 @@ export function App() {
               delete swarmReqSeqRef.current[id];
               delete swarmFallbackAtRef.current[id];
               clearComposerDraft(id);
+              clearTimelineSessionState(id);
               for (const key of deltaBufferRef.current.keys()) {
                 if (key.startsWith(`${id}\0`)) {
                   deltaBufferRef.current.delete(key);
@@ -2264,6 +2267,7 @@ export function App() {
       delete pendingOptimisticRef.current[sessionId];
       delete lastServerUpdatedAtRef.current[sessionId];
       clearComposerDraft(sessionId);
+      clearTimelineSessionState(sessionId);
       setSessionSummaries((prev) => prev.filter((s) => s.id !== sessionId));
       setOpenTabIds((prev) => prev.filter((id) => id !== sessionId));
       setSessionsById((prev) => {
@@ -3117,6 +3121,7 @@ export function App() {
     try {
       await api.deleteSession(id);
       clearComposerDraft(id);
+      clearTimelineSessionState(id);
       setAttachmentsByKey((prev) => {
         if (!(id in prev)) return prev;
         const copy = { ...prev };

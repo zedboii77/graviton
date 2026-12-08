@@ -21,6 +21,7 @@ import { highlightCodeLines } from './syntax';
 import { FileTypeIcon, getLanguageMeta, LanguageIcon } from './file-icons';
 import { fenceUiBlocks } from './openui/parser';
 import { injectKitStyles, UiBlock } from './openui/UiBlock';
+import { useTimelineExpanded } from './timeline-ui-state';
 
 export interface MarkdownViewProps {
   content: string;
@@ -32,6 +33,9 @@ export interface MarkdownViewProps {
   onOpenFile?: (path: string, line?: number) => void;
   /** Resolve relative/local image paths (e.g. `docs/logo.svg`) to loadable URLs. */
   resolveImageSrc?: (src: string) => string | null;
+  /** Optional session/turn scope for preserving collapsible <details> across session switches. */
+  persistenceSessionId?: string;
+  persistencePrefix?: string;
 }
 
 // ============================================================
@@ -1530,6 +1534,71 @@ function AlertBlock({
   );
 }
 
+function MarkdownDetailsBlock({
+  blockKey,
+  summary,
+  body,
+  interactive,
+  onSubmitUiAnswer,
+  onRunCommand,
+  onOpenFile,
+  resolveImageSrc,
+  persistenceSessionId,
+  persistencePrefix,
+}: {
+  blockKey: string;
+  summary: string;
+  body: string;
+  interactive: boolean;
+  onSubmitUiAnswer?: (summary: string, data: Record<string, unknown>) => void;
+  onRunCommand?: (cmd: string) => void;
+  onOpenFile?: (path: string, line?: number) => void;
+  resolveImageSrc?: (src: string) => string | null;
+  persistenceSessionId?: string;
+  persistencePrefix?: string;
+}) {
+  const itemKey = persistencePrefix
+    ? `${persistencePrefix}:md-details:${blockKey}`
+    : `md-details:${blockKey}`;
+  const [open, setOpen] = useTimelineExpanded(persistenceSessionId, itemKey);
+  const innerPrefix = persistencePrefix ? `${persistencePrefix}:${blockKey}` : blockKey;
+
+  const inner = (
+    <>
+      <summary>
+        <ChevronRight size={14} className="md-details-chev" aria-hidden="true" />
+        <span>{renderInline(summary, `${blockKey}-sum`, onOpenFile, resolveImageSrc)}</span>
+      </summary>
+      <div className="md-details-body">
+        <MarkdownView
+          content={body}
+          compact
+          interactive={interactive}
+          onSubmitUiAnswer={onSubmitUiAnswer}
+          onRunCommand={onRunCommand}
+          onOpenFile={onOpenFile}
+          resolveImageSrc={resolveImageSrc}
+          persistenceSessionId={persistenceSessionId}
+          persistencePrefix={innerPrefix}
+        />
+      </div>
+    </>
+  );
+
+  if (!persistenceSessionId) {
+    return <details className="md-details">{inner}</details>;
+  }
+  return (
+    <details
+      className="md-details"
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
+      {inner}
+    </details>
+  );
+}
+
 // ============================================================
 // Recursive Block Renderer
 // ============================================================
@@ -1545,9 +1614,21 @@ function renderBlockList(
     onRunCommand?: (cmd: string) => void;
     onOpenFile?: (path: string, line?: number) => void;
     resolveImageSrc?: (src: string) => string | null;
+    persistenceSessionId?: string;
+    persistencePrefix?: string;
   },
 ): React.ReactNode[] {
-  const { compact, interactive, streaming, onSubmitUiAnswer, onRunCommand, onOpenFile, resolveImageSrc } = opts;
+  const {
+    compact,
+    interactive,
+    streaming,
+    onSubmitUiAnswer,
+    onRunCommand,
+    onOpenFile,
+    resolveImageSrc,
+    persistenceSessionId,
+    persistencePrefix,
+  } = opts;
 
   return blocks.map((block, index) => {
     const key = `${keyPrefix}-${index}`;
@@ -1563,6 +1644,8 @@ function renderBlockList(
               streaming={streaming && !block.closed}
               onSubmitAnswer={onSubmitUiAnswer}
               onOpenFile={onOpenFile}
+              persistenceSessionId={persistenceSessionId}
+              persistencePrefix={persistencePrefix ? `${persistencePrefix}:ui:${key}` : `ui:${key}`}
             />
           );
         }
@@ -1652,23 +1735,19 @@ function renderBlockList(
 
       case 'details':
         return (
-          <details key={key} className="md-details">
-            <summary>
-              <ChevronRight size={14} className="md-details-chev" aria-hidden="true" />
-              <span>{renderInline(block.summary, `${key}-sum`, onOpenFile, resolveImageSrc)}</span>
-            </summary>
-            <div className="md-details-body">
-              <MarkdownView
-                content={block.body}
-                compact
-                interactive={interactive}
-                onSubmitUiAnswer={onSubmitUiAnswer}
-                onRunCommand={onRunCommand}
-                onOpenFile={onOpenFile}
-                resolveImageSrc={resolveImageSrc}
-              />
-            </div>
-          </details>
+          <MarkdownDetailsBlock
+            key={key}
+            blockKey={key}
+            summary={block.summary}
+            body={block.body}
+            interactive={interactive}
+            onSubmitUiAnswer={onSubmitUiAnswer}
+            onRunCommand={onRunCommand}
+            onOpenFile={onOpenFile}
+            resolveImageSrc={resolveImageSrc}
+            persistenceSessionId={persistenceSessionId}
+            persistencePrefix={persistencePrefix}
+          />
         );
 
       case 'list': {
@@ -1777,6 +1856,8 @@ export const MarkdownView = React.memo(function MarkdownView({
   onRunCommand,
   onOpenFile,
   resolveImageSrc,
+  persistenceSessionId,
+  persistencePrefix,
 }: MarkdownViewProps) {
   useInsertionEffect(injectKitStyles, []);
 
@@ -1799,6 +1880,8 @@ export const MarkdownView = React.memo(function MarkdownView({
         onRunCommand,
         onOpenFile,
         resolveImageSrc,
+        persistenceSessionId,
+        persistencePrefix,
       })}
     </div>
   );
