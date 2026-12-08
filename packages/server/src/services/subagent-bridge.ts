@@ -18,6 +18,7 @@ import {
   type PermissionOption,
   type PermissionRequest,
   type ReasoningEffort,
+  type SteeredMessage,
   type SubagentActivity,
   type SubagentBoardEntry,
   type SubagentBridgeConfig,
@@ -912,6 +913,9 @@ interface ManagedWorker {
   killed: boolean;
   steering?: boolean;
   waitingForPermission: boolean;
+  /** Steers staged while this worker is awaiting a permission approval. */
+  pendingSteers?: Array<{ turn: SubagentWorkerTurn; message: SteeredMessage }>;
+  flushingSteers?: boolean;
   currentStep?: string;
   summary?: string;
   error?: string;
@@ -1364,6 +1368,9 @@ export class SubagentBridgeService {
               response: typeof t.response === 'string' ? t.response : '',
               ...(typeof t.thinking === 'string' ? { thinking: t.thinking } : {}),
               toolCalls: Array.isArray(t.toolCalls) ? t.toolCalls : [],
+              ...(Array.isArray(t.steeredMessages) && t.steeredMessages.length > 0
+                ? { steeredMessages: t.steeredMessages }
+                : {}),
               startedAt: typeof t.startedAt === 'number' ? t.startedAt : Date.now(),
               ...(typeof t.finishedAt === 'number' ? { finishedAt: t.finishedAt } : {}),
               status:
@@ -1529,6 +1536,17 @@ export class SubagentBridgeService {
         response: t.response.slice(0, 8_000),
         ...(t.thinking ? { thinking: t.thinking.slice(0, 2_000) } : {}),
         toolCalls: t.toolCalls.slice(-40).map(compactPersistedToolCall),
+        ...(t.steeredMessages && t.steeredMessages.length > 0
+          ? {
+              steeredMessages: t.steeredMessages.slice(-20).map((sm) => ({
+                id: sm.id,
+                content: sm.content.slice(0, 4_000),
+                createdAt: sm.createdAt,
+                status: sm.status,
+                ...(sm.deliveredAt !== undefined ? { deliveredAt: sm.deliveredAt } : {}),
+              })),
+            }
+          : {}),
         startedAt: t.startedAt,
         ...(t.finishedAt !== undefined ? { finishedAt: t.finishedAt } : {}),
         status: t.status === 'running' ? 'canceled' : t.status,
@@ -1803,7 +1821,7 @@ export class SubagentBridgeService {
       'Rules:',
       '- When the user invokes `/cswarm` or asks to delegate work to custom-provider subagents, ALWAYS use the `graviton-subagents` MCP tools (never built-in `invoke_subagent` or `swarm`).',
       '- Only pass configured preset IDs (or omit `preset` for default). Spawn independent workers in one parallel `subagent_spawn` call (or use `tasks[]` to shard), then collect results with `subagent_wait` (`mode: "any"` or `"all"`). Single waits safely chunk at <=110s and return live `runningDetails`.',
-      '- Use `subagent_inspect(name)` to peek at a running worker\'s recent tool calls/progress, or `subagent_message(name, message, steer: true)` to cancel and redirect a stuck running worker without losing its session or worktree.',
+      '- Use `subagent_inspect(name)` to peek at a running worker\'s recent tool calls/progress, or `subagent_message(name, message, steer: true)` to inject mid-turn guidance without interrupting in-flight tool calls (read at the worker\'s next step; pass `interrupt: true` only to hard-cancel a stuck turn).',
       '- Use `workspace: "worktree"` for parallel code-editing workers so each gets an isolated git branch (gitignored `node_modules` is auto-linked); use `workspace: "inherit"` for read-only research/review. Inspect diffs and merge/cherry-pick before calling `subagent_kill(name, removeWorktree: true, deleteBranch: true)`.',
       '- Keep workers alive across follow-ups with `subagent_message` while they are `waiting`, and use `subagent_board(action: "status")` to inspect authoritative live defaults, presets, and roster state (especially if Subagent Settings changed mid-session).',
       '</graviton_custom_swarm>',
@@ -2239,6 +2257,9 @@ export class SubagentBridgeService {
                   worker.status = 'running';
                   worker.currentStep = 'Resuming…';
                   this.emitWorkerUpdate(worker);
+                  if (worker.pendingSteers && worker.pendingSteers.length > 0) {
+                    void this.flushWorkerPendingSteers(parent, worker);
+                  }
                 }
               }
             },
@@ -2474,7 +2495,26 @@ export class SubagentBridgeService {
         if (worker.activeTurnPromise === turnPromise) {
           worker.activeTurnPromise = undefined;
         }
-        if (!worker.steering) {
+        // If any soft steers were still staged for this turn when it finished cleanly, deliver them next.
+        let followUpSteerPrompt: string | undefined;
+        if (worker.pendingSteers && worker.pendingSteers.length > 0) {
+          const forThisTurn = worker.pendingSteers.filter((entry) => entry.turn === turn);
+          const others = worker.pendingSteers.filter((entry) => entry.turn !== turn);
+          worker.pendingSteers = others.length > 0 ? others : undefined;
+          if (forThisTurn.length > 0) {
+            const dropIds = new Set(forThisTurn.map((e) => e.message.id));
+            if (turn.steeredMessages) {
+              turn.steeredMessages = turn.steeredMessages.filter((m) => !dropIds.has(m.id));
+              if (turn.steeredMessages.length === 0) delete turn.steeredMessages;
+            }
+            if (!worker.killed && !worker.steering && turn.status === 'done') {
+              followUpSteerPrompt = forThisTurn.map((e) => e.message.content).join('\n\n');
+            }
+          }
+        }
+        if (followUpSteerPrompt) {
+          void this.launchWorkerTurn(parent, worker, followUpSteerPrompt, false);
+        } else if (!worker.steering) {
           this.wakeWaiters(parent);
         }
       }
@@ -3046,11 +3086,86 @@ export class SubagentBridgeService {
       ...(worker.contextUsage ? { contextUsage: worker.contextUsage } : {}),
       ...(worker.compactionCount > 0 ? { compactionCount: worker.compactionCount } : {}),
       recentTools: summarizeRecentTools(worker, maxTools),
+      ...(lastTurn?.steeredMessages?.length
+        ? {
+            steeredMessages: lastTurn.steeredMessages.map((sm) => ({
+              content: sm.content.slice(0, 500),
+              status: sm.status,
+              createdAt: sm.createdAt,
+            })),
+          }
+        : {}),
       changedFiles: worker.gitSummary?.changedFiles ?? [],
       ...(worker.gitSummary?.diffStat ? { diffStat: worker.gitSummary.diffStat } : {}),
       ...(responseTail ? { responseTail } : {}),
       ...(thinkingTail ? { thinkingTail } : {}),
     };
+  }
+
+  private async flushWorkerPendingSteers(
+    parent: ParentSwarmState,
+    worker: ManagedWorker,
+  ): Promise<void> {
+    if (worker.flushingSteers || worker.killed) return;
+    worker.flushingSteers = true;
+    try {
+      const driver = this.options.getDriver();
+      const parentSnapshot = this.options.getParentSession(worker.parentSessionId);
+      const parentMode: ExecutionMode = parentSnapshot?.mode ?? 'auto';
+      const driverModelId =
+        worker.modelProvider === 'google' ? worker.model : toOpenAiModelId(worker.model);
+
+      while (!worker.killed && !worker.waitingForPermission) {
+        const queue = worker.pendingSteers;
+        if (!queue || queue.length === 0) {
+          worker.pendingSteers = undefined;
+          return;
+        }
+        const head = queue[0]!;
+        if (!driver.steerPrompt || head.turn.status !== 'running' || !worker.activeTurnPromise) {
+          return;
+        }
+        const res = await driver.steerPrompt(
+          {
+            sessionId: worker.slotId,
+            cwd: worker.workerCwd,
+            model: driverModelId,
+            effort: worker.effort ?? 'medium',
+            mode: parentMode,
+          },
+          head.message.content,
+          undefined,
+        );
+        if (res.outcome === 'delivered') {
+          queue.shift();
+          if (queue.length === 0) worker.pendingSteers = undefined;
+          head.message.status = 'delivered';
+          head.message.deliveredAt = Date.now();
+          worker.currentStep = 'Steered · continuing…';
+          this.emitWorkerUpdate(worker);
+          this.schedulePersist(worker.parentSessionId);
+          continue;
+        }
+        if (res.outcome === 'waiting_permission') {
+          return;
+        }
+        // 'not_running' or 'unsupported': let turn completion / fallback handle remaining entries.
+        queue.shift();
+        if (queue.length === 0) worker.pendingSteers = undefined;
+        if (head.turn.steeredMessages) {
+          head.turn.steeredMessages = head.turn.steeredMessages.filter(
+            (m) => m.id !== head.message.id,
+          );
+          if (head.turn.steeredMessages.length === 0) delete head.turn.steeredMessages;
+        }
+        if (res.outcome === 'not_running' && !worker.activeTurnPromise && !worker.killed) {
+          void this.launchWorkerTurn(parent, worker, head.message.content, false);
+          return;
+        }
+      }
+    } finally {
+      worker.flushingSteers = false;
+    }
   }
 
   async handleMessage(
@@ -3060,6 +3175,7 @@ export class SubagentBridgeService {
     const name = typeof rawInput.name === 'string' ? rawInput.name.trim().toLowerCase() : '';
     const message = typeof rawInput.message === 'string' ? rawInput.message.trim() : '';
     const steer = rawInput.steer === true;
+    const interrupt = rawInput.interrupt === true;
     if (!name || !message) {
       throw new SubagentBridgeError(400, 'name and message are required.');
     }
@@ -3077,7 +3193,7 @@ export class SubagentBridgeService {
     if (wasRunning && !steer) {
       throw new SubagentBridgeError(
         409,
-        `Worker '${name}' is still running. Call subagent_wait first, or pass steer: true to cancel and redirect its active turn.`,
+        `Worker '${name}' is still running. Call subagent_wait first, or pass steer: true to guide its active turn.`,
       );
     }
 
@@ -3092,13 +3208,103 @@ export class SubagentBridgeService {
       );
     }
 
+    const shouldWait = rawInput.wait !== false;
+    const timeoutMs = this.resolveTimeoutMs(rawInput.timeoutMs);
+
     if (wasRunning && steer) {
+      const driver = this.options.getDriver();
+      const activeTurn = worker.turns[worker.turns.length - 1];
+
+      // Non-interrupting soft steer when driver supports concurrent `session/prompt` and caller did not ask to hard-interrupt.
+      if (driver.steerPrompt && !interrupt && activeTurn && activeTurn.status === 'running') {
+        const parentSnapshot = this.options.getParentSession(worker.parentSessionId);
+        const parentMode: ExecutionMode = parentSnapshot?.mode ?? 'auto';
+        const driverModelId =
+          worker.modelProvider === 'google' ? worker.model : toOpenAiModelId(worker.model);
+        const steeredMsg: SteeredMessage = {
+          id: randomUUID(),
+          content: message,
+          createdAt: Date.now(),
+          status: 'pending_permission',
+        };
+
+        let softOutcome: 'delivered' | 'pending_permission' | 'not_running' | 'unsupported';
+        if (worker.waitingForPermission || (worker.pendingSteers && worker.pendingSteers.length > 0)) {
+          softOutcome = 'pending_permission';
+        } else {
+          const res = await driver.steerPrompt(
+            {
+              sessionId: worker.slotId,
+              cwd: worker.workerCwd,
+              model: driverModelId,
+              effort: worker.effort ?? 'medium',
+              mode: parentMode,
+            },
+            message,
+            undefined,
+          );
+          softOutcome = res.outcome === 'waiting_permission' ? 'pending_permission' : res.outcome;
+        }
+
+        if (softOutcome === 'delivered' || softOutcome === 'pending_permission') {
+          if (softOutcome === 'delivered') {
+            steeredMsg.status = 'delivered';
+            steeredMsg.deliveredAt = Date.now();
+            worker.currentStep = 'Steered · continuing…';
+          } else {
+            worker.pendingSteers = [...(worker.pendingSteers ?? []), { turn: activeTurn, message: steeredMsg }];
+          }
+          if (!activeTurn.steeredMessages) activeTurn.steeredMessages = [];
+          activeTurn.steeredMessages.push(steeredMsg);
+          this.emitWorkerUpdate(worker);
+          this.schedulePersist(parentSessionId);
+
+          if (!shouldWait) {
+            return {
+              name: worker.name,
+              id: worker.id,
+              status: worker.status,
+              steered: true,
+              ...(softOutcome === 'pending_permission' ? { pendingPermission: true } : {}),
+            };
+          }
+
+          const waitRes = await this.handleWait(parentSessionId, {
+            names: [worker.name],
+            mode: 'all',
+            timeoutMs,
+          });
+          const first = Array.isArray(waitRes.results) ? waitRes.results[0] : undefined;
+          return first
+            ? { ...(first as Record<string, unknown>), timedOut: waitRes.timedOut, steered: true }
+            : { name: worker.name, status: worker.status, ...waitRes, steered: true };
+        }
+
+        if (softOutcome === 'not_running') {
+          // Turn completed just before the steer landed — launch a normal follow-up turn without canceling.
+          void this.launchWorkerTurn(parent, worker, message, false);
+          if (!shouldWait) {
+            return { name: worker.name, id: worker.id, status: worker.status, steered: true };
+          }
+          const waitRes = await this.handleWait(parentSessionId, {
+            names: [worker.name],
+            mode: 'all',
+            timeoutMs,
+          });
+          const first = Array.isArray(waitRes.results) ? waitRes.results[0] : undefined;
+          return first
+            ? { ...(first as Record<string, unknown>), timedOut: waitRes.timedOut, steered: true }
+            : { name: worker.name, status: worker.status, ...waitRes, steered: true };
+        }
+        // 'unsupported': fall through to cancel-and-redirect below.
+      }
+
       const prevTurn = worker.activeTurnPromise;
+      worker.pendingSteers = undefined;
       worker.steering = true;
       worker.currentStep = 'Steering worker…';
       this.emitWorkerUpdate(worker);
       try {
-        const driver = this.options.getDriver();
         await driver.cancelTurn(worker.slotId).catch(() => undefined);
         if (prevTurn) {
           let steerTimer: NodeJS.Timeout | undefined;
@@ -3121,9 +3327,6 @@ export class SubagentBridgeService {
         throw new SubagentBridgeError(409, `Worker '${name}' was killed while steering.`);
       }
     }
-
-    const shouldWait = rawInput.wait !== false;
-    const timeoutMs = this.resolveTimeoutMs(rawInput.timeoutMs);
 
     void this.launchWorkerTurn(parent, worker, message, false);
 
@@ -3279,6 +3482,7 @@ export class SubagentBridgeService {
     const pendingTurn = worker.activeTurnPromise;
     const wasRunning = Boolean(pendingTurn);
     worker.killed = true;
+    worker.pendingSteers = undefined;
     worker.currentStep = undefined;
     worker.status = wasRunning ? 'canceled' : worker.status === 'error' ? 'error' : 'done';
     worker.finishedAt = worker.finishedAt ?? Date.now();
@@ -3426,6 +3630,9 @@ export class SubagentBridgeService {
       turns: worker.turns.map((t) => ({
         ...t,
         toolCalls: t.toolCalls.map((tc) => ({ ...tc })),
+        ...(t.steeredMessages?.length
+          ? { steeredMessages: t.steeredMessages.map((sm) => ({ ...sm })) }
+          : {}),
       })),
       ...(worker.gitSummary ? { gitSummary: { ...worker.gitSummary } } : {}),
     };
@@ -3600,6 +3807,9 @@ export class SubagentBridgeService {
       turns: worker.turns.map((t) => ({
         ...t,
         toolCalls: t.toolCalls.map((tc) => ({ ...tc })),
+        ...(t.steeredMessages?.length
+          ? { steeredMessages: t.steeredMessages.map((sm) => ({ ...sm })) }
+          : {}),
       })),
       ...(worker.gitSummary ? { gitSummary: { ...worker.gitSummary } } : {}),
     };

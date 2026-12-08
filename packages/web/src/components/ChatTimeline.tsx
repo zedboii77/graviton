@@ -43,6 +43,7 @@ import {
   type ModelDescriptor,
   type QuoteContext,
   type Session,
+  type SteeredMessage,
   type SubagentActivity,
   type ThinkingBlock,
   type ToolCallDetails,
@@ -667,7 +668,8 @@ const ThinkingRow = React.memo(function ThinkingRow({
 type ActivityTimelineItem =
   | { kind: 'thinking'; id: string; startedAt: number; order: number; block: ThinkingBlock }
   | { kind: 'tool'; id: string; startedAt: number; order: number; tool: ToolCallItem }
-  | { kind: 'subagent'; id: string; startedAt: number; order: number; subagent: SubagentActivity };
+  | { kind: 'subagent'; id: string; startedAt: number; order: number; subagent: SubagentActivity }
+  | { kind: 'steer'; id: string; startedAt: number; order: number; message: SteeredMessage };
 
 const ActivityFold = React.memo(function ActivityFold({
   sessionId,
@@ -726,9 +728,20 @@ const ActivityFold = React.memo(function ActivityFold({
         subagent: sa,
       });
     }
+    if (turn.steeredMessages?.length) {
+      for (const sm of turn.steeredMessages) {
+        items.push({
+          kind: 'steer',
+          id: `steer:${sm.id}`,
+          startedAt: sm.createdAt,
+          order: order++,
+          message: sm,
+        });
+      }
+    }
     items.sort((a, b) => a.startedAt - b.startedAt || a.order - b.order);
     return items;
-  }, [thinkingBlocks, turn.toolCalls, turn.subagents]);
+  }, [thinkingBlocks, turn.toolCalls, turn.subagents, turn.steeredMessages]);
 
   if (summary.totalItems === 0) return null;
 
@@ -757,6 +770,10 @@ const ActivityFold = React.memo(function ActivityFold({
   }
   if (summary.subagents > 0) {
     parts.push(`${summary.subagents} ${summary.subagents === 1 ? 'subagent' : 'subagents'}`);
+  }
+  const steerCount = turn.steeredMessages?.length ?? 0;
+  if (steerCount > 0) {
+    parts.push(`${steerCount} ${steerCount === 1 ? 'steer' : 'steers'}`);
   }
   if (parts.length === 0) {
     parts.push(hasThinking ? (streaming ? 'Thinking' : 'Thought') : 'Plan');
@@ -846,6 +863,22 @@ const ActivityFold = React.memo(function ActivityFold({
                 />
               );
             }
+            if (item.kind === 'steer') {
+              const firstLine = item.message.content.split('\n')[0]?.trim() || item.message.content;
+              return (
+                <div key={item.id} className="oc-act-steer">
+                  <span className="oc-act-ico">
+                    <Zap size={12} className="oc-act-steer-ico" />
+                  </span>
+                  <span className="oc-act-steer-text" title={item.message.content}>
+                    Steered: {firstLine}
+                  </span>
+                  {item.message.status === 'pending_permission' && (
+                    <span className="oc-act-steer-wait">waiting</span>
+                  )}
+                </div>
+              );
+            }
             return (
               <MinimalToolRow
                 key={item.id}
@@ -873,6 +906,7 @@ const ActivityFold = React.memo(function ActivityFold({
     pt.thinkingBlocks === nt.thinkingBlocks &&
     pt.toolCalls === nt.toolCalls &&
     pt.subagents === nt.subagents &&
+    pt.steeredMessages === nt.steeredMessages &&
     pt.plan === nt.plan &&
     prev.onOpenFile === next.onOpenFile &&
     prev.onLoadToolDetails === next.onLoadToolDetails &&
@@ -1258,6 +1292,92 @@ const TurnView = React.memo(function TurnView({
           onOpenInSwarmBoard={onOpenInSwarmBoard}
         />
       )}
+
+      {turn.steeredMessages && turn.steeredMessages.length > 0 && (
+        <div className="oc-steered-list" role="region" aria-label="Mid-turn steering messages">
+          {turn.steeredMessages.map((sm) => {
+            const isPending = sm.status === 'pending_permission';
+            const statusText = isPending
+              ? 'Waiting for prompt'
+              : turn.status === 'streaming'
+                ? 'Steered · reading at next step'
+                : 'Steered';
+            const timeLabel = sm.createdAt
+              ? new Date(sm.createdAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+              : '';
+            return (
+              <div
+                key={sm.id}
+                className={`oc-steered-card${isPending ? ' is-pending' : ''}`}
+              >
+                <div className="oc-steered-head">
+                  <span className="oc-steered-badge">
+                    {isPending ? <Clock size={11} /> : <Zap size={11} />}
+                    <span>{statusText}</span>
+                  </span>
+                  {timeLabel && <span className="oc-steered-time">{timeLabel}</span>}
+                </div>
+                {sm.images && sm.images.length > 0 && (
+                  <div className="user-bubble-images">
+                    {sm.images.map((img) => (
+                      <button
+                        key={img.id}
+                        type="button"
+                        className="user-image-btn"
+                        title={`View ${img.name}`}
+                        onClick={() => onOpenImage(img)}
+                      >
+                        <img
+                          className="user-image-thumb"
+                          src={`data:${img.mimeType};base64,${img.dataBase64}`}
+                          alt={img.name}
+                          loading="lazy"
+                        />
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {sm.content && <div className="oc-steered-text">{sm.content}</div>}
+                {((sm.attachments && sm.attachments.length > 0) ||
+                  (sm.quotes && sm.quotes.length > 0)) && (
+                  <div className="turn-attachments">
+                    {(sm.attachments ?? []).map((file) => (
+                      <button
+                        key={file}
+                        type="button"
+                        className="attachment-chip"
+                        title={`Open ${file}`}
+                        onClick={() => onOpenFile(file)}
+                      >
+                        <FileTypeIcon path={file} size={12} />
+                        <span className="attachment-label">{file}</span>
+                      </button>
+                    ))}
+                    {(sm.quotes ?? []).map((q) => {
+                      const label = q.filePath
+                        ? `${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`
+                        : q.source;
+                      return (
+                        <button
+                          key={q.id}
+                          type="button"
+                          className="attachment-chip"
+                          title={`Preview ${label}`}
+                          onClick={() => onOpenQuote(q)}
+                        >
+                          <FileTypeIcon path={q.filePath || q.source} size={12} />
+                          <span className="attachment-label">{label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {hasActivity && turn.content && <div className="oc-turn-divider" />}
 
       {turn.content && (
@@ -1692,6 +1812,7 @@ export const ChatTimeline = React.memo(function ChatTimeline({
     turns.length,
     lastTurn?.content?.length,
     lastTurn?.toolCalls?.length,
+    lastTurn?.steeredMessages?.length,
     updateScrollIndicator,
   ]);
   useEffect(() => {

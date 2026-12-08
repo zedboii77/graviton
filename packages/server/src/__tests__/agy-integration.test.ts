@@ -1962,4 +1962,111 @@ describe('newest agy ACP fixes and 1.5.16–1.5.25 capabilities', () => {
       await h.cleanup();
     }
   });
+
+  it('AcpCliDriver.steerPrompt injects concurrent session/prompt without session/cancel, keeps tools intact, and folds usage', async () => {
+    const h = await harness();
+    const driver = driverFor(h, {}, PERSONAL, undefined, { FAKE_AGY_STEER_MODE: 'handoff' });
+    try {
+      const tools: Array<{ id: string; status: string; title: string; output?: string; parameters?: Record<string, unknown> }> = [];
+      let text = '';
+      let completeCount = 0;
+      let finalResult: { status: string; usage?: { inputTokens: number; outputTokens: number; totalTokens: number } } | undefined;
+      let sawToolStart!: () => void;
+      const toolStarted = new Promise<void>((r) => { sawToolStart = r; });
+
+      const turnPromise = driver.sendPrompt(
+        sessionConfig(h),
+        'run initial task',
+        undefined,
+        {
+          onTextDelta: (d) => { text += d; },
+          onToolUpdate: (t) => {
+            tools.push({ id: t.id, status: t.status, title: t.title, output: t.output, parameters: t.parameters });
+            if (t.id === 'fc-steer-1' && t.status === 'running') sawToolStart();
+          },
+          onPermissionRequest: async () => ({ optionId: 'allow_once', kind: 'allow_once' }),
+          onTurnComplete: (r) => {
+            completeCount += 1;
+            finalResult = r;
+          },
+        },
+      );
+
+      await toolStarted;
+      const steerRes = await driver.steerPrompt(sessionConfig(h), 'also check banana');
+      assert.deepEqual(steerRes, { outcome: 'delivered' });
+      // Early P1 handoff must NOT settle the turn prematurely
+      assert.equal(completeCount, 0);
+
+      await turnPromise;
+      assert.equal(completeCount, 1);
+      assert.equal(finalResult?.status, 'done');
+      assert.equal(finalResult?.usage?.inputTokens, 300);
+      assert.equal(finalResult?.usage?.outputTokens, 35);
+      assert.equal(finalResult?.usage?.totalTokens, 335);
+      assert.equal(text, 'part1 steered:also check banana');
+
+      // In-flight tool completion kept original parameters & title from before the handoff
+      const finalTool = tools[tools.length - 1];
+      assert.equal(finalTool?.id, 'fc-steer-1');
+      assert.equal(finalTool?.status, 'done');
+      assert.equal(finalTool?.title, 'Run slow test');
+      assert.equal(finalTool?.parameters?.CommandLine, 'npm test');
+      assert.equal(finalTool?.output, 'TOOL_OK');
+
+      // Never sent session/cancel
+      const cancels = await rpcs(h, 'session/cancel');
+      assert.equal(cancels.length, 0);
+      const prompts = await rpcs(h, 'session/prompt');
+      assert.equal(prompts.length, 2);
+    } finally {
+      await driver.dispose();
+      await h.cleanup();
+    }
+  });
+
+  it('AcpCliDriver.steerPrompt reports waiting_permission on -32603 without breaking the active turn, then delivers after approval', async () => {
+    const h = await harness();
+    const driver = driverFor(h, {}, PERSONAL, undefined, { FAKE_AGY_STEER_MODE: 'permission' });
+    try {
+      let resolvePermission!: (d: { optionId: string; kind: 'allow_once' }) => void;
+      let permArrived!: () => void;
+      const permReady = new Promise<void>((r) => { permArrived = r; });
+      let text = '';
+      let finalStatus = '';
+
+      const turnPromise = driver.sendPrompt(
+        sessionConfig(h),
+        'need approval',
+        undefined,
+        {
+          onTextDelta: (d) => { text += d; },
+          onToolUpdate: () => {},
+          onPermissionRequest: () => {
+            permArrived();
+            return new Promise((resolve) => { resolvePermission = resolve; });
+          },
+          onTurnComplete: (r) => { finalStatus = r.status; },
+        },
+      );
+
+      await permReady;
+      const blocked = await driver.steerPrompt(sessionConfig(h), 'steer while waiting');
+      assert.equal(blocked.outcome, 'waiting_permission');
+      assert.equal(finalStatus, '');
+
+      // Approving permission lets the turn continue and accept the retry steer cleanly
+      resolvePermission({ optionId: 'allow_once', kind: 'allow_once' });
+      await new Promise((r) => setTimeout(r, 20));
+      const delivered = await driver.steerPrompt(sessionConfig(h), 'steer after approval');
+      assert.deepEqual(delivered, { outcome: 'delivered' });
+
+      await turnPromise;
+      assert.equal(finalStatus, 'done');
+      assert.equal(text, 'after-perm-ok');
+    } finally {
+      await driver.dispose();
+      await h.cleanup();
+    }
+  });
 });

@@ -1358,7 +1358,7 @@ export const Composer = memo(function Composer({
               placeholder={
                 isRunning
                   ? followUpMode === 'steer'
-                    ? 'Steer the current turn…'
+                    ? 'Steer mid-turn (delivered at next step)…'
                     : 'Queue a follow-up…'
                   : 'Ask anything…  @ files  / commands'
               }
@@ -1466,8 +1466,8 @@ export const Composer = memo(function Composer({
                   className={`composer-icon-btn ${followUpMode === 'steer' ? 'active' : ''}`}
                   title={
                     followUpMode === 'steer'
-                      ? 'Follow-ups steer the current turn. Click to queue instead.'
-                      : 'Follow-ups are queued. Click to steer instead.'
+                      ? 'Follow-ups steer mid-turn without interrupting running tools. Click to queue instead.'
+                      : 'Follow-ups are queued until the turn finishes. Click to steer mid-turn instead.'
                   }
                   aria-label={followUpMode === 'steer' ? 'Steering follow-ups' : 'Queueing follow-ups'}
                   onClick={() => setFollowUpMode((m) => (m === 'queue' ? 'steer' : 'queue'))}

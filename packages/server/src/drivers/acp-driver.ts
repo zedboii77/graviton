@@ -4,6 +4,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import {
+  addTokenUsage,
   isOpenAiModelId,
   stripOpenAiModelPrefix,
   type AcpAvailableCommand,
@@ -29,7 +30,7 @@ import {
   type ToolAutoReview,
   type ToolCallItem,
 } from '@graviton/shared';
-import type { CliDriver, DriverCallbacks, DriverSessionConfig } from './types.js';
+import type { CliDriver, DriverCallbacks, DriverSessionConfig, SteerPromptResult } from './types.js';
 import {
   AUTH_STDOUT_PREFIX,
   MANAGED_SETTINGS_KEYS,
@@ -65,6 +66,7 @@ const MAX_SECURITY_WARNING_CHARS = 512;
 const CLOSE_RPC_TIMEOUT_MS = 1_500;
 const CLOSE_RPC_UNADVERTISED_TIMEOUT_MS = 400;
 const CANCEL_SETTLE_TIMEOUT_MS = 2_000;
+const STEER_ACK_WINDOW_MS = 250;
 const LOGOUT_RPC_TIMEOUT_MS = 5_000;
 const FORK_RPC_TIMEOUT_MS = 10_000;
 const DEFAULT_IDLE_SLOT_TIMEOUT_MS = 10 * 60 * 1_000;
@@ -116,6 +118,56 @@ interface PendingRpc {
   reject: (err: Error) => void;
 }
 
+interface AcpActiveTurnRun {
+  callbacks: DriverCallbacks;
+  startedAt: number;
+  /** In-flight `session/prompt` RPC IDs belonging to this live turn (initial + any soft steers). */
+  promptRpcIds: number[];
+  /** True once at least one concurrent soft steer was injected into this turn. */
+  wasSteered: boolean;
+  /** Usage accumulated across early-resolving handed-off `session/prompt` RPCs. */
+  accumulatedUsage?: TokenUsage;
+  /** Listeners notified when an earlier RPC hands off early, confirming soft-steer acceptance. */
+  handoffWaiters: Set<() => void>;
+  /** Resolves with `'retry_32002'` if the initial prompt hit stale-session `-32002`, else `'settled'`. */
+  donePromise: Promise<'settled' | 'retry_32002'>;
+  resolveDone: (outcome: 'settled' | 'retry_32002') => void;
+  settled: boolean;
+}
+
+function extractPromptResultUsage(result: Record<string, unknown> | undefined): TokenUsage | undefined {
+  const rawUsage = result?.usage as Record<string, unknown> | undefined;
+  if (!rawUsage || typeof rawUsage !== 'object') return undefined;
+  return {
+    inputTokens: Number(rawUsage.inputTokens ?? rawUsage.input_tokens ?? 0),
+    outputTokens: Number(rawUsage.outputTokens ?? rawUsage.output_tokens ?? 0),
+    thinkingTokens: Number(
+      rawUsage.thoughtTokens ??
+        rawUsage.thought_tokens ??
+        rawUsage.thinkingTokens ??
+        rawUsage.thinking_tokens ??
+        0,
+    ),
+    cacheReadTokens: Number(
+      rawUsage.cachedReadTokens ??
+        rawUsage.cached_read_tokens ??
+        rawUsage.cacheReadTokens ??
+        rawUsage.cache_read_tokens ??
+        0,
+    ),
+    totalTokens: Number(rawUsage.totalTokens ?? rawUsage.total_tokens ?? 0),
+  };
+}
+
+function isPermissionWaitSteerError(err: unknown): boolean {
+  const rpcErr = err as AcpRpcError | undefined;
+  const msg = rpcErr?.message ?? (err instanceof Error ? err.message : String(err ?? ''));
+  return (
+    rpcErr?.code === -32603 &&
+    /waiting for a permission|question answer|pending permission|elicitation/i.test(msg)
+  );
+}
+
 interface AcpSessionSlot {
   proc: ChildProcessWithoutNullStreams;
   rl?: readline.Interface;
@@ -129,6 +181,7 @@ interface AcpSessionSlot {
   nextId: number;
   pending: Map<number | string, PendingRpc>;
   activeCallbacks?: DriverCallbacks;
+  activeRun?: AcpActiveTurnRun;
   sessionHooks?: Pick<
     DriverCallbacks,
     'onModeUpdate' | 'onAvailableCommands' | 'onTitleUpdate' | 'onContextUsage'
@@ -965,6 +1018,7 @@ function extractTextFromAcpContent(content: unknown): string {
 export class AcpCliDriver implements CliDriver {
   private readonly slots = new Map<string, AcpSessionSlot>();
   private readonly initInFlight = new Map<string, Promise<AcpSessionSlot>>();
+  private readonly promptStartInFlight = new Map<string, Promise<void>>();
   private readonly idleSlotTimeoutMs: number;
   private readonly maxIdleSlots: number;
   private idleSweepTimer?: NodeJS.Timeout;
@@ -1071,19 +1125,19 @@ export class AcpCliDriver implements CliDriver {
     };
   }
 
-  private sendRpc(
+  private sendRpcWithId(
     slot: AcpSessionSlot,
     method: string,
     params?: Record<string, unknown>,
     timeoutMs?: number,
-  ): Promise<unknown> {
+  ): { id: number; promise: Promise<unknown> } {
     if (slot.closed) {
-      return Promise.reject(new Error('ACP session process is closed'));
+      return { id: -1, promise: Promise.reject(new Error('ACP session process is closed')) };
     }
     const id = slot.nextId++;
     const req: JsonRpcRequest = { jsonrpc: '2.0', id, method, ...(params ? { params } : {}) };
     const line = JSON.stringify(req);
-    return new Promise((resolve, reject) => {
+    const promise = new Promise<unknown>((resolve, reject) => {
       let timer: NodeJS.Timeout | undefined;
       const cleanup = () => {
         if (timer) {
@@ -1124,6 +1178,16 @@ export class AcpCliDriver implements CliDriver {
         }
       }
     });
+    return { id, promise };
+  }
+
+  private sendRpc(
+    slot: AcpSessionSlot,
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<unknown> {
+    return this.sendRpcWithId(slot, method, params, timeoutMs).promise;
   }
 
   private sendNotification(
@@ -2018,6 +2082,111 @@ export class AcpCliDriver implements CliDriver {
     return blocks;
   }
 
+  private finalizeRun(
+    slot: AcpSessionSlot,
+    run: AcpActiveTurnRun,
+    result: Parameters<DriverCallbacks['onTurnComplete']>[0],
+  ): void {
+    if (run.settled) return;
+    run.settled = true;
+    run.handoffWaiters.clear();
+    if (slot.activeRun === run) {
+      slot.activeRun = undefined;
+      slot.activeTurnPromise = undefined;
+    }
+    if (slot.activeCallbacks === run.callbacks) {
+      slot.activeCallbacks = undefined;
+    }
+    slot.toolMap.clear();
+    slot.subagentMap.clear();
+    slot.lastActivityAt = Date.now();
+    try {
+      run.callbacks.onTurnComplete(result);
+    } finally {
+      run.resolveDone('settled');
+    }
+  }
+
+  private attachPromptRpcToRun(
+    slot: AcpSessionSlot,
+    run: AcpActiveTurnRun,
+    rpcId: number,
+    rpcPromise: Promise<unknown>,
+    opts: { isSteer: boolean; allow32002Retry?: boolean },
+  ): void {
+    run.promptRpcIds.push(rpcId);
+    rpcPromise.then(
+      (rawResult) => {
+        const idx = run.promptRpcIds.indexOf(rpcId);
+        if (idx >= 0) run.promptRpcIds.splice(idx, 1);
+
+        const result = rawResult as Record<string, unknown> | undefined;
+        const usage = extractPromptResultUsage(result);
+        if (usage) {
+          run.accumulatedUsage = run.accumulatedUsage
+            ? addTokenUsage(run.accumulatedUsage, usage)
+            : usage;
+        }
+
+        if (run.settled) return;
+
+        // If a newer concurrent `session/prompt` (soft steer) is still in flight on this run,
+        // `agy` resolved the earlier RPC early as a handoff while tools/streams keep running.
+        if (run.promptRpcIds.length > 0) {
+          for (const notify of run.handoffWaiters) notify();
+          run.handoffWaiters.clear();
+          if (usage && run.accumulatedUsage) {
+            run.callbacks.onTurnUsage?.(run.accumulatedUsage);
+          }
+          return;
+        }
+
+        const stopReason = String(result?.stopReason ?? 'end_turn');
+        this.finalizeRun(slot, run, {
+          status: stopReason === 'cancelled' ? 'canceled' : 'done',
+          usage: run.accumulatedUsage,
+          durationSeconds: (Date.now() - run.startedAt) / 1000,
+          cliConversationId: slot.acpSessionId,
+        });
+      },
+      (err) => {
+        const idx = run.promptRpcIds.indexOf(rpcId);
+        if (idx >= 0) run.promptRpcIds.splice(idx, 1);
+
+        if (run.settled) return;
+
+        // If another RPC belonging to this run is still active (e.g., a soft steer rejected with
+        // `-32603` while the original prompt is awaiting a permission answer), leave the run intact.
+        if (run.promptRpcIds.length > 0) {
+          return;
+        }
+
+        const rpcErr = err as AcpRpcError | undefined;
+        if (opts.allow32002Retry && !run.wasSteered && rpcErr?.code === -32002) {
+          run.settled = true;
+          run.handoffWaiters.clear();
+          if (slot.activeRun === run) slot.activeRun = undefined;
+          if (slot.activeCallbacks === run.callbacks) slot.activeCallbacks = undefined;
+          slot.activeTurnPromise = undefined;
+          slot.toolMap.clear();
+          slot.subagentMap.clear();
+          run.resolveDone('retry_32002');
+          return;
+        }
+
+        this.finalizeRun(slot, run, {
+          status: 'error',
+          error: err instanceof Error ? err.message : String(err),
+          ...(rpcErr?.kind ? { errorKind: rpcErr.kind } : {}),
+          ...(rpcErr?.observedContextWindow
+            ? { observedContextWindow: rpcErr.observedContextWindow }
+            : {}),
+          durationSeconds: (Date.now() - run.startedAt) / 1000,
+        });
+      },
+    );
+  }
+
   async sendPrompt(
     config: DriverSessionConfig,
     prompt: string,
@@ -2025,11 +2194,18 @@ export class AcpCliDriver implements CliDriver {
     callbacks: DriverCallbacks,
   ): Promise<void> {
     const startedAt = Date.now();
-    let activeSlot: AcpSessionSlot | undefined;
-    let resolveTurnDone!: () => void;
-    const turnDone = new Promise<void>((resolve) => {
-      resolveTurnDone = resolve;
+    let resolveStart!: () => void;
+    const startGate = new Promise<void>((resolve) => {
+      resolveStart = resolve;
     });
+    this.promptStartInFlight.set(config.sessionId, startGate);
+
+    const releaseStartGate = () => {
+      if (this.promptStartInFlight.get(config.sessionId) === startGate) {
+        this.promptStartInFlight.delete(config.sessionId);
+      }
+      resolveStart();
+    };
 
     try {
       const { usesOpenAiBridge } = this.resolveSessionAuth(config.model);
@@ -2040,15 +2216,30 @@ export class AcpCliDriver implements CliDriver {
         });
       }
 
-      const dispatchPrompt = async (
+      const dispatchRun = async (
         promptConfig: DriverSessionConfig,
-      ): Promise<{ slot: AcpSessionSlot; result: Record<string, unknown> | undefined }> => {
+        allow32002Retry: boolean,
+      ): Promise<'settled' | 'retry_32002'> => {
         const slot = await this.ensureSlot(promptConfig, callbacks);
-        activeSlot = slot;
+        let resolveDone!: (outcome: 'settled' | 'retry_32002') => void;
+        const donePromise = new Promise<'settled' | 'retry_32002'>((resolve) => {
+          resolveDone = resolve;
+        });
+        const run: AcpActiveTurnRun = {
+          callbacks,
+          startedAt,
+          promptRpcIds: [],
+          wasSteered: false,
+          handoffWaiters: new Set(),
+          donePromise,
+          resolveDone,
+          settled: false,
+        };
         slot.toolMap.clear();
         slot.subagentMap.clear();
         slot.activeCallbacks = callbacks;
-        slot.activeTurnPromise = turnDone;
+        slot.activeRun = run;
+        slot.activeTurnPromise = donePromise.then(() => undefined);
 
         const supportsEmbeddedContext =
           slot.initResult?.agentCapabilities?.promptCapabilities?.embeddedContext === true;
@@ -2066,63 +2257,26 @@ export class AcpCliDriver implements CliDriver {
           conversationHandoff,
         );
 
-        const result = (await this.sendRpc(slot, 'session/prompt', {
+        const { id, promise } = this.sendRpcWithId(slot, 'session/prompt', {
           sessionId: slot.acpSessionId,
           prompt: blocks,
-        })) as Record<string, unknown> | undefined;
-        return { slot, result };
+        });
+        this.attachPromptRpcToRun(slot, run, id, promise, {
+          isSteer: false,
+          allow32002Retry,
+        });
+        releaseStartGate();
+        return donePromise;
       };
 
-      let result: Record<string, unknown> | undefined;
-      let slot: AcpSessionSlot;
-      try {
-        const dispatched = await dispatchPrompt(config);
-        slot = dispatched.slot;
-        result = dispatched.result;
-      } catch (err) {
-        const rpcCode = (err as AcpRpcError | undefined)?.code;
-        if (rpcCode === -32002) {
-          // Stale or evaporated ACP session mid-conversation: recycle slot and retry once fresh.
-          await this.closeSession(config.sessionId);
-          const retried = await dispatchPrompt({ ...config, cliConversationId: undefined });
-          slot = retried.slot;
-          result = retried.result;
-        } else {
-          throw err;
-        }
+      const outcome = await dispatchRun(config, true);
+      if (outcome === 'retry_32002') {
+        // Stale or evaporated ACP session mid-conversation: recycle slot and retry once fresh.
+        await this.closeSession(config.sessionId);
+        await dispatchRun({ ...config, cliConversationId: undefined }, false);
       }
-
-      const stopReason = String(result?.stopReason ?? 'end_turn');
-      const rawUsage = result?.usage as Record<string, unknown> | undefined;
-      const usage: TokenUsage | undefined = rawUsage
-        ? {
-            inputTokens: Number(rawUsage.inputTokens ?? rawUsage.input_tokens ?? 0),
-            outputTokens: Number(rawUsage.outputTokens ?? rawUsage.output_tokens ?? 0),
-            thinkingTokens: Number(
-              rawUsage.thoughtTokens ??
-                rawUsage.thought_tokens ??
-                rawUsage.thinkingTokens ??
-                rawUsage.thinking_tokens ??
-                0,
-            ),
-            cacheReadTokens: Number(
-              rawUsage.cachedReadTokens ??
-                rawUsage.cached_read_tokens ??
-                rawUsage.cacheReadTokens ??
-                rawUsage.cache_read_tokens ??
-                0,
-            ),
-            totalTokens: Number(rawUsage.totalTokens ?? rawUsage.total_tokens ?? 0),
-          }
-        : undefined;
-
-      callbacks.onTurnComplete({
-        status: stopReason === 'cancelled' ? 'canceled' : 'done',
-        usage,
-        durationSeconds: (Date.now() - startedAt) / 1000,
-        cliConversationId: slot.acpSessionId,
-      });
     } catch (err) {
+      releaseStartGate();
       const rpcErr = err as AcpRpcError | undefined;
       callbacks.onTurnComplete({
         status: 'error',
@@ -2134,20 +2288,77 @@ export class AcpCliDriver implements CliDriver {
         durationSeconds: (Date.now() - startedAt) / 1000,
       });
     } finally {
-      if (activeSlot) {
-        if (activeSlot.activeCallbacks === callbacks) {
-          activeSlot.activeCallbacks = undefined;
-        }
-        if (activeSlot.activeTurnPromise === turnDone) {
-          activeSlot.activeTurnPromise = undefined;
-        }
-        // Release per-turn tool/subagent buffers immediately after turn settles
-        activeSlot.toolMap.clear();
-        activeSlot.subagentMap.clear();
-        activeSlot.lastActivityAt = Date.now();
-      }
-      resolveTurnDone();
+      releaseStartGate();
       this.evictExcessIdleSlots(config.sessionId);
+    }
+  }
+
+  /**
+   * Injects a mid-turn steering prompt into an active ACP turn without calling `session/cancel`.
+   * In `agy acp`, sending a concurrent `session/prompt` lets in-flight tools and streams finish
+   * cleanly and delivers the steered message right before the next model invocation.
+   */
+  async steerPrompt(
+    config: DriverSessionConfig,
+    prompt: string,
+    attachments?: string[],
+  ): Promise<SteerPromptResult> {
+    const startGate = this.promptStartInFlight.get(config.sessionId);
+    if (startGate) {
+      await startGate.catch(() => undefined);
+    }
+    const initGate = this.initInFlight.get(config.sessionId);
+    if (initGate) {
+      await initGate.catch(() => undefined);
+    }
+
+    const slot = this.slots.get(config.sessionId);
+    const run = slot?.activeRun;
+    if (!slot || slot.closed || slot.closing || !slot.acpSessionId || !run || run.settled) {
+      return { outcome: 'not_running' };
+    }
+
+    const supportsEmbeddedContext =
+      slot.initResult?.agentCapabilities?.promptCapabilities?.embeddedContext === true;
+    const blocks = this.buildPromptBlocks(config, prompt, attachments, supportsEmbeddedContext);
+
+    run.wasSteered = true;
+    slot.lastActivityAt = Date.now();
+
+    let onHandoff!: () => void;
+    const handoffPromise = new Promise<SteerPromptResult>((resolve) => {
+      onHandoff = () => resolve({ outcome: 'delivered' });
+      run.handoffWaiters.add(onHandoff);
+    });
+
+    const { id, promise } = this.sendRpcWithId(slot, 'session/prompt', {
+      sessionId: slot.acpSessionId,
+      prompt: blocks,
+    });
+    this.attachPromptRpcToRun(slot, run, id, promise, { isSteer: true });
+
+    const rpcOutcome = promise.then<SteerPromptResult, SteerPromptResult>(
+      () => ({ outcome: 'delivered' }),
+      (err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        if (isPermissionWaitSteerError(err)) {
+          return { outcome: 'waiting_permission', message };
+        }
+        return { outcome: 'unsupported', message };
+      },
+    );
+
+    let ackTimer: NodeJS.Timeout | undefined;
+    const ackWindow = new Promise<SteerPromptResult>((resolve) => {
+      ackTimer = setTimeout(() => resolve({ outcome: 'delivered' }), STEER_ACK_WINDOW_MS);
+      ackTimer.unref?.();
+    });
+
+    try {
+      return await Promise.race([handoffPromise, rpcOutcome, ackWindow]);
+    } finally {
+      run.handoffWaiters.delete(onHandoff);
+      if (ackTimer) clearTimeout(ackTimer);
     }
   }
 

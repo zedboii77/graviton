@@ -32,6 +32,7 @@ import {
   type SessionBackend,
   type SessionSummary,
   type SlashCommandDescriptor,
+  type SteeredMessage,
   type SubagentActivity,
   type SubagentUsageRecord,
   type ThinkingBlock,
@@ -452,6 +453,15 @@ export class SessionManager {
   private readonly pendingElicitations = new Map<string, PendingElicitationResolver>();
   private readonly activeTurnBySession = new Map<string, string>();
   private readonly activeTurnPromiseBySession = new Map<string, Promise<void>>();
+  private readonly activeTurnSteerHooks = new Map<
+    string,
+    { turnId: string; onBeforeSteer: () => number }
+  >();
+  private readonly pendingSteersBySession = new Map<
+    string,
+    Array<{ turnId: string; message: SteeredMessage }>
+  >();
+  private readonly flushingSteersBySession = new Set<string>();
   private readonly compactionStateBySession = new Map<string, SessionCompactionState>();
   private readonly pendingHandoffBySession = new Map<string, string>();
   private readonly pendingHandoffReasonBySession = new Map<string, ConversationHandoffReason>();
@@ -1602,6 +1612,9 @@ export class SessionManager {
     this.compactionCancelBySession.delete(sessionId);
     this.activeTurnBySession.delete(sessionId);
     this.activeTurnPromiseBySession.delete(sessionId);
+    this.activeTurnSteerHooks.delete(sessionId);
+    this.pendingSteersBySession.delete(sessionId);
+    this.flushingSteersBySession.delete(sessionId);
     this.dirtySessionIds.delete(sessionId);
     this.indexDirty = true;
     this.statsIndexDirty = true;
@@ -1636,34 +1649,54 @@ export class SessionManager {
       if (!session) continue;
       for (const turn of session.turns) {
         if (turn.role !== 'user' && turn.role !== 'assistant') continue;
-        const content = turn.content || '';
-        if (!content) continue;
-        const idx = content.toLowerCase().indexOf(trimmed);
-        if (idx === -1) continue;
-
-        const targetLen = 140;
-        const halfContext = Math.max(20, Math.floor((targetLen - trimmed.length) / 2));
-        let start = Math.max(0, idx - halfContext);
-        let end = Math.min(content.length, start + targetLen);
-        if (end - start < targetLen && start > 0) {
-          start = Math.max(0, end - targetLen);
+        const searchableBlocks: Array<{ text: string; role: 'user' | 'assistant'; updatedAt: number }> = [];
+        if (turn.content) {
+          searchableBlocks.push({
+            text: turn.content,
+            role: turn.role,
+            updatedAt: turn.finishedAt ?? turn.createdAt ?? session.updatedAt,
+          });
         }
+        if (turn.role === 'assistant' && turn.steeredMessages?.length) {
+          for (const sm of turn.steeredMessages) {
+            if (sm.content) {
+              searchableBlocks.push({
+                text: sm.content,
+                role: 'user',
+                updatedAt: sm.createdAt || turn.finishedAt || turn.createdAt || session.updatedAt,
+              });
+            }
+          }
+        }
+        for (const block of searchableBlocks) {
+          const content = block.text;
+          const idx = content.toLowerCase().indexOf(trimmed);
+          if (idx === -1) continue;
 
-        const rawSlice = content.slice(start, end).replace(/\s+/g, ' ').trim();
-        const snippet = `${start > 0 ? '…' : ''}${rawSlice}${end < content.length ? '…' : ''}`;
+          const targetLen = 140;
+          const halfContext = Math.max(20, Math.floor((targetLen - trimmed.length) / 2));
+          let start = Math.max(0, idx - halfContext);
+          let end = Math.min(content.length, start + targetLen);
+          if (end - start < targetLen && start > 0) {
+            start = Math.max(0, end - targetLen);
+          }
 
-        hits.push({
-          sessionId: session.id,
-          sessionTitle: session.title,
-          workspaceId: session.workspaceId,
-          turnId: turn.id,
-          role: turn.role,
-          snippet,
-          updatedAt: turn.finishedAt ?? turn.createdAt ?? session.updatedAt,
-        });
+          const rawSlice = content.slice(start, end).replace(/\s+/g, ' ').trim();
+          const snippet = `${start > 0 ? '…' : ''}${rawSlice}${end < content.length ? '…' : ''}`;
 
-        if (hits.length >= 30) {
-          return hits;
+          hits.push({
+            sessionId: session.id,
+            sessionTitle: session.title,
+            workspaceId: session.workspaceId,
+            turnId: turn.id,
+            role: block.role,
+            snippet,
+            updatedAt: block.updatedAt,
+          });
+
+          if (hits.length >= 30) {
+            return hits;
+          }
         }
       }
     }
@@ -2469,6 +2502,126 @@ export class SessionManager {
     }
   }
 
+  private recordSteeredMessage(
+    session: Session,
+    assistantTurn: MessageTurn,
+    steered: SteeredMessage,
+  ): void {
+    if (!assistantTurn.steeredMessages) {
+      assistantTurn.steeredMessages = [];
+    }
+    const existingIdx = assistantTurn.steeredMessages.findIndex((m) => m.id === steered.id);
+    if (existingIdx >= 0) {
+      assistantTurn.steeredMessages[existingIdx] = { ...steered };
+    } else {
+      assistantTurn.steeredMessages.push({ ...steered });
+    }
+    session.updatedAt = Date.now();
+    this.scheduleSave(session.id, { indexDirty: false, delayMs: MID_TURN_SAVE_DEBOUNCE_MS });
+    this.broadcast({
+      type: 'turn:steered',
+      sessionId: session.id,
+      turnId: assistantTurn.id,
+      steeredMessage: { ...steered },
+      updatedAt: session.updatedAt,
+    });
+  }
+
+  private async flushPendingSteers(session: Session): Promise<void> {
+    if (this.flushingSteersBySession.has(session.id)) return;
+    this.flushingSteersBySession.add(session.id);
+    try {
+      const driver = this.getDriver();
+      while (session.status === 'running') {
+        const queue = this.pendingSteersBySession.get(session.id);
+        if (!queue || queue.length === 0) {
+          this.pendingSteersBySession.delete(session.id);
+          return;
+        }
+        const head = queue[0]!;
+        const activeTurnId = this.activeTurnBySession.get(session.id);
+        const assistantTurn = activeTurnId
+          ? session.turns.find((t) => t.id === activeTurnId && t.role === 'assistant')
+          : undefined;
+
+        if (!driver.steerPrompt || !assistantTurn || activeTurnId !== head.turnId) {
+          queue.shift();
+          if (queue.length === 0) this.pendingSteersBySession.delete(session.id);
+          if (assistantTurn?.steeredMessages) {
+            assistantTurn.steeredMessages = assistantTurn.steeredMessages.filter(
+              (m) => m.id !== head.message.id,
+            );
+          }
+          await this.enqueuePrompt(
+            session.id,
+            head.message.content,
+            head.message.attachments,
+            head.message.images,
+            head.message.quotes,
+          ).catch(() => undefined);
+          continue;
+        }
+
+        const res = await driver.steerPrompt(
+          {
+            sessionId: session.id,
+            cwd: session.cwd,
+            model: session.model,
+            effort: session.effort,
+            mode: session.mode,
+            ...(head.message.images?.length ? { images: head.message.images } : {}),
+            ...(head.message.quotes?.length ? { quotes: head.message.quotes } : {}),
+          },
+          head.message.content,
+          head.message.attachments,
+        );
+
+        if (res.outcome === 'delivered') {
+          queue.shift();
+          if (queue.length === 0) this.pendingSteersBySession.delete(session.id);
+          head.message.status = 'delivered';
+          head.message.deliveredAt = Date.now();
+          this.recordSteeredMessage(session, assistantTurn, head.message);
+          continue;
+        }
+
+        if (res.outcome === 'waiting_permission') {
+          // Another permission/elicitation arrived immediately; keep waiting at head of queue.
+          return;
+        }
+
+        // 'not_running' or 'unsupported': remove staged inline placeholder and enqueue cleanly.
+        queue.shift();
+        if (queue.length === 0) this.pendingSteersBySession.delete(session.id);
+        if (assistantTurn.steeredMessages) {
+          assistantTurn.steeredMessages = assistantTurn.steeredMessages.filter(
+            (m) => m.id !== head.message.id,
+          );
+        }
+        if (res.outcome === 'not_running') {
+          await this.sendPrompt(
+            session.id,
+            head.message.content,
+            head.message.attachments,
+            head.message.images,
+            head.message.quotes,
+            { skipPreTurnCompact: true },
+          ).catch(() => undefined);
+          return;
+        }
+        await this.enqueuePrompt(
+          session.id,
+          head.message.content,
+          head.message.attachments,
+          head.message.images,
+          head.message.quotes,
+        ).catch(() => undefined);
+      }
+    } finally {
+      this.flushingSteersBySession.delete(session.id);
+    }
+  }
+
   async steerPrompt(
     sessionId: string,
     prompt: string,
@@ -2482,11 +2635,85 @@ export class SessionManager {
     const trimmed = prompt.trim();
     if (!trimmed) throw new Error('Prompt cannot be empty');
 
-    if (
-      session.status === 'running' ||
-      session.status === 'compacting' ||
-      session.status === 'waiting_permission'
-    ) {
+    // Never interrupt an active auto-compaction turn; stage behind compaction so it runs next.
+    if (session.status === 'compacting') {
+      return this.enqueuePrompt(sessionId, trimmed, attachments, images, quotes);
+    }
+
+    if (session.status === 'running' || session.status === 'waiting_permission') {
+      const driver = this.getDriver();
+      const activeTurnId = this.activeTurnBySession.get(session.id);
+      const assistantTurn = activeTurnId
+        ? session.turns.find((t) => t.id === activeTurnId && t.role === 'assistant')
+        : undefined;
+
+      // Non-interrupting soft steering when the active driver supports concurrent `session/prompt`.
+      if (driver.steerPrompt && assistantTurn && assistantTurn.status === 'streaming') {
+        const hook = this.activeTurnSteerHooks.get(session.id);
+        const createdAt =
+          hook && hook.turnId === assistantTurn.id ? hook.onBeforeSteer() : Date.now();
+        const steered: SteeredMessage = {
+          id: randomUUID(),
+          content: trimmed,
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
+          ...(images && images.length > 0 ? { images } : {}),
+          ...(quotes && quotes.length > 0 ? { quotes } : {}),
+          createdAt,
+          status: 'pending_permission',
+        };
+
+        const existingQueue = this.pendingSteersBySession.get(session.id);
+        if (
+          session.status === 'waiting_permission' ||
+          (existingQueue && existingQueue.length > 0)
+        ) {
+          const nextQueue = existingQueue ?? [];
+          nextQueue.push({ turnId: assistantTurn.id, message: steered });
+          this.pendingSteersBySession.set(session.id, nextQueue);
+          this.recordSteeredMessage(session, assistantTurn, steered);
+          return session;
+        }
+
+        const res = await driver.steerPrompt(
+          {
+            sessionId: session.id,
+            cwd: session.cwd,
+            model: session.model,
+            effort: session.effort,
+            mode: session.mode,
+            ...(images && images.length > 0 ? { images } : {}),
+            ...(quotes && quotes.length > 0 ? { quotes } : {}),
+          },
+          trimmed,
+          attachments,
+        );
+
+        if (res.outcome === 'delivered') {
+          steered.status = 'delivered';
+          steered.deliveredAt = Date.now();
+          this.recordSteeredMessage(session, assistantTurn, steered);
+          return session;
+        }
+
+        if (res.outcome === 'waiting_permission') {
+          const nextQueue = this.pendingSteersBySession.get(session.id) ?? [];
+          nextQueue.push({ turnId: assistantTurn.id, message: steered });
+          this.pendingSteersBySession.set(session.id, nextQueue);
+          this.recordSteeredMessage(session, assistantTurn, steered);
+          return session;
+        }
+
+        if (res.outcome === 'not_running') {
+          return this.sendPrompt(sessionId, trimmed, attachments, images, quotes, {
+            skipPreTurnCompact: true,
+          });
+        }
+
+        // 'unsupported': avoid killing the active turn; queue for immediate delivery on turn end.
+        return this.enqueuePrompt(sessionId, trimmed, attachments, images, quotes);
+      }
+
+      // Legacy fallback for drivers without non-interrupting `steerPrompt`.
       await this.cancelTurn(sessionId);
     }
 
@@ -2722,6 +2949,16 @@ export class SessionManager {
       }
     };
 
+    const steerHook = {
+      turnId: assistantTurn.id,
+      onBeforeSteer: (): number => {
+        closeThinkingBlock();
+        this.flushDelta(session.id, assistantTurn.id);
+        return nextActivityTs();
+      },
+    };
+    this.activeTurnSteerHooks.set(session.id, steerHook);
+
     // --- Live mid-turn usage telemetry ---------------------------------------------------
     // The context panel used to refresh only when `turn:finished` arrived. We now stream
     // throttled `session:usage` ticks (≤ 4/s) carrying the running turn's token usage and the
@@ -2769,6 +3006,11 @@ export class SessionManager {
         const t = session.turns[i]!;
         if (t.id === assistantTurn.id) continue;
         chars += (t.content?.length ?? 0) + (t.thinking?.length ?? 0);
+        if (t.steeredMessages?.length) {
+          for (const sm of t.steeredMessages) {
+            chars += sm.content?.length ?? 0;
+          }
+        }
         for (const tc of t.toolCalls) {
           chars += (tc.output?.length ?? 0) + (tc.diff?.length ?? 0) + 120;
         }
@@ -3145,6 +3387,9 @@ export class SessionManager {
         },
         onTurnComplete: (result) => {
           closeThinkingBlock();
+          if (this.activeTurnSteerHooks.get(session.id) === steerHook) {
+            this.activeTurnSteerHooks.delete(session.id);
+          }
           if (liveUsageTimer) {
             clearTimeout(liveUsageTimer);
             liveUsageTimer = undefined;
@@ -3254,6 +3499,39 @@ export class SessionManager {
               (e) => !e.resolved,
             );
           }
+          // Reconcile any steers that were staged waiting for a permission prompt when this turn ended.
+          const leftoverSteers = this.pendingSteersBySession.get(session.id);
+          let promotedQueuedSteers: QueuedPrompt[] | undefined;
+          if (leftoverSteers && leftoverSteers.length > 0) {
+            const forThisTurn = leftoverSteers.filter((entry) => entry.turnId === assistantTurn.id);
+            const others = leftoverSteers.filter((entry) => entry.turnId !== assistantTurn.id);
+            if (others.length > 0) this.pendingSteersBySession.set(session.id, others);
+            else this.pendingSteersBySession.delete(session.id);
+
+            if (forThisTurn.length > 0) {
+              const dropIds = new Set(forThisTurn.map((e) => e.message.id));
+              if (assistantTurn.steeredMessages) {
+                assistantTurn.steeredMessages = assistantTurn.steeredMessages.filter(
+                  (m) => !dropIds.has(m.id),
+                );
+                if (assistantTurn.steeredMessages.length === 0) {
+                  delete assistantTurn.steeredMessages;
+                }
+              }
+              if (isCurrentActiveTurn && result.status === 'done') {
+                promotedQueuedSteers = forThisTurn.map((e) => ({
+                  id: e.message.id,
+                  prompt: e.message.content,
+                  ...(e.message.attachments?.length ? { attachments: e.message.attachments } : {}),
+                  ...(e.message.images?.length ? { images: e.message.images } : {}),
+                  ...(e.message.quotes?.length ? { quotes: e.message.quotes } : {}),
+                  createdAt: e.message.createdAt,
+                }));
+                session.queuedPrompts = [...promotedQueuedSteers, ...(session.queuedPrompts ?? [])];
+              }
+            }
+          }
+
           this.syncSessionSummary(session);
           this.syncSessionStats(session);
           this.scheduleSave(session.id, { indexDirty: true });
@@ -3266,6 +3544,9 @@ export class SessionManager {
             ...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
             updatedAt: session.updatedAt,
           });
+          if (promotedQueuedSteers) {
+            this.emitPatch(session, { queuedPrompts: session.queuedPrompts });
+          }
 
           // Post-turn proactive auto-compaction OR reactive overflow recovery OR queue drain
           if (isCurrentActiveTurn && result.status === 'done') {
@@ -3478,6 +3759,9 @@ export class SessionManager {
       status: session.status,
       pendingPermissions: session.pendingPermissions,
     });
+    if (!stillWaiting && this.pendingSteersBySession.get(sessionId)?.length) {
+      void this.flushPendingSteers(session);
+    }
     return true;
   }
 
@@ -3547,12 +3831,18 @@ export class SessionManager {
       status: session.status,
       pendingElicitations: list,
     });
+    if (!stillWaiting && this.pendingSteersBySession.get(sessionId)?.length) {
+      void this.flushPendingSteers(session);
+    }
     return true;
   }
 
   async cancelTurn(sessionId: string): Promise<boolean> {
     const session = this.hydrateSession(sessionId);
     if (!session) return false;
+
+    this.pendingSteersBySession.delete(sessionId);
+    this.activeTurnSteerHooks.delete(sessionId);
 
     if (session.status === 'compacting') {
       this.compactionCancelBySession.set(sessionId, true);

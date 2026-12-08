@@ -29,6 +29,7 @@ import {
   WORKSPACE_NOTES_MAX_CHARS,
   formatWorkspaceNotesForSystemPrompt,
 } from '../services/session-manager.js';
+import { buildConversationHandoff } from '../services/session-handoff.js';
 import type { CliDriver, DriverCallbacks, DriverSessionConfig } from '../drivers/types.js';
 
 async function createFakeAgyBinary(dir: string): Promise<string> {
@@ -1357,6 +1358,114 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         await new Promise((r) => setTimeout(r, 20));
       }
       assert.ok(order.includes('end-2'));
+    } finally {
+      await rm(tmpData, { recursive: true, force: true });
+    }
+  });
+
+  it('SessionManager soft-steers running turns inline without calling cancelTurn, and stages steers during waiting_permission', async () => {
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'gc-sm-soft-steer-'));
+    try {
+      const events: ServerEvent[] = [];
+      let cancelCount = 0;
+      const deliveredSteers: string[] = [];
+      let finishTurn!: () => void;
+      let activeCallbacks!: DriverCallbacks;
+
+      const softDriver: CliDriver = {
+        async sendPrompt(_cfg, _prompt, _attachments, callbacks) {
+          activeCallbacks = callbacks;
+          callbacks.onTextDelta('working... ');
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+          });
+          callbacks.onTextDelta('done with steers.');
+          callbacks.onTurnComplete({ status: 'done' });
+        },
+        async steerPrompt(_cfg, prompt) {
+          deliveredSteers.push(prompt);
+          return { outcome: 'delivered' };
+        },
+        async cancelTurn() {
+          cancelCount += 1;
+        },
+        async closeSession() {},
+        async dispose() {},
+      };
+
+      const sm = new SessionManager(tmpData, () => softDriver, (e) => events.push(e));
+      await sm.init();
+      const session = await sm.create({ workspaceId: 'ws-soft', cwd: tmpData });
+
+      await sm.sendPrompt(session.id, 'initial task');
+      await new Promise((r) => setTimeout(r, 15));
+
+      // 1. Steer while running -> delivered inline without canceling
+      const afterSteer = await sm.steerPrompt(session.id, 'check edge case alpha');
+      assert.equal(cancelCount, 0);
+      assert.deepEqual(deliveredSteers, ['check edge case alpha']);
+      assert.equal(afterSteer.turns.length, 2, 'soft steer must keep the single active assistant turn');
+      const activeAssistant = afterSteer.turns[1]!;
+      assert.equal(activeAssistant.steeredMessages?.length, 1);
+      assert.equal(activeAssistant.steeredMessages?.[0]?.status, 'delivered');
+      assert.equal(activeAssistant.steeredMessages?.[0]?.content, 'check edge case alpha');
+
+      const steerEvents1 = events.filter((e) => e.type === 'turn:steered');
+      assert.equal(steerEvents1.length, 1);
+      assert.equal(steerEvents1[0]?.type === 'turn:steered' && steerEvents1[0].steeredMessage.status, 'delivered');
+
+      // 2. Steer while waiting_permission -> staged without canceling permission, then auto-flushed on approval
+      const permPromise = activeCallbacks.onPermissionRequest({
+        id: 'perm-soft-1',
+        sessionId: session.id,
+        toolName: 'run_command',
+        title: 'Run tests',
+        description: 'Allow test run?',
+        options: [{ optionId: 'allow_once', label: 'Allow', kind: 'allow_once' }],
+        createdAt: Date.now(),
+      });
+      assert.equal(sm.get(session.id)?.status, 'waiting_permission');
+
+      const whileWaiting = await sm.steerPrompt(session.id, 'also verify beta');
+      assert.equal(cancelCount, 0);
+      assert.deepEqual(deliveredSteers, ['check edge case alpha'], 'must not dispatch while waiting_permission');
+      assert.equal(whileWaiting.turns[1]?.steeredMessages?.length, 2);
+      assert.equal(whileWaiting.turns[1]?.steeredMessages?.[1]?.status, 'pending_permission');
+
+      // Resolving permission unblocks and auto-delivers the staged steer
+      const resolved = sm.resolvePermission(session.id, 'perm-soft-1', 'allow_once');
+      assert.equal(resolved, true);
+      await permPromise;
+      for (let i = 0; i < 30 && deliveredSteers.length < 2; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.deepEqual(deliveredSteers, ['check edge case alpha', 'also verify beta']);
+      assert.equal(sm.get(session.id)?.turns[1]?.steeredMessages?.[1]?.status, 'delivered');
+
+      // Finish turn cleanly
+      finishTurn();
+      for (let i = 0; i < 40 && sm.get(session.id)?.status !== 'idle'; i += 1) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const settled = sm.get(session.id)!;
+      assert.equal(settled.status, 'idle');
+      assert.equal(settled.turns[1]?.steeredMessages?.length, 2);
+
+      // Steered messages are searchable and preserved in conversation handoffs
+      const hits = sm.searchMessages('edge case alpha');
+      assert.equal(hits.length, 1);
+      assert.equal(hits[0]?.turnId, settled.turns[1]?.id);
+
+      const handoff = buildConversationHandoff({
+        session: settled,
+        turns: settled.turns,
+        targetModel: 'gemini-4-neon',
+        targetContextWindow: 1_000_000,
+        isTargetOpenAiModel: false,
+        reason: 'provider_switch',
+      });
+      assert.ok(handoff?.text.includes('check edge case alpha'));
+      assert.ok(handoff?.text.includes('also verify beta'));
     } finally {
       await rm(tmpData, { recursive: true, force: true });
     }

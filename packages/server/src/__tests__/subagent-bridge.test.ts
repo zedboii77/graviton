@@ -69,6 +69,7 @@ class MockSubagentDriver implements CliDriver {
   readonly calls: MockPromptCall[] = [];
   readonly closedSessions: string[] = [];
   readonly canceledSessions: string[] = [];
+  steerPrompt?: CliDriver['steerPrompt'];
   readonly updatedConfigs: Array<{
     sessionId: string;
     patch: { model?: string; effort?: ReasoningEffort; mode?: ExecutionMode };
@@ -2112,6 +2113,169 @@ test('primary Google models are available in /cswarm, clearly marked as Google, 
     assert.equal(swarmData.cswarmPresets[0]?.provider, 'google');
     assert.equal(swarmData.workers[0]?.modelProvider, 'google');
     assert.equal(swarmData.workers[0]?.providerName, 'Google');
+  } finally {
+    await service.dispose();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('cswarm subagent_message(steer: true) soft-steers running worker without canceling, supports permission staging, and honors interrupt: true', async () => {
+  const tmp = await makeTempDir('graviton-swarm-soft-steer-');
+  const dataDir = path.join(tmp, 'data');
+
+  const steersReceived: string[] = [];
+  let cancelCount = 0;
+  let turnNum = 0;
+  let releaseTurn1!: () => void;
+  let releaseTurn2!: () => void;
+  let resolvePerm!: (d: { optionId: string; kind: 'allow_once' }) => void;
+  let permRequested!: () => void;
+  const permReady = new Promise<void>((r) => { permRequested = r; });
+
+  const driver = new MockSubagentDriver(async (call) => {
+    turnNum += 1;
+    const n = turnNum;
+    if (n === 1) {
+      call.callbacks.onToolUpdate({
+        id: 'w-tc-1',
+        name: 'run_command',
+        title: 'npm test',
+        kind: 'command',
+        status: 'running',
+        startedAt: Date.now(),
+      });
+      await new Promise<void>((r) => { releaseTurn1 = r; });
+      call.callbacks.onToolUpdate({
+        id: 'w-tc-1',
+        name: 'run_command',
+        title: 'npm test',
+        kind: 'command',
+        status: 'done',
+        output: 'all tests passed',
+        startedAt: Date.now(),
+      });
+      call.callbacks.onTextDelta(`Completed with steers: ${steersReceived.join(' | ')}`);
+      call.callbacks.onTurnComplete({
+        status: 'done',
+        usage: { inputTokens: 120, outputTokens: 30, thinkingTokens: 0, cacheReadTokens: 0, totalTokens: 150 },
+      });
+      return;
+    }
+    if (n === 2) {
+      await call.callbacks.onPermissionRequest({
+        id: 'w-perm-1',
+        sessionId: call.config.sessionId,
+        toolName: 'run_command',
+        title: 'Run deploy script',
+        description: 'Needs approval',
+        options: [{ optionId: 'allow_once', label: 'Allow', kind: 'allow_once' }],
+        createdAt: Date.now(),
+      });
+      await new Promise<void>((r) => { releaseTurn2 = r; });
+      call.callbacks.onTextDelta('Turn 2 done');
+      call.callbacks.onTurnComplete({ status: 'done' });
+      return;
+    }
+    call.callbacks.onTextDelta('Hard-interrupted turn 3 done');
+    call.callbacks.onTurnComplete({ status: 'done' });
+  });
+  driver.steerPrompt = async (_cfg, prompt) => {
+    steersReceived.push(prompt);
+    return { outcome: 'delivered' };
+  };
+  const origCancel = driver.cancelTurn.bind(driver);
+  driver.cancelTurn = async (slotId: string) => {
+    cancelCount += 1;
+    await origCancel(slotId);
+    releaseTurn2?.();
+  };
+
+  const cfg = makeBridgeConfig();
+  const oai = makeOpenAiConfig();
+  const service = new SubagentBridgeService({
+    dataDir,
+    getConfig: () => cfg,
+    getOpenAiConfig: () => oai,
+    getDriver: () => driver,
+    setSessionTarget: () => {},
+    clearSessionTarget: () => {},
+    getParentSession: (id) => ({ id, cwd: tmp, mode: 'auto', activeTurnId: 'turn-1' }),
+    onSubagentUpdate: () => {},
+    onBoardUpdate: () => {},
+    requestParentPermission: () => {
+      permRequested();
+      return new Promise((resolve) => { resolvePerm = resolve; });
+    },
+  });
+
+  try {
+    // 1. Spawn worker and soft-steer while tool is running
+    await service.handleSpawn('parent-soft', tmp, {
+      workers: [{ name: 'coder', preset: 'coder', brief: 'Run test suite', workspace: 'inherit' }],
+      wait: false,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    const softRes = (await service.handleMessage('parent-soft', {
+      name: 'coder',
+      message: 'also check lint warnings',
+      steer: true,
+      wait: false,
+    })) as { steered?: boolean; status: string };
+    assert.equal(softRes.steered, true);
+    assert.equal(softRes.status, 'running');
+    assert.equal(cancelCount, 0, 'soft steer must NOT call driver.cancelTurn');
+    assert.deepEqual(steersReceived, ['also check lint warnings']);
+
+    // Inspect exposes inline steeredMessages on the single running turn
+    const inspected = (await service.handleInspect('parent-soft', { name: 'coder' })) as {
+      turnCount: number;
+      steeredMessages?: Array<{ content: string; status: string }>;
+    };
+    assert.equal(inspected.turnCount, 1);
+    assert.equal(inspected.steeredMessages?.length, 1);
+    assert.equal(inspected.steeredMessages?.[0]?.content, 'also check lint warnings');
+    assert.equal(inspected.steeredMessages?.[0]?.status, 'delivered');
+
+    // Finish turn 1 while waiting
+    const waitPromise = service.handleWait('parent-soft', { names: ['coder'], mode: 'all' });
+    releaseTurn1();
+    const waited = (await waitPromise) as { results: Array<{ status: string; response: string }> };
+    assert.equal(waited.results[0]?.status, 'waiting');
+    assert.match(waited.results[0]?.response ?? '', /also check lint warnings/);
+
+    // 2. Follow-up turn enters permission wait -> soft steer stages as pending_permission, flushes on approval
+    await service.handleMessage('parent-soft', { name: 'coder', message: 'run deploy', wait: false });
+    await permReady;
+
+    const staged = (await service.handleMessage('parent-soft', {
+      name: 'coder',
+      message: 'dry-run only',
+      steer: true,
+      wait: false,
+    })) as { steered?: boolean; pendingPermission?: boolean };
+    assert.equal(staged.steered, true);
+    assert.equal(staged.pendingPermission, true);
+    assert.equal(cancelCount, 0);
+    assert.deepEqual(steersReceived, ['also check lint warnings']);
+
+    resolvePerm({ optionId: 'allow_once', kind: 'allow_once' });
+    for (let i = 0; i < 30 && steersReceived.length < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(steersReceived, ['also check lint warnings', 'dry-run only']);
+
+    // 3. Explicit interrupt: true still performs hard-cancel + new turn
+    const hardRes = (await service.handleMessage('parent-soft', {
+      name: 'coder',
+      message: 'abort and redo',
+      steer: true,
+      interrupt: true,
+      wait: true,
+    })) as { steered?: boolean; response: string };
+    assert.equal(hardRes.steered, true);
+    assert.equal(cancelCount, 1);
+    assert.match(hardRes.response, /Hard-interrupted turn 3 done/);
   } finally {
     await service.dispose();
     await fs.rm(tmp, { recursive: true, force: true });

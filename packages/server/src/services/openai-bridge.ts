@@ -1127,6 +1127,38 @@ export function rewriteModelSettingsNotice(text: string, identity: string): stri
   );
 }
 
+/**
+ * Coalesces adjacent `role: 'user'` messages (e.g. multiple mid-turn soft steers or tool images
+ * followed by a steered user message) so strict OpenAI-compatible providers never reject them.
+ */
+function coalesceConsecutiveUserMessages(messages: OpenAiMessage[]): OpenAiMessage[] {
+  const merged: OpenAiMessage[] = [];
+  for (const msg of messages) {
+    const prev = merged[merged.length - 1];
+    if (msg.role === 'user' && prev && prev.role === 'user') {
+      if (typeof prev.content === 'string' && typeof msg.content === 'string') {
+        prev.content =
+          prev.content && msg.content
+            ? `${prev.content}\n\n${msg.content}`
+            : prev.content || msg.content;
+      } else {
+        type UserBlock =
+          | { type: 'text'; text: string }
+          | { type: 'image_url'; image_url: { url: string } };
+        const toBlocks = (c: OpenAiMessage['content']): UserBlock[] => {
+          if (!c) return [];
+          if (typeof c === 'string') return [{ type: 'text', text: c }];
+          return [...c];
+        };
+        prev.content = [...toBlocks(prev.content), ...toBlocks(msg.content)];
+      }
+      continue;
+    }
+    merged.push(msg);
+  }
+  return merged;
+}
+
 export function convertGeminiRequestToOpenAi(
   body: GeminiGenerateContentRequest,
   opts: {
@@ -1142,6 +1174,7 @@ export function convertGeminiRequestToOpenAi(
     omitTemperature?: boolean;
     omitTopP?: boolean;
     systemPrompt?: OpenAiSystemPromptConfig;
+    coalesceUserMessages?: boolean;
   },
 ): OpenAiChatRequest {
   const messages: OpenAiMessage[] = [];
@@ -1322,9 +1355,12 @@ export function convertGeminiRequestToOpenAi(
   }
   flushPendingToolImages();
 
+  const finalMessages =
+    opts.coalesceUserMessages === false ? messages : coalesceConsecutiveUserMessages(messages);
+
   const req: OpenAiChatRequest = {
     model: opts.model,
-    messages,
+    messages: finalMessages,
     stream: opts.stream,
   };
 
@@ -2933,9 +2969,14 @@ export class OpenAiGeminiBridge {
       omitTemperature: flags.omitTemperature,
       omitTopP: flags.omitTopP,
       ...(input.isAuxCall ? {} : { systemPrompt: input.config.systemPrompt }),
+      ...(input.emergencyTargetTokens !== undefined ? { coalesceUserMessages: false } : {}),
     });
     if (input.emergencyTargetTokens !== undefined) {
       openAiReq = trimOpenAiRequestForEmergencyCompact(openAiReq, input.emergencyTargetTokens).request;
+      openAiReq = {
+        ...openAiReq,
+        messages: coalesceConsecutiveUserMessages(openAiReq.messages),
+      };
     }
 
     const sendCurrent = (): Promise<Response> =>

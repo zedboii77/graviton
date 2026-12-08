@@ -86,6 +86,12 @@ export interface DriverCallbacks {
   }) => void;
 }
 
+export type SteerPromptResult =
+  | { outcome: 'delivered' }
+  | { outcome: 'waiting_permission'; message: string }
+  | { outcome: 'not_running' }
+  | { outcome: 'unsupported'; message: string };
+
 export interface CliDriver {
   sendPrompt(
     config: DriverSessionConfig,
@@ -93,6 +99,15 @@ export interface CliDriver {
     attachments: string[] | undefined,
     callbacks: DriverCallbacks,
   ): Promise<void>;
+  /**
+   * Injects a mid-turn steering prompt into an already-running session without canceling
+   * in-flight tool calls or model streams (ACP concurrent `session/prompt`).
+   */
+  steerPrompt?(
+    config: DriverSessionConfig,
+    prompt: string,
+    attachments?: string[],
+  ): Promise<SteerPromptResult>;
   cancelTurn(sessionId: string): Promise<void>;
   closeSession(sessionId: string): Promise<void>;
   updateSessionConfig?(

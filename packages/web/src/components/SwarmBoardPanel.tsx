@@ -351,7 +351,7 @@ const WorkerCard = React.memo(function WorkerCard({
               value={draft}
               placeholder={
                 worker.source === 'cswarm' && worker.status === 'running'
-                  ? `Steer running @${worker.name}…`
+                  ? `Steer @${worker.name} (read at next step)…`
                   : `Message @${worker.name}…`
               }
               onChange={(e) => {

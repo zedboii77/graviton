@@ -32,6 +32,7 @@ import {
   type SessionStatus,
   type SessionSummary,
   type SkillDescriptor,
+  type SteeredMessage,
   type SwarmSnapshot,
   type ThinkingBlock,
   type TokenUsage,
@@ -136,6 +137,70 @@ interface BufferedTurnDelta {
 }
 
 const OPT_TURN_PREFIX = '__optimistic__';
+const OPT_STEER_PREFIX = '__opt_steer__';
+
+function upsertSteeredMessage(
+  list: SteeredMessage[] | undefined,
+  incoming: SteeredMessage,
+): SteeredMessage[] {
+  const prev = list ?? [];
+  const byId = prev.findIndex((m) => m.id === incoming.id);
+  if (byId >= 0) {
+    const copy = [...prev];
+    copy[byId] = incoming;
+    return copy;
+  }
+  const optIdx = prev.findIndex(
+    (m) => m.id.startsWith(OPT_STEER_PREFIX) && m.content === incoming.content,
+  );
+  if (optIdx >= 0) {
+    const copy = [...prev];
+    copy[optIdx] = incoming;
+    return copy;
+  }
+  return [...prev, incoming];
+}
+
+function mergeSteeredMessages(
+  prevList: SteeredMessage[] | undefined,
+  nextList: SteeredMessage[] | undefined,
+): SteeredMessage[] | undefined {
+  if (!prevList?.length && !nextList?.length) return nextList;
+  const serverList = nextList ?? [];
+  const serverIds = new Set(serverList.map((m) => m.id));
+  const serverContents = new Map<string, number>();
+  for (const m of serverList) {
+    serverContents.set(m.content, (serverContents.get(m.content) ?? 0) + 1);
+  }
+  const survivingOpts: SteeredMessage[] = [];
+  for (const m of prevList ?? []) {
+    if (!m.id.startsWith(OPT_STEER_PREFIX) || serverIds.has(m.id)) continue;
+    const rem = serverContents.get(m.content) ?? 0;
+    if (rem > 0) {
+      serverContents.set(m.content, rem - 1);
+      continue;
+    }
+    survivingOpts.push(m);
+  }
+  const merged = survivingOpts.length > 0 ? [...serverList, ...survivingOpts] : serverList;
+  if (
+    prevList &&
+    prevList.length === merged.length &&
+    prevList.every((p, idx) => {
+      const n = merged[idx];
+      return (
+        n !== undefined &&
+        p.id === n.id &&
+        p.status === n.status &&
+        p.deliveredAt === n.deliveredAt &&
+        p.content === n.content
+      );
+    })
+  ) {
+    return prevList;
+  }
+  return merged.length > 0 ? merged : undefined;
+}
 const MOBILE_QUERY = '(max-width: 860px)';
 
 function useIsMobile(): boolean {
@@ -1012,9 +1077,20 @@ export function App() {
             nt.toolCalls,
             loadedToolDetailsRef.current,
           );
+          const mergedSteeredMessages = mergeSteeredMessages(
+            pt.steeredMessages,
+            nt.steeredMessages,
+          );
 
           if (ptAhead) {
-            return mergedToolCalls === pt.toolCalls ? pt : { ...pt, toolCalls: mergedToolCalls };
+            if (mergedToolCalls === pt.toolCalls && mergedSteeredMessages === pt.steeredMessages) {
+              return pt;
+            }
+            return {
+              ...pt,
+              toolCalls: mergedToolCalls,
+              ...(mergedSteeredMessages ? { steeredMessages: mergedSteeredMessages } : {}),
+            };
           }
 
           const sameThinkingBlocks =
@@ -1038,6 +1114,7 @@ export function App() {
             pt.error === nt.error &&
             pt.finishedAt === nt.finishedAt &&
             pt.plan === nt.plan &&
+            mergedSteeredMessages === pt.steeredMessages &&
             pt.subagents.length === nt.subagents.length &&
             pt.subagents.every((psa, idx) => {
               const nsa = nt.subagents[idx];
@@ -1063,6 +1140,7 @@ export function App() {
           return {
             ...nt,
             toolCalls: mergedToolCalls,
+            ...(mergedSteeredMessages ? { steeredMessages: mergedSteeredMessages } : {}),
           };
         });
 
@@ -1668,6 +1746,27 @@ export function App() {
               if (t.id !== evt.turnId) return t;
               changed = true;
               return { ...t, plan: evt.plan };
+            });
+            return changed ? { ...prev, [s.id]: { ...s, turns, updatedAt: evt.updatedAt } } : prev;
+          });
+          break;
+        }
+        case 'turn:steered': {
+          lastServerUpdatedAtRef.current[evt.sessionId] = Math.max(
+            lastServerUpdatedAtRef.current[evt.sessionId] ?? 0,
+            evt.updatedAt,
+          );
+          setSessionsById((prev) => {
+            const s = prev[evt.sessionId];
+            if (!s) return prev;
+            let changed = false;
+            const turns = s.turns.map((t) => {
+              if (t.id !== evt.turnId) return t;
+              changed = true;
+              return {
+                ...t,
+                steeredMessages: upsertSteeredMessage(t.steeredMessages, evt.steeredMessage),
+              };
             });
             return changed ? { ...prev, [s.id]: { ...s, turns, updatedAt: evt.updatedAt } } : prev;
           });
@@ -2764,7 +2863,101 @@ export function App() {
         return;
       }
 
-      // Immediate optimistic user turn + streaming assistant placeholder for 'send' and 'steer'
+      // Non-interrupting inline soft steer on an active streaming assistant turn:
+      // keep the current turn alive and attach an optimistic steered directive inline.
+      if (behavior === 'steer') {
+        const activeStreamingTurn = [...targetSession.turns]
+          .reverse()
+          .find((t) => t.role === 'assistant' && t.status === 'streaming');
+        if (
+          activeStreamingTurn &&
+          (targetSession.status === 'running' || targetSession.status === 'waiting_permission')
+        ) {
+          const optSteerId = `${OPT_STEER_PREFIX}${optimisticSeqRef.current++}`;
+          const now = Date.now();
+          const waitingPerm = targetSession.status === 'waiting_permission';
+          const optSteer: SteeredMessage = {
+            id: optSteerId,
+            content: effectivePrompt,
+            ...(attached.length > 0 ? { attachments: attached } : {}),
+            ...(attachedImgs.length > 0 ? { images: attachedImgs } : {}),
+            ...(attachedQuotes.length > 0 ? { quotes: attachedQuotes } : {}),
+            createdAt: now,
+            status: waitingPerm ? 'pending_permission' : 'delivered',
+            ...(!waitingPerm ? { deliveredAt: now } : {}),
+          };
+
+          setSessionsById((prev) => {
+            const cur = prev[targetId];
+            if (!cur) return prev;
+            return {
+              ...prev,
+              [targetId]: {
+                ...cur,
+                turns: cur.turns.map((t) =>
+                  t.id === activeStreamingTurn.id
+                    ? { ...t, steeredMessages: [...(t.steeredMessages ?? []), optSteer] }
+                    : t,
+                ),
+              },
+            };
+          });
+
+          pushToast(
+            waitingPerm
+              ? 'Steering message queued — will be delivered as soon as you answer the prompt.'
+              : 'Steering message delivered — agent will read it at the next step without interrupting.',
+            'info',
+          );
+
+          try {
+            const updated = await api.steerPrompt(
+              targetId,
+              effectivePrompt,
+              attached,
+              attachedImgs,
+              attachedQuotes,
+            );
+            // Strip our optimistic steer marker before reconciling so server-authoritative entries take over cleanly.
+            setSessionsById((prev) => {
+              const cur = prev[targetId];
+              if (!cur) return prev;
+              return {
+                ...prev,
+                [targetId]: {
+                  ...cur,
+                  turns: cur.turns.map((t) =>
+                    t.id === activeStreamingTurn.id && t.steeredMessages?.some((m) => m.id === optSteerId)
+                      ? { ...t, steeredMessages: t.steeredMessages.filter((m) => m.id !== optSteerId) }
+                      : t,
+                  ),
+                },
+              };
+            });
+            reconcileSessionFromServer(updated);
+          } catch (err) {
+            setSessionsById((prev) => {
+              const cur = prev[targetId];
+              if (!cur) return prev;
+              return {
+                ...prev,
+                [targetId]: {
+                  ...cur,
+                  turns: cur.turns.map((t) =>
+                    t.id === activeStreamingTurn.id && t.steeredMessages?.some((m) => m.id === optSteerId)
+                      ? { ...t, steeredMessages: t.steeredMessages.filter((m) => m.id !== optSteerId) }
+                      : t,
+                  ),
+                },
+              };
+            });
+            pushToast(err instanceof Error ? err.message : 'Failed to steer turn', 'error');
+          }
+          return;
+        }
+      }
+
+      // Immediate optimistic user turn + streaming assistant placeholder for 'send' (or fallback 'steer' when idle)
       const seq = optimisticSeqRef.current++;
       const optUserId = `${OPT_TURN_PREFIX}user_${seq}`;
       const optAssistantId = `${OPT_TURN_PREFIX}assistant_${seq}`;

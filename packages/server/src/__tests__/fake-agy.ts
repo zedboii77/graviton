@@ -88,13 +88,31 @@ if (args.includes('--login')) {
   const loadReplay = process.env.FAKE_AGY_LOAD_REPLAY === '1';
   const failFirstPrompt32002 = process.env.FAKE_AGY_FAIL_FIRST_PROMPT_32002 === '1';
   const createProbeDb = process.env.FAKE_AGY_CREATE_PROBE_DB === '1';
+  const steerMode = process.env.FAKE_AGY_STEER_MODE || '';
   const send = (o) => console.log(JSON.stringify({ jsonrpc: '2.0', ...o }));
   const SESSION = process.env.FAKE_AGY_SESSION_ID || 'fake-sess-1';
   let pendingElicitation = null;
+  let pendingSteerPromptId = null;
+  let pendingPermReq = null;
   const markerPath = process.env.FAKE_AGY_32002_MARKER;
   readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const msg = JSON.parse(line);
     if (msg.method) log({ kind: 'rpc', id: msg.id, method: msg.method, params: msg.params });
+    if (!msg.method && 'id' in msg && pendingPermReq && msg.id === pendingPermReq.reqId) {
+      log({ kind: 'client-response', id: msg.id, result: msg.result, error: msg.error });
+      const activeId = pendingPermReq.promptId;
+      pendingPermReq = null;
+      pendingSteerPromptId = activeId;
+      send({ method: 'session/update', params: { sessionId: SESSION, update: { sessionUpdate: 'tool_call_update', toolCallId: 'fc-perm-1', status: 'in_progress' } } });
+      setTimeout(() => {
+        const finalId = pendingSteerPromptId;
+        pendingSteerPromptId = null;
+        send({ method: 'session/update', params: { sessionId: SESSION, update: { sessionUpdate: 'tool_call_update', toolCallId: 'fc-perm-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'perm tool done' } }] } } });
+        send({ method: 'session/update', params: { sessionId: SESSION, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'after-perm-ok' } } } });
+        if (finalId !== null) send({ id: finalId, result: { stopReason: 'end_turn', usage: { inputTokens: 150, outputTokens: 25, totalTokens: 175 } } });
+      }, 120);
+      return;
+    }
     if (!msg.method && 'id' in msg && pendingElicitation && msg.id === pendingElicitation.reqId) {
       log({ kind: 'client-response', id: msg.id, result: msg.result, error: msg.error });
       const { promptId } = pendingElicitation;
@@ -139,6 +157,44 @@ if (args.includes('--login')) {
         send({ id: msg.id, result: { modes: { availableModes: [{ id: 'default', name: 'Default' }] } } });
         break;
       case 'session/prompt': {
+        if (steerMode === 'handoff') {
+          if (pendingSteerPromptId === null) {
+            pendingSteerPromptId = msg.id;
+            send({ method: 'session/update', params: { sessionId: SESSION, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'part1 ' } } } });
+            send({ method: 'session/update', params: { sessionId: SESSION, update: { sessionUpdate: 'tool_call', toolCallId: 'fc-steer-1', kind: 'command', title: 'Run slow test', status: 'in_progress', rawInput: { CommandLine: 'npm test' } } } });
+            break;
+          }
+          // Mirror real agy acp 1.5.26 wire behavior: immediately resolve P1 with end_turn + Call #1 usage,
+          // then let the in-flight tool finish cleanly and resolve P2 with Call #2 usage.
+          const prevId = pendingSteerPromptId;
+          pendingSteerPromptId = msg.id;
+          send({ id: prevId, result: { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } } });
+          const steeredText = (msg.params?.prompt?.[0]?.text) || '';
+          setTimeout(() => {
+            if (pendingSteerPromptId !== msg.id) return;
+            pendingSteerPromptId = null;
+            send({ method: 'session/update', params: { sessionId: SESSION, update: { sessionUpdate: 'tool_call_update', toolCallId: 'fc-steer-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'TOOL_OK' } }] } } });
+            send({ method: 'session/update', params: { sessionId: SESSION, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'steered:' + steeredText } } } });
+            send({ id: msg.id, result: { stopReason: 'end_turn', usage: { inputTokens: 200, outputTokens: 15, totalTokens: 215 } } });
+          }, 40);
+          break;
+        }
+        if (steerMode === 'permission') {
+          if (pendingPermReq) {
+            send({ id: msg.id, error: { code: -32603, message: "Can't add this prompt to session " + SESSION + ": the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again" } });
+            break;
+          }
+          if (pendingSteerPromptId !== null) {
+            const prevId = pendingSteerPromptId;
+            pendingSteerPromptId = msg.id;
+            send({ id: prevId, result: { stopReason: 'end_turn' } });
+            break;
+          }
+          pendingPermReq = { reqId: 777, promptId: msg.id };
+          send({ method: 'session/update', params: { sessionId: SESSION, update: { sessionUpdate: 'tool_call', toolCallId: 'fc-perm-1', kind: 'command', title: 'Needs approval', status: 'pending' } } });
+          send({ id: 777, method: 'session/request_permission', params: { sessionId: SESSION, toolCall: { toolCallId: 'fc-perm-1', kind: 'command', title: 'Needs approval' }, options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }] } });
+          break;
+        }
         if (failFirstPrompt32002 && markerPath && !fs.existsSync(markerPath)) {
           fs.writeFileSync(markerPath, 'failed-once');
           send({ id: msg.id, error: { code: -32002, message: 'Session not found' } });

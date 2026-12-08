@@ -139,7 +139,7 @@ const TOOLS = [
     _meta: { 'antigravity/alwaysLoad': true },
     description:
       'Send a follow-up prompt to an existing waiting worker, preserving its full conversation history and worktree state. ' +
-      'Set steer: true to cancel a currently running worker turn and immediately redirect it on the same session/worktree.',
+      'Set steer: true to inject guidance into a running worker without interrupting its in-flight tool calls (read at the next step); set interrupt: true with steer: true only to hard-cancel a stuck turn.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -154,7 +154,14 @@ const TOOLS = [
         steer: {
           type: 'boolean',
           default: false,
-          description: 'When true and the worker is currently running, cancel its active turn and redirect it with this message.',
+          description:
+            'When true and the worker is currently running, deliver this message at the next step without interrupting in-flight tools (or cancel and redirect if interrupt: true).',
+        },
+        interrupt: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Optional (only with steer: true). When true, hard-cancel the running worker turn before sending this message.',
         },
         wait: {
           type: 'boolean',

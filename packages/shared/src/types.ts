@@ -347,11 +347,32 @@ export interface SubagentActivity {
   hasTranscript?: boolean;
 }
 
+export type SteeredMessageStatus = 'delivered' | 'pending_permission';
+
+export interface SteeredMessage {
+  id: string;
+  content: string;
+  attachments?: string[];
+  images?: ImageAttachment[];
+  quotes?: QuoteContext[];
+  /** Timestamp (ms) when the user sent this mid-turn steering directive. */
+  createdAt: number;
+  /**
+   * 'delivered' once injected into the active ACP session via concurrent `session/prompt`;
+   * 'pending_permission' while waiting for a permission or elicitation prompt to resolve.
+   */
+  status: SteeredMessageStatus;
+  /** Timestamp (ms) when this steering directive was delivered into the active ACP session. */
+  deliveredAt?: number;
+}
+
 export interface SubagentWorkerTurn {
   prompt: string;
   response: string;
   thinking?: string;
   toolCalls: ToolCallItem[];
+  /** Mid-turn steering messages injected without canceling this worker turn. */
+  steeredMessages?: SteeredMessage[];
   startedAt: number;
   finishedAt?: number;
   status: 'running' | 'done' | 'error' | 'canceled';
@@ -744,6 +765,8 @@ export interface MessageTurn {
   compaction?: CompactionSummary;
   toolCalls: ToolCallItem[];
   subagents: SubagentActivity[];
+  /** Mid-turn user steering directives injected into this running assistant turn without canceling it. */
+  steeredMessages?: SteeredMessage[];
   plan?: PlanStep[];
   attachments?: string[];
   images?: ImageAttachment[];
@@ -1119,6 +1142,14 @@ export type ServerEvent =
       sessionId: string;
       turnId: string;
       plan: PlanStep[];
+      updatedAt: number;
+    }
+  | {
+      /** Upserts an inline mid-turn steering directive on the active assistant turn. */
+      type: 'turn:steered';
+      sessionId: string;
+      turnId: string;
+      steeredMessage: SteeredMessage;
       updatedAt: number;
     }
   | { type: 'session:deleted'; sessionId: string }

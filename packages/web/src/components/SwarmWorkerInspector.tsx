@@ -20,6 +20,7 @@ import {
   Trash2,
   Wrench,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import type {
   SwarmPresetOption,
@@ -719,6 +720,25 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
                   </div>
                 )}
 
+                {turn.steeredMessages && turn.steeredMessages.length > 0 && (
+                  <div className="swb-turn-steers">
+                    {turn.steeredMessages.map((sm) => (
+                      <div
+                        key={sm.id}
+                        className={`swb-steer-row${sm.status === 'pending_permission' ? ' is-pending' : ''}`}
+                      >
+                        <span className="swb-steer-badge">
+                          {sm.status === 'pending_permission' ? <Clock size={10} /> : <Zap size={10} />}
+                          <span>
+                            {sm.status === 'pending_permission' ? 'Waiting for approval' : 'Steered'}
+                          </span>
+                        </span>
+                        <span className="swb-steer-text">{sm.content}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {turn.response && (
                   <div className="swb-md">
                     <MarkdownView
@@ -800,7 +820,7 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
               value={draft}
               placeholder={
                 worker.source === 'cswarm' && worker.status === 'running'
-                  ? `Steer running @${worker.name}…`
+                  ? `Steer @${worker.name} (read at next step)…`
                   : `Message @${worker.name}…`
               }
               onChange={(e) => {

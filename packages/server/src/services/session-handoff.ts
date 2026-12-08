@@ -251,6 +251,7 @@ function isRelevantTurn(turn: MessageTurn): boolean {
       turn.content.trim() ||
         turn.toolCalls.length > 0 ||
         turn.subagents.length > 0 ||
+        (turn.steeredMessages && turn.steeredMessages.length > 0) ||
         turn.error,
     );
   }
@@ -353,6 +354,17 @@ function renderTurn(
       return `- Subagent [${sa.role} · ${sa.status}]${sum}`;
     });
     parts.push('Subagents:\n' + saLines.join('\n'));
+  }
+
+  if (turn.steeredMessages && turn.steeredMessages.length > 0) {
+    const steerLines = turn.steeredMessages.map((sm) => {
+      const clean = sanitizeHandoffText(
+        opts.maxTextChars ? truncateMiddle(sm.content.trim(), opts.maxTextChars) : sm.content.trim(),
+      );
+      const att = sm.attachments?.length ? ` [files: ${sm.attachments.join(', ')}]` : '';
+      return `- User (mid-turn steer): ${clean}${att}`;
+    });
+    parts.push('Mid-turn user steering:\n' + steerLines.join('\n'));
   }
 
   const text = turn.content.trim();

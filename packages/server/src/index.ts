@@ -1264,14 +1264,13 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     if (session.cliConversationId) {
       nativeSwarmService.watchSession(session.id, session.cliConversationId);
     }
-    // Mirror `POST /api/sessions/:id/{prompt,steer}` exactly: drop any pending secret ask, then
-    // steer a live turn or start a new one. `sendPrompt` launches the turn in the background and
-    // resolves with the streaming session, so this never blocks the HTTP response on a full turn.
-    secretService.cancelSession(sessionId);
-    if (session.status === 'running') {
+    // Mirror `POST /api/sessions/:id/{prompt,steer}`: steer a live turn softly without canceling
+    // an active secret prompt or in-flight tools; only clear stale secret prompts when idle.
+    if (session.status === 'running' || session.status === 'waiting_permission') {
       await sessionManagerRef.steerPrompt(sessionId, directive);
       return 'steered';
     }
+    secretService.cancelSession(sessionId);
     await sessionManagerRef.sendPrompt(sessionId, directive);
     return 'prompted';
   };
@@ -2540,7 +2539,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         const steerMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/steer$/);
         if (steerMatch && method === 'POST') {
           const sessionId = decodeURIComponent(steerMatch[1]);
-          secretService.cancelSession(sessionId);
+          const existing = sessionManager.get(sessionId);
+          if (!existing || existing.status === 'idle' || existing.status === 'error') {
+            secretService.cancelSession(sessionId);
+          }
           const body = await readJsonBody<{
             prompt: string;
             attachments?: string[];

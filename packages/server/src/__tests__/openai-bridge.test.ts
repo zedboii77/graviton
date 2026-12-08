@@ -1727,4 +1727,49 @@ describe('OpenAI-compatible localhost Gemini bridge (Option B)', () => {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('coalesces consecutive user turns (e.g. multiple mid-turn soft steers) into one OpenAI user message', () => {
+    const plain = convertGeminiRequestToOpenAi(
+      {
+        contents: [
+          { role: 'user', parts: [{ text: 'Initial prompt' }] },
+          {
+            role: 'model',
+            parts: [{ functionCall: { id: 'fc_1', name: 'run_command', args: { cmd: 'ls' } } }],
+          },
+          {
+            role: 'model',
+            parts: [{ functionResponse: { id: 'fc_1', name: 'run_command', response: { output: 'ok' } } }],
+          },
+          { role: 'user', parts: [{ text: 'Steer 1: add apple' }] },
+          { role: 'user', parts: [{ text: 'Steer 2: add cherry' }] },
+        ],
+      },
+      { model: 'deepseek-chat', stream: true },
+    );
+
+    const userMsgs = plain.messages.filter((m) => m.role === 'user');
+    assert.equal(userMsgs.length, 2);
+    assert.equal(userMsgs[1]?.content, 'Steer 1: add apple\n\nSteer 2: add cherry');
+
+    const multimodal = convertGeminiRequestToOpenAi(
+      {
+        contents: [
+          { role: 'user', parts: [{ text: 'Steer text' }] },
+          {
+            role: 'user',
+            parts: [
+              { text: 'Steer with image' },
+              { inlineData: { mimeType: 'image/png', data: 'AAAA' } },
+            ],
+          },
+        ],
+      },
+      { model: 'gpt-4o', stream: true },
+    );
+    assert.equal(multimodal.messages.length, 1);
+    assert.equal(multimodal.messages[0]?.role, 'user');
+    assert.ok(Array.isArray(multimodal.messages[0]?.content));
+    assert.equal(multimodal.messages[0]?.content.length, 3);
+  });
 });
