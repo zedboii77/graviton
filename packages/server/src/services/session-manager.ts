@@ -28,6 +28,7 @@ import {
   type ServerEvent,
   type Session,
   type SessionAutoCompactionOverride,
+  type SessionBackend,
   type SessionSummary,
   type SlashCommandDescriptor,
   type SubagentActivity,
@@ -53,6 +54,10 @@ import {
   turnHasMutatingToolCalls,
   type SessionCompactionState,
 } from './compaction-service.js';
+import {
+  buildConversationHandoff,
+  type ConversationHandoffReason,
+} from './session-handoff.js';
 
 interface PendingPermissionResolver {
   resolve: (decision: { optionId: string; kind: PermissionOption['kind'] }) => void;
@@ -353,6 +358,7 @@ export class SessionManager {
   private readonly activeTurnPromiseBySession = new Map<string, Promise<void>>();
   private readonly compactionStateBySession = new Map<string, SessionCompactionState>();
   private readonly pendingHandoffBySession = new Map<string, string>();
+  private readonly pendingHandoffReasonBySession = new Map<string, ConversationHandoffReason>();
   private readonly overflowRetriedTurnIds = new Set<string>();
   private readonly compactionCancelBySession = new Map<string, boolean>();
   private readonly dirtySessionIds = new Set<string>();
@@ -920,6 +926,10 @@ export class SessionManager {
           });
           if (forkedAcp?.cliConversationId) {
             cloned.cliConversationId = forkedAcp.cliConversationId;
+            cloned.cliConversationBackend =
+              source.cliConversationBackend ??
+              this.resolveExistingConversationBackend(source, source.turns) ??
+              this.resolveModelBackend(source.model);
           }
         } catch {
           // Graceful fallback: keep local turn transcript fork without backend conversation ID
@@ -946,6 +956,9 @@ export class SessionManager {
       ...(t.quotes ? { quotes: t.quotes.map((q) => ({ ...q })) } : {}),
     }));
     cloned.numTurns = cloned.turns.filter((t) => t.role === 'user').length;
+    if (!cloned.cliConversationId && cloned.turns.length > 0) {
+      this.pendingHandoffReasonBySession.set(cloned.id, 'session_fork');
+    }
     this.emitSession(cloned);
     return cloned;
   }
@@ -958,9 +971,23 @@ export class SessionManager {
       await this.cancelTurn(sessionId);
     }
 
+    const prevTurnCount = session.turns.length;
     const idx = session.turns.findIndex((t) => t.id === upToTurnId);
+    const truncated = idx >= 0 && idx < prevTurnCount - 1;
     if (idx >= 0) {
       session.turns = session.turns.slice(0, idx + 1);
+    }
+    if (truncated) {
+      await this.getDriver().closeSession(session.id).catch(() => undefined);
+      session.cliConversationId = undefined;
+      session.cliConversationBackend = undefined;
+      session.contextUsage = undefined;
+      this.pendingHandoffBySession.delete(session.id);
+      if (session.turns.length > 0) {
+        this.pendingHandoffReasonBySession.set(session.id, 'session_rewind');
+      } else {
+        this.pendingHandoffReasonBySession.delete(session.id);
+      }
     }
     session.pendingPermissions = [];
     session.pendingElicitations = [];
@@ -1180,6 +1207,7 @@ export class SessionManager {
     this.sessions.delete(sessionId);
     this.compactionStateBySession.delete(sessionId);
     this.pendingHandoffBySession.delete(sessionId);
+    this.pendingHandoffReasonBySession.delete(sessionId);
     this.compactionCancelBySession.delete(sessionId);
     this.dirtySessionIds.delete(sessionId);
     this.indexDirty = true;
@@ -1395,6 +1423,49 @@ export class SessionManager {
     return this.options?.isOpenAiModel
       ? this.options.isOpenAiModel(modelId)
       : isOpenAiModelId(modelId);
+  }
+
+  private resolveModelBackend(modelId: string | undefined): SessionBackend {
+    return this.isSessionOpenAiModel(modelId) ? 'openai-compatible' : 'primary';
+  }
+
+  private resolveLastTurnModel(turns: MessageTurn[]): string | undefined {
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      const t = turns[i];
+      if (!t || (t.role !== 'user' && t.role !== 'assistant')) continue;
+      if (t.model && t.status === 'done') return t.model;
+    }
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      const t = turns[i];
+      if (!t || (t.role !== 'user' && t.role !== 'assistant')) continue;
+      if (t.model) return t.model;
+    }
+    return undefined;
+  }
+
+  private resolveExistingConversationBackend(
+    session: Session,
+    priorTurns: MessageTurn[],
+  ): SessionBackend | undefined {
+    if (session.cliConversationBackend) return session.cliConversationBackend;
+    const lastModel = this.resolveLastTurnModel(priorTurns);
+    if (!lastModel) return undefined;
+    return this.resolveModelBackend(lastModel);
+  }
+
+  private hasSubstantiveTurns(turns: MessageTurn[]): boolean {
+    return turns.some(
+      (t) =>
+        (t.role === 'user' &&
+          Boolean(
+            t.content.trim() ||
+              (t.attachments && t.attachments.length > 0) ||
+              (t.quotes && t.quotes.length > 0) ||
+              (t.images && t.images.length > 0),
+          )) ||
+        (t.role === 'assistant' &&
+          Boolean(t.content.trim() || t.toolCalls.length > 0 || t.subagents.length > 0 || t.error)),
+    );
   }
 
   private resolveSessionContextWindow(session: Session): number {
@@ -1638,6 +1709,17 @@ export class SessionManager {
     let lastError: string | undefined;
 
     const activeSubagentSummary = this.options?.getActiveSubagentSummary?.(session.id);
+    const compactBackend = this.resolveModelBackend(session.model);
+    const priorTurnsForCompact = session.turns.filter((t) => t.id !== compactionTurn.id);
+    const existingCompactBackend = this.resolveExistingConversationBackend(
+      session,
+      priorTurnsForCompact,
+    );
+    const isCompactProviderSwitch = Boolean(
+      session.cliConversationId &&
+        existingCompactBackend &&
+        existingCompactBackend !== compactBackend,
+    );
     const compactPrompt = buildAutoCompactionPrompt({
       session,
       settings,
@@ -1682,7 +1764,10 @@ export class SessionManager {
           onInit: (info) => {
             if (info.cliConversationId && info.cliConversationId !== session.cliConversationId) {
               session.cliConversationId = info.cliConversationId;
+              session.cliConversationBackend = compactBackend;
               this.emitPatch(session, { cliConversationId: session.cliConversationId });
+            } else if (info.cliConversationId) {
+              session.cliConversationBackend = compactBackend;
             }
           },
           onTextDelta: () => {},
@@ -1712,6 +1797,7 @@ export class SessionManager {
       }
       if (attemptResult.cliConversationId) {
         session.cliConversationId = attemptResult.cliConversationId;
+        session.cliConversationBackend = compactBackend;
       }
 
       const overflowCheck =
@@ -1743,6 +1829,39 @@ export class SessionManager {
     };
 
     try {
+      if (isCompactProviderSwitch) {
+        // User switched backends and triggered compaction before running a turn on the new backend:
+        // roll over cleanly into a budgeted conversation handoff instead of sending /compact to an empty backend.
+        const handoffBuilt = buildConversationHandoff({
+          session,
+          turns: priorTurnsForCompact,
+          targetModel: session.model,
+          targetContextWindow: effectiveWindow,
+          isTargetOpenAiModel: isOpenAi,
+          compactionSettings: settings,
+          reason: 'provider_switch',
+          fromModel: this.resolveLastTurnModel(priorTurnsForCompact),
+          activeSubagentSummary,
+        });
+        await driver.closeSession(session.id).catch(() => undefined);
+        session.cliConversationId = undefined;
+        session.cliConversationBackend = undefined;
+        this.pendingHandoffBySession.delete(session.id);
+        this.pendingHandoffReasonBySession.set(session.id, 'provider_switch');
+        const handoffTokens = handoffBuilt
+          ? handoffBuilt.estimatedTokens + CONTEXT_ESTIMATE_BASE_TOKENS
+          : CONTEXT_ESTIMATE_BASE_TOKENS;
+        afterTokens = handoffTokens;
+        session.contextUsage = {
+          used: handoffTokens,
+          size: effectiveWindow,
+          estimated: true,
+          source: 'estimate',
+          updatedAt: Date.now(),
+        };
+        finalStrategy = 'session_handoff';
+        succeeded = true;
+      } else {
       // Tier 1: Native ACP /compact
       const tier1 = await runDriverCompactAttempt();
       if (tier1.status === 'canceled' || this.compactionCancelBySession.get(session.id)) {
@@ -1798,6 +1917,7 @@ export class SessionManager {
           });
           await driver.closeSession(session.id).catch(() => undefined);
           session.cliConversationId = undefined;
+          session.cliConversationBackend = undefined;
           this.pendingHandoffBySession.set(session.id, handoff);
           const handoffTokens = Math.round(handoff.length / CHARS_PER_TOKEN) + CONTEXT_ESTIMATE_BASE_TOKENS;
           afterTokens = handoffTokens;
@@ -1812,6 +1932,7 @@ export class SessionManager {
           succeeded = true;
           lastError = undefined;
         }
+      }
       }
     } catch (err) {
       if (this.compactionCancelBySession.get(session.id)) {
@@ -1983,18 +2104,32 @@ export class SessionManager {
       return this.enqueuePrompt(sessionId, trimmed, attachments, images, quotes);
     }
 
-    // Pre-turn auto-compaction guard (e.g. smaller model switch, large attachment, or pre_turn timing)
+    // Snapshot prior turns & backend state before adding this turn so cross-provider switches
+    // (or fresh session rollovers after fork/rewind/eviction) carry full context safely.
+    const priorTurns = [...session.turns];
+    const hasPriorHistory = this.hasSubstantiveTurns(priorTurns);
+    const targetBackend = this.resolveModelBackend(session.model);
+    const existingBackend = this.resolveExistingConversationBackend(session, priorTurns);
+    const fromModel = this.resolveLastTurnModel(priorTurns);
+    const isProviderSwitch = Boolean(
+      hasPriorHistory && existingBackend && existingBackend !== targetBackend,
+    );
+
+    const incomingTokens = estimateIncomingPromptTokens({
+      prompt: trimmed,
+      attachments,
+      quotes,
+      images,
+    });
+
+    // Pre-turn auto-compaction guard (e.g. smaller model switch, large attachment, or pre_turn timing).
+    // When switching across providers at high occupancy, executeCompaction rolls over cleanly via
+    // a budgeted conversation handoff instead of sending /compact to an empty target backend.
     if (!internalOpts?.skipPreTurnCompact && !isExcludedFromAutoCompaction(trimmed)) {
       const settings = this.getEffectiveCompactionSettings();
       const state = this.getCompactionState(session.id);
       const contextWindow = this.resolveSessionContextWindow(session);
       const isOpenAi = this.isSessionOpenAiModel(session.model);
-      const incomingTokens = estimateIncomingPromptTokens({
-        prompt: trimmed,
-        attachments,
-        quotes,
-        images,
-      });
       const decision = evaluateProactiveCompaction({
         session,
         settings,
@@ -2028,6 +2163,20 @@ export class SessionManager {
         });
         return session;
       }
+    }
+
+    if (isProviderSwitch) {
+      // Switching between Primary (Google/Vertex/Gemini) and Custom Provider (OpenAI bridge)
+      // crosses isolated agy profiles; start cleanly on the target backend with full budgeted handoff.
+      session.cliConversationId = undefined;
+      session.cliConversationBackend = undefined;
+      session.contextUsage = undefined;
+      const st = this.compactionStateBySession.get(session.id);
+      if (st) {
+        st.lastObservedWindow = undefined;
+        st.lastAfterTokens = undefined;
+      }
+      this.emitPatch(session, { cliConversationId: undefined, contextUsage: undefined });
     }
 
     // Auto-title on first prompt
@@ -2089,6 +2238,10 @@ export class SessionManager {
     // Antigravity system-prompt extension at session setup, when the runtime advertises it.
     // Launch asynchronously so HTTP POST returns immediately with streaming state
     this.activeTurnBySession.set(session.id, assistantTurn.id);
+    const handoffReason: ConversationHandoffReason = isProviderSwitch
+      ? 'provider_switch'
+      : (this.pendingHandoffReasonBySession.get(session.id) ?? 'session_resume_fallback');
+
     const turnPromise = this.executeTurn(
       session,
       userTurn.id,
@@ -2098,6 +2251,15 @@ export class SessionManager {
       images,
       quotes,
       driver,
+      {
+        priorTurns,
+        hasPriorHistory,
+        targetBackend,
+        isProviderSwitch,
+        handoffReason,
+        fromModel,
+        incomingTokens,
+      },
     ).finally(() => {
       if (this.activeTurnPromiseBySession.get(session.id) === turnPromise) {
         this.activeTurnPromiseBySession.delete(session.id);
@@ -2120,6 +2282,15 @@ export class SessionManager {
     images: ImageAttachment[] | undefined,
     quotes: QuoteContext[] | undefined,
     driver: CliDriver,
+    handoffMeta: {
+      priorTurns: MessageTurn[];
+      hasPriorHistory: boolean;
+      targetBackend: SessionBackend;
+      isProviderSwitch: boolean;
+      handoffReason: ConversationHandoffReason;
+      fromModel?: string;
+      incomingTokens: number;
+    },
   ): Promise<void> {
     let activeThinkingBlock: ThinkingBlock | null = null;
     let lastActivityTs = assistantTurn.createdAt;
@@ -2153,7 +2324,7 @@ export class SessionManager {
       if (session.contextUsage && session.contextUsage.size > 0) return session.contextUsage.size;
       const fromModel = turnModel ? this.options?.getModelContextWindow?.(turnModel) : undefined;
       if (fromModel && fromModel > 0) return fromModel;
-      return 1_000_000;
+      return this.isSessionOpenAiModel(turnModel) ? 128_000 : 1_000_000;
     };
 
     // Occupancy at the start of the turn: the agent's last reported count when available,
@@ -2320,6 +2491,36 @@ export class SessionManager {
     const systemPromptAppend =
       systemPromptParts.length > 0 ? systemPromptParts.join('\n\n') : undefined;
 
+    if (handoffMeta.isProviderSwitch) {
+      await driver.closeSession(session.id).catch(() => undefined);
+    }
+
+    const canBuildConversationHandoff =
+      handoffMeta.hasPriorHistory && !pendingHandoff && !isCompactCommand;
+    const buildHandoffNow = (): string | undefined => {
+      const built = buildConversationHandoff({
+        session,
+        turns: handoffMeta.priorTurns,
+        targetModel: turnModel,
+        targetContextWindow: contextWindowSize(),
+        isTargetOpenAiModel: handoffMeta.targetBackend === 'openai-compatible',
+        compactionSettings: this.getEffectiveCompactionSettings(),
+        reason: handoffMeta.handoffReason,
+        fromModel: handoffMeta.fromModel,
+        systemPromptAppendChars: systemPromptAppend?.length ?? 0,
+        incomingPromptTokens: handoffMeta.incomingTokens,
+        activeSubagentSummary: this.options?.getActiveSubagentSummary?.(session.id),
+      });
+      return built?.text;
+    };
+    // Build eagerly when we already know a fresh ACP session will open (`!cliConversationId`, e.g.
+    // provider switch, partial fork, or rewind), and pass a lazy builder when resuming so normal
+    // same-backend continuations pay zero overhead unless `session/resume` falls back to `session/new`.
+    const eagerConversationHandoff =
+      canBuildConversationHandoff && !session.cliConversationId ? buildHandoffNow() : undefined;
+    const lazyConversationHandoff =
+      canBuildConversationHandoff && session.cliConversationId ? buildHandoffNow : undefined;
+
     await driver.sendPrompt(
       {
         sessionId: session.id,
@@ -2329,6 +2530,8 @@ export class SessionManager {
         mode: session.mode,
         cliConversationId: session.cliConversationId,
         ...(systemPromptAppend ? { systemPromptAppend } : {}),
+        ...(eagerConversationHandoff ? { conversationHandoff: eagerConversationHandoff } : {}),
+        ...(lazyConversationHandoff ? { getConversationHandoff: lazyConversationHandoff } : {}),
         ...(images && images.length > 0 ? { images } : {}),
         ...(quotes && quotes.length > 0 ? { quotes } : {}),
         ...(session.additionalDirectories && session.additionalDirectories.length > 0
@@ -2341,7 +2544,14 @@ export class SessionManager {
         onInit: (info) => {
           if (info.cliConversationId && info.cliConversationId !== session.cliConversationId) {
             session.cliConversationId = info.cliConversationId;
+            session.cliConversationBackend = handoffMeta.targetBackend;
             this.emitPatch(session, { cliConversationId: session.cliConversationId });
+          } else if (
+            info.cliConversationId &&
+            session.cliConversationBackend !== handoffMeta.targetBackend
+          ) {
+            session.cliConversationBackend = handoffMeta.targetBackend;
+            this.scheduleSave(session.id);
           }
         },
         onTextDelta: (delta) => {
@@ -2524,6 +2734,7 @@ export class SessionManager {
           const prevCliConvId = session.cliConversationId;
           if (result.cliConversationId) {
             session.cliConversationId = result.cliConversationId;
+            session.cliConversationBackend = handoffMeta.targetBackend;
           }
           if (!assistantTurn.content && result.response) {
             assistantTurn.content = result.response;
@@ -2569,6 +2780,9 @@ export class SessionManager {
           }
           if (pendingHandoff && result.status === 'done') {
             this.pendingHandoffBySession.delete(session.id);
+          }
+          if (result.status === 'done') {
+            this.pendingHandoffReasonBySession.delete(session.id);
           }
           assistantTurn.status = result.status;
           assistantTurn.error = result.error;

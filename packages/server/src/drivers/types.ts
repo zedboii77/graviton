@@ -26,6 +26,18 @@ export interface DriverSessionConfig {
    * The driver sends it only when the runtime advertises support; prompts are never modified.
    */
   systemPromptAppend?: string;
+  /**
+   * Context-budgeted prior conversation transcript injected once into the first `session/prompt`
+   * when the driver opens a fresh ACP conversation (`session/new`) for an existing session
+   * (e.g. cross-provider switch, partial fork, rewind, or `session/resume` fallback).
+   * Kept in conversation history (not the immutable system prompt) so future `/compact` works normally.
+   */
+  conversationHandoff?: string;
+  /**
+   * Lazy counterpart to `conversationHandoff` when `cliConversationId` is set, invoked only if
+   * `session/resume`/`session/load` falls back to `session/new` or on a `-32002` retry.
+   */
+  getConversationHandoff?: () => string | undefined;
   images?: ImageAttachment[];
   quotes?: QuoteContext[];
   /** Extra directories granted to the ACP session via `additionalDirectories` (1.5.16+). */

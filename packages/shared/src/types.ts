@@ -761,9 +761,13 @@ export interface MessageTurn {
 
 export type SessionStatus = 'idle' | 'running' | 'compacting' | 'waiting_permission' | 'error';
 
+export type SessionBackend = 'primary' | 'openai-compatible';
+
 export interface Session {
   id: string;
   cliConversationId?: string;
+  /** Backend owning `cliConversationId` so switching providers triggers a safe full-context handoff. */
+  cliConversationBackend?: SessionBackend;
   workspaceId: string;
   cwd: string;
   title: string;

@@ -107,6 +107,8 @@ interface AcpSessionSlot {
   availableModes: string[];
   configOptions: AcpConfigOptionEntry[];
   sessionModels?: AcpSessionNewResult['models'];
+  /** True when this slot opened a fresh ACP conversation via `session/new` and has not yet sent its first prompt. */
+  createdFreshSession?: boolean;
   initialized: boolean;
   closed: boolean;
   signInRequired?: boolean;
@@ -1016,7 +1018,7 @@ export class AcpCliDriver implements CliDriver {
         return existing;
       }
       // Provider changed between primary account and OpenAI-compatible bridge: recycle slot cleanly.
-      await this.closeSession(config.sessionId);
+      await this.closeSlot(config.sessionId, existing);
     }
 
     const configIssue = agyAuthConfigIssue(auth);
@@ -1124,7 +1126,9 @@ export class AcpCliDriver implements CliDriver {
         );
       }
       slot.pending.clear();
-      this.slots.delete(config.sessionId);
+      if (this.slots.get(config.sessionId) === slot) {
+        this.slots.delete(config.sessionId);
+      }
     });
 
     proc.on('error', (err) => {
@@ -1199,6 +1203,7 @@ export class AcpCliDriver implements CliDriver {
     if (!sessionResult && !slot.acpSessionId) {
       sessionResult = (await this.sendRpc(slot, 'session/new', newSessionParams)) as AcpSessionNewResult;
       slot.acpSessionId = sessionResult.sessionId;
+      slot.createdFreshSession = true;
     }
 
     if (Array.isArray(sessionResult?.modes?.availableModes)) {
@@ -1251,7 +1256,7 @@ export class AcpCliDriver implements CliDriver {
       if (nextUsesOpenAi !== slot.usesOpenAiBridge) {
         // Switching between primary Google/Antigravity account and OpenAI bridge requires recycling
         // the ACP process so the next turn launches with the right profile & bridge environment.
-        await this.closeSession(sessionId);
+        await this.closeSlot(sessionId, slot);
         return;
       }
       slot.currentModel = patch.model;
@@ -1736,8 +1741,17 @@ export class AcpCliDriver implements CliDriver {
     prompt: string,
     attachments: string[] | undefined,
     supportsEmbeddedContext: boolean,
+    conversationHandoff?: string,
   ): Array<Record<string, unknown>> {
-    const blocks: Array<Record<string, unknown>> = [{ type: 'text', text: prompt }];
+    const blocks: Array<Record<string, unknown>> = [];
+    const isSlashPrompt = prompt.trimStart().startsWith('/');
+    if (conversationHandoff && !isSlashPrompt) {
+      blocks.push({ type: 'text', text: conversationHandoff });
+    }
+    blocks.push({ type: 'text', text: prompt });
+    if (conversationHandoff && isSlashPrompt) {
+      blocks.push({ type: 'text', text: conversationHandoff });
+    }
     if (config.quotes && config.quotes.length > 0) {
       for (const q of config.quotes) {
         if (supportsEmbeddedContext && q.kind === 'file' && q.filePath) {
@@ -1824,11 +1838,18 @@ export class AcpCliDriver implements CliDriver {
 
         const supportsEmbeddedContext =
           slot.initResult?.agentCapabilities?.promptCapabilities?.embeddedContext === true;
+        let conversationHandoff: string | undefined;
+        if (slot.createdFreshSession) {
+          slot.createdFreshSession = false;
+          conversationHandoff =
+            promptConfig.conversationHandoff ?? promptConfig.getConversationHandoff?.();
+        }
         const blocks = this.buildPromptBlocks(
           promptConfig,
           prompt,
           attachments,
           supportsEmbeddedContext,
+          conversationHandoff,
         );
 
         const result = (await this.sendRpc(slot, 'session/prompt', {
@@ -2131,10 +2152,19 @@ export class AcpCliDriver implements CliDriver {
   }
 
   async closeSession(sessionId: string): Promise<void> {
-    this.options.onSessionClosed?.(sessionId);
     const slot = this.slots.get(sessionId);
-    if (!slot) return;
-    this.slots.delete(sessionId);
+    if (!slot) {
+      this.options.onSessionClosed?.(sessionId);
+      return;
+    }
+    await this.closeSlot(sessionId, slot);
+  }
+
+  private async closeSlot(sessionId: string, slot: AcpSessionSlot): Promise<void> {
+    if (this.slots.get(sessionId) === slot) {
+      this.slots.delete(sessionId);
+      this.options.onSessionClosed?.(sessionId);
+    }
     if (slot.closing) return;
     slot.closing = true;
     slot.activeCallbacks = undefined;
