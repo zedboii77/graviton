@@ -1,10 +1,10 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { X } from 'lucide-react';
 import type { RuntimeStatus } from '@graviton/shared';
 import '../styles/runtime-notice.css';
 
 /** Quiet inline notice shown just above the composer when agy is missing. */
-export function RuntimeNotice({
+export const RuntimeNotice = memo(function RuntimeNotice({
   runtime,
   onOpenSettings,
 }: {
@@ -36,4 +36,4 @@ export function RuntimeNotice({
       </div>
     </div>
   );
-}
+});

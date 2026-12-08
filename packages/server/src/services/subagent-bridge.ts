@@ -886,6 +886,7 @@ export class WorktreeManager {
 interface ManagedWorker {
   id: string;
   slotId: string;
+  cliConversationId?: string;
   parentSessionId: string;
   parentTurnId?: string;
   parentCwd: string;
@@ -958,6 +959,7 @@ interface ParentSwarmState {
   disposing?: boolean;
   /** Pending debounced persistence timer. */
   persistTimer?: NodeJS.Timeout;
+  persistScheduledAt?: number;
 }
 
 /** Persisted worker metadata (compact, no live driver slots). */
@@ -1181,11 +1183,51 @@ function describeToolStep(tool: ToolCallItem): string {
   return detail.length > 96 ? `${detail.slice(0, 95)}…` : detail;
 }
 
+const SWARM_PERSIST_STREAMING_MS = 2_500;
+const SWARM_PERSISTED_TOOL_OUTPUT_MAX_CHARS = 2_048;
+const SWARM_PERSISTED_TOOL_DIFF_MAX_CHARS = 4_096;
+const SWARM_MAX_MISSING_STATE_CACHE = 256;
+const SWARM_MAX_IN_MEMORY_TURNS = 24;
+const SWARM_MAX_IN_MEMORY_TOOLS_PER_TURN = 80;
+
+function compactPersistedToolCall(tc: ToolCallItem): ToolCallItem {
+  const out: ToolCallItem = { ...tc };
+  if (out.output && out.output.length > SWARM_PERSISTED_TOOL_OUTPUT_MAX_CHARS) {
+    out.output = `${out.output.slice(0, SWARM_PERSISTED_TOOL_OUTPUT_MAX_CHARS)}\n… [truncated]`;
+    out.hasOutput = true;
+  }
+  if (out.diff && out.diff.length > SWARM_PERSISTED_TOOL_DIFF_MAX_CHARS) {
+    out.diff = `${out.diff.slice(0, SWARM_PERSISTED_TOOL_DIFF_MAX_CHARS)}\n… [truncated]`;
+    out.hasDiff = true;
+  }
+  if (out.parameters) {
+    const keys = Object.keys(out.parameters);
+    if (keys.length > 0) {
+      let compact: Record<string, unknown> | undefined;
+      for (const k of ['CommandLine', 'command', 'cmd', 'Path', 'TargetFile', 'filePath', 'path', 'Query', 'query', 'pattern']) {
+        const v = out.parameters[k];
+        if (typeof v === 'string' && v.length <= 256) {
+          if (!compact) compact = {};
+          compact[k] = v;
+        }
+      }
+      out.parameters = compact;
+      out.hasParameters = true;
+    }
+  }
+  return out;
+}
+
 function appendBoundedString(current: string, chunk: string, maxChars: number): string {
   if (!chunk) return current;
   const next = current + chunk;
-  if (next.length <= maxChars) return next;
+  // Compact lazily past 1.25x maxChars to avoid allocating + slicing 48 KB on every streamed token.
+  if (next.length <= Math.ceil(maxChars * 1.25)) return next;
   return next.slice(next.length - maxChars);
+}
+
+function clampBoundedString(value: string, maxChars: number): string {
+  return value.length <= maxChars ? value : value.slice(value.length - maxChars);
 }
 
 export class SubagentBridgeService {
@@ -1230,6 +1272,21 @@ export class SubagentBridgeService {
    * Load persisted `/cswarm` board + worker metadata for a parent session.
    * Synchronous so the many `listForSession` / `handleBoard` call sites stay sync.
    */
+  private markMissingStateFile(parentSessionId: string): void {
+    this.missingStateFiles.add(parentSessionId);
+    if (this.missingStateFiles.size > SWARM_MAX_MISSING_STATE_CACHE) {
+      const oldest = this.missingStateFiles.values().next().value;
+      if (oldest !== undefined) this.missingStateFiles.delete(oldest);
+    }
+  }
+
+  private async releaseWorkerSlot(worker: ManagedWorker): Promise<void> {
+    const driver = this.options.getDriver();
+    await driver.closeSession(worker.slotId).catch(() => undefined);
+    this.options.clearSessionTarget(worker.slotId);
+    this.bySlotId.delete(worker.slotId);
+  }
+
   private hydrateParent(parentSessionId: string, state: ParentSwarmState): void {
     if (state.hydrated) return;
     state.hydrated = true;
@@ -1240,7 +1297,7 @@ export class SubagentBridgeService {
     try {
       raw = readFileSync(file, 'utf8');
     } catch {
-      this.missingStateFiles.add(parentSessionId);
+      this.markMissingStateFile(parentSessionId);
       return;
     }
 
@@ -1388,17 +1445,23 @@ export class SubagentBridgeService {
     this.getOrCreateParent(parentSessionId);
   }
 
-  private schedulePersist(parentSessionId: string): void {
+  private schedulePersist(parentSessionId: string, delayMs = SWARM_PERSIST_DEBOUNCE_MS): void {
     if (this.disposed) return;
     const parent = this.parents.get(parentSessionId);
     if (!parent) return;
-    // Throttle (not trailing-only debounce): a pending timer is never pushed back, so a busy
-    // worker streaming progress still checkpoints within `SWARM_PERSIST_DEBOUNCE_MS`.
-    if (parent.persistTimer) return;
+    const targetAt = Date.now() + delayMs;
+    // Keep an earlier timer if one is already scheduled sooner; shorten a slow streaming timer on state transitions.
+    if (parent.persistTimer && (parent.persistScheduledAt ?? Infinity) <= targetAt) return;
+    if (parent.persistTimer) {
+      clearTimeout(parent.persistTimer);
+      parent.persistTimer = undefined;
+    }
+    parent.persistScheduledAt = targetAt;
     const timer = setTimeout(() => {
       parent.persistTimer = undefined;
+      parent.persistScheduledAt = undefined;
       void this.persistParentNow(parentSessionId);
-    }, SWARM_PERSIST_DEBOUNCE_MS);
+    }, delayMs);
     timer.unref?.();
     parent.persistTimer = timer;
   }
@@ -1408,7 +1471,12 @@ export class SubagentBridgeService {
     const prev = this.persistChains.get(parentSessionId) ?? Promise.resolve();
     const next = prev
       .then(() => this.writePersistedState(parentSessionId))
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.persistChains.get(parentSessionId) === next) {
+          this.persistChains.delete(parentSessionId);
+        }
+      });
     this.persistChains.set(parentSessionId, next);
     return next;
   }
@@ -1460,7 +1528,7 @@ export class SubagentBridgeService {
         prompt: t.prompt.slice(0, 4_000),
         response: t.response.slice(0, 8_000),
         ...(t.thinking ? { thinking: t.thinking.slice(0, 2_000) } : {}),
-        toolCalls: t.toolCalls.slice(0, 40).map((tc) => ({ ...tc })),
+        toolCalls: t.toolCalls.slice(-40).map(compactPersistedToolCall),
         startedAt: t.startedAt,
         ...(t.finishedAt !== undefined ? { finishedAt: t.finishedAt } : {}),
         status: t.status === 'running' ? 'canceled' : t.status,
@@ -1511,8 +1579,9 @@ export class SubagentBridgeService {
     if (parent?.persistTimer) {
       clearTimeout(parent.persistTimer);
       parent.persistTimer = undefined;
+      parent.persistScheduledAt = undefined;
     }
-    this.missingStateFiles.add(parentSessionId);
+    this.missingStateFiles.delete(parentSessionId);
     await fs.rm(this.statePath(parentSessionId), { force: true }).catch(() => undefined);
   }
 
@@ -1770,9 +1839,12 @@ export class SubagentBridgeService {
     };
   }
 
-  private emitWorkerUpdate(w: ManagedWorker): void {
+  private emitWorkerUpdate(w: ManagedWorker, opts?: { streaming?: boolean }): void {
     this.options.onSubagentUpdate(w.parentSessionId, w.parentTurnId, this.toActivity(w));
-    this.schedulePersist(w.parentSessionId);
+    this.schedulePersist(
+      w.parentSessionId,
+      opts?.streaming ? SWARM_PERSIST_STREAMING_MS : SWARM_PERSIST_DEBOUNCE_MS,
+    );
   }
 
   /** Append a board entry with a monotonic `seq` and bounded history. */
@@ -2062,18 +2134,24 @@ export class SubagentBridgeService {
             model: driverModelId,
             effort: worker.effort ?? 'medium',
             mode: parentMode,
+            ...(worker.cliConversationId ? { cliConversationId: worker.cliConversationId } : {}),
             ...(systemPromptAppend ? { systemPromptAppend } : {}),
           },
           prompt,
           undefined,
           {
+            onInit: (info) => {
+              if (info.cliConversationId) {
+                worker.cliConversationId = info.cliConversationId;
+              }
+            },
             onTextDelta: (delta) => {
               turn.response = appendBoundedString(turn.response, delta, SUBAGENT_MAX_RESPONSE_CHARS);
               const now = Date.now();
               if (!worker.killed && worker.status === 'running' && now - worker.lastProgressEmitAt > 600) {
                 worker.currentStep = 'Writing response…';
                 worker.lastProgressEmitAt = now;
-                this.emitWorkerUpdate(worker);
+                this.emitWorkerUpdate(worker, { streaming: true });
               }
             },
             onThinkingDelta: (delta) => {
@@ -2086,7 +2164,7 @@ export class SubagentBridgeService {
               if (!worker.killed && worker.status === 'running' && now - worker.lastProgressEmitAt > 800) {
                 worker.currentStep = 'Reasoning…';
                 worker.lastProgressEmitAt = now;
-                this.emitWorkerUpdate(worker);
+                this.emitWorkerUpdate(worker, { streaming: true });
               }
             },
             onContextUsage: (ctx) => {
@@ -2119,6 +2197,9 @@ export class SubagentBridgeService {
                 turn.toolCalls[idx] = { ...tool, startedAt: turn.toolCalls[idx]!.startedAt };
               } else {
                 turn.toolCalls.push(tool);
+                if (turn.toolCalls.length > SWARM_MAX_IN_MEMORY_TOOLS_PER_TURN) {
+                  turn.toolCalls.splice(0, turn.toolCalls.length - SWARM_MAX_IN_MEMORY_TOOLS_PER_TURN);
+                }
                 worker.toolCallCount += 1;
               }
               if (!worker.killed) {
@@ -2130,7 +2211,7 @@ export class SubagentBridgeService {
                   now - worker.lastProgressEmitAt > 300
                 ) {
                   worker.lastProgressEmitAt = now;
-                  this.emitWorkerUpdate(worker);
+                  this.emitWorkerUpdate(worker, { streaming: tool.status === 'running' });
                 }
               }
             },
@@ -2162,8 +2243,23 @@ export class SubagentBridgeService {
               }
             },
             onTurnComplete: (result) => {
+              if (result.cliConversationId) {
+                worker.cliConversationId = result.cliConversationId;
+              }
               if (!turn.response && result.response) {
                 turn.response = result.response.slice(0, SUBAGENT_MAX_RESPONSE_CHARS);
+              } else {
+                turn.response = clampBoundedString(turn.response, SUBAGENT_MAX_RESPONSE_CHARS);
+              }
+              if (turn.thinking) {
+                turn.thinking = clampBoundedString(turn.thinking, SUBAGENT_MAX_THINKING_CHARS);
+              }
+              // Compact older tool payloads and bound retained in-memory turns
+              turn.toolCalls = turn.toolCalls.map(compactPersistedToolCall);
+              if (worker.turns.length > SWARM_MAX_IN_MEMORY_TURNS) {
+                const dropped = worker.turns.length - SWARM_MAX_IN_MEMORY_TURNS;
+                worker.turns.splice(0, dropped);
+                worker.lastCollectedTurn = Math.max(0, worker.lastCollectedTurn - dropped);
               }
               turn.status = result.status;
               turn.error = result.error;
@@ -2362,11 +2458,15 @@ export class SubagentBridgeService {
             worker.status = 'canceled';
             worker.finishedAt = Date.now();
             worker.summary = 'Canceled';
+            // Release driver slot so canceled worker processes don't leak in RAM
+            await this.releaseWorkerSlot(worker);
           } else {
             worker.status = 'error';
             worker.error = turn.error || 'Worker turn failed';
             worker.finishedAt = Date.now();
             worker.summary = summarizeTextLine(worker.error) ?? 'Error';
+            // Release driver slot so errored worker processes don't leak in RAM
+            await this.releaseWorkerSlot(worker);
           }
           this.emitWorkerUpdate(worker);
         }
@@ -2738,10 +2838,15 @@ export class SubagentBridgeService {
       throw err;
     }
 
-    // Register & launch all workers in parallel
+    // Register & launch all workers in parallel (close any displaced non-killed slot first)
     for (let i = 0; i < createdWorkers.length; i += 1) {
       const worker = createdWorkers[i]!;
       const brief = validated[i]!.spec.brief;
+      const prev = parent.byName.get(worker.name);
+      if (prev && !prev.killed) {
+        prev.killed = true;
+        void this.releaseWorkerSlot(prev);
+      }
       parent.byName.set(worker.name, worker);
       parent.byId.set(worker.id, worker);
       this.pushBoardEntry(parent, {
@@ -2996,10 +3101,18 @@ export class SubagentBridgeService {
         const driver = this.options.getDriver();
         await driver.cancelTurn(worker.slotId).catch(() => undefined);
         if (prevTurn) {
-          await Promise.race([
-            prevTurn.catch(() => undefined),
-            new Promise((r) => setTimeout(r, 5_000)),
-          ]);
+          let steerTimer: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([
+              prevTurn.catch(() => undefined),
+              new Promise<void>((r) => {
+                steerTimer = setTimeout(r, 5_000);
+                steerTimer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (steerTimer) clearTimeout(steerTimer);
+          }
         }
       } finally {
         worker.steering = false;
@@ -3185,10 +3298,18 @@ export class SubagentBridgeService {
     // Wait briefly for the canceled turn's async teardown to release any file handles inside the worktree
     // before running `git worktree remove` and `git branch -D`.
     if (pendingTurn && removeWorktree) {
-      await Promise.race([
-        pendingTurn.catch(() => undefined),
-        new Promise((r) => setTimeout(r, 2_500)),
-      ]);
+      let killWaitTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          pendingTurn.catch(() => undefined),
+          new Promise<void>((r) => {
+            killWaitTimer = setTimeout(r, 2_500);
+            killWaitTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (killWaitTimer) clearTimeout(killWaitTimer);
+      }
     }
 
     let removedWorktree = false;
@@ -3236,7 +3357,7 @@ export class SubagentBridgeService {
     }
 
     if (name === 'all') {
-      const targets = [...parent.byName.values()];
+      const targets = [...parent.byId.values()].filter((w) => !w.killed);
       const killed = await Promise.all(
         targets.map((w) => this.killSingleWorker(parent, w, removeWorktree, deleteBranch)),
       );
@@ -3709,7 +3830,7 @@ export class SubagentBridgeService {
     this.ensureParentHydrated(parentSessionId);
     const parent = this.parents.get(parentSessionId);
     if (!parent) return [];
-    const targets = [...parent.byName.values()].filter((w) => !w.killed);
+    const targets = [...parent.byId.values()].filter((w) => !w.killed);
     await Promise.all(
       targets.map((w) =>
         this.killSingleWorker(
@@ -3728,7 +3849,7 @@ export class SubagentBridgeService {
     if (!parent) return;
     const driver = this.options.getDriver();
     if (!driver.updateSessionConfig) return;
-    const activeWorkers = [...parent.byName.values()].filter((w) => !w.killed);
+    const activeWorkers = [...parent.byId.values()].filter((w) => !w.killed);
     await Promise.all(
       activeWorkers.map((w) =>
         driver.updateSessionConfig?.(w.slotId, { mode })?.catch(() => undefined),
@@ -3742,7 +3863,7 @@ export class SubagentBridgeService {
     if (!parent) return;
 
     const driver = this.options.getDriver();
-    const runningWorkers = [...parent.byName.values()].filter((w) => Boolean(w.activeTurnPromise));
+    const runningWorkers = [...parent.byId.values()].filter((w) => Boolean(w.activeTurnPromise));
 
     // Synchronously transition running workers and unblock waiters before awaiting ACP cancel RPCs,
     // so subagent_wait deterministically receives { canceled: true, stillRunning: [] } immediately.
@@ -3762,7 +3883,10 @@ export class SubagentBridgeService {
     }
 
     await Promise.all(
-      runningWorkers.map((w) => driver.cancelTurn(w.slotId).catch(() => undefined)),
+      runningWorkers.map(async (w) => {
+        await driver.cancelTurn(w.slotId).catch(() => undefined);
+        await this.releaseWorkerSlot(w);
+      }),
     );
   }
 
@@ -3785,15 +3909,18 @@ export class SubagentBridgeService {
 
     const autoCleanup = this.options.getConfig().autoCleanup;
     await Promise.all(
-      [...parent.byName.values()].map((w) =>
-        this.killSingleWorker(parent, w, autoCleanup, false).catch(() => undefined),
-      ),
+      [...parent.byId.values()]
+        .filter((w) => !w.killed)
+        .map((w) =>
+          this.killSingleWorker(parent, w, autoCleanup, false).catch(() => undefined),
+        ),
     );
 
     this.parents.delete(parentSessionId);
     if (parent.persistTimer) {
       clearTimeout(parent.persistTimer);
       parent.persistTimer = undefined;
+      parent.persistScheduledAt = undefined;
     }
   }
 
@@ -3842,6 +3969,7 @@ export class SubagentMcpBridge {
     if (!this.server) return;
     const srv = this.server;
     this.server = undefined;
+    srv.closeAllConnections?.();
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 
@@ -3899,6 +4027,7 @@ export class SubagentMcpBridge {
       total += b.length;
       if (total > 512 * 1024) {
         this.sendJson(res, 413, { error: 'Request body too large.' });
+        req.destroy();
         return;
       }
       chunks.push(b);

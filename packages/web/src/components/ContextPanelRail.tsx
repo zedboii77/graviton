@@ -1,3 +1,4 @@
+import React, { memo } from 'react';
 import {
   BookMarked,
   FileCode2,
@@ -57,7 +58,7 @@ function ContextBadge({ pct, live }: { pct: number; live: boolean }) {
   );
 }
 
-export function ContextPanelRail({
+export const ContextPanelRail = memo(function ContextPanelRail({
   activeSurface,
   onToggleSurface,
   onOpenShortcuts,
@@ -126,4 +127,4 @@ export function ContextPanelRail({
       </div>
     </aside>
   );
-}
+});

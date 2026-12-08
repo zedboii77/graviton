@@ -67,6 +67,39 @@ const CLOSE_RPC_UNADVERTISED_TIMEOUT_MS = 400;
 const CANCEL_SETTLE_TIMEOUT_MS = 2_000;
 const LOGOUT_RPC_TIMEOUT_MS = 5_000;
 const FORK_RPC_TIMEOUT_MS = 10_000;
+const DEFAULT_IDLE_SLOT_TIMEOUT_MS = 10 * 60 * 1_000;
+const DEFAULT_MAX_IDLE_SLOTS = 4;
+const IDLE_SWEEP_INTERVAL_MS = 60_000;
+const PROCESS_TERM_WAIT_MS = 500;
+const PROCESS_KILL_ESCALATION_MS = 1_200;
+
+function pickSessionHooks(
+  callbacks: DriverCallbacks,
+): Pick<DriverCallbacks, 'onModeUpdate' | 'onAvailableCommands' | 'onTitleUpdate' | 'onContextUsage'> {
+  return {
+    ...(callbacks.onModeUpdate ? { onModeUpdate: callbacks.onModeUpdate } : {}),
+    ...(callbacks.onAvailableCommands ? { onAvailableCommands: callbacks.onAvailableCommands } : {}),
+    ...(callbacks.onTitleUpdate ? { onTitleUpdate: callbacks.onTitleUpdate } : {}),
+    ...(callbacks.onContextUsage ? { onContextUsage: callbacks.onContextUsage } : {}),
+  };
+}
+
+function scheduleSigkillEscalation(proc: ChildProcessWithoutNullStreams): void {
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  const killTimer = setTimeout(() => {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // already exited
+      }
+    }
+  }, PROCESS_KILL_ESCALATION_MS);
+  killTimer.unref?.();
+  const clear = () => clearTimeout(killTimer);
+  proc.once('exit', clear);
+  proc.once('close', clear);
+}
 
 export interface AcpRpcError extends Error {
   code?: number;
@@ -85,6 +118,7 @@ interface PendingRpc {
 
 interface AcpSessionSlot {
   proc: ChildProcessWithoutNullStreams;
+  rl?: readline.Interface;
   acpSessionId?: string;
   initResult?: AcpInitializeResult;
   cwd: string;
@@ -112,6 +146,7 @@ interface AcpSessionSlot {
   initialized: boolean;
   closed: boolean;
   signInRequired?: boolean;
+  lastActivityAt: number;
 }
 
 export interface AcpDriverOptions {
@@ -146,6 +181,10 @@ export interface AcpDriverOptions {
     args: string[];
     env: Array<{ name: string; value: string }>;
   }>;
+  /** Idle timeout (ms) after which inactive ACP slots are closed to reclaim RAM (0 disables). */
+  idleSlotTimeoutMs?: number;
+  /** Maximum number of warm idle ACP slots kept alive simultaneously (default: 4; <= 0 disables cap). */
+  maxIdleSlots?: number;
 }
 
 export function mapAntigravitySessionMode(
@@ -925,11 +964,81 @@ function extractTextFromAcpContent(content: unknown): string {
  */
 export class AcpCliDriver implements CliDriver {
   private readonly slots = new Map<string, AcpSessionSlot>();
+  private readonly initInFlight = new Map<string, Promise<AcpSessionSlot>>();
+  private readonly idleSlotTimeoutMs: number;
+  private readonly maxIdleSlots: number;
+  private idleSweepTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly agyBin: string,
     private readonly options: AcpDriverOptions,
-  ) {}
+  ) {
+    this.idleSlotTimeoutMs =
+      options.idleSlotTimeoutMs !== undefined
+        ? Math.max(0, options.idleSlotTimeoutMs)
+        : DEFAULT_IDLE_SLOT_TIMEOUT_MS;
+    this.maxIdleSlots =
+      options.maxIdleSlots !== undefined ? options.maxIdleSlots : DEFAULT_MAX_IDLE_SLOTS;
+  }
+
+  getActiveSlotCount(): number {
+    return this.slots.size;
+  }
+
+  private ensureIdleSweepTimer(): void {
+    if (this.idleSlotTimeoutMs <= 0 || this.idleSweepTimer) return;
+    const intervalMs = Math.max(100, Math.min(IDLE_SWEEP_INTERVAL_MS, Math.floor(this.idleSlotTimeoutMs / 2) || 100));
+    this.idleSweepTimer = setInterval(() => {
+      void this.sweepIdleSlots();
+    }, intervalMs);
+    this.idleSweepTimer.unref?.();
+  }
+
+  private stopIdleSweepTimerIfEmpty(): void {
+    if (this.slots.size === 0 && this.idleSweepTimer) {
+      clearInterval(this.idleSweepTimer);
+      this.idleSweepTimer = undefined;
+    }
+  }
+
+  private async sweepIdleSlots(): Promise<void> {
+    if (this.idleSlotTimeoutMs <= 0) return;
+    const now = Date.now();
+    const toClose: Array<[string, AcpSessionSlot]> = [];
+    for (const [sessionId, slot] of this.slots) {
+      if (slot.closed || slot.closing || slot.activeTurnPromise) continue;
+      if (now - slot.lastActivityAt >= this.idleSlotTimeoutMs) {
+        toClose.push([sessionId, slot]);
+      }
+    }
+    if (toClose.length > 0) {
+      await Promise.all(toClose.map(([id, slot]) => this.closeSlot(id, slot)));
+    }
+    this.stopIdleSweepTimerIfEmpty();
+  }
+
+  private evictExcessIdleSlots(keepSessionId?: string): void {
+    if (this.maxIdleSlots <= 0) return;
+    const idleEntries: Array<[string, AcpSessionSlot]> = [];
+    for (const [sessionId, slot] of this.slots) {
+      if (sessionId === keepSessionId) continue;
+      if (slot.closed || slot.closing || slot.activeTurnPromise) continue;
+      idleEntries.push([sessionId, slot]);
+    }
+    // Keep up to `maxIdleSlots` total idle slots (including `keepSessionId` if it is currently idle).
+    const keepSlot = keepSessionId ? this.slots.get(keepSessionId) : undefined;
+    const keepCountsAsIdle = Boolean(
+      keepSlot && !keepSlot.closed && !keepSlot.closing && !keepSlot.activeTurnPromise,
+    );
+    const allowedOthers = Math.max(0, this.maxIdleSlots - (keepCountsAsIdle ? 1 : 0));
+    if (idleEntries.length <= allowedOthers) return;
+    idleEntries.sort((a, b) => a[1].lastActivityAt - b[1].lastActivityAt);
+    const excess = idleEntries.length - allowedOthers;
+    for (let i = 0; i < excess; i += 1) {
+      const [id, slot] = idleEntries[i];
+      void this.closeSlot(id, slot);
+    }
+  }
 
   private currentAuth(): AgyAuthConfig {
     return this.options.getAuth ? this.options.getAuth() : PERSONAL_AUTH;
@@ -966,6 +1075,7 @@ export class AcpCliDriver implements CliDriver {
     slot: AcpSessionSlot,
     method: string,
     params?: Record<string, unknown>,
+    timeoutMs?: number,
   ): Promise<unknown> {
     if (slot.closed) {
       return Promise.reject(new Error('ACP session process is closed'));
@@ -974,13 +1084,45 @@ export class AcpCliDriver implements CliDriver {
     const req: JsonRpcRequest = { jsonrpc: '2.0', id, method, ...(params ? { params } : {}) };
     const line = JSON.stringify(req);
     return new Promise((resolve, reject) => {
-      slot.pending.set(id, { resolve, reject });
-      slot.proc.stdin.write(`${line}\n`, (err) => {
-        if (err) {
-          slot.pending.delete(id);
-          reject(err);
+      let timer: NodeJS.Timeout | undefined;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
         }
+      };
+      if (timeoutMs && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          timer = undefined;
+          if (slot.pending.delete(id)) {
+            reject(new Error(`${method} timed out`));
+          }
+        }, timeoutMs);
+        timer.unref?.();
+      }
+      slot.pending.set(id, {
+        resolve: (value) => {
+          cleanup();
+          resolve(value);
+        },
+        reject: (err) => {
+          cleanup();
+          reject(err);
+        },
       });
+      try {
+        slot.proc.stdin.write(`${line}\n`, (err) => {
+          if (err && slot.pending.delete(id)) {
+            cleanup();
+            reject(err);
+          }
+        });
+      } catch (err) {
+        if (slot.pending.delete(id)) {
+          cleanup();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
     });
   }
 
@@ -989,10 +1131,14 @@ export class AcpCliDriver implements CliDriver {
     method: string,
     params?: Record<string, unknown>,
   ): void {
-    if (slot.closed) return;
+    if (slot.closed || slot.proc.stdin.destroyed || !slot.proc.stdin.writable) return;
     const msg = { jsonrpc: '2.0' as const, method, ...(params ? { params } : {}) };
     const line = JSON.stringify(msg);
-    slot.proc.stdin.write(`${line}\n`);
+    try {
+      slot.proc.stdin.write(`${line}\n`, () => {});
+    } catch {
+      // ignore EPIPE on closing process
+    }
   }
 
   private sendResponse(
@@ -1001,26 +1147,57 @@ export class AcpCliDriver implements CliDriver {
     result?: unknown,
     error?: { code: number; message: string },
   ): void {
-    if (slot.closed) return;
+    if (slot.closed || slot.proc.stdin.destroyed || !slot.proc.stdin.writable) return;
     const msg = error
       ? { jsonrpc: '2.0' as const, id, error }
       : { jsonrpc: '2.0' as const, id, result: result ?? {} };
     const line = JSON.stringify(msg);
-    slot.proc.stdin.write(`${line}\n`);
+    try {
+      slot.proc.stdin.write(`${line}\n`, () => {});
+    } catch {
+      // ignore EPIPE on closing process
+    }
   }
 
   private async ensureSlot(config: DriverSessionConfig, callbacks: DriverCallbacks): Promise<AcpSessionSlot> {
+    const inflight = this.initInFlight.get(config.sessionId);
+    if (inflight) {
+      await inflight.catch(() => undefined);
+    }
+
     const { baseAuth, auth, usesOpenAiBridge } = this.resolveSessionAuth(config.model);
     const existing = this.slots.get(config.sessionId);
     if (existing && !existing.closed) {
       if (existing.usesOpenAiBridge === usesOpenAiBridge) {
-        existing.sessionHooks = callbacks;
+        existing.sessionHooks = pickSessionHooks(callbacks);
+        existing.lastActivityAt = Date.now();
         return existing;
       }
       // Provider changed between primary account and OpenAI-compatible bridge: recycle slot cleanly.
       await this.closeSlot(config.sessionId, existing);
     }
 
+    const createPromise = this.spawnAndInitSlot(config, callbacks, baseAuth, auth, usesOpenAiBridge);
+    this.initInFlight.set(config.sessionId, createPromise);
+    try {
+      const slot = await createPromise;
+      this.ensureIdleSweepTimer();
+      this.evictExcessIdleSlots(config.sessionId);
+      return slot;
+    } finally {
+      if (this.initInFlight.get(config.sessionId) === createPromise) {
+        this.initInFlight.delete(config.sessionId);
+      }
+    }
+  }
+
+  private async spawnAndInitSlot(
+    config: DriverSessionConfig,
+    callbacks: DriverCallbacks,
+    baseAuth: AgyAuthConfig,
+    auth: AgyAuthConfig,
+    usesOpenAiBridge: boolean,
+  ): Promise<AcpSessionSlot> {
     const configIssue = agyAuthConfigIssue(auth);
     if (configIssue) throw new Error(configIssue);
     const baseEnv = this.options.baseEnv ?? process.env;
@@ -1069,9 +1246,13 @@ export class AcpCliDriver implements CliDriver {
       shell: false,
       env: spawnEnv,
     });
+    // Prevent unhandled EPIPE errors if the child exits while a write is in flight.
+    proc.stdin.on('error', () => {});
 
+    const rl = readline.createInterface({ input: proc.stdout });
     const slot: AcpSessionSlot = {
       proc,
+      rl,
       cwd: config.cwd,
       mode: config.mode,
       usesOpenAiBridge,
@@ -1081,18 +1262,18 @@ export class AcpCliDriver implements CliDriver {
       pending: new Map(),
       // Do not bind activeCallbacks until sendPrompt dispatches session/prompt,
       // so session/load replay and startup notifications cannot leak into a turn.
-      sessionHooks: callbacks,
+      sessionHooks: pickSessionHooks(callbacks),
       toolMap: new Map(),
       subagentMap: new Map(),
       availableModes: [],
       configOptions: [],
       initialized: false,
       closed: false,
+      lastActivityAt: Date.now(),
     };
 
     this.slots.set(config.sessionId, slot);
 
-    const rl = readline.createInterface({ input: proc.stdout });
     rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
@@ -1104,7 +1285,13 @@ export class AcpCliDriver implements CliDriver {
         slot.pending.clear();
         slot.closed = true;
         try {
+          rl.close();
+        } catch {
+          // ignore
+        }
+        try {
           proc.kill('SIGTERM');
+          scheduleSigkillEscalation(proc);
         } catch {
           // already gone
         }
@@ -1118,6 +1305,15 @@ export class AcpCliDriver implements CliDriver {
 
     proc.on('exit', (code, signal) => {
       slot.closed = true;
+      slot.activeCallbacks = undefined;
+      slot.sessionHooks = undefined;
+      slot.toolMap.clear();
+      slot.subagentMap.clear();
+      try {
+        rl.close();
+      } catch {
+        // ignore
+      }
       for (const [, pending] of slot.pending) {
         pending.reject(
           slot.signInRequired
@@ -1129,118 +1325,138 @@ export class AcpCliDriver implements CliDriver {
       if (this.slots.get(config.sessionId) === slot) {
         this.slots.delete(config.sessionId);
       }
+      this.stopIdleSweepTimerIfEmpty();
     });
 
     proc.on('error', (err) => {
       slot.closed = true;
+      slot.activeCallbacks = undefined;
+      slot.sessionHooks = undefined;
+      slot.toolMap.clear();
+      slot.subagentMap.clear();
+      try {
+        rl.close();
+      } catch {
+        // ignore
+      }
       for (const [, pending] of slot.pending) {
         pending.reject(err);
       }
       slot.pending.clear();
+      if (this.slots.get(config.sessionId) === slot) {
+        this.slots.delete(config.sessionId);
+      }
+      this.stopIdleSweepTimerIfEmpty();
     });
 
-    const initResult = (await this.sendRpc(slot, 'initialize', {
-      protocolVersion: 1,
-      clientInfo: { name: 'graviton', title: 'Graviton', version: SERVER_VERSION },
-      clientCapabilities: {
-        fs: { readTextFile: false, writeTextFile: false },
-        terminal: false,
-        elicitation: { form: {} },
-      },
-    })) as AcpInitializeResult;
+    try {
+      const initResult = (await this.sendRpc(slot, 'initialize', {
+        protocolVersion: 1,
+        clientInfo: { name: 'graviton', title: 'Graviton', version: SERVER_VERSION },
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          elicitation: { form: {} },
+        },
+      })) as AcpInitializeResult;
 
-    slot.initResult = initResult;
-    slot.initialized = true;
+      slot.initResult = initResult;
+      slot.initialized = true;
 
-    // The configured method is authoritative: agy accepts methods (API key, Vertex) it does not list.
-    const authResult = (await this.sendRpc(slot, 'authenticate', {
-      methodId: resolveAgyWireAuthMethod(auth.authMethod),
-    })) as Record<string, unknown> | undefined;
+      // The configured method is authoritative: agy accepts methods (API key, Vertex) it does not list.
+      const authResult = (await this.sendRpc(slot, 'authenticate', {
+        methodId: resolveAgyWireAuthMethod(auth.authMethod),
+      })) as Record<string, unknown> | undefined;
 
-    const sessionMeta = agySessionMeta(initResult, config.systemPromptAppend);
-    const mcpServers = this.options.getSessionMcpServers?.(config.sessionId, config.cwd) ?? [];
-    const supportsAdditionalDirs = hasAcpCapability(
-      initResult.agentCapabilities?.sessionCapabilities?.additionalDirectories,
-    );
-    const additionalDirs =
-      supportsAdditionalDirs &&
-      Array.isArray(config.additionalDirectories) &&
-      config.additionalDirectories.length > 0
-        ? config.additionalDirectories
-        : undefined;
-    const baseSessionParams = {
-      cwd: config.cwd,
-      mcpServers,
-      ...(additionalDirs ? { additionalDirectories: additionalDirs } : {}),
-    };
-    const newSessionParams = {
-      ...baseSessionParams,
-      ...(sessionMeta ? { _meta: sessionMeta } : {}),
-    };
+      const sessionMeta = agySessionMeta(initResult, config.systemPromptAppend);
+      const mcpServers = this.options.getSessionMcpServers?.(config.sessionId, config.cwd) ?? [];
+      const supportsAdditionalDirs = hasAcpCapability(
+        initResult.agentCapabilities?.sessionCapabilities?.additionalDirectories,
+      );
+      const additionalDirs =
+        supportsAdditionalDirs &&
+        Array.isArray(config.additionalDirectories) &&
+        config.additionalDirectories.length > 0
+          ? config.additionalDirectories
+          : undefined;
+      const baseSessionParams = {
+        cwd: config.cwd,
+        mcpServers,
+        ...(additionalDirs ? { additionalDirectories: additionalDirs } : {}),
+      };
+      const newSessionParams = {
+        ...baseSessionParams,
+        ...(sessionMeta ? { _meta: sessionMeta } : {}),
+      };
 
-    let sessionResult: AcpSessionNewResult | undefined;
-    const openMethod = chooseSessionOpenMethod(initResult, Boolean(config.cliConversationId));
-    if (openMethod !== 'session/new' && config.cliConversationId) {
-      if (openMethod === 'session/load') {
-        slot.replaying = true;
+      let sessionResult: AcpSessionNewResult | undefined;
+      const openMethod = chooseSessionOpenMethod(initResult, Boolean(config.cliConversationId));
+      if (openMethod !== 'session/new' && config.cliConversationId) {
+        if (openMethod === 'session/load') {
+          slot.replaying = true;
+        }
+        try {
+          // Do not re-send `_meta.antigravity.systemPrompt.append` on resume/load: agy persists the
+          // initial append on the conversation and appends again on top of it, causing duplicates.
+          sessionResult = (await this.sendRpc(slot, openMethod, {
+            sessionId: config.cliConversationId,
+            ...baseSessionParams,
+          })) as AcpSessionNewResult | undefined;
+          slot.acpSessionId = sessionResult?.sessionId || config.cliConversationId;
+        } catch (err) {
+          // A conversation agy no longer has falls back to a fresh one; auth failures surface as-is.
+          if (slot.closed) throw err;
+          sessionResult = undefined;
+        } finally {
+          slot.replaying = false;
+        }
       }
-      try {
-        // Do not re-send `_meta.antigravity.systemPrompt.append` on resume/load: agy persists the
-        // initial append on the conversation and appends again on top of it, causing duplicates.
-        sessionResult = (await this.sendRpc(slot, openMethod, {
-          sessionId: config.cliConversationId,
-          ...baseSessionParams,
-        })) as AcpSessionNewResult | undefined;
-        slot.acpSessionId = sessionResult?.sessionId || config.cliConversationId;
-      } catch (err) {
-        // A conversation agy no longer has falls back to a fresh one; auth failures surface as-is.
-        if (slot.closed) throw err;
-        sessionResult = undefined;
-      } finally {
-        slot.replaying = false;
+      if (!sessionResult && !slot.acpSessionId) {
+        sessionResult = (await this.sendRpc(slot, 'session/new', newSessionParams)) as AcpSessionNewResult;
+        slot.acpSessionId = sessionResult.sessionId;
+        slot.createdFreshSession = true;
       }
-    }
-    if (!sessionResult && !slot.acpSessionId) {
-      sessionResult = (await this.sendRpc(slot, 'session/new', newSessionParams)) as AcpSessionNewResult;
-      slot.acpSessionId = sessionResult.sessionId;
-      slot.createdFreshSession = true;
-    }
 
-    if (Array.isArray(sessionResult?.modes?.availableModes)) {
-      slot.availableModes = sessionResult.modes.availableModes
-        .map((m) => m.id)
-        .filter((id): id is string => typeof id === 'string' && id.length > 0);
-    }
-
-    if (Array.isArray(sessionResult?.configOptions)) {
-      slot.configOptions = sessionResult.configOptions as AcpConfigOptionEntry[];
-    }
-    if (sessionResult?.models) {
-      slot.sessionModels = sessionResult.models;
-    }
-
-    if (sessionResult && !usesOpenAiBridge) {
-      const discovery = parseAcpModels(sessionResult, authResult);
-      if (discovery.models.length > 0) {
-        this.options.onAccountModels?.(discovery);
+      if (Array.isArray(sessionResult?.modes?.availableModes)) {
+        slot.availableModes = sessionResult.modes.availableModes
+          .map((m) => m.id)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0);
       }
+
+      if (Array.isArray(sessionResult?.configOptions)) {
+        slot.configOptions = sessionResult.configOptions as AcpConfigOptionEntry[];
+      }
+      if (sessionResult?.models) {
+        slot.sessionModels = sessionResult.models;
+      }
+
+      if (sessionResult && !usesOpenAiBridge) {
+        const discovery = parseAcpModels(sessionResult, authResult);
+        if (discovery.models.length > 0) {
+          this.options.onAccountModels?.(discovery);
+        }
+      }
+
+      // Apply initial model, effort, and execution mode if advertised
+      await this.applySessionOptions(config.sessionId, slot, {
+        model: config.model,
+        effort: config.effort,
+        mode: config.mode,
+      });
+
+      slot.lastActivityAt = Date.now();
+      callbacks.onInit?.({
+        cliConversationId: slot.acpSessionId,
+        model: config.model,
+        permissionMode: config.mode,
+        tools: initResult.agentCapabilities ? Object.keys(initResult.agentCapabilities) : undefined,
+      });
+
+      return slot;
+    } catch (err) {
+      await this.closeSlot(config.sessionId, slot);
+      throw err;
     }
-
-    // Apply initial model, effort, and execution mode if advertised
-    await this.applySessionOptions(config.sessionId, slot, {
-      model: config.model,
-      effort: config.effort,
-      mode: config.mode,
-    });
-
-    callbacks.onInit?.({
-      cliConversationId: slot.acpSessionId,
-      model: config.model,
-      permissionMode: config.mode,
-      tools: initResult.agentCapabilities ? Object.keys(initResult.agentCapabilities) : undefined,
-    });
-
-    return slot;
   }
 
   private async applySessionOptions(
@@ -1744,12 +1960,10 @@ export class AcpCliDriver implements CliDriver {
     conversationHandoff?: string,
   ): Array<Record<string, unknown>> {
     const blocks: Array<Record<string, unknown>> = [];
-    const isSlashPrompt = prompt.trimStart().startsWith('/');
-    if (conversationHandoff && !isSlashPrompt) {
-      blocks.push({ type: 'text', text: conversationHandoff });
-    }
+    // Always place the user's new prompt first (block 0) so leading slash commands remain intact
+    // and any downstream `<USER_REQUEST>` tail truncation in `agy acp` can never cut off the user's message.
     blocks.push({ type: 'text', text: prompt });
-    if (conversationHandoff && isSlashPrompt) {
+    if (conversationHandoff) {
       blocks.push({ type: 'text', text: conversationHandoff });
     }
     if (config.quotes && config.quotes.length > 0) {
@@ -1927,8 +2141,13 @@ export class AcpCliDriver implements CliDriver {
         if (activeSlot.activeTurnPromise === turnDone) {
           activeSlot.activeTurnPromise = undefined;
         }
+        // Release per-turn tool/subagent buffers immediately after turn settles
+        activeSlot.toolMap.clear();
+        activeSlot.subagentMap.clear();
+        activeSlot.lastActivityAt = Date.now();
       }
       resolveTurnDone();
+      this.evictExcessIdleSlots(config.sessionId);
     }
   }
 
@@ -1938,21 +2157,31 @@ export class AcpCliDriver implements CliDriver {
   ): Promise<void> {
     const slot = this.slots.get(sessionId);
     if (!slot || slot.closed) return;
+    slot.lastActivityAt = Date.now();
     await this.applySessionOptions(sessionId, slot, patch);
   }
 
   async cancelTurn(sessionId: string): Promise<void> {
     const slot = this.slots.get(sessionId);
     if (!slot || slot.closed || !slot.acpSessionId) return;
+    slot.lastActivityAt = Date.now();
     const inflight = slot.activeTurnPromise;
     this.sendNotification(slot, 'session/cancel', {
       sessionId: slot.acpSessionId,
     });
     if (inflight) {
-      await Promise.race([
-        inflight.catch(() => undefined),
-        new Promise<void>((resolve) => setTimeout(resolve, CANCEL_SETTLE_TIMEOUT_MS)),
-      ]);
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          inflight.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, CANCEL_SETTLE_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     }
   }
 
@@ -1988,27 +2217,28 @@ export class AcpCliDriver implements CliDriver {
           ? config.additionalDirectories
           : undefined;
       try {
-        const res = (await Promise.race([
-          this.sendRpc(existing, 'session/fork', {
+        existing.lastActivityAt = Date.now();
+        const res = (await this.sendRpc(
+          existing,
+          'session/fork',
+          {
             sessionId: config.sourceCliConversationId,
             cwd: config.cwd,
             mcpServers,
             ...(additionalDirs ? { additionalDirectories: additionalDirs } : {}),
-          }),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('session/fork timed out')), FORK_RPC_TIMEOUT_MS),
-          ),
-        ])) as AcpSessionNewResult | undefined;
+          },
+          FORK_RPC_TIMEOUT_MS,
+        )) as AcpSessionNewResult | undefined;
         if (res?.sessionId) {
           // Close the newly created handle in the source process so memory is released;
           // the forked conversation stays persisted on disk for session/resume on first turn.
           if (hasAcpCapability(existing.initResult?.agentCapabilities?.sessionCapabilities?.close)) {
-            await Promise.race([
-              this.sendRpc(existing, 'session/close', { sessionId: res.sessionId }).catch(
-                () => undefined,
-              ),
-              new Promise<void>((resolve) => setTimeout(resolve, CLOSE_RPC_TIMEOUT_MS)),
-            ]);
+            await this.sendRpc(
+              existing,
+              'session/close',
+              { sessionId: res.sessionId },
+              CLOSE_RPC_TIMEOUT_MS,
+            ).catch(() => undefined);
           }
           const mappedMode = mapWireModeToExecutionMode(res.modes?.currentModeId);
           return {
@@ -2051,14 +2281,24 @@ export class AcpCliDriver implements CliDriver {
         shell: false,
         env: spawnEnv,
       });
+      proc.stdin.on('error', () => {});
 
+      const rl = readline.createInterface({ input: proc.stdout });
+      let closeTimer: NodeJS.Timeout | undefined;
       const finish = (value: { cliConversationId: string; mode?: ExecutionMode } | null) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (closeTimer) clearTimeout(closeTimer);
+        try {
+          rl.close();
+        } catch {
+          // ignore
+        }
         try {
           proc.stdin.end();
           proc.kill('SIGTERM');
+          scheduleSigkillEscalation(proc);
         } catch {
           // already exited
         }
@@ -2066,6 +2306,7 @@ export class AcpCliDriver implements CliDriver {
       };
 
       const timer = setTimeout(() => finish(forkResult), FORK_RPC_TIMEOUT_MS);
+      timer.unref?.();
       proc.stderr.resume();
 
       const send = (id: number, method: string, params?: Record<string, unknown>) => {
@@ -2073,13 +2314,13 @@ export class AcpCliDriver implements CliDriver {
         try {
           proc.stdin.write(
             `${JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) })}\n`,
+            () => {},
           );
         } catch {
           finish(forkResult);
         }
       };
 
-      const rl = readline.createInterface({ input: proc.stdout });
       rl.on('line', (line) => {
         const trimmed = line.trim();
         if (!trimmed || settled) return;
@@ -2131,7 +2372,8 @@ export class AcpCliDriver implements CliDriver {
             ...(mappedMode ? { mode: mappedMode } : {}),
           };
           send(4, 'session/close', { sessionId: res.sessionId });
-          setTimeout(() => finish(forkResult), CLOSE_RPC_TIMEOUT_MS);
+          closeTimer = setTimeout(() => finish(forkResult), CLOSE_RPC_TIMEOUT_MS);
+          closeTimer.unref?.();
         } else if (msg.id === 4) {
           finish(forkResult);
         }
@@ -2165,9 +2407,13 @@ export class AcpCliDriver implements CliDriver {
       this.slots.delete(sessionId);
       this.options.onSessionClosed?.(sessionId);
     }
+    this.stopIdleSweepTimerIfEmpty();
     if (slot.closing) return;
     slot.closing = true;
     slot.activeCallbacks = undefined;
+    slot.sessionHooks = undefined;
+    slot.toolMap.clear();
+    slot.subagentMap.clear();
     try {
       if (!slot.closed && slot.acpSessionId) {
         const closeAdvertised = hasAcpCapability(
@@ -2176,17 +2422,22 @@ export class AcpCliDriver implements CliDriver {
         const timeoutMs = closeAdvertised
           ? CLOSE_RPC_TIMEOUT_MS
           : CLOSE_RPC_UNADVERTISED_TIMEOUT_MS;
-        await Promise.race([
-          this.sendRpc(slot, 'session/close', { sessionId: slot.acpSessionId }).catch(
-            () => undefined,
-          ),
-          new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
-        ]);
+        await this.sendRpc(
+          slot,
+          'session/close',
+          { sessionId: slot.acpSessionId },
+          timeoutMs,
+        ).catch(() => undefined);
       }
     } catch {
       // ignore close RPC errors
     }
     slot.closed = true;
+    try {
+      slot.rl?.close();
+    } catch {
+      // ignore
+    }
     for (const [, pending] of slot.pending) {
       pending.reject(new Error('ACP session closed'));
     }
@@ -2203,13 +2454,15 @@ export class AcpCliDriver implements CliDriver {
                 slot.proc.off('exit', onExit);
                 slot.proc.off('close', onExit);
                 resolve();
-              }, 500);
+              }, PROCESS_TERM_WAIT_MS);
+              exitTimer.unref?.();
               slot.proc.once('exit', onExit);
               slot.proc.once('close', onExit);
             })
           : undefined;
       slot.proc.stdin.end();
       slot.proc.kill('SIGTERM');
+      scheduleSigkillEscalation(slot.proc);
       if (waitExit) {
         await waitExit;
       }
@@ -2219,6 +2472,10 @@ export class AcpCliDriver implements CliDriver {
   }
 
   async dispose(): Promise<void> {
+    if (this.idleSweepTimer) {
+      clearInterval(this.idleSweepTimer);
+      this.idleSweepTimer = undefined;
+    }
     await Promise.all([...this.slots.keys()].map((id) => this.closeSession(id)));
   }
 }
@@ -2248,14 +2505,22 @@ export async function runAcpLogout(input: {
       shell: false,
       env: spawnEnv,
     });
+    proc.stdin.on('error', () => {});
 
+    const rl = readline.createInterface({ input: proc.stdout });
     const finish = (result: { ok: boolean; unsupported?: boolean; error?: string }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       try {
+        rl.close();
+      } catch {
+        // ignore
+      }
+      try {
         proc.stdin.end();
         proc.kill('SIGTERM');
+        scheduleSigkillEscalation(proc);
       } catch {
         // already exited
       }
@@ -2266,6 +2531,7 @@ export async function runAcpLogout(input: {
       () => finish({ ok: false, error: 'ACP logout request timed out.' }),
       LOGOUT_RPC_TIMEOUT_MS,
     );
+    timer.unref?.();
     proc.stderr.resume();
 
     const send = (id: number, method: string, params?: Record<string, unknown>) => {
@@ -2273,13 +2539,13 @@ export async function runAcpLogout(input: {
       try {
         proc.stdin.write(
           `${JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) })}\n`,
+          () => {},
         );
       } catch (err) {
         finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     };
 
-    const rl = readline.createInterface({ input: proc.stdout });
     rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed || settled) return;

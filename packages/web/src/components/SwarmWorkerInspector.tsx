@@ -70,7 +70,7 @@ function autoGrow(el: HTMLTextAreaElement | null): void {
 }
 
 /** Colourised unified diff. Keeps hunk headers and adds/deletes readable. */
-function DiffBlock({ diff }: { diff: string }) {
+const DiffBlock = React.memo(function DiffBlock({ diff }: { diff: string }) {
   return (
     <pre className="swb-diff">
       {diff.split('\n').map((line, idx) => {
@@ -93,9 +93,9 @@ function DiffBlock({ diff }: { diff: string }) {
       })}
     </pre>
   );
-}
+});
 
-function ToolRow({
+const ToolRow = React.memo(function ToolRow({
   tool,
   onOpenFile,
 }: {
@@ -165,9 +165,9 @@ function ToolRow({
       )}
     </div>
   );
-}
+});
 
-function NativeStep({ step }: { step: SwarmTranscriptStep }) {
+const NativeStep = React.memo(function NativeStep({ step }: { step: SwarmTranscriptStep }) {
   const [openThinking, setOpenThinking] = useState(false);
   return (
     <div className="swb-step">
@@ -219,7 +219,7 @@ function NativeStep({ step }: { step: SwarmTranscriptStep }) {
       )}
     </div>
   );
-}
+});
 
 export interface SwarmWorkerInspectorProps {
   sessionId: string;
@@ -322,8 +322,30 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
 
   useEffect(() => {
     if (worker.status !== 'running') return;
-    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+    const start = () => {
+      if (timer !== null) return;
+      setNowTick(Date.now());
+      timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    };
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') stop();
+      else start();
+    };
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+      start();
+    }
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [worker.status]);
 
   const elapsedSeconds =

@@ -285,6 +285,7 @@ function combineSignal(external: AbortSignal | undefined, timeoutMs: number): {
 } {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error(`Web search timed out after ${timeoutMs}ms`)), timeoutMs);
+  timer.unref?.();
   const onAbort = () => controller.abort(external?.reason ?? new Error('Aborted'));
   if (external) {
     if (external.aborted) {
@@ -501,7 +502,10 @@ async function searchDdgAndWikipedia(
           signal: reqSignal,
         },
       ).then(async (r) => {
-        if (!r.ok) throw new Error(`DuckDuckGo IA HTTP ${r.status}`);
+        if (!r.ok) {
+          await r.body?.cancel().catch(() => {});
+          throw new Error(`DuckDuckGo IA HTTP ${r.status}`);
+        }
         return (await r.json()) as Record<string, unknown>;
       }),
       fetchImpl(
@@ -512,7 +516,10 @@ async function searchDdgAndWikipedia(
           signal: reqSignal,
         },
       ).then(async (r) => {
-        if (!r.ok) throw new Error(`Wikipedia API HTTP ${r.status}`);
+        if (!r.ok) {
+          await r.body?.cancel().catch(() => {});
+          throw new Error(`Wikipedia API HTTP ${r.status}`);
+        }
         return (await r.json()) as Record<string, unknown>;
       }),
     ]);
@@ -618,6 +625,7 @@ async function searchTavily(
       signal: reqSignal,
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`Tavily returned HTTP ${res.status}`);
     }
     const json = (await res.json()) as {
@@ -664,6 +672,7 @@ async function searchBrave(
       signal: reqSignal,
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`Brave Search returned HTTP ${res.status}`);
     }
     const json = (await res.json()) as {
@@ -712,6 +721,7 @@ async function searchSerper(
       signal: reqSignal,
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`Serper returned HTTP ${res.status}`);
     }
     const json = (await res.json()) as {
@@ -774,6 +784,7 @@ async function searchExaApi(
       signal: reqSignal,
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`Exa API returned HTTP ${res.status}`);
     }
     const json = (await res.json()) as {
@@ -823,6 +834,7 @@ async function searchSearxng(
     }
     const res = await fetchImpl(url, { method: 'GET', headers, signal: reqSignal });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`SearXNG returned HTTP ${res.status}`);
     }
     const json = (await res.json()) as {

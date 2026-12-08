@@ -7,8 +7,15 @@ import type { AcpMcpServerSpec } from './secret-service.js';
 
 const MAX_COLLECTED_FILE_PATHS = 50_000;
 const DEFAULT_FILE_SEARCH_TIMEOUT_MS = 10_000;
+const FILE_LIST_CACHE_TTL_MS = 4_000;
+const FILE_LIST_CACHE_MAX_ENTRIES = 16;
 
 let cachedRgPath: string | null | undefined;
+const fileListCache = new Map<string, { expiresAt: number; paths: string[] }>();
+
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 function findOnPath(binName: string): string | null {
   const pathEnv = process.env.PATH || '';
@@ -48,7 +55,7 @@ export function resolveRipgrepPath(overridePath?: string | null): string | null 
 export function rankFilePaths(paths: string[], query: string, limit: number): string[] {
   const needle = query.trim().toLowerCase();
   if (!needle) {
-    return [...paths].sort((a, b) => a.localeCompare(b)).slice(0, limit);
+    return [...paths].sort(compareAscii).slice(0, limit);
   }
 
   const scored: Array<{ file: string; tier: number }> = [];
@@ -67,7 +74,7 @@ export function rankFilePaths(paths: string[], query: string, limit: number): st
   scored.sort((a, b) => {
     if (a.tier !== b.tier) return a.tier - b.tier;
     if (a.file.length !== b.file.length) return a.file.length - b.file.length;
-    return a.file.localeCompare(b.file);
+    return compareAscii(a.file, b.file);
   });
 
   return scored.slice(0, limit).map((item) => item.file);
@@ -115,12 +122,24 @@ export async function ripgrepListFiles(
     }
   }
 
+  // Short-TTL LRU cache avoids re-spawning `rg --files` on every keystroke in `@` file search.
+  const cacheKey = `${rgBin}\0${resolvedRoot}\0${args.join('\0')}`;
+  const now = Date.now();
+  const cached = fileListCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    fileListCache.delete(cacheKey);
+    fileListCache.set(cacheKey, cached);
+    return rankFilePaths(cached.paths, query, limit);
+  }
+
   return new Promise<string[] | null>((resolve) => {
     let settled = false;
+    let killEscalation: NodeJS.Timeout | undefined;
     const finish = (value: string[] | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (killEscalation) clearTimeout(killEscalation);
       resolve(value);
     };
 
@@ -128,7 +147,8 @@ export async function ripgrepListFiles(
     try {
       child = spawn(rgBin, args, {
         cwd: resolvedRoot,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        // Ignore stderr so an undrained stderr pipe can never deadlock `rg`.
+        stdio: ['ignore', 'pipe', 'ignore'],
       });
     } catch {
       finish(null);
@@ -139,10 +159,31 @@ export async function ripgrepListFiles(
     let remainder = '';
     let stoppedEarly = false;
 
+    const terminateChild = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // already exited
+      }
+      if (!killEscalation) {
+        killEscalation = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+          }
+        }, 1_000);
+        killEscalation.unref?.();
+      }
+    };
+
     const timer = setTimeout(() => {
       stoppedEarly = true;
-      child.kill('SIGTERM');
+      terminateChild();
     }, timeoutMs);
+    timer.unref?.();
 
     const pushLine = (rawLine: string) => {
       const cleaned = rawLine.replace(/\r$/, '').replace(/\\/g, '/').replace(/^\.\//, '');
@@ -150,12 +191,13 @@ export async function ripgrepListFiles(
       paths.push(cleaned);
       if (paths.length >= MAX_COLLECTED_FILE_PATHS && !stoppedEarly) {
         stoppedEarly = true;
-        child.kill('SIGTERM');
+        terminateChild();
       }
     };
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
+      if (stoppedEarly) return;
       const text = remainder + chunk;
       const lines = text.split('\n');
       remainder = lines.pop() ?? '';
@@ -170,7 +212,7 @@ export async function ripgrepListFiles(
     });
 
     child.on('close', (code) => {
-      if (remainder) {
+      if (!stoppedEarly && remainder) {
         pushLine(remainder);
         remainder = '';
       }
@@ -179,6 +221,14 @@ export async function ripgrepListFiles(
       if (!stoppedEarly && code !== 0 && code !== 1 && paths.length === 0) {
         finish(null);
         return;
+      }
+      if (!stoppedEarly && paths.length <= MAX_COLLECTED_FILE_PATHS) {
+        fileListCache.delete(cacheKey);
+        fileListCache.set(cacheKey, { expiresAt: Date.now() + FILE_LIST_CACHE_TTL_MS, paths });
+        if (fileListCache.size > FILE_LIST_CACHE_MAX_ENTRIES) {
+          const oldest = fileListCache.keys().next().value;
+          if (oldest !== undefined) fileListCache.delete(oldest);
+        }
       }
       finish(rankFilePaths(paths, query, limit));
     });

@@ -2673,7 +2673,7 @@ function formatAnswerSummary(
   };
 }
 
-export function UiBlock({
+export const UiBlock = React.memo(function UiBlock({
   source,
   interactive = true,
   streaming = false,
@@ -2891,4 +2891,4 @@ export function UiBlock({
       ) : null}
     </div>
   );
-}
+});

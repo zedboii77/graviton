@@ -63,16 +63,16 @@ type DialogState =
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico', 'svg']);
 const CODE_EXT = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'py', 'rs', 'go', 'java', 'c', 'cpp', 'h', 'css', 'html', 'json', 'yml', 'yaml', 'toml', 'sh', 'sql', 'rb', 'php', 'swift', 'kt']);
 
-function FileGlyph({ entry }: { entry: FsEntry }) {
+const FileGlyph = React.memo(function FileGlyph({ entry }: { entry: FsEntry }) {
   if (entry.type === 'directory') return <Folder size={18} className="fm-ico fm-ico-dir" aria-hidden />;
   const ext = entry.name.includes('.') ? entry.name.split('.').pop()!.toLowerCase() : '';
   if (IMAGE_EXT.has(ext)) return <FileImage size={18} className="fm-ico fm-ico-img" aria-hidden />;
   if (CODE_EXT.has(ext)) return <FileCode2 size={18} className="fm-ico fm-ico-code" aria-hidden />;
   if (['md', 'txt', 'log', 'csv'].includes(ext)) return <FileText size={18} className="fm-ico" aria-hidden />;
   return <FileIcon size={18} className="fm-ico" aria-hidden />;
-}
+});
 
-export function FileExplorer({
+export const FileExplorer = React.memo(function FileExplorer({
   cwd,
   targetFile = null,
   onMentionFile,
@@ -104,7 +104,16 @@ export function FileExplorer({
   const notify = useCallback((text: string, kind: 'ok' | 'err' = 'ok') => {
     setNotice({ text, kind });
     if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
-    noticeTimer.current = window.setTimeout(() => setNotice(null), kind === 'err' ? 6000 : 2500);
+    noticeTimer.current = window.setTimeout(() => {
+      noticeTimer.current = null;
+      setNotice(null);
+    }, kind === 'err' ? 6000 : 2500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
+    };
   }, []);
 
   const load = useCallback(
@@ -628,4 +637,4 @@ export function FileExplorer({
       )}
     </div>
   );
-}
+});

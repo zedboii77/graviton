@@ -361,17 +361,58 @@ function mergeToolCallsPreservingDetails(
 const EMPTY_ATTACHMENTS: string[] = [];
 const EMPTY_IMAGES: ImageAttachment[] = [];
 const EMPTY_QUOTES: QuoteContext[] = [];
+const MAX_CACHED_BROWSER_SESSIONS = 6;
+const MAX_TERMINAL_LINES = 400;
+const MAX_TERMINAL_CHARS = 256_000;
+
+function trimTerminalLines(
+  lines: Array<{ id: string; stream: 'stdout' | 'stderr' | 'system'; data: string }>,
+): Array<{ id: string; stream: 'stdout' | 'stderr' | 'system'; data: string }> {
+  const trimmedByCount =
+    lines.length > MAX_TERMINAL_LINES ? lines.slice(lines.length - MAX_TERMINAL_LINES) : lines;
+  let totalChars = 0;
+  let startIdx = trimmedByCount.length;
+  while (startIdx > 0) {
+    const len = trimmedByCount[startIdx - 1]!.data.length;
+    if (totalChars + len > MAX_TERMINAL_CHARS && startIdx < trimmedByCount.length) {
+      break;
+    }
+    totalChars += len;
+    startIdx -= 1;
+  }
+  const result = startIdx > 0 ? trimmedByCount.slice(startIdx) : trimmedByCount;
+  if (result.length === 1 && result[0]!.data.length > MAX_TERMINAL_CHARS) {
+    return [{ ...result[0]!, data: result[0]!.data.slice(-MAX_TERMINAL_CHARS) }];
+  }
+  return result;
+}
+
+function safeLocalStorageGet(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeLocalStorageSet(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore quota / privacy mode storage errors
+  }
+}
 
 export function App() {
   const [themeId, setThemeId] = useState<string>(() => {
-    return window.localStorage.getItem('graviton-theme-id') || 'openchamber-dark';
+    return safeLocalStorageGet('graviton-theme-id') || 'openchamber-dark';
   });
   const [chatWidth, setChatWidth] = useState<ChatWidth>(() => {
-    const saved = window.localStorage.getItem('graviton-chat-width');
+    const saved = safeLocalStorageGet('graviton-chat-width');
     return saved === 'wider' || saved === 'full' ? saved : 'standard';
   });
   const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
-    const saved = Number(window.localStorage.getItem('graviton-right-width'));
+    const saved = Number(safeLocalStorageGet('graviton-right-width'));
     return Number.isFinite(saved) && saved >= 320 && saved <= 860 ? saved : 440;
   });
   const [uiPrefs, setUiPrefs] = useState<UiPreferences>(loadUiPreferences);
@@ -496,16 +537,16 @@ export function App() {
   // Apply OpenChamber theme palette & chat width
   useEffect(() => {
     applyThemePalette(themeId);
-    window.localStorage.setItem('graviton-theme-id', themeId);
+    safeLocalStorageSet('graviton-theme-id', themeId);
   }, [themeId]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-chat-width', chatWidth);
-    window.localStorage.setItem('graviton-chat-width', chatWidth);
+    safeLocalStorageSet('graviton-chat-width', chatWidth);
   }, [chatWidth]);
 
   useEffect(() => {
-    window.localStorage.setItem('graviton-right-width', String(rightPanelWidth));
+    safeLocalStorageSet('graviton-right-width', String(rightPanelWidth));
   }, [rightPanelWidth]);
 
   useEffect(() => {
@@ -630,15 +671,31 @@ export function App() {
 
   // Swarm Board derived state for the active session (rail badge + panel)
   const activeSwarmSnapshot = activeSessionId ? swarmBySession[activeSessionId] ?? null : null;
-  const activeSwarmCount = activeSwarmSnapshot
-    ? activeSwarmSnapshot.runningCount
-    : (activeSession?.turns.flatMap((t) => t.subagents).filter((s) => s.status === 'running')
-        .length ?? 0);
-  const hasSwarmActivity = Boolean(
-    (activeSwarmSnapshot &&
-      (activeSwarmSnapshot.totalWorkers > 0 || activeSwarmSnapshot.messages.length > 0)) ||
-      activeSession?.turns.some((t) => t.subagents.length > 0),
-  );
+  const { activeSwarmCount, hasSwarmActivity } = useMemo(() => {
+    const turns = activeSession?.turns;
+    let runningFallback = 0;
+    let anySubagent = false;
+    if (turns) {
+      for (const t of turns) {
+        if (t.subagents.length > 0) {
+          anySubagent = true;
+          if (!activeSwarmSnapshot) {
+            for (const s of t.subagents) {
+              if (s.status === 'running') runningFallback += 1;
+            }
+          }
+        }
+      }
+    }
+    return {
+      activeSwarmCount: activeSwarmSnapshot ? activeSwarmSnapshot.runningCount : runningFallback,
+      hasSwarmActivity: Boolean(
+        (activeSwarmSnapshot &&
+          (activeSwarmSnapshot.totalWorkers > 0 || activeSwarmSnapshot.messages.length > 0)) ||
+          anySubagent,
+      ),
+    };
+  }, [activeSwarmSnapshot, activeSession?.turns]);
 
   // Live refs for stable callbacks & optimistic/WS reconciliation
   const sessionsRef = useRef(sessionsById);
@@ -698,6 +755,102 @@ export function App() {
   const inFlightToolDetailsRef = useRef<Map<string, Promise<ToolCallDetails | null>>>(new Map());
   const deltaBufferRef = useRef<Map<string, BufferedTurnDelta>>(new Map());
   const deltaRafRef = useRef<number | null>(null);
+  const deltaFallbackTimerRef = useRef<number | null>(null);
+  const terminalBufferRef = useRef<
+    Map<string, Array<{ stream: 'stdout' | 'stderr' | 'system'; data: string }>>
+  >(new Map());
+  const terminalRafRef = useRef<number | null>(null);
+  const sessionLruRef = useRef<string[]>([]);
+  const rightPanelRef = useRef<HTMLElement | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const activeWorkspaceNameRef = useRef('');
+  const switchingProfileRef = useRef(switchingProfile);
+  switchingProfileRef.current = switchingProfile;
+  const runtimeRef = useRef(runtime);
+  runtimeRef.current = runtime;
+  const isMobileRef = useRef(isMobile);
+  isMobileRef.current = isMobile;
+  const activeShellIdRef = useRef(activeShell?.id ?? 'shell-1');
+  activeShellIdRef.current = activeShell?.id ?? 'shell-1';
+
+  const pruneLoadedToolDetailsForSession = useCallback((sessionId: string) => {
+    const prefix = `${sessionId}:`;
+    for (const key of loadedToolDetailsRef.current) {
+      if (key.startsWith(prefix)) {
+        loadedToolDetailsRef.current.delete(key);
+      }
+    }
+  }, []);
+
+  /** Keeps full hydrated sessions in browser RAM bounded via LRU eviction of inactive closed tabs. */
+  const touchAndEvictBrowserSessions = useCallback(
+    (keepSessionId?: string | null) => {
+      if (keepSessionId) {
+        sessionLruRef.current = [
+          ...sessionLruRef.current.filter((id) => id !== keepSessionId),
+          keepSessionId,
+        ];
+      }
+      const openSet = new Set(openTabIdsRef.current);
+      const currentActive = activeSessionIdRef.current;
+      const curSessions = sessionsRef.current;
+      const allCachedIds = Object.keys(curSessions);
+      if (allCachedIds.length <= MAX_CACHED_BROWSER_SESSIONS) return;
+
+      const lruOrder = [
+        ...allCachedIds.filter((id) => !sessionLruRef.current.includes(id)),
+        ...sessionLruRef.current.filter((id) => id in curSessions),
+      ];
+      const toEvict: string[] = [];
+      let remaining = allCachedIds.length;
+      for (const id of lruOrder) {
+        if (remaining <= MAX_CACHED_BROWSER_SESSIONS) break;
+        if (id === keepSessionId || id === currentActive || openSet.has(id)) continue;
+        const s = curSessions[id];
+        if (
+          s &&
+          (s.status === 'running' ||
+            s.status === 'compacting' ||
+            s.status === 'waiting_permission' ||
+            s.pendingPermissions.some((p) => !p.resolved))
+        ) {
+          continue;
+        }
+        toEvict.push(id);
+        remaining -= 1;
+      }
+      if (toEvict.length === 0) return;
+
+      const evictSet = new Set(toEvict);
+      sessionLruRef.current = sessionLruRef.current.filter((id) => !evictSet.has(id));
+      for (const id of toEvict) {
+        pruneLoadedToolDetailsForSession(id);
+      }
+      setSessionsById((prev) => {
+        let changed = false;
+        const copy = { ...prev };
+        for (const id of toEvict) {
+          if (id in copy) {
+            delete copy[id];
+            changed = true;
+          }
+        }
+        return changed ? copy : prev;
+      });
+      setSwarmBySession((prev) => {
+        let changed = false;
+        const copy = { ...prev };
+        for (const id of toEvict) {
+          if (id in copy) {
+            delete copy[id];
+            changed = true;
+          }
+        }
+        return changed ? copy : prev;
+      });
+    },
+    [pruneLoadedToolDetailsForSession],
+  );
   const resyncInFlightRef = useRef(false);
   const resyncQueuedRef = useRef(false);
   const resyncRetryTimerRef = useRef<number | null>(null);
@@ -1126,6 +1279,10 @@ export function App() {
       window.cancelAnimationFrame(deltaRafRef.current);
       deltaRafRef.current = null;
     }
+    if (deltaFallbackTimerRef.current !== null) {
+      window.clearTimeout(deltaFallbackTimerRef.current);
+      deltaFallbackTimerRef.current = null;
+    }
     const buf = deltaBufferRef.current;
     if (buf.size === 0) return;
     const entries = Array.from(buf.values());
@@ -1413,7 +1570,11 @@ export function App() {
           break;
         }
         case 'turn:finished': {
-          flushDeltaBuffer();
+          // Drop any buffered deltas for this finished turn since evt.turn carries the authoritative final content.
+          deltaBufferRef.current.delete(`${evt.sessionId}\0${evt.turn.id}`);
+          if (deltaBufferRef.current.size > 0) {
+            flushDeltaBuffer();
+          }
           const prevStatus = sessionsRef.current[evt.sessionId]?.status;
           lastServerUpdatedAtRef.current[evt.sessionId] = Math.max(
             lastServerUpdatedAtRef.current[evt.sessionId] ?? 0,
@@ -1609,6 +1770,16 @@ export function App() {
               flushDeltaBuffer();
             });
           }
+          // When the tab is backgrounded, rAF pauses; flush via low-frequency timer so buffer never grows unbounded.
+          if (
+            typeof document !== 'undefined' &&
+            document.visibilityState === 'hidden' &&
+            deltaFallbackTimerRef.current === null
+          ) {
+            deltaFallbackTimerRef.current = window.setTimeout(() => {
+              flushDeltaBuffer();
+            }, 400);
+          }
           break;
         }
         case 'tool:update': {
@@ -1784,41 +1955,90 @@ export function App() {
           });
           break;
         }
-        case 'terminal:output':
-          setShells((prev) =>
-            prev.map((sh) =>
-              sh.id === evt.terminalId
-                ? {
-                    ...sh,
-                    lines: [
-                      ...sh.lines.slice(-400),
-                      { id: `${Date.now()}-${Math.random()}`, stream: evt.stream, data: evt.data },
-                    ],
+        case 'terminal:output': {
+          const queue = terminalBufferRef.current;
+          let chunks = queue.get(evt.terminalId);
+          if (!chunks) {
+            chunks = [];
+            queue.set(evt.terminalId, chunks);
+          }
+          const lastChunk = chunks[chunks.length - 1];
+          if (lastChunk && lastChunk.stream === evt.stream) {
+            const combined = lastChunk.data + evt.data;
+            lastChunk.data =
+              combined.length > MAX_TERMINAL_CHARS
+                ? combined.slice(-MAX_TERMINAL_CHARS)
+                : combined;
+          } else {
+            chunks.push({
+              stream: evt.stream,
+              data:
+                evt.data.length > MAX_TERMINAL_CHARS
+                  ? evt.data.slice(-MAX_TERMINAL_CHARS)
+                  : evt.data,
+            });
+            if (chunks.length > MAX_TERMINAL_LINES) {
+              chunks.splice(0, chunks.length - MAX_TERMINAL_LINES);
+            }
+          }
+          if (terminalRafRef.current === null) {
+            terminalRafRef.current = window.requestAnimationFrame(() => {
+              terminalRafRef.current = null;
+              const pending = terminalBufferRef.current;
+              if (pending.size === 0) return;
+              const drained = Array.from(pending.entries());
+              pending.clear();
+              setShells((prev) =>
+                prev.map((sh) => {
+                  const match = drained.find(([id]) => id === sh.id);
+                  if (!match) return sh;
+                  const incoming = match[1];
+                  const nextLines = sh.lines.slice();
+                  for (const chunk of incoming) {
+                    nextLines.push({
+                      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                      stream: chunk.stream,
+                      data: chunk.data,
+                    });
                   }
-                : sh,
-            ),
-          );
+                  return {
+                    ...sh,
+                    lines: trimTerminalLines(nextLines),
+                  };
+                }),
+              );
+            });
+          }
           break;
-        case 'terminal:exit':
+        }
+        case 'terminal:exit': {
+          const pendingForTerm = terminalBufferRef.current.get(evt.terminalId);
+          if (pendingForTerm) terminalBufferRef.current.delete(evt.terminalId);
           setShells((prev) =>
             prev.map((sh) =>
               sh.id === evt.terminalId
                 ? {
                     ...sh,
                     running: false,
-                    lines: [
+                    lines: trimTerminalLines([
                       ...sh.lines,
+                      ...(pendingForTerm ?? []).map((c) => ({
+                        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                        stream: c.stream,
+                        data: c.data,
+                      })),
                       {
                         id: `${Date.now()}-exit`,
-                        stream: 'system',
+                        stream: 'system' as const,
                         data: `[process exited with code ${evt.code ?? 0}]\n`,
                       },
-                    ],
+                    ]),
                   }
                 : sh,
             ),
           );
           break;
+        }
       }
     };
 
@@ -1862,7 +2082,16 @@ export function App() {
         window.cancelAnimationFrame(deltaRafRef.current);
         deltaRafRef.current = null;
       }
+      if (deltaFallbackTimerRef.current !== null) {
+        window.clearTimeout(deltaFallbackTimerRef.current);
+        deltaFallbackTimerRef.current = null;
+      }
+      if (terminalRafRef.current !== null) {
+        window.cancelAnimationFrame(terminalRafRef.current);
+        terminalRafRef.current = null;
+      }
       deltaBufferRef.current.clear();
+      terminalBufferRef.current.clear();
       socket.dispose();
     };
   }, [
@@ -1990,8 +2219,10 @@ export function App() {
             for (const id of staleIds) {
               delete pendingOptimisticRef.current[id];
               delete lastServerUpdatedAtRef.current[id];
+              delete configReqSeqRef.current[id];
               delete swarmReqSeqRef.current[id];
               delete swarmFallbackAtRef.current[id];
+              pruneLoadedToolDetailsForSession(id);
               clearComposerDraft(id);
               clearTimelineSessionState(id);
               for (const key of deltaBufferRef.current.keys()) {
@@ -2000,6 +2231,21 @@ export function App() {
                 }
               }
             }
+            const pruneByKey = <T,>(prev: Record<string, T>): Record<string, T> => {
+              let changed = false;
+              const copy = { ...prev };
+              for (const id of staleIds) {
+                if (id in copy) {
+                  delete copy[id];
+                  changed = true;
+                }
+              }
+              return changed ? copy : prev;
+            };
+            setAttachmentsByKey(pruneByKey);
+            setImagesByKey(pruneByKey);
+            setQuotesByKey(pruneByKey);
+            sessionLruRef.current = sessionLruRef.current.filter((id) => !staleIds.has(id));
             setSessionsById((prev) => {
               let changed = false;
               const copy = { ...prev };
@@ -2266,11 +2512,22 @@ export function App() {
 
       delete pendingOptimisticRef.current[sessionId];
       delete lastServerUpdatedAtRef.current[sessionId];
+      delete configReqSeqRef.current[sessionId];
+      delete swarmReqSeqRef.current[sessionId];
+      delete swarmFallbackAtRef.current[sessionId];
+      pruneLoadedToolDetailsForSession(sessionId);
+      sessionLruRef.current = sessionLruRef.current.filter((id) => id !== sessionId);
       clearComposerDraft(sessionId);
       clearTimelineSessionState(sessionId);
       setSessionSummaries((prev) => prev.filter((s) => s.id !== sessionId));
       setOpenTabIds((prev) => prev.filter((id) => id !== sessionId));
       setSessionsById((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[sessionId];
+        return copy;
+      });
+      setSwarmBySession((prev) => {
         if (!(sessionId in prev)) return prev;
         const copy = { ...prev };
         delete copy[sessionId];
@@ -2321,6 +2578,7 @@ export function App() {
         if (wsId) setActiveWorkspaceId(wsId);
       });
       openSessionTab(id);
+      touchAndEvictBrowserSessions(id);
 
       const cachedPendingCount = cached
         ? cached.pendingPermissions.filter((p) => !p.resolved).length
@@ -2403,16 +2661,15 @@ export function App() {
 
   const handleCloseTab = useCallback(
     (id: string) => {
-      setOpenTabIds((prev) => {
-        const next = prev.filter((t) => t !== id);
-        if (activeSessionIdRef.current === id) {
-          setActiveSessionId(next[next.length - 1] ?? null);
-        }
-        return next;
-      });
+      const nextTabs = openTabIdsRef.current.filter((t) => t !== id);
+      setOpenTabIds(nextTabs);
+      if (activeSessionIdRef.current === id) {
+        setActiveSessionId(nextTabs[nextTabs.length - 1] ?? null);
+      }
       discardEmptySession(id);
+      touchAndEvictBrowserSessions(activeSessionIdRef.current === id ? nextTabs[nextTabs.length - 1] ?? null : activeSessionIdRef.current);
     },
-    [discardEmptySession],
+    [discardEmptySession, touchAndEvictBrowserSessions],
   );
 
   const ensureActiveSession = useCallback(async (): Promise<Session> => {
@@ -2744,21 +3001,39 @@ export function App() {
     setActiveShellId((cur) => (cur === id && next[0] ? next[0].id : cur));
   }, []);
 
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
+
   const handleStartResize = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
+      resizeCleanupRef.current?.();
       const startX = e.clientX;
       const startWidth = rightPanelWidth;
+      let latestWidth = startWidth;
       const onMove = (ev: MouseEvent) => {
         const delta = startX - ev.clientX;
-        setRightPanelWidth(Math.max(320, Math.min(840, startWidth + delta)));
+        latestWidth = Math.max(320, Math.min(840, startWidth + delta));
+        // Mutate CSS custom property directly on DOM node to avoid 60fps React re-renders & localStorage writes during drag
+        rightPanelRef.current?.style.setProperty('--panel-w', `${latestWidth}px`);
       };
-      const onUp = () => {
+      const finish = () => {
         window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('mouseup', finish);
+        window.removeEventListener('blur', finish);
+        resizeCleanupRef.current = null;
+        if (latestWidth !== startWidth) {
+          setRightPanelWidth(latestWidth);
+        }
       };
+      resizeCleanupRef.current = finish;
       window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
+      window.addEventListener('mouseup', finish);
+      window.addEventListener('blur', finish);
     },
     [rightPanelWidth],
   );
@@ -2994,6 +3269,71 @@ export function App() {
     [sessionSummaries],
   );
   const activeWorkspaceName = activeWorkspace?.name ?? 'Workspace';
+  activeWorkspaceNameRef.current = activeWorkspaceName;
+
+  const handleSwitchProfile = useCallback(
+    async (profileId: string) => {
+      if (switchingProfileRef.current || profileId === runtimeRef.current?.activeProfileId) return;
+      setSwitchingProfile(true);
+      try {
+        const res = await api.activateProfile(profileId);
+        setRuntime(res.runtime);
+        if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
+        void api.getCliSettings().then(setCliSettings).catch(() => undefined);
+        void refreshExtensions(activeCwdRef.current);
+        void refreshQuota(true);
+        const target = res.profiles.find((p) => p.id === profileId);
+        if (target) pushToast(`Switched account to ${target.name}`, 'info');
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : 'Failed to switch account', 'error');
+      } finally {
+        setSwitchingProfile(false);
+      }
+    },
+    [pushToast, refreshExtensions, refreshQuota],
+  );
+
+  const handleSwarmRefresh = useCallback(() => {
+    const id = activeSessionIdRef.current;
+    if (id) void refreshSwarm(id);
+  }, [refreshSwarm]);
+
+  const handleSwarmSnapshotUpdate = useCallback((snap: SwarmSnapshot) => {
+    setSwarmBySession((prev) => ({ ...prev, [snap.sessionId]: snap }));
+  }, []);
+
+  const handleSwarmPrefillComposer = useCallback((text: string) => {
+    setActivePage('chat');
+    if (isMobileRef.current) setRightSurface(null);
+    setRightExpanded(false);
+    setExternalDraft({
+      text,
+      mode: 'replace',
+      nonce: externalDraftNonceRef.current++,
+    });
+  }, []);
+
+  const handleKillTerminalCommand = useCallback(() => {
+    const shellId = activeShellIdRef.current;
+    socketRef.current?.send({
+      type: 'terminal:kill',
+      terminalId: shellId,
+    });
+    setShells((prev) =>
+      prev.map((sh) => (sh.id === shellId ? { ...sh, running: false } : sh)),
+    );
+  }, []);
+
+  const handleClearTerminal = useCallback(() => {
+    const shellId = activeShellIdRef.current;
+    setShells((prev) =>
+      prev.map((sh) => (sh.id === shellId ? { ...sh, lines: [] } : sh)),
+    );
+  }, []);
+
+  const handleSaveNoteNowClick = useCallback(() => {
+    void saveNoteNow();
+  }, [saveNoteNow]);
 
   const toggleSurface = useCallback(
     (surface: ContextSurfaceId) => {
@@ -3491,6 +3831,65 @@ export function App() {
     setAuthState({ checked: true, required: true, authed: false, loadError: '' });
   }, []);
 
+  const handleLogoutClick = useCallback(() => {
+    void handleLogout();
+  }, [handleLogout]);
+
+  const handleOpenRuntimeSettings = useCallback(() => {
+    handleOpenSettings('runtime');
+  }, [handleOpenSettings]);
+
+  const handleOpenSubagentSettings = useCallback(() => {
+    handleOpenSettings('subagents');
+  }, [handleOpenSettings]);
+
+  const handleCompactNowClick = useCallback(() => {
+    void handleCompactNow();
+  }, [handleCompactNow]);
+
+  const handleResetCompactionBreakerClick = useCallback(() => {
+    void handleResetCompactionBreaker();
+  }, [handleResetCompactionBreaker]);
+
+  const handleMentionFileFromExplorer = useCallback(
+    (relPath: string) => {
+      handleAddAttachment(relPath);
+      setRightExpanded(false);
+    },
+    [handleAddAttachment],
+  );
+
+  const handleQuoteSelectionFromExplorer = useCallback(
+    (q: { filePath: string; lineRange?: string; text: string }) => {
+      handleAddQuote({
+        id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        source: q.filePath,
+        filePath: q.filePath,
+        lineRange: q.lineRange,
+        text: q.text,
+        kind: 'quote',
+      });
+      setRightExpanded(false);
+      pushToast(`Quoted ${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`, 'info');
+    },
+    [handleAddQuote, pushToast],
+  );
+
+  const handleAttachNoteToPrompt = useCallback(
+    (text: string) => {
+      handleAddQuote({
+        id: `note-${Date.now()}`,
+        source: `${activeWorkspaceNameRef.current} Notes`,
+        text,
+        kind: 'note',
+        mimeType: 'text/markdown',
+      });
+      setRightExpanded(false);
+      pushToast('Attached workspace notes to prompt', 'info');
+    },
+    [handleAddQuote, pushToast],
+  );
+
   if (!authState.checked) {
     return (
       <main className="auth-screen">
@@ -3584,24 +3983,7 @@ export function App() {
         quota={quota}
         quotaLoading={quotaLoading}
         switchingProfile={switchingProfile}
-        onSwitchProfile={async (profileId) => {
-          if (switchingProfile || profileId === runtime?.activeProfileId) return;
-          setSwitchingProfile(true);
-          try {
-            const res = await api.activateProfile(profileId);
-            setRuntime(res.runtime);
-            if (res.runtime.authMethod) setAuthMethod(res.runtime.authMethod);
-            void api.getCliSettings().then(setCliSettings).catch(() => undefined);
-            void refreshExtensions(activeCwd);
-            void refreshQuota(true);
-            const target = res.profiles.find((p) => p.id === profileId);
-            if (target) pushToast(`Switched account to ${target.name}`, 'info');
-          } catch (err) {
-            pushToast(err instanceof Error ? err.message : 'Failed to switch account', 'error');
-          } finally {
-            setSwitchingProfile(false);
-          }
-        }}
+        onSwitchProfile={handleSwitchProfile}
         activeModelId={activeSession?.model}
         onRefreshQuota={handleRefreshQuota}
         wsConnected={wsConnected}
@@ -3611,7 +3993,7 @@ export function App() {
         showQuota={uiPrefs.showSidebarQuota}
         showThemeButton={uiPrefs.showSidebarThemeButton}
         showTimestamps={uiPrefs.showSidebarTimestamps}
-        onLogout={authState.required ? () => void handleLogout() : undefined}
+        onLogout={authState.required ? handleLogoutClick : undefined}
         syncNonce={resumeSyncNonce}
       />
 
@@ -3661,7 +4043,7 @@ export function App() {
                     />
                   </ErrorBoundary>
 
-                  <RuntimeNotice runtime={runtime} onOpenSettings={() => handleOpenSettings('runtime')} />
+                  <RuntimeNotice runtime={runtime} onOpenSettings={handleOpenRuntimeSettings} />
 
                   <Composer
                     session={activeSession}
@@ -3754,6 +4136,7 @@ export function App() {
             {/* Docked, resizable side panel */}
             {activePage === 'chat' && rightSurface && (
               <section
+                ref={rightPanelRef}
                 className={`oc-context-panel surface-${rightSurface} ${rightExpanded ? 'expanded' : ''}`}
                 style={
                   rightExpanded || isMobile
@@ -3839,9 +4222,9 @@ export function App() {
                         runtime={runtime}
                         models={models}
                         onToggleUiGuidance={handleToggleUiGuidance}
-                        onCompactNow={() => void handleCompactNow()}
+                        onCompactNow={handleCompactNowClick}
                         onChangeAutoCompaction={handleChangeAutoCompaction}
-                        onResetCompactionBreaker={() => void handleResetCompactionBreaker()}
+                        onResetCompactionBreaker={handleResetCompactionBreakerClick}
                         onOpenSettings={handleOpenSettings}
                         onOpenSwarmBoard={handleOpenSwarmBoard}
                       />
@@ -3855,24 +4238,11 @@ export function App() {
                           loading={swarmLoading}
                           selectedWorkerId={selectedSwarmWorkerId}
                           onSelectWorker={setSelectedSwarmWorkerId}
-                          onRefresh={() => {
-                            if (activeSessionId) void refreshSwarm(activeSessionId);
-                          }}
-                          onSnapshotUpdate={(snap) =>
-                            setSwarmBySession((prev) => ({ ...prev, [snap.sessionId]: snap }))
-                          }
+                          onRefresh={handleSwarmRefresh}
+                          onSnapshotUpdate={handleSwarmSnapshotUpdate}
                           onOpenFile={handleOpenFileTarget}
-                          onPrefillComposer={(text) => {
-                            setActivePage('chat');
-                            if (isMobile) setRightSurface(null);
-                            setRightExpanded(false);
-                            setExternalDraft({
-                              text,
-                              mode: 'replace',
-                              nonce: externalDraftNonceRef.current++,
-                            });
-                          }}
-                          onOpenSubagentSettings={() => handleOpenSettings('subagents')}
+                          onPrefillComposer={handleSwarmPrefillComposer}
+                          onOpenSubagentSettings={handleOpenSubagentSettings}
                           isExpanded={rightExpanded}
                           syncNonce={resumeSyncNonce}
                         />
@@ -3885,22 +4255,8 @@ export function App() {
                           cwd={activeCwd}
                           targetFile={targetFile}
                           syncNonce={resumeSyncNonce}
-                          onMentionFile={(relPath) => {
-                            handleAddAttachment(relPath);
-                            setRightExpanded(false);
-                          }}
-                          onQuoteSelection={(q) => {
-                            handleAddQuote({
-                              id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                              source: q.filePath,
-                              filePath: q.filePath,
-                              lineRange: q.lineRange,
-                              text: q.text,
-                              kind: 'quote',
-                            });
-                            setRightExpanded(false);
-                            pushToast(`Quoted ${q.filePath}${q.lineRange ? `:${q.lineRange}` : ''}`, 'info');
-                          }}
+                          onMentionFile={handleMentionFileFromExplorer}
+                          onQuoteSelection={handleQuoteSelectionFromExplorer}
                         />
                       </Suspense>
                     )}
@@ -3917,22 +4273,8 @@ export function App() {
                           onAddShell={handleAddShell}
                           onCloseShell={handleCloseShell}
                           onRunCommand={handleRunShellCommand}
-                          onKillCommand={() => {
-                            const shellId = activeShell?.id ?? 'shell-1';
-                            socketRef.current?.send({
-                              type: 'terminal:kill',
-                              terminalId: shellId,
-                            });
-                            setShells((prev) =>
-                              prev.map((sh) => (sh.id === shellId ? { ...sh, running: false } : sh)),
-                            );
-                          }}
-                          onClearTerminal={() => {
-                            const shellId = activeShell?.id ?? 'shell-1';
-                            setShells((prev) =>
-                              prev.map((sh) => (sh.id === shellId ? { ...sh, lines: [] } : sh)),
-                            );
-                          }}
+                          onKillCommand={handleKillTerminalCommand}
+                          onClearTerminal={handleClearTerminal}
                         />
                       </Suspense>
                     )}
@@ -3945,18 +4287,8 @@ export function App() {
                           updatedAt={noteUpdatedAt}
                           saving={noteSaving}
                           onChangeContent={handleNoteChange}
-                          onSaveNow={() => void saveNoteNow()}
-                          onAttachNoteToPrompt={(text) => {
-                            handleAddQuote({
-                              id: `note-${Date.now()}`,
-                              source: `${activeWorkspaceName} Notes`,
-                              text,
-                              kind: 'note',
-                              mimeType: 'text/markdown',
-                            });
-                            setRightExpanded(false);
-                            pushToast('Attached workspace notes to prompt', 'info');
-                          }}
+                          onSaveNow={handleSaveNoteNowClick}
+                          onAttachNoteToPrompt={handleAttachNoteToPrompt}
                         />
                       </Suspense>
                     )}

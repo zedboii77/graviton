@@ -217,6 +217,7 @@ export class TelemetryService {
         body: JSON.stringify(this.payload),
         signal: controller.signal,
       });
+      await res.body?.cancel().catch(() => {});
       if (res.ok) {
         this.lastSentAt = Date.now();
         return true;

@@ -477,14 +477,25 @@ export function sanitizeOpenAiModelCatalog(raw: unknown): OpenAiModelConfig[] {
   return out;
 }
 
+const catalogNormalizeCache = new WeakMap<
+  OpenAiModelConfig[],
+  { len: number; normalized: OpenAiModelConfig[] }
+>();
+
 /** Hydrates and normalizes the managed model catalog from `modelCatalog` or legacy `model`/`models`. */
 export function normalizeOpenAiModelCatalog(
   cfg?: Pick<OpenAiProviderConfig, 'model' | 'models' | 'modelCatalog'>,
 ): OpenAiModelConfig[] {
   if (!cfg) return [];
+  if (Array.isArray(cfg.modelCatalog) && cfg.modelCatalog.length > 0) {
+    const cached = catalogNormalizeCache.get(cfg.modelCatalog);
+    if (cached && cached.len === cfg.modelCatalog.length) {
+      return cached.normalized;
+    }
+  }
   const existing = sanitizeOpenAiModelCatalog(cfg.modelCatalog);
   if (existing.length > 0) {
-    return existing.map((entry) => {
+    const normalized = existing.map((entry) => {
       const inferred = inferOpenAiModelMetadata(entry.id);
       return {
         ...entry,
@@ -498,6 +509,13 @@ export function normalizeOpenAiModelCatalog(
         },
       };
     });
+    if (Array.isArray(cfg.modelCatalog)) {
+      catalogNormalizeCache.set(cfg.modelCatalog, {
+        len: cfg.modelCatalog.length,
+        normalized,
+      });
+    }
+    return normalized;
   }
 
   const seen = new Set<string>();
@@ -2351,12 +2369,58 @@ export async function fetchOpenAiModels(input: {
 // Localhost HTTP bridge server (`127.0.0.1:0`)
 // ---------------------------------------------------------------------------
 
-function readRequestBody(req: IncomingMessage): Promise<string> {
+const MAX_BRIDGE_REQUEST_BYTES = 128 * 1024 * 1024;
+const MAX_SSE_BUFFER_CHARS = 16 * 1024 * 1024;
+const MAX_COMPAT_CACHE_ENTRIES = 64;
+
+interface UpstreamCompatFlags {
+  includeUsage: boolean;
+  sendEffort: boolean;
+  effort?: ReasoningEffort;
+  omitTemperature: boolean;
+  omitTopP: boolean;
+  includeReasoningContent: boolean;
+}
+
+interface LearnedUpstreamCompat {
+  rejectsStreamOpts?: boolean;
+  rejectsEffort?: boolean;
+  downgradeHighEffort?: boolean;
+  rejectsTemp?: boolean;
+  rejectsTopP?: boolean;
+  rejectsReasoningContent?: boolean;
+}
+
+function readRequestBody(req: IncomingMessage, maxBytes = MAX_BRIDGE_REQUEST_BYTES): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
+    let totalBytes = 0;
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      reject(err);
+    };
+    req.on('data', (c) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        req.destroy();
+        fail(new Error(`Bridge request body exceeded ${maxBytes} bytes`));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      const body = chunks.length === 1 ? chunks[0]!.toString('utf8') : Buffer.concat(chunks).toString('utf8');
+      chunks.length = 0;
+      resolve(body);
+    });
+    req.on('error', (err) => fail(err instanceof Error ? err : new Error(String(err))));
   });
 }
 
@@ -2535,7 +2599,13 @@ export function trimOpenAiRequestForEmergencyCompact(
   targetInputTokens: number,
 ): EmergencyTrimResult {
   const safeTarget = Math.max(2_048, Math.round(targetInputTokens));
-  const originalEstimatedTokens = estimateOpenAiRequestTokens(req);
+  const toolsTokens =
+    req.tools && req.tools.length > 0 ? Math.ceil(JSON.stringify(req.tools).length / 4) : 0;
+  let originalMessageTokens = 0;
+  for (const m of req.messages) {
+    originalMessageTokens += estimateOpenAiMessageTokens(m);
+  }
+  const originalEstimatedTokens = toolsTokens + originalMessageTokens;
   if (originalEstimatedTokens <= safeTarget) {
     return {
       request: req,
@@ -2548,21 +2618,28 @@ export function trimOpenAiRequestForEmergencyCompact(
   }
 
   let messages = req.messages.map(cloneOpenAiMessage);
+  let msgTokens = messages.map(estimateOpenAiMessageTokens);
+  let currentTokens = originalEstimatedTokens;
   let prunedToolOutputs = 0;
   let droppedGroups = 0;
 
-  const estimateCurrent = () =>
-    estimateOpenAiRequestTokens({ ...req, messages });
+  const updateMsgTokens = (idx: number): void => {
+    const next = estimateOpenAiMessageTokens(messages[idx]!);
+    currentTokens += next - msgTokens[idx]!;
+    msgTokens[idx] = next;
+  };
 
   // Pass 1a: Drop historical reasoning_content (summarization does not need raw chain-of-thought).
-  for (const m of messages) {
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i]!;
     if (m.reasoning_content) {
       delete m.reasoning_content;
+      updateMsgTokens(i);
     }
   }
 
   // Pass 1b: Prune older tool outputs (oldest first, keeping the 4 most recent tool results intact).
-  if (estimateCurrent() > safeTarget) {
+  if (currentTokens > safeTarget) {
     const toolIndices: number[] = [];
     for (let i = 0; i < messages.length; i += 1) {
       if (messages[i]!.role === 'tool') toolIndices.push(i);
@@ -2574,24 +2651,28 @@ export function trimOpenAiRequestForEmergencyCompact(
       if (typeof m.content === 'string' && m.content.length > 1_200) {
         m.content = truncateMiddleText(m.content, 500, 500, 'Tool output trimmed for emergency compaction');
         prunedToolOutputs += 1;
-        if (estimateCurrent() <= safeTarget) break;
+        updateMsgTokens(idx);
+        if (currentTokens <= safeTarget) break;
       }
     }
   }
 
   // Pass 2: Replace old inline images & truncate oversized middle user/assistant prose (preserve system + final message).
-  if (estimateCurrent() > safeTarget) {
+  if (currentTokens > safeTarget) {
     const firstNonSystem = messages.findIndex((m) => m.role !== 'system');
     const lastIdx = messages.length - 1;
     for (let i = Math.max(0, firstNonSystem + 1); i < lastIdx; i += 1) {
       const m = messages[i]!;
       if (m.role === 'tool') continue;
+      let changed = false;
       if (Array.isArray(m.content)) {
         m.content = m.content.map((part) => {
           if (part.type === 'image_url') {
+            changed = true;
             return { type: 'text' as const, text: '[Image omitted during emergency compaction]' };
           }
           if (part.type === 'text' && part.text.length > 2_400) {
+            changed = true;
             return {
               type: 'text' as const,
               text: truncateMiddleText(part.text, 1_000, 800, 'Message trimmed for emergency compaction'),
@@ -2601,34 +2682,45 @@ export function trimOpenAiRequestForEmergencyCompact(
         });
       } else if (typeof m.content === 'string' && m.content.length > 2_400) {
         m.content = truncateMiddleText(m.content, 1_000, 800, 'Message trimmed for emergency compaction');
+        changed = true;
       }
-      if (estimateCurrent() <= safeTarget) break;
+      if (changed) {
+        updateMsgTokens(i);
+        if (currentTokens <= safeTarget) break;
+      }
     }
   }
 
   // Pass 3: Partition non-system messages into atomic groups (assistant(tool_calls) + its tool responses)
   // and drop oldest middle groups while preserving leading system messages, initial goal, and final /compact turn.
-  if (estimateCurrent() > safeTarget) {
+  if (currentTokens > safeTarget) {
     const leadingSystem: OpenAiMessage[] = [];
+    let leadingSystemTokens = 0;
     let cursor = 0;
     while (cursor < messages.length && messages[cursor]!.role === 'system') {
       leadingSystem.push(messages[cursor]!);
+      leadingSystemTokens += msgTokens[cursor]!;
       cursor += 1;
     }
 
     const groups: OpenAiMessage[][] = [];
+    const groupTokenSums: number[] = [];
     while (cursor < messages.length) {
       const m = messages[cursor]!;
       if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
         const group: OpenAiMessage[] = [m];
+        let gTokens = msgTokens[cursor]!;
         cursor += 1;
         while (cursor < messages.length && messages[cursor]!.role === 'tool') {
           group.push(messages[cursor]!);
+          gTokens += msgTokens[cursor]!;
           cursor += 1;
         }
         groups.push(group);
+        groupTokenSums.push(gTokens);
       } else {
         groups.push([m]);
+        groupTokenSums.push(msgTokens[cursor]!);
         cursor += 1;
       }
     }
@@ -2638,41 +2730,56 @@ export function trimOpenAiRequestForEmergencyCompact(
     let dropStart = keepHead;
     let dropEnd = keepHead;
     const maxDroppableEnd = Math.max(keepHead, groups.length - 1);
+    const placeholderTokens = 32;
+    let droppedTokenSum = 0;
 
-    const rebuild = (dStart: number, dEnd: number): OpenAiMessage[] => {
-      const kept: OpenAiMessage[] = [...leadingSystem];
-      for (let g = 0; g < dStart; g += 1) kept.push(...groups[g]!);
-      if (dEnd > dStart) {
-        kept.push({
-          role: 'user',
-          content: `[${dEnd - dStart} earlier conversation exchange(s) omitted during emergency compaction to fit model context window.]`,
-        });
-      }
-      for (let g = dEnd; g < groups.length; g += 1) kept.push(...groups[g]!);
-      return kept;
-    };
-
-    while (dropEnd < maxDroppableEnd && estimateCurrent() > safeTarget) {
+    while (
+      dropEnd < maxDroppableEnd &&
+      currentTokens - droppedTokenSum + (dropEnd > dropStart ? placeholderTokens : 0) > safeTarget
+    ) {
+      droppedTokenSum += groupTokenSums[dropEnd]!;
       dropEnd += 1;
       droppedGroups += 1;
-      messages = rebuild(dropStart, dropEnd);
     }
 
     // If still over budget and even group 0 was huge, allow dropping group 0 too (still keeping final group).
-    if (estimateCurrent() > safeTarget && keepHead === 1 && groups.length >= 2) {
+    if (
+      currentTokens - droppedTokenSum + (dropEnd > dropStart ? placeholderTokens : 0) > safeTarget &&
+      keepHead === 1 &&
+      groups.length >= 2
+    ) {
       dropStart = 0;
+      droppedTokenSum += groupTokenSums[0]!;
       droppedGroups += 1;
-      messages = rebuild(dropStart, dropEnd);
+    }
+
+    if (droppedGroups > 0) {
+      const kept: OpenAiMessage[] = [...leadingSystem];
+      for (let g = 0; g < dropStart; g += 1) kept.push(...groups[g]!);
+      if (dropEnd > dropStart) {
+        kept.push({
+          role: 'user',
+          content: `[${dropEnd - dropStart} earlier conversation exchange(s) omitted during emergency compaction to fit model context window.]`,
+        });
+      }
+      for (let g = dropEnd; g < groups.length; g += 1) kept.push(...groups[g]!);
+      messages = kept;
+      msgTokens = messages.map(estimateOpenAiMessageTokens);
+      currentTokens = toolsTokens + msgTokens.reduce((acc, n) => acc + n, 0);
+    } else {
+      currentTokens = toolsTokens + leadingSystemTokens + groupTokenSums.reduce((acc, n) => acc + n, 0);
     }
   }
 
   // Final pass: if still over budget, trim even the remaining recent tool outputs.
-  if (estimateCurrent() > safeTarget) {
-    for (const m of messages) {
+  if (currentTokens > safeTarget) {
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i]!;
       if (m.role === 'tool' && typeof m.content === 'string' && m.content.length > 900) {
         m.content = truncateMiddleText(m.content, 400, 400, 'Recent tool output trimmed for emergency compaction');
         prunedToolOutputs += 1;
-        if (estimateCurrent() <= safeTarget) break;
+        updateMsgTokens(i);
+        if (currentTokens <= safeTarget) break;
       }
     }
   }
@@ -2682,7 +2789,7 @@ export function trimOpenAiRequestForEmergencyCompact(
     request: trimmedRequest,
     trimmed: true,
     originalEstimatedTokens,
-    trimmedEstimatedTokens: estimateOpenAiRequestTokens(trimmedRequest),
+    trimmedEstimatedTokens: currentTokens,
     droppedGroups,
     prunedToolOutputs,
   };
@@ -2705,6 +2812,7 @@ export class OpenAiGeminiBridge {
     string,
     { targetInputTokens: number; expiresAt: number }
   >();
+  private readonly upstreamCompatCache = new Map<string, LearnedUpstreamCompat>();
   private readonly runWebSearch: (query: string, opts: WebSearchRunOptions) => Promise<WebSearchResponse>;
   private readonly onSessionUsage?: (
     sessionId: string,
@@ -2751,7 +2859,171 @@ export class OpenAiGeminiBridge {
     this.started = false;
     this.sessionTargets.clear();
     this.emergencyTrimBySession.clear();
+    this.upstreamCompatCache.clear();
+    this.server.closeAllConnections?.();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
+  }
+
+  private getLearnedCompat(key: string): LearnedUpstreamCompat | undefined {
+    const hit = this.upstreamCompatCache.get(key);
+    if (!hit) return undefined;
+    this.upstreamCompatCache.delete(key);
+    this.upstreamCompatCache.set(key, hit);
+    return hit;
+  }
+
+  private setLearnedCompat(key: string, patch: Partial<LearnedUpstreamCompat>): void {
+    const next: LearnedUpstreamCompat = { ...(this.upstreamCompatCache.get(key) ?? {}), ...patch };
+    this.upstreamCompatCache.delete(key);
+    this.upstreamCompatCache.set(key, next);
+    if (this.upstreamCompatCache.size > MAX_COMPAT_CACHE_ENTRIES) {
+      const oldest = this.upstreamCompatCache.keys().next().value;
+      if (oldest !== undefined) this.upstreamCompatCache.delete(oldest);
+    }
+  }
+
+  /**
+   * Builds and dispatches the upstream OpenAI request (including 400 compat retries) in a
+   * separate stack frame so `geminiReq` and `openAiReq` (including multi-MB base64 images &
+   * long histories) become immediately eligible for GC as soon as upstream response headers arrive.
+   */
+  private async dispatchUpstreamWithRetries(input: {
+    geminiReq: GeminiGenerateContentRequest;
+    res: ServerResponse;
+    sessionId: string | undefined;
+    upstreamBase: string;
+    upstreamUrl: string;
+    headers: Record<string, string>;
+    config: OpenAiProviderConfig;
+    model: string;
+    modelLabel?: string;
+    providerName: string;
+    isStream: boolean;
+    effort?: ReasoningEffort;
+    maxTokens?: number;
+    isAuxCall: boolean;
+    emergencyTargetTokens?: number;
+    signal: AbortSignal;
+  }): Promise<Response | null> {
+    const compatKey = `${input.upstreamBase}\0${input.model}`;
+    const learned = this.getLearnedCompat(compatKey);
+    let initialEffort = input.effort;
+    if (learned?.downgradeHighEffort && (initialEffort === 'xhigh' || initialEffort === 'max')) {
+      initialEffort = 'high';
+    }
+    const flags: UpstreamCompatFlags = {
+      includeUsage: !learned?.rejectsStreamOpts,
+      sendEffort: Boolean(input.config.sendReasoningEffort) && !learned?.rejectsEffort,
+      effort: initialEffort,
+      omitTemperature: Boolean(learned?.rejectsTemp),
+      omitTopP: Boolean(learned?.rejectsTopP),
+      includeReasoningContent: !learned?.rejectsReasoningContent,
+    };
+
+    let openAiReq = convertGeminiRequestToOpenAi(input.geminiReq, {
+      model: input.model,
+      modelLabel: input.modelLabel,
+      providerName: input.providerName,
+      stream: input.isStream,
+      effort: flags.effort,
+      maxTokens: input.maxTokens,
+      sendReasoningEffort: flags.sendEffort,
+      includeUsage: flags.includeUsage,
+      includeReasoningContent: flags.includeReasoningContent,
+      omitTemperature: flags.omitTemperature,
+      omitTopP: flags.omitTopP,
+      ...(input.isAuxCall ? {} : { systemPrompt: input.config.systemPrompt }),
+    });
+    if (input.emergencyTargetTokens !== undefined) {
+      openAiReq = trimOpenAiRequestForEmergencyCompact(openAiReq, input.emergencyTargetTokens).request;
+    }
+
+    const sendCurrent = (): Promise<Response> =>
+      fetch(input.upstreamUrl, {
+        method: 'POST',
+        headers: input.headers,
+        body: JSON.stringify(openAiReq),
+        signal: input.signal,
+      });
+
+    let upstreamRes = await sendCurrent();
+
+    // Graceful compatibility retries if upstream rejects optional parameters such as
+    // `stream_options`, `reasoning_effort`, `temperature`, `top_p`, or `reasoning_content`.
+    // Mutate `openAiReq` in-place instead of re-converting the full Gemini payload.
+    for (let attempt = 0; attempt < 5 && upstreamRes.status === 400; attempt++) {
+      const errText = await upstreamRes.text().catch(() => '');
+      const rejectsStreamOpts = flags.includeUsage && /stream_options/i.test(errText);
+      const rejectsEffort = flags.sendEffort && /reasoning_effort/i.test(errText);
+      const rejectsTemp =
+        !flags.omitTemperature &&
+        openAiReq.temperature !== undefined &&
+        /\btemperature\b/i.test(errText);
+      const rejectsTopP =
+        !flags.omitTopP &&
+        openAiReq.top_p !== undefined &&
+        /\btop_p\b/i.test(errText);
+      const rejectsReasoningContent =
+        flags.includeReasoningContent &&
+        openAiReq.messages.some((m) => Boolean(m.reasoning_content)) &&
+        /\breasoning_content\b/i.test(errText);
+
+      if (
+        !rejectsStreamOpts &&
+        !rejectsEffort &&
+        !rejectsTemp &&
+        !rejectsTopP &&
+        !rejectsReasoningContent
+      ) {
+        const msg = extractUpstreamErrorMessage(errText, 400);
+        const overflow = classifyContextOverflowError(msg, 400);
+        if (overflow.isOverflow && overflow.observedContextWindow) {
+          this.onObservedContextWindow?.(input.sessionId, input.model, overflow.observedContextWindow);
+        }
+        sendGeminiError(input.res, 400, msg);
+        return null;
+      }
+
+      const learnedPatch: Partial<LearnedUpstreamCompat> = {};
+      if (rejectsStreamOpts) {
+        flags.includeUsage = false;
+        delete openAiReq.stream_options;
+        learnedPatch.rejectsStreamOpts = true;
+      }
+      if (rejectsEffort) {
+        if (flags.effort === 'xhigh' || flags.effort === 'max') {
+          flags.effort = 'high';
+          openAiReq.reasoning_effort = 'high';
+          learnedPatch.downgradeHighEffort = true;
+        } else {
+          flags.sendEffort = false;
+          delete openAiReq.reasoning_effort;
+          learnedPatch.rejectsEffort = true;
+        }
+      }
+      if (rejectsTemp) {
+        flags.omitTemperature = true;
+        delete openAiReq.temperature;
+        learnedPatch.rejectsTemp = true;
+      }
+      if (rejectsTopP) {
+        flags.omitTopP = true;
+        delete openAiReq.top_p;
+        learnedPatch.rejectsTopP = true;
+      }
+      if (rejectsReasoningContent) {
+        flags.includeReasoningContent = false;
+        for (const m of openAiReq.messages) {
+          if (m.reasoning_content !== undefined) delete m.reasoning_content;
+        }
+        learnedPatch.rejectsReasoningContent = true;
+      }
+      this.setLearnedCompat(compatKey, learnedPatch);
+
+      upstreamRes = await sendCurrent();
+    }
+
+    return upstreamRes;
   }
 
   getBaseUrl(sessionId?: string): string {
@@ -2894,9 +3166,11 @@ export class OpenAiGeminiBridge {
       return;
     }
 
-    let geminiReq: GeminiGenerateContentRequest;
+    let geminiReq: GeminiGenerateContentRequest | undefined;
     try {
       geminiReq = JSON.parse(rawBody || '{}') as GeminiGenerateContentRequest;
+      // Release raw body string immediately so it is not pinned across streaming
+      rawBody = '';
     } catch {
       sendGeminiError(res, 400, 'Invalid JSON body.');
       return;
@@ -2904,9 +3178,13 @@ export class OpenAiGeminiBridge {
 
     const isStream = action === 'streamGenerateContent';
     const controller = new AbortController();
-    req.on('close', () => {
+    // Note: `req` is already drained & closed after `readRequestBody(req)`; listen on `res`
+    // so client disconnects/cancellations actually abort the upstream fetch & SSE stream.
+    const onClientClose = () => {
       if (!res.writableEnded) controller.abort();
-    });
+    };
+    res.on('close', onClientClose);
+    if (res.destroyed) controller.abort();
 
     // Intercept Gemini Google Search grounding calls (sent by `agy`'s built-in `search_web` tool)
     // and execute live web search directly instead of forwarding an ungrounded chat completion to
@@ -2915,6 +3193,7 @@ export class OpenAiGeminiBridge {
       const cfg = this.getConfig();
       if (cfg.webSearch?.provider !== 'passthrough') {
         const query = extractGeminiSearchQuery(geminiReq);
+        geminiReq = undefined;
         try {
           const searchResult = await this.runWebSearch(query, {
             config: cfg.webSearch,
@@ -2987,105 +3266,30 @@ export class OpenAiGeminiBridge {
       headers.Authorization = `Bearer ${config.apiKey.trim()}`;
     }
 
-    interface UpstreamCompatFlags {
-      includeUsage: boolean;
-      sendEffort: boolean;
-      effort?: ReasoningEffort;
-      omitTemperature: boolean;
-      omitTopP: boolean;
-      includeReasoningContent: boolean;
-    }
-
     const emergencyTargetTokens = isAuxCall ? undefined : this.consumeEmergencyTrim(sessionId);
 
-    const callUpstream = async (
-      flags: UpstreamCompatFlags,
-    ): Promise<{ res: Response; reqBody: OpenAiChatRequest }> => {
-      let openAiReq = convertGeminiRequestToOpenAi(geminiReq, {
+    try {
+      const reqToSend = geminiReq;
+      geminiReq = undefined;
+      const upstreamRes = await this.dispatchUpstreamWithRetries({
+        geminiReq: reqToSend,
+        res,
+        sessionId,
+        upstreamBase,
+        upstreamUrl,
+        headers,
+        config,
         model,
         modelLabel,
         providerName,
-        stream: isStream,
-        effort: flags.effort,
+        isStream,
+        effort,
         maxTokens,
-        sendReasoningEffort: flags.sendEffort,
-        includeUsage: flags.includeUsage,
-        includeReasoningContent: flags.includeReasoningContent,
-        omitTemperature: flags.omitTemperature,
-        omitTopP: flags.omitTopP,
-        ...(isAuxCall ? {} : { systemPrompt: config.systemPrompt }),
-      });
-      if (emergencyTargetTokens !== undefined) {
-        openAiReq = trimOpenAiRequestForEmergencyCompact(openAiReq, emergencyTargetTokens).request;
-      }
-      const response = await fetch(upstreamUrl, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(openAiReq),
+        isAuxCall,
+        emergencyTargetTokens,
         signal: controller.signal,
       });
-      return { res: response, reqBody: openAiReq };
-    };
-
-    try {
-      const flags: UpstreamCompatFlags = {
-        includeUsage: true,
-        sendEffort: Boolean(config.sendReasoningEffort),
-        effort,
-        omitTemperature: false,
-        omitTopP: false,
-        includeReasoningContent: true,
-      };
-      let { res: upstreamRes, reqBody: lastOpenAiReq } = await callUpstream(flags);
-
-      // Graceful compatibility retries if upstream rejects optional parameters such as
-      // `stream_options`, `reasoning_effort`, `temperature`, `top_p`, or `reasoning_content`.
-      for (let attempt = 0; attempt < 5 && upstreamRes.status === 400; attempt++) {
-        const errText = await upstreamRes.text().catch(() => '');
-        const rejectsStreamOpts = flags.includeUsage && /stream_options/i.test(errText);
-        const rejectsEffort = flags.sendEffort && /reasoning_effort/i.test(errText);
-        const rejectsTemp =
-          !flags.omitTemperature &&
-          lastOpenAiReq.temperature !== undefined &&
-          /\btemperature\b/i.test(errText);
-        const rejectsTopP =
-          !flags.omitTopP &&
-          lastOpenAiReq.top_p !== undefined &&
-          /\btop_p\b/i.test(errText);
-        const rejectsReasoningContent =
-          flags.includeReasoningContent &&
-          lastOpenAiReq.messages.some((m) => Boolean(m.reasoning_content)) &&
-          /\breasoning_content\b/i.test(errText);
-
-        if (
-          !rejectsStreamOpts &&
-          !rejectsEffort &&
-          !rejectsTemp &&
-          !rejectsTopP &&
-          !rejectsReasoningContent
-        ) {
-          const msg = extractUpstreamErrorMessage(errText, 400);
-          const overflow = classifyContextOverflowError(msg, 400);
-          if (overflow.isOverflow && overflow.observedContextWindow) {
-            this.onObservedContextWindow?.(sessionId, model, overflow.observedContextWindow);
-          }
-          sendGeminiError(res, 400, msg);
-          return;
-        }
-        if (rejectsStreamOpts) flags.includeUsage = false;
-        if (rejectsEffort) {
-          if (flags.effort === 'xhigh' || flags.effort === 'max') {
-            flags.effort = 'high';
-          } else {
-            flags.sendEffort = false;
-          }
-        }
-        if (rejectsTemp) flags.omitTemperature = true;
-        if (rejectsTopP) flags.omitTopP = true;
-        if (rejectsReasoningContent) flags.includeReasoningContent = false;
-
-        ({ res: upstreamRes, reqBody: lastOpenAiReq } = await callUpstream(flags));
-      }
+      if (!upstreamRes) return;
 
       if (!upstreamRes.ok) {
         const errText = await upstreamRes.text().catch(() => '');
@@ -3154,6 +3358,24 @@ export class OpenAiGeminiBridge {
         this.onSessionUsage(sessionId, payload, { isAuxCall, model });
       };
 
+      let needsDrain = false;
+      const waitForDrain = (): Promise<void> =>
+        new Promise((resolve) => {
+          if (res.writableEnded || res.destroyed || controller.signal.aborted) {
+            resolve();
+            return;
+          }
+          const done = () => {
+            res.off('drain', done);
+            res.off('close', done);
+            res.off('error', done);
+            resolve();
+          };
+          res.once('drain', done);
+          res.once('close', done);
+          res.once('error', done);
+        });
+
       const writeGeminiChunks = (chunks: Array<Record<string, unknown>>): boolean => {
         for (const chunk of chunks) {
           const parsedUsage = usageMetadataToTokenUsage(chunk.usageMetadata);
@@ -3174,7 +3396,9 @@ export class OpenAiGeminiBridge {
           }
           if (!res.writableEnded) {
             ensureSseHeaders();
-            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            if (!res.write(`data: ${JSON.stringify(chunk)}\n\n`)) {
+              needsDrain = true;
+            }
           }
         }
         return false;
@@ -3190,23 +3414,55 @@ export class OpenAiGeminiBridge {
 
       const decoder = new TextDecoder();
       let buffer = '';
+      let readerFinished = false;
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let newlineIdx: number;
-        while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
-          const line = buffer.slice(0, newlineIdx).replace(/\r$/, '');
-          buffer = buffer.slice(newlineIdx + 1);
-          if (!line.startsWith('data:')) continue;
-          const dataStr = line.slice(5).trim();
-          const geminiChunks = translator.pushEvent(dataStr);
-          if (writeGeminiChunks(geminiChunks)) {
-            await reader.cancel().catch(() => {});
-            return;
+      try {
+        while (true) {
+          if (controller.signal.aborted || res.writableEnded) break;
+          if (needsDrain) {
+            needsDrain = false;
+            await waitForDrain();
+            if (controller.signal.aborted || res.writableEnded) break;
+          }
+          const { done, value } = await reader.read();
+          if (done) {
+            readerFinished = true;
+            break;
+          }
+          buffer += decoder.decode(value, { stream: true });
+          if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+            throw new Error('Upstream SSE line exceeded maximum buffer size');
+          }
+          let lineStart = 0;
+          let newlineIdx: number;
+          while ((newlineIdx = buffer.indexOf('\n', lineStart)) !== -1) {
+            const end = newlineIdx > lineStart && buffer.charCodeAt(newlineIdx - 1) === 13 ? newlineIdx - 1 : newlineIdx;
+            const line = buffer.slice(lineStart, end);
+            lineStart = newlineIdx + 1;
+            if (!line.startsWith('data:')) continue;
+            const dataStr = line.slice(5).trim();
+            const geminiChunks = translator.pushEvent(dataStr);
+            if (writeGeminiChunks(geminiChunks)) {
+              return;
+            }
+          }
+          if (lineStart > 0) {
+            buffer = lineStart >= buffer.length ? '' : buffer.slice(lineStart);
           }
         }
+      } finally {
+        if (!readerFinished) {
+          await reader.cancel().catch(() => {});
+        }
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+
+      if (controller.signal.aborted || res.writableEnded) {
+        return;
       }
 
       if (buffer.trim().startsWith('data:')) {
@@ -3236,6 +3492,8 @@ export class OpenAiGeminiBridge {
         502,
         `Could not reach OpenAI-compatible endpoint (${upstreamUrl}): ${err instanceof Error ? err.message : String(err)}`,
       );
+    } finally {
+      res.off('close', onClientClose);
     }
   }
 }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bot,
@@ -27,7 +27,7 @@ import { MarkdownView } from '../lib/markdown';
 import { useTimelineExpanded } from '../lib/timeline-ui-state';
 import { ModelIcon } from './ModelIcon';
 
-function WorkerTurnThinking({
+const WorkerTurnThinking = React.memo(function WorkerTurnThinking({
   sessionId,
   itemKey,
   thinking,
@@ -47,9 +47,9 @@ function WorkerTurnThinking({
       <pre className="oc-act-pre oc-act-thinking-pre">{thinking}</pre>
     </details>
   );
-}
+});
 
-function WorkerToolRow({
+const WorkerToolRow = React.memo(function WorkerToolRow({
   sessionId,
   itemKey,
   tool,
@@ -142,7 +142,7 @@ function WorkerToolRow({
       )}
     </div>
   );
-}
+});
 
 export interface SubagentCardProps {
   sessionId: string;
@@ -171,30 +171,68 @@ export const SubagentCard = React.memo(function SubagentCard({
   const isManaged = Boolean(sa.managed || sa.hasTranscript);
   const isActive = sa.status === 'running' || sa.status === 'waiting';
 
+  const reqSeqRef = useRef(0);
+  const hasDetailRef = useRef(false);
+  hasDetailRef.current = detail !== null;
+
   useEffect(() => {
     if (sa.status !== 'running') return;
-    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+    const start = () => {
+      if (timer !== null) return;
+      setNowTick(Date.now());
+      timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    };
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') stop();
+      else start();
+    };
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+      start();
+    }
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [sa.status]);
 
   const fetchDetail = useCallback(async () => {
     if (!isManaged) return;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const data = await api.getSubagentWorkerDetail(sessionId, sa.id);
+      if (seq !== reqSeqRef.current) return;
       setDetail(data);
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setLoadError(err instanceof Error ? err.message : 'Unable to load worker transcript.');
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) setLoading(false);
     }
   }, [isManaged, sessionId, sa.id]);
 
   useEffect(() => {
-    if (expanded && isManaged) {
-      void fetchDetail();
+    if (!expanded) {
+      // Release large worker transcripts from browser memory when collapsed
+      reqSeqRef.current += 1;
+      setDetail(null);
+      return;
     }
+    if (!isManaged) return;
+    const delay = hasDetailRef.current ? 350 : 0;
+    const timer = window.setTimeout(() => {
+      void fetchDetail();
+    }, delay);
+    return () => window.clearTimeout(timer);
   }, [expanded, isManaged, sa.status, sa.toolCallCount, fetchDetail]);
 
   const handleKill = async (removeWorktree = false) => {

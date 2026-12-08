@@ -8,6 +8,9 @@ import { AcpCliDriver } from '../drivers/acp-driver.js';
 import type { CliDriver, DriverCallbacks, DriverSessionConfig } from '../drivers/types.js';
 import type { AgyAuthConfig } from '../services/agy-profile.js';
 import {
+  ACP_USER_REQUEST_HARD_LIMIT_BYTES,
+  MAX_ACP_HANDOFF_BYTES,
+  MAX_ACP_HANDOFF_CHARS,
   buildConversationHandoff,
   computeSafeHandoffBudgetChars,
 } from '../services/session-handoff.js';
@@ -90,10 +93,77 @@ describe('Conversation Handoff Builder & Safe Budget', () => {
       incomingPromptTokens: 25_000,
     });
 
-    assert.ok(budget1M >= 350_000 && budget1M <= 420_000, `expected generous 1M budget, got ${budget1M}`);
-    assert.ok(budget128k >= 180_000 && budget128k <= 260_000, `expected safe 128k budget, got ${budget128k}`);
-    assert.ok(budget32k >= 20_000 && budget32k <= 50_000, `expected bounded 32k budget, got ${budget32k}`);
+    assert.ok(
+      budget1M >= 30_000 && budget1M <= MAX_ACP_HANDOFF_CHARS,
+      `expected 1M budget safely capped beneath agy ACP ceiling, got ${budget1M}`,
+    );
+    assert.ok(
+      budget128k >= 30_000 && budget128k <= MAX_ACP_HANDOFF_CHARS,
+      `expected 128k budget safely capped beneath agy ACP ceiling, got ${budget128k}`,
+    );
+    assert.ok(
+      budget32k >= 20_000 && budget32k <= MAX_ACP_HANDOFF_CHARS,
+      `expected bounded 32k budget, got ${budget32k}`,
+    );
     assert.equal(budgetOverflowed, 0, 'saturated incoming prompt must skip handoff rather than overflow');
+
+    // Huge incoming user prompt shrinks handoff proportionally to stay below agy's 45 KiB <USER_REQUEST> ceiling
+    const budgetWithLargePrompt = computeSafeHandoffBudgetChars({
+      targetContextWindow: 1_000_000,
+      isTargetOpenAiModel: false,
+      incomingPromptTokens: 6_000,
+      incomingPromptChars: 28_000,
+    });
+    assert.ok(
+      budgetWithLargePrompt >= 6_000 && budgetWithLargePrompt <= MAX_ACP_HANDOFF_CHARS - 28_000,
+      `expected room left for 28k user prompt, got ${budgetWithLargePrompt}`,
+    );
+  });
+
+  it('caps massive ASCII and multi-byte UTF-8 handoffs below agy ACP 45 KiB <USER_REQUEST> ceiling with intact closing tag', () => {
+    const hugeAsciiTurns: MessageTurn[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      hugeAsciiTurns.push(makeTurn({ role: 'user', content: `Prompt ${i}: ${'A'.repeat(12_000)}` }));
+      hugeAsciiTurns.push(makeTurn({ role: 'assistant', content: `Reply ${i}: ${'B'.repeat(12_000)}` }));
+    }
+    const asciiHandoff = buildConversationHandoff({
+      session: makeSession({ turns: hugeAsciiTurns }),
+      turns: hugeAsciiTurns,
+      targetModel: 'gemini-4-neon',
+      targetContextWindow: 1_000_000,
+      isTargetOpenAiModel: false,
+      reason: 'session_resume_fallback',
+      incomingPromptTokens: 100,
+      incomingPromptChars: 400,
+    });
+    assert.ok(asciiHandoff);
+    assert.ok(asciiHandoff.text.endsWith('</conversation_history_handoff>'));
+    assert.ok(
+      Buffer.byteLength(asciiHandoff.text, 'utf8') + 400 < ACP_USER_REQUEST_HARD_LIMIT_BYTES,
+      `expected total ASCII request bytes < ${ACP_USER_REQUEST_HARD_LIMIT_BYTES}, got ${Buffer.byteLength(asciiHandoff.text, 'utf8')}`,
+    );
+
+    // Multi-byte UTF-8 (3 bytes/char CJK + 4 bytes/char emoji) must still obey MAX_ACP_HANDOFF_BYTES
+    const cjkTurns: MessageTurn[] = [
+      makeTurn({ role: 'user', content: '测试记录🚀'.repeat(8_000) }),
+      makeTurn({ role: 'assistant', content: '已完成处理✅'.repeat(8_000) }),
+    ];
+    const cjkHandoff = buildConversationHandoff({
+      session: makeSession({ turns: cjkTurns }),
+      turns: cjkTurns,
+      targetModel: 'gemini-4-neon',
+      targetContextWindow: 1_000_000,
+      isTargetOpenAiModel: false,
+      reason: 'session_resume_fallback',
+      incomingPromptTokens: 50,
+      incomingPromptChars: 200,
+    });
+    assert.ok(cjkHandoff);
+    assert.ok(cjkHandoff.text.endsWith('</conversation_history_handoff>'));
+    assert.ok(
+      Buffer.byteLength(cjkHandoff.text, 'utf8') <= MAX_ACP_HANDOFF_BYTES,
+      `expected UTF-8 bytes <= ${MAX_ACP_HANDOFF_BYTES}, got ${Buffer.byteLength(cjkHandoff.text, 'utf8')}`,
+    );
   });
 
   it('preserves full verbatim conversation context, tools, diffs, quotes, attachments, images, and plans in Tier 1', () => {
@@ -638,12 +708,12 @@ describe('AcpCliDriver End-to-End Handoff Injection', () => {
       assert.equal(blocks1.length, 1);
       assert.equal(blocks1[0]!.text, 'remember codeword coinflip');
 
-      // Turn 2 (after provider switch): [handoffBlock, userPromptBlock]
+      // Turn 2 (after provider switch): [userPromptBlock, handoffBlock] so user's prompt is never truncated
       const blocks2 = promptRpcs[1]!.params?.prompt as Array<{ type: string; text?: string }>;
       assert.equal(blocks2.length, 2);
-      assert.match(blocks2[0]!.text ?? '', /<conversation_history_handoff\b/);
-      assert.match(blocks2[0]!.text ?? '', /coinflip/);
-      assert.equal(blocks2[1]!.text, 'what is the codeword?');
+      assert.equal(blocks2[0]!.text, 'what is the codeword?');
+      assert.match(blocks2[1]!.text ?? '', /<conversation_history_handoff\b/);
+      assert.match(blocks2[1]!.text ?? '', /coinflip/);
 
       // Turn 3 (same Primary slot): plain user prompt only, NO duplicate handoff!
       const blocks3 = promptRpcs[2]!.params?.prompt as Array<{ type: string; text?: string }>;
@@ -760,8 +830,8 @@ describe('AcpCliDriver End-to-End Handoff Injection', () => {
       assert.equal(attempt1.length, 1);
       const attempt2 = promptRpcsB[1]!.params?.prompt as Array<{ type: string; text?: string }>;
       assert.equal(attempt2.length, 2);
-      assert.match(attempt2[0]!.text ?? '', /RETRY_SECRET_99/);
-      assert.equal(attempt2[1]!.text, 'hello after eviction');
+      assert.equal(attempt2[0]!.text, 'hello after eviction');
+      assert.match(attempt2[1]!.text ?? '', /RETRY_SECRET_99/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

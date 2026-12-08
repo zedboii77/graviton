@@ -21,7 +21,7 @@ export interface NotesPanelProps {
   onAttachNoteToPrompt: (content: string) => void;
 }
 
-export function NotesPanel({
+export const NotesPanel = React.memo(function NotesPanel({
   workspaceName,
   content,
   updatedAt,
@@ -156,4 +156,4 @@ export function NotesPanel({
       </div>
     </div>
   );
-}
+});

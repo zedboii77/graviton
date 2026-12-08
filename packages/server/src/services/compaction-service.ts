@@ -75,7 +75,8 @@ export function classifyContextOverflowError(
   message: string | undefined,
   httpStatus?: number,
 ): ContextOverflowClassification {
-  const text = (message ?? '').trim();
+  const rawText = (message ?? '').trim();
+  const text = rawText.length > 4_096 ? rawText.slice(0, 4_096) : rawText;
   if (!text && httpStatus !== 413) {
     return { isOverflow: false };
   }

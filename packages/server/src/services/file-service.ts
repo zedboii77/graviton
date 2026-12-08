@@ -223,17 +223,17 @@ export class FileService {
       if (code === 'ENOTDIR') throw new FileError(400, 'Not a folder');
       throw err;
     }
+    const rawEntries = await mapWithConcurrency(names, LIST_STAT_CONCURRENCY, async (name) => {
+      if (name === UPLOAD_TMP_DIR && abs === root) return null;
+      return this.entryFor(root, path.join(abs, name), name);
+    });
     const entries: FileEntry[] = [];
-    await Promise.all(
-      names.map(async (name) => {
-        if (name === UPLOAD_TMP_DIR && abs === root) return;
-        const e = await this.entryFor(root, path.join(abs, name), name);
-        if (e) entries.push(e);
-      }),
-    );
+    for (const e of rawEntries) {
+      if (e) entries.push(e);
+    }
     entries.sort((a, b) => {
       if (a.type !== b.type) return a.type === 'directory' ? -1 : 1;
-      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+      return FILE_NAME_COLLATOR.compare(a.name, b.name);
     });
     return { path: cleanRel, entries };
   }
@@ -341,8 +341,9 @@ export class FileService {
     };
     if (st.size > MAX_EDIT_BYTES) return { ...base, binary: false, tooLarge: true, content: '' };
     const buf = await fs.readFile(abs);
-    if (looksBinary(buf)) return { ...base, binary: true, tooLarge: false, content: '' };
-    return { ...base, binary: false, tooLarge: false, content: buf.toString('utf8') };
+    const decoded = decodeUtf8OrNull(buf);
+    if (decoded === null) return { ...base, binary: true, tooLarge: false, content: '' };
+    return { ...base, binary: false, tooLarge: false, content: decoded };
   }
 
   private async statFile(abs: string): Promise<Stats> {
@@ -537,7 +538,7 @@ export class FileService {
   // ---------- chunked upload ----------
 
   private uploads = new Map<string, UploadMeta>();
-  private lastSweep = 0;
+  private lastSweepByRoot = new Map<string, number>();
 
   private tmpDir(root: string): string {
     return path.join(root, UPLOAD_TMP_DIR);
@@ -616,8 +617,9 @@ export class FileService {
     if (!overwrite && (await exists(target.abs))) {
       throw new FileError(409, `Already exists: ${target.rel}`, 'exists');
     }
-    if (Date.now() - this.lastSweep > 10 * 60 * 1000) {
-      this.lastSweep = Date.now();
+    const lastSweep = this.lastSweepByRoot.get(root) ?? 0;
+    if (Date.now() - lastSweep > 10 * 60 * 1000) {
+      this.lastSweepByRoot.set(root, Date.now());
       void this.sweepUploads(root);
     }
     await fs.mkdir(this.tmpDir(root), { recursive: true });
@@ -659,17 +661,36 @@ export class FileService {
     const out = createWriteStream(this.partPath(root, id), { flags: 'r+', start: offset });
     let written = 0;
     const limiter = new PassThrough();
+    let failed: Error | null = null;
     const pipeDone = new Promise<void>((resolve, reject) => {
-      out.on('error', reject);
-      out.on('close', resolve);
-      body.on('error', reject);
-      body.on('aborted', () => reject(new FileError(400, 'Upload aborted')));
-      limiter.on('error', reject);
+      let settled = false;
+      const doneErr = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        failed = err;
+        body.unpipe(limiter);
+        limiter.destroy();
+        out.destroy();
+        reject(err);
+      };
+      out.on('error', doneErr);
+      out.on('close', () => {
+        if (settled) return;
+        settled = true;
+        if (failed) reject(failed);
+        else resolve();
+      });
+      body.on('error', doneErr);
+      body.on('aborted', () => doneErr(new FileError(400, 'Upload aborted')));
+      limiter.on('error', doneErr);
     });
     body.on('data', (c: Buffer) => {
       written += c.length;
       if (written > MAX_CHUNK_BYTES || offset + written > meta.size) {
-        limiter.destroy(new FileError(413, 'Chunk exceeds allowed size', 'too_large'));
+        const err = new FileError(413, 'Chunk exceeds allowed size', 'too_large');
+        failed = err;
+        body.unpipe(limiter);
+        limiter.destroy(err);
         out.destroy();
       }
     });
@@ -737,14 +758,42 @@ async function exists(p: string): Promise<boolean> {
   }
 }
 
-function looksBinary(buf: Buffer): boolean {
+const FILE_NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+const LIST_STAT_CONCURRENCY = 32;
+const FATAL_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  const workers: Array<Promise<void>> = [];
+  for (let w = 0; w < workerCount; w += 1) {
+    workers.push(
+      (async () => {
+        while (true) {
+          const i = nextIdx++;
+          if (i >= items.length) break;
+          results[i] = await fn(items[i]!);
+        }
+      })(),
+    );
+  }
+  await Promise.all(workers);
+  return results;
+}
+
+function decodeUtf8OrNull(buf: Buffer): string | null {
   const n = Math.min(buf.length, 8192);
-  for (let i = 0; i < n; i += 1) if (buf[i] === 0) return true;
+  for (let i = 0; i < n; i += 1) if (buf[i] === 0) return null;
   try {
-    new TextDecoder('utf-8', { fatal: true }).decode(buf);
-    return false;
+    return FATAL_UTF8_DECODER.decode(buf);
   } catch {
-    return true;
+    return null;
   }
 }
 

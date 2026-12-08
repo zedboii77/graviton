@@ -416,4 +416,40 @@ export const TopBar = memo(function TopBar({
       </div>
     </header>
   );
+}, (prev, next) => {
+  const ps = prev.activeSession;
+  const ns = next.activeSession;
+  const sessionSame =
+    ps === ns ||
+    (ps !== null &&
+      ns !== null &&
+      ps.id === ns.id &&
+      ps.title === ns.title &&
+      ps.status === ns.status &&
+      ps.model === ns.model &&
+      ps.contextUsage === ns.contextUsage &&
+      ps.liveContextUsage === ns.liveContextUsage &&
+      ps.autoCompaction === ns.autoCompaction &&
+      ps.autoCompactionThresholdPercent === ns.autoCompactionThresholdPercent &&
+      ps.turns.length === ns.turns.length);
+  return (
+    sessionSame &&
+    prev.activePage === next.activePage &&
+    prev.openTabIds === next.openTabIds &&
+    prev.sessions === next.sessions &&
+    prev.renameTriggerNonce === next.renameTriggerNonce &&
+    prev.showSessionTabs === next.showSessionTabs &&
+    prev.showContextUsage === next.showContextUsage &&
+    prev.models === next.models &&
+    prev.runtime === next.runtime &&
+    prev.rightPanelOpen === next.rightPanelOpen &&
+    prev.onBackToChat === next.onBackToChat &&
+    prev.onSelectSession === next.onSelectSession &&
+    prev.onCloseTab === next.onCloseTab &&
+    prev.onNewSession === next.onNewSession &&
+    prev.onRenameSession === next.onRenameSession &&
+    prev.onToggleRightPanel === next.onToggleRightPanel &&
+    prev.onOpenSidebar === next.onOpenSidebar &&
+    prev.onOpenCommandPalette === next.onOpenCommandPalette
+  );
 });

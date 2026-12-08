@@ -838,20 +838,35 @@ function tokenizeCode(code: string, family: LangFamily): RawToken[] {
 }
 
 const MAX_HIGHLIGHT_CHARS = 50_000;
-const HIGHLIGHT_CACHE_MAX = 250;
-const highlightCache = new Map<string, React.ReactNode[]>();
+const HIGHLIGHT_CACHE_MAX = 80;
+const HIGHLIGHT_CACHE_MAX_CHARS = 300_000;
+const HIGHLIGHT_CACHE_MAX_ENTRY_CHARS = 16_000;
+const highlightCache = new Map<string, { nodes: React.ReactNode[]; chars: number }>();
+let highlightCacheChars = 0;
 
-export function highlightCodeLines(code: string, lang?: string): React.ReactNode[] {
+export function clearHighlightCache(): void {
+  highlightCache.clear();
+  highlightCacheChars = 0;
+}
+
+export function highlightCodeLines(
+  code: string,
+  lang?: string,
+  options?: { cache?: boolean },
+): React.ReactNode[] {
   if (code.length > MAX_HIGHLIGHT_CHARS) {
     return code.replace(/\r\n/g, '\n').split('\n');
   }
 
-  const cacheKey = `${lang ?? ''}\0${code}`;
-  const cached = highlightCache.get(cacheKey);
-  if (cached !== undefined) {
-    highlightCache.delete(cacheKey);
-    highlightCache.set(cacheKey, cached);
-    return cached;
+  const shouldCache = options?.cache !== false && code.length <= HIGHLIGHT_CACHE_MAX_ENTRY_CHARS;
+  const cacheKey = shouldCache ? `${lang ?? ''}\0${code}` : '';
+  if (shouldCache) {
+    const cached = highlightCache.get(cacheKey);
+    if (cached !== undefined) {
+      highlightCache.delete(cacheKey);
+      highlightCache.set(cacheKey, cached);
+      return cached.nodes;
+    }
   }
 
   const normalized = code.replace(/\r\n/g, '\n');
@@ -905,12 +920,20 @@ export function highlightCodeLines(code: string, lang?: string): React.ReactNode
     });
   }
 
-  if (highlightCache.size >= HIGHLIGHT_CACHE_MAX) {
-    const oldestKey = highlightCache.keys().next().value;
-    if (oldestKey !== undefined) {
+  if (shouldCache) {
+    const entryChars = cacheKey.length;
+    while (
+      highlightCache.size >= HIGHLIGHT_CACHE_MAX ||
+      (highlightCache.size > 0 && highlightCacheChars + entryChars > HIGHLIGHT_CACHE_MAX_CHARS)
+    ) {
+      const oldestKey = highlightCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = highlightCache.get(oldestKey);
       highlightCache.delete(oldestKey);
+      if (oldest) highlightCacheChars -= oldest.chars;
     }
+    highlightCache.set(cacheKey, { nodes: result, chars: entryChars });
+    highlightCacheChars += entryChars;
   }
-  highlightCache.set(cacheKey, result);
   return result;
 }

@@ -1,4 +1,4 @@
-import React, { useInsertionEffect, useMemo, useState } from 'react';
+import React, { useEffect, useInsertionEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagon,
   AlertTriangle,
@@ -588,14 +588,32 @@ function renderInline(
 // Specialized Fence Renderers
 // ============================================================
 
-function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) {
+const CopyButton = React.memo(function CopyButton({
+  text,
+  label = 'Copy',
+}: {
+  text: string | (() => string);
+  label?: string;
+}) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(text);
+      const resolved = typeof text === 'function' ? text() : text;
+      await navigator.clipboard.writeText(resolved);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        setCopied(false);
+      }, 1800);
     } catch {
       setCopied(false);
     }
@@ -612,24 +630,29 @@ function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) 
       <span>{copied ? 'Copied' : label}</span>
     </button>
   );
-}
+});
 
 const SHELL_LANGS = new Set(['bash', 'sh', 'shell', 'zsh', 'fish']);
 
 const CodeBlock = React.memo(function CodeBlock({
   language,
   code,
+  streaming = false,
   onRunCommand,
 }: {
   language: string;
   code: string;
+  streaming?: boolean;
   onRunCommand?: (cmd: string) => void;
 }) {
   const [wrapped, setWrapped] = useState(false);
   const normLang = language.trim().toLowerCase();
   const isShell = SHELL_LANGS.has(normLang);
   const langMeta = getLanguageMeta(language);
-  const highlightedLines = useMemo(() => highlightCodeLines(code, language), [code, language]);
+  const highlightedLines = useMemo(
+    () => highlightCodeLines(code, language, { cache: !streaming }),
+    [code, language, streaming],
+  );
 
   return (
     <div className="md-code-block">
@@ -831,7 +854,10 @@ function parseMermaidPreview(source: string): { kind: string; edges: MermaidEdge
 const MermaidBlock = React.memo(function MermaidBlock({ code }: { code: string }) {
   const [mode, setMode] = useState<'preview' | 'source'>('preview');
   const parsed = useMemo(() => parseMermaidPreview(code), [code]);
-  const highlightedLines = useMemo(() => highlightCodeLines(code, 'plain'), [code]);
+  const highlightedLines = useMemo(
+    () => (mode === 'source' ? highlightCodeLines(code, 'plain', { cache: false }) : []),
+    [code, mode],
+  );
 
   return (
     <div className="md-code-block">
@@ -955,24 +981,24 @@ const TableBlock = React.memo(function TableBlock({
 }) {
   const [nowrap, setNowrap] = useState(false);
 
-  const mdSource = useMemo(() => {
+  const buildMdSource = () => {
     const sep = alignments.map((a) => (a === 'center' ? ':---:' : a === 'right' ? '---:' : '---'));
     return [
       `| ${headers.join(' | ')} |`,
       `| ${sep.join(' | ')} |`,
       ...rows.map((r) => `| ${headers.map((_, i) => r[i] ?? '').join(' | ')} |`),
     ].join('\n');
-  }, [headers, alignments, rows]);
+  };
 
-  const csvSource = useMemo(() => {
+  const buildCsvSource = () => {
     return [
       headers.map(escapeCsvCell).join(','),
       ...rows.map((r) => headers.map((_, i) => escapeCsvCell(r[i] ?? '')).join(',')),
     ].join('\n');
-  }, [headers, rows]);
+  };
 
   const handleDownloadCsv = () => {
-    const blob = new Blob([csvSource], { type: 'text/csv;charset=utf-8' });
+    const blob = new Blob([buildCsvSource()], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -984,8 +1010,8 @@ const TableBlock = React.memo(function TableBlock({
   return (
     <div className="md-table-container">
       <div className="md-table-toolbar">
-        <CopyButton text={mdSource} label="MD" />
-        <CopyButton text={csvSource} label="CSV" />
+        <CopyButton text={buildMdSource} label="MD" />
+        <CopyButton text={buildCsvSource} label="CSV" />
         <button
           type="button"
           className="btn btn-ghost md-copy-btn"
@@ -1239,8 +1265,11 @@ function parseListBlock(lines: string[], startIndex: number): { block: Block; ne
   };
 }
 
-const PARSE_BLOCKS_CACHE_MAX = 200;
-const parseBlocksCache = new Map<string, Block[]>();
+const PARSE_BLOCKS_CACHE_MAX = 100;
+const PARSE_BLOCKS_CACHE_MAX_CHARS = 400_000;
+const PARSE_BLOCKS_CACHE_MAX_ENTRY_CHARS = 32_000;
+const parseBlocksCache = new Map<string, { blocks: Block[]; chars: number }>();
+let parseBlocksCacheChars = 0;
 
 function parseBlocksUncached(content: string): Block[] {
   const lines = content.replace(/\r\n/g, '\n').split('\n');
@@ -1476,28 +1505,47 @@ function parseBlocksUncached(content: string): Block[] {
   return blocks;
 }
 
-function parseBlocks(content: string): Block[] {
-  const cached = parseBlocksCache.get(content);
-  if (cached !== undefined) {
-    parseBlocksCache.delete(content);
-    parseBlocksCache.set(content, cached);
-    return cached;
+function parseBlocks(content: string, cacheable = true): Block[] {
+  const shouldCache = cacheable && content.length <= PARSE_BLOCKS_CACHE_MAX_ENTRY_CHARS;
+  if (shouldCache) {
+    const cached = parseBlocksCache.get(content);
+    if (cached !== undefined) {
+      parseBlocksCache.delete(content);
+      parseBlocksCache.set(content, cached);
+      return cached.blocks;
+    }
   }
 
   const blocks = parseBlocksUncached(content);
 
-  if (parseBlocksCache.size >= PARSE_BLOCKS_CACHE_MAX) {
-    const oldestKey = parseBlocksCache.keys().next().value;
-    if (oldestKey !== undefined) {
+  if (shouldCache) {
+    const chars = content.length;
+    while (
+      parseBlocksCache.size >= PARSE_BLOCKS_CACHE_MAX ||
+      (parseBlocksCache.size > 0 && parseBlocksCacheChars + chars > PARSE_BLOCKS_CACHE_MAX_CHARS)
+    ) {
+      const oldestKey = parseBlocksCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = parseBlocksCache.get(oldestKey);
       parseBlocksCache.delete(oldestKey);
+      if (oldest) parseBlocksCacheChars -= oldest.chars;
     }
+    parseBlocksCache.set(content, { blocks, chars });
+    parseBlocksCacheChars += chars;
   }
-  parseBlocksCache.set(content, blocks);
 
   return blocks;
 }
 
-function AlertBlock({
+const ALERT_META: Record<AlertKind, { label: string; Icon: React.ComponentType<{ size?: number }> }> = {
+  note: { label: 'Note', Icon: Info },
+  tip: { label: 'Tip', Icon: Lightbulb },
+  important: { label: 'Important', Icon: ShieldAlert },
+  warning: { label: 'Warning', Icon: AlertTriangle },
+  caution: { label: 'Caution', Icon: AlertOctagon },
+};
+
+const AlertBlock = React.memo(function AlertBlock({
   kind,
   lines,
   onOpenFile,
@@ -1508,14 +1556,7 @@ function AlertBlock({
   onOpenFile?: (path: string, line?: number) => void;
   resolveImageSrc?: (src: string) => string | null;
 }) {
-  const meta: Record<AlertKind, { label: string; Icon: React.ComponentType<{ size?: number }> }> = {
-    note: { label: 'Note', Icon: Info },
-    tip: { label: 'Tip', Icon: Lightbulb },
-    important: { label: 'Important', Icon: ShieldAlert },
-    warning: { label: 'Warning', Icon: AlertTriangle },
-    caution: { label: 'Caution', Icon: AlertOctagon },
-  };
-  const { label, Icon } = meta[kind];
+  const { label, Icon } = ALERT_META[kind];
 
   return (
     <div className={`md-alert md-alert-${kind}`}>
@@ -1532,9 +1573,9 @@ function AlertBlock({
       )}
     </div>
   );
-}
+});
 
-function MarkdownDetailsBlock({
+const MarkdownDetailsBlock = React.memo(function MarkdownDetailsBlock({
   blockKey,
   summary,
   body,
@@ -1597,7 +1638,7 @@ function MarkdownDetailsBlock({
       {inner}
     </details>
   );
-}
+});
 
 // ============================================================
 // Recursive Block Renderer
@@ -1663,6 +1704,7 @@ function renderBlockList(
             key={key}
             language={block.language}
             code={block.code}
+            streaming={streaming && !block.closed}
             onRunCommand={onRunCommand}
           />
         );
@@ -1866,7 +1908,10 @@ export const MarkdownView = React.memo(function MarkdownView({
     [content, compact],
   );
 
-  const blocks = useMemo(() => (normalized ? parseBlocks(normalized) : []), [normalized]);
+  const blocks = useMemo(
+    () => (normalized ? parseBlocks(normalized, !streaming) : []),
+    [normalized, streaming],
+  );
 
   if (!content) return null;
 

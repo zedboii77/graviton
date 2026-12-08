@@ -96,7 +96,7 @@ function resolveLinkedTarget(
   return resolved.length > 0 ? { path: resolved.join('/'), external: false } : null;
 }
 
-export function FileViewer({
+export const FileViewer = React.memo(function FileViewer({
   cwd,
   path,
   line,
@@ -177,6 +177,10 @@ export function FileViewer({
     (external ? fsApi.previewRawUrl(filePathForUrl, true) : fsApi.downloadUrl(cwd, filePathForUrl, true)) +
     (file ? `&v=${Math.round(file.mtimeMs)}` : '');
   const downloadUrl = external ? fsApi.previewRawUrl(filePathForUrl, false) : fsApi.downloadUrl(cwd, filePathForUrl);
+
+  useEffect(() => {
+    rowRefs.current = {};
+  }, [file?.path]);
 
   // Scroll to the target line in view mode.
   useEffect(() => {
@@ -306,7 +310,10 @@ export function FileViewer({
   };
 
   const highlighted = useMemo(
-    () => (file && textual && !editing && !isMarkdown && file.content.length <= HIGHLIGHT_LIMIT ? highlightCodeLines(file.content, ext(file.path)) : []),
+    () =>
+      file && textual && !editing && !isMarkdown && file.content.length <= HIGHLIGHT_LIMIT
+        ? highlightCodeLines(file.content, ext(file.path), { cache: false })
+        : [],
     [file, textual, editing, isMarkdown],
   );
 
@@ -524,4 +531,4 @@ export function FileViewer({
       )}
     </div>
   );
-}
+});

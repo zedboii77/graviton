@@ -299,11 +299,15 @@ export interface QuotaServiceOptions {
 export class QuotaService {
   private cached?: AccountQuotaSnapshot;
   private inFlight?: Promise<AccountQuotaSnapshot>;
+  private generation = 0;
+  private readonly supportsUsageJsonByBin = new Map<string, boolean>();
 
   constructor(private readonly options: QuotaServiceOptions) {}
 
   invalidate(): void {
+    this.generation += 1;
     this.cached = undefined;
+    this.inFlight = undefined;
   }
 
   async getQuota(forceRefresh = false): Promise<AccountQuotaSnapshot> {
@@ -311,11 +315,14 @@ export class QuotaService {
     if (!forceRefresh && this.cached && Date.now() - this.cached.fetchedAt < ttl) {
       return this.cached;
     }
-    if (this.inFlight) return this.inFlight;
+    if (!forceRefresh && this.inFlight) return this.inFlight;
 
+    const gen = this.generation;
     const promise = this.fetchQuotaNow()
       .then((snap) => {
-        this.cached = snap;
+        if (this.generation === gen) {
+          this.cached = snap;
+        }
         return snap;
       })
       .finally(() => {
@@ -386,11 +393,12 @@ export class QuotaService {
       env: spawnEnv,
     };
 
+    const agyBin = this.options.agyBin();
     const runUsageArgs = async (
       args: string[],
-    ): Promise<{ snapshot?: AccountQuotaSnapshot; authError?: boolean }> => {
+    ): Promise<{ snapshot?: AccountQuotaSnapshot; authError?: boolean; unsupported?: boolean }> => {
       try {
-        const { stdout } = await execFileAsync(this.options.agyBin(), args, execOpts);
+        const { stdout } = await execFileAsync(agyBin, args, execOpts);
         const parsed = parseAgyUsageOutput(stdout ?? '', accountTier, Date.now());
         return { snapshot: parsed };
       } catch (err: unknown) {
@@ -405,22 +413,33 @@ export class QuotaService {
         if (/authentication required|not signed in|sign in|login|oauth/i.test(combined)) {
           return { authError: true };
         }
+        if (/unknown command|unrecognized|unknown option|invalid option/i.test(combined)) {
+          return { unsupported: true };
+        }
         return {};
       }
     };
 
-    // Prefer native `agy usage --json` (1.5.22+); automatically fall back to legacy
-    // `agy -p /usage --output-format json` when the subcommand is absent or unsupported.
-    const primary = await runUsageArgs(['usage', '--json']);
-    if (primary.snapshot?.available) return primary.snapshot;
-    if (primary.authError) {
-      return {
-        available: false,
-        ...(accountTier ? { accountTier } : {}),
-        groups: [],
-        fetchedAt: Date.now(),
-        error: 'Sign in with Google to view account quota.',
-      };
+    // Prefer native `agy usage --json` (1.5.22+); remember unsupported binaries so we don't spawn two agy processes every 30s.
+    let primary: { snapshot?: AccountQuotaSnapshot; authError?: boolean; unsupported?: boolean } = {};
+    if (this.supportsUsageJsonByBin.get(agyBin) !== false) {
+      primary = await runUsageArgs(['usage', '--json']);
+      if (primary.snapshot?.available) {
+        this.supportsUsageJsonByBin.set(agyBin, true);
+        return primary.snapshot;
+      }
+      if (primary.authError) {
+        return {
+          available: false,
+          ...(accountTier ? { accountTier } : {}),
+          groups: [],
+          fetchedAt: Date.now(),
+          error: 'Sign in with Google to view account quota.',
+        };
+      }
+      if (primary.unsupported) {
+        this.supportsUsageJsonByBin.set(agyBin, false);
+      }
     }
 
     const fallback = await runUsageArgs(['-p', '/usage', '--output-format', 'json']);

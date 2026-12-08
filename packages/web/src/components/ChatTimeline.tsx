@@ -77,6 +77,27 @@ export interface ChatTimelineProps {
 
 const INITIAL_VISIBLE_TURNS = 24;
 const VISIBLE_TURNS_STEP = 24;
+const MAX_INITIAL_DIFF_LINES = 300;
+const MAX_INITIAL_OUTPUT_CHARS = 32_000;
+
+const TurnErrorBoundary = React.memo(function TurnErrorBoundary({
+  sessionId,
+  turnId,
+  turnStatus,
+  children,
+}: {
+  sessionId: string;
+  turnId: string;
+  turnStatus: MessageTurn['status'];
+  children: React.ReactNode;
+}) {
+  const resetKeys = useMemo(() => [sessionId, turnId, turnStatus], [sessionId, turnId, turnStatus]);
+  return (
+    <ErrorBoundary variant="inline" title="Message" resetKeys={resetKeys}>
+      {children}
+    </ErrorBoundary>
+  );
+});
 
 const STARTERS = [
   {
@@ -258,6 +279,8 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
     `tool-params:${turnId}:${tool.id}`,
   );
   const [copied, setCopied] = useState(false);
+  const [showAllDiff, setShowAllDiff] = useState(false);
+  const [showAllOutput, setShowAllOutput] = useState(false);
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [loadedDetails, setLoadedDetails] = useState<ToolCallDetails | null>(null);
   const detailsRequestedRef = useRef(false);
@@ -300,6 +323,24 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
     commandStr ||
     hasParams
   );
+  const diffLines = useMemo(
+    () => (expanded && effectiveDiff ? effectiveDiff.split('\n') : null),
+    [expanded, effectiveDiff],
+  );
+  const formattedParams = useMemo(
+    () => (expanded && paramsOpen && effectiveParameters ? JSON.stringify(effectiveParameters, null, 2) : null),
+    [expanded, paramsOpen, effectiveParameters],
+  );
+  const visibleDiffLines =
+    diffLines && !showAllDiff && diffLines.length > MAX_INITIAL_DIFF_LINES
+      ? diffLines.slice(0, MAX_INITIAL_DIFF_LINES)
+      : diffLines;
+  const outputTruncated = Boolean(
+    effectiveOutput && !showAllOutput && effectiveOutput.length > MAX_INITIAL_OUTPUT_CHARS,
+  );
+  const displayOutput = outputTruncated
+    ? effectiveOutput!.slice(0, MAX_INITIAL_OUTPUT_CHARS)
+    : effectiveOutput;
   const copyableText =
     effectiveDiff ||
     effectiveOutput ||
@@ -497,28 +538,52 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
             </pre>
           )}
 
-          {effectiveDiff && (
-            <pre className="oc-act-diff">
-              {effectiveDiff.split('\n').map((line, idx) => (
-                <div
-                  key={idx}
-                  className={
-                    line.startsWith('+') && !line.startsWith('+++')
-                      ? 'diff-inline-add'
-                      : line.startsWith('-') && !line.startsWith('---')
-                        ? 'diff-inline-del'
-                        : line.startsWith('@@')
-                          ? 'diff-inline-hunk'
-                          : ''
-                  }
+          {visibleDiffLines && (
+            <>
+              <pre className="oc-act-diff">
+                {visibleDiffLines.map((line, idx) => (
+                  <div
+                    key={idx}
+                    className={
+                      line.startsWith('+') && !line.startsWith('+++')
+                        ? 'diff-inline-add'
+                        : line.startsWith('-') && !line.startsWith('---')
+                          ? 'diff-inline-del'
+                          : line.startsWith('@@')
+                            ? 'diff-inline-hunk'
+                            : ''
+                    }
+                  >
+                    {line}
+                  </div>
+                ))}
+              </pre>
+              {diffLines && diffLines.length > MAX_INITIAL_DIFF_LINES && !showAllDiff && (
+                <button
+                  type="button"
+                  className="oc-act-params-toggle"
+                  onClick={() => setShowAllDiff(true)}
                 >
-                  {line}
-                </div>
-              ))}
-            </pre>
+                  Show all {diffLines.length.toLocaleString()} diff lines
+                </button>
+              )}
+            </>
           )}
 
-          {effectiveOutput && !effectiveDiff && <pre className="oc-act-pre">{effectiveOutput}</pre>}
+          {displayOutput && !effectiveDiff && (
+            <>
+              <pre className="oc-act-pre">{displayOutput}</pre>
+              {outputTruncated && effectiveOutput && (
+                <button
+                  type="button"
+                  className="oc-act-params-toggle"
+                  onClick={() => setShowAllOutput(true)}
+                >
+                  Show full output ({effectiveOutput.length.toLocaleString()} chars)
+                </button>
+              )}
+            </>
+          )}
 
           {effectiveError && (
             <div className="tool-error-box">
@@ -537,8 +602,8 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
                 {paramsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                 <span>Input</span>
               </button>
-              {paramsOpen && (
-                <pre className="oc-act-pre">{JSON.stringify(effectiveParameters, null, 2)}</pre>
+              {paramsOpen && formattedParams && (
+                <pre className="oc-act-pre">{formattedParams}</pre>
               )}
             </div>
           )}
@@ -560,10 +625,10 @@ const ThinkingRow = React.memo(function ThinkingRow({
   isStreaming: boolean;
 }) {
   const [open, setOpen] = useTimelineExpanded(sessionId, `thinking:${turnId}:${block.id}`);
-  const trimmed = block.content.trim();
-  if (!trimmed) return null;
+  if (!block.content || !block.content.trim()) return null;
 
-  const preview = trimmed.replace(/\s+/g, ' ').slice(0, 140);
+  // Slice only the leading window before normalizing whitespace so multi-KB thoughts aren't regex-scanned every frame.
+  const preview = block.content.slice(0, 320).trim().replace(/\s+/g, ' ').slice(0, 140);
   const durationSeconds =
     block.finishedAt && block.startedAt && block.finishedAt > block.startedAt
       ? (block.finishedAt - block.startedAt) / 1000
@@ -594,7 +659,7 @@ const ThinkingRow = React.memo(function ThinkingRow({
           {isStreaming && <Loader2 size={12} className="spin" />}
         </span>
       </button>
-      {open && <pre className="oc-act-body oc-act-pre oc-act-thinking-pre">{trimmed}</pre>}
+      {open && <pre className="oc-act-body oc-act-pre oc-act-thinking-pre">{block.content.trim()}</pre>}
     </div>
   );
 });
@@ -796,6 +861,23 @@ const ActivityFold = React.memo(function ActivityFold({
       )}
     </div>
   );
+}, (prev, next) => {
+  const pt = prev.turn;
+  const nt = next.turn;
+  return (
+    prev.sessionId === next.sessionId &&
+    pt.id === nt.id &&
+    pt.status === nt.status &&
+    Boolean(pt.content) === Boolean(nt.content) &&
+    pt.thinking === nt.thinking &&
+    pt.thinkingBlocks === nt.thinkingBlocks &&
+    pt.toolCalls === nt.toolCalls &&
+    pt.subagents === nt.subagents &&
+    pt.plan === nt.plan &&
+    prev.onOpenFile === next.onOpenFile &&
+    prev.onLoadToolDetails === next.onLoadToolDetails &&
+    prev.onOpenInSwarmBoard === next.onOpenInSwarmBoard
+  );
 });
 
 function TurnError({
@@ -993,6 +1075,8 @@ const TurnView = React.memo(function TurnView({
                     src={`data:${img.mimeType};base64,${img.dataBase64}`}
                     alt={img.name}
                     className="user-image-thumb"
+                    loading="lazy"
+                    decoding="async"
                   />
                 </button>
               ))}
@@ -1478,18 +1562,12 @@ export const ChatTimeline = React.memo(function ChatTimeline({
         prevScrollTop: el.scrollTop,
       };
     }
-    setWindowState((prev) => {
-      const base =
-        prev.sessionId === sessionId
-          ? prev.count
-          : getTimelineVisibleCount(sessionId, INITIAL_VISIBLE_TURNS);
-      const nextCount = base + VISIBLE_TURNS_STEP;
-      if (sessionId) {
-        setTimelineVisibleCount(sessionId, nextCount);
-      }
-      return { sessionId, count: nextCount };
-    });
-  }, [hiddenTurnCount, sessionId]);
+    const nextCount = visibleCount + VISIBLE_TURNS_STEP;
+    if (sessionId) {
+      setTimelineVisibleCount(sessionId, nextCount);
+    }
+    setWindowState({ sessionId, count: nextCount });
+  }, [hiddenTurnCount, sessionId, visibleCount]);
 
   useLayoutEffect(() => {
     const pending = pendingPrependRef.current;
@@ -1601,16 +1679,29 @@ export const ChatTimeline = React.memo(function ChatTimeline({
     prevUserTurnCountRef.current = userTurnCount;
   }, [sessionId, userTurnCount, updateScrollIndicator]);
 
-  // Keep the jump-to-bottom button accurate when content grows below the fold (without scrolling!).
+  // Keep the jump-to-bottom button accurate when content grows below the fold (rAF-throttled to avoid per-token layout thrashing).
+  const scrollIndicatorRafRef = useRef<number | null>(null);
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : undefined;
   useEffect(() => {
-    updateScrollIndicator();
+    if (scrollIndicatorRafRef.current !== null) return;
+    scrollIndicatorRafRef.current = window.requestAnimationFrame(() => {
+      scrollIndicatorRafRef.current = null;
+      updateScrollIndicator();
+    });
   }, [
     turns.length,
     lastTurn?.content?.length,
     lastTurn?.toolCalls?.length,
     updateScrollIndicator,
   ]);
+  useEffect(() => {
+    return () => {
+      if (scrollIndicatorRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollIndicatorRafRef.current);
+        scrollIndicatorRafRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!lightboxImage && !previewQuote) return;
@@ -1689,11 +1780,11 @@ export const ChatTimeline = React.memo(function ChatTimeline({
               prevTurn?.role === 'user' &&
               /^\/compact(?:\s|$)/i.test(prevTurn.content.trim());
             return (
-              <ErrorBoundary
+              <TurnErrorBoundary
                 key={`${session.id}:${turn.id}`}
-                variant="inline"
-                title="Message"
-                resetKeys={[session.id, turn.id, turn.status]}
+                sessionId={session.id}
+                turnId={turn.id}
+                turnStatus={turn.status}
               >
                 <TurnView
                   sessionId={session.id}
@@ -1713,7 +1804,7 @@ export const ChatTimeline = React.memo(function ChatTimeline({
                   onCancelCompaction={onCancelCompaction}
                   onSendQuickPrompt={onSendQuickPrompt}
                 />
-              </ErrorBoundary>
+              </TurnErrorBoundary>
             );
           })}
         </div>

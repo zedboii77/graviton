@@ -119,6 +119,22 @@ import { NativeSwarmService } from './services/native-swarm-service.js';
 const gzipAsync = promisify(gzip);
 const GZIP_MIN_BYTES = 2048;
 const GZIP_STATIC_EXTS = new Set(['.js', '.mjs', '.css', '.html', '.svg']);
+const STATIC_CACHE_MAX_ENTRIES = 64;
+const STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const STATIC_CACHE_MAX_ENTRY_BYTES = 2 * 1024 * 1024;
+const WS_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024;
+const WS_DROP_EPHEMERAL_BUFFERED_BYTES = 1 * 1024 * 1024;
+const WS_TERMINATE_BUFFERED_BYTES = 8 * 1024 * 1024;
+const TERMINAL_BATCH_MS = 24;
+
+interface StaticAssetCacheEntry {
+  mtimeMs: number;
+  size: number;
+  etag: string;
+  content: Buffer;
+  gzip?: Buffer;
+  bytes: number;
+}
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -162,6 +178,10 @@ async function readJsonBody<T>(
   if (contentType && !/^application\/json(?:\s*;|$)/i.test(contentType.trim())) {
     throw new HttpError(415, 'Content-Type must be application/json');
   }
+  const declaredLen = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    throw new HttpError(413, 'Request body too large');
+  }
 
   const chunks: Buffer[] = [];
   let total = 0;
@@ -173,7 +193,7 @@ async function readJsonBody<T>(
     }
     chunks.push(buf);
   }
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  const raw = (chunks.length === 1 ? chunks[0]!.toString('utf8') : Buffer.concat(chunks, total).toString('utf8')).trim();
   if (!raw) return {} as T;
   if (!contentType) {
     throw new HttpError(415, 'Content-Type must be application/json');
@@ -778,10 +798,26 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
 
   const broadcast = (event: ServerEvent): void => {
     maybeWatchNativeSwarmForEvent(event);
+    if (sockets.size === 0) return;
     const data = JSON.stringify(event);
+    const isEphemeral = event.type === 'session:usage';
     for (const ws of sockets) {
-      if (ws.readyState === WebSocket.OPEN) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      if (ws.bufferedAmount > WS_TERMINATE_BUFFERED_BYTES) {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      if (isEphemeral && ws.bufferedAmount > WS_DROP_EPHEMERAL_BUFFERED_BYTES) {
+        continue;
+      }
+      try {
         ws.send(data);
+      } catch {
+        // ignore send errors on closing sockets
       }
     }
   };
@@ -866,10 +902,9 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     const scope = currentContextWindowScope();
     const scoped = observedContextWindows[scope] ?? (observedContextWindows[scope] = {});
     const changedPersisted = scoped[key] !== normalized;
-    if (changedPersisted) {
-      scoped[key] = normalized;
-      void persistRuntimeSettings();
-    }
+    if (!changedPersisted) return;
+    scoped[key] = normalized;
+    void persistRuntimeSettings();
     const prevKey = JSON.stringify(
       runtime.availableModels.map((m) => [m.id, m.contextWindow, m.contextWindowSource]),
     );
@@ -1192,15 +1227,16 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     ) {
       return;
     }
-    const session = sessionManagerRef?.get(event.sessionId);
-    if (!session?.cliConversationId) return;
+    // Filter cheap event predicates BEFORE touching SessionManager or filesystem
     if (event.type === 'tool:update') {
       const tc = event.toolCall;
-      // `swarm` appears as a bare tool (`swarm`) or inside a longer name (`swarm_board`,
-      // `invoke_swarm`), so a word-boundary test would miss the common cases.
       if (tc.kind !== 'subagent' && !/swarm/i.test(tc.name)) return;
     } else if (event.type === 'session:patch') {
       if (!event.patch.cliConversationId) return;
+    }
+    const session = sessionManagerRef?.get(event.sessionId);
+    if (!session?.cliConversationId) return;
+    if (event.type === 'session:patch') {
       if (!nativeSwarmService.findSwarmDir(session.cliConversationId)) return;
     } else if (event.type === 'turn:added') {
       const lastTurn = event.turns[event.turns.length - 1];
@@ -1447,6 +1483,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         swarmBroadcastTimers.delete(sessionId);
       }
       nativeSwarmService.unwatchSession(sessionId);
+      secretService.clearSession(sessionId);
       await subagentService.disposeParent(sessionId);
       await subagentService.deletePersistedState(sessionId);
     },
@@ -2227,11 +2264,12 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
               resolveAgyProfile(profileDir).mcpConfigPath,
               resolveAgyProfile(openaiProfileDir).mcpConfigPath,
             ).catch(() => undefined);
-            for (const s of sessionManager.listSummaries()) {
-              if (s.status === 'idle') {
-                await getDriver().closeSession(s.id).catch(() => undefined);
-              }
-            }
+            await Promise.all(
+              sessionManager
+                .listSummaries()
+                .filter((s) => s.status === 'idle')
+                .map((s) => getDriver().closeSession(s.id).catch(() => undefined)),
+            );
           }
           sendJson(res, 200, saved);
           return;
@@ -3139,11 +3177,15 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         pathname.startsWith('/assets/') ||
         (cleanRel !== 'index.html' && Boolean(path.extname(cleanRel)));
       let fileToServe: string | undefined;
+      let fileStat: { mtimeMs: number; size: number } | undefined;
 
       if (!hasHiddenSegment && (candidate === staticDir || candidate.startsWith(staticDir + path.sep))) {
         try {
           const st = await stat(candidate);
-          if (st.isFile()) fileToServe = candidate;
+          if (st.isFile()) {
+            fileToServe = candidate;
+            fileStat = st;
+          }
         } catch {
           // fall through to 404 (for static assets) or SPA index.html (for client routes)
         }
@@ -3162,42 +3204,48 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         const indexPath = path.join(staticDir, 'index.html');
         try {
           const st = await stat(indexPath);
-          if (st.isFile()) fileToServe = indexPath;
+          if (st.isFile()) {
+            fileToServe = indexPath;
+            fileStat = st;
+          }
         } catch {
           // No static build yet (dev mode)
         }
       }
 
-      if (fileToServe) {
+      if (fileToServe && fileStat) {
         const ext = path.extname(fileToServe);
-        const content = await readFile(fileToServe);
         const isHashedAsset = pathname.startsWith('/assets/') && fileToServe === candidate;
         const cacheControl = isHashedAsset
           ? 'public, max-age=31536000, immutable'
           : ext === '.html'
             ? 'no-cache, no-store, must-revalidate'
             : 'no-cache';
+        const etag = `W/"${fileStat.size.toString(16)}-${Math.trunc(fileStat.mtimeMs).toString(16)}"`;
         const headers: Record<string, string> = {
           'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
           'Cache-Control': cacheControl,
+          ETag: etag,
         };
-        if (GZIP_STATIC_EXTS.has(ext) && content.length > GZIP_MIN_BYTES) {
+        if (req.headers['if-none-match'] === etag && ext !== '.html') {
+          res.writeHead(304, headers);
+          res.end();
+          return;
+        }
+        const entry = await getCachedStaticAsset(fileToServe, fileStat, ext);
+        if (entry.gzip) {
           headers['Vary'] = 'Accept-Encoding';
           if (acceptsGzip(req)) {
-            try {
-              const gz = await gzipAsync(content);
-              headers['Content-Encoding'] = 'gzip';
-              headers['Content-Length'] = String(gz.length);
-              res.writeHead(200, headers);
-              res.end(gz);
-              return;
-            } catch {
-              // Fall back to uncompressed static response
-            }
+            headers['Content-Encoding'] = 'gzip';
+            headers['Content-Length'] = String(entry.gzip.length);
+            res.writeHead(200, headers);
+            res.end(method === 'HEAD' ? undefined : entry.gzip);
+            return;
           }
         }
+        headers['Content-Length'] = String(entry.content.length);
         res.writeHead(200, headers);
-        res.end(content);
+        res.end(method === 'HEAD' ? undefined : entry.content);
       } else {
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Graviton API server is running. Build packages/web or run Vite dev server.');
@@ -3227,7 +3275,64 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     }
   });
 
-  const wss = new WebSocketServer({ noServer: true });
+  const staticCache = new Map<string, StaticAssetCacheEntry>();
+  let staticCacheBytes = 0;
+
+  const getCachedStaticAsset = async (
+    filePath: string,
+    st: { mtimeMs: number; size: number },
+    ext: string,
+  ): Promise<StaticAssetCacheEntry> => {
+    const existing = staticCache.get(filePath);
+    if (existing && existing.mtimeMs === st.mtimeMs && existing.size === st.size) {
+      staticCache.delete(filePath);
+      staticCache.set(filePath, existing);
+      return existing;
+    }
+    if (existing) {
+      staticCacheBytes -= existing.bytes;
+      staticCache.delete(filePath);
+    }
+
+    const content = await readFile(filePath);
+    let gz: Buffer | undefined;
+    if (GZIP_STATIC_EXTS.has(ext) && content.length > GZIP_MIN_BYTES) {
+      try {
+        gz = await gzipAsync(content);
+      } catch {
+        gz = undefined;
+      }
+    }
+    const entryBytes = content.length + (gz?.length ?? 0);
+    const entry: StaticAssetCacheEntry = {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      etag: `W/"${st.size.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}"`,
+      content,
+      ...(gz ? { gzip: gz } : {}),
+      bytes: entryBytes,
+    };
+
+    if (entryBytes <= STATIC_CACHE_MAX_ENTRY_BYTES) {
+      const prev = staticCache.get(filePath);
+      if (prev) {
+        staticCacheBytes -= prev.bytes;
+        staticCache.delete(filePath);
+      }
+      staticCache.set(filePath, entry);
+      staticCacheBytes += entryBytes;
+      while (staticCache.size > STATIC_CACHE_MAX_ENTRIES || staticCacheBytes > STATIC_CACHE_MAX_BYTES) {
+        const oldestKey = staticCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = staticCache.get(oldestKey);
+        if (oldest) staticCacheBytes -= oldest.bytes;
+        staticCache.delete(oldestKey);
+      }
+    }
+    return entry;
+  };
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES });
 
   const rejectUpgrade = (
     socket: import('node:stream').Duplex,
@@ -3287,12 +3392,25 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   });
 
   const socketAlive = new Map<WebSocket, boolean>();
+  const socketTerminals = new Map<WebSocket, Set<string>>();
+
+  const cleanupSocketResources = (ws: WebSocket): void => {
+    sockets.delete(ws);
+    socketSessions.delete(ws);
+    socketAlive.delete(ws);
+    const ownedTerminals = socketTerminals.get(ws);
+    if (ownedTerminals) {
+      socketTerminals.delete(ws);
+      for (const termId of ownedTerminals) {
+        terminalService.closeTerminal(termId);
+      }
+    }
+  };
+
   const wsHeartbeatTimer = setInterval(() => {
     for (const ws of sockets) {
       if (socketAlive.get(ws) === false) {
-        sockets.delete(ws);
-        socketSessions.delete(ws);
-        socketAlive.delete(ws);
+        cleanupSocketResources(ws);
         try {
           ws.terminate();
         } catch {
@@ -3315,7 +3433,81 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   wss.on('connection', (ws) => {
     sockets.add(ws);
     socketAlive.set(ws, true);
-    ws.send(JSON.stringify({ type: 'connected', runtime } satisfies ServerEvent));
+    const ownedTerminals = new Set<string>();
+    socketTerminals.set(ws, ownedTerminals);
+    const termBatches = new Map<
+      string,
+      { terminalId: string; stream: 'stdout' | 'stderr' | 'system'; data: string; timer: NodeJS.Timeout }
+    >();
+
+    const flushTermBatch = (terminalId: string) => {
+      const batch = termBatches.get(terminalId);
+      if (!batch) return;
+      termBatches.delete(terminalId);
+      clearTimeout(batch.timer);
+      if (!batch.data || ws.readyState !== WebSocket.OPEN) return;
+      if (ws.bufferedAmount > WS_TERMINATE_BUFFERED_BYTES) {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      try {
+        ws.send(
+          JSON.stringify({
+            type: 'terminal:output',
+            terminalId: batch.terminalId,
+            stream: batch.stream,
+            data: batch.data,
+          } satisfies ServerEvent),
+        );
+      } catch {
+        // ignore
+      }
+    };
+
+    const queueTermOutput = (
+      terminalId: string,
+      stream: 'stdout' | 'stderr' | 'system',
+      data: string,
+    ) => {
+      if (!data || ws.readyState !== WebSocket.OPEN) return;
+      const existing = termBatches.get(terminalId);
+      if (existing && existing.stream !== stream) {
+        flushTermBatch(terminalId);
+      }
+      const cur = termBatches.get(terminalId);
+      if (cur) {
+        cur.data += data;
+        if (cur.data.length >= 64 * 1024) {
+          flushTermBatch(terminalId);
+        }
+        return;
+      }
+      const timer = setTimeout(() => flushTermBatch(terminalId), TERMINAL_BATCH_MS);
+      timer.unref?.();
+      termBatches.set(terminalId, { terminalId, stream, data, timer });
+    };
+
+    const clearAllTermBatches = () => {
+      for (const batch of termBatches.values()) {
+        clearTimeout(batch.timer);
+      }
+      termBatches.clear();
+    };
+
+    try {
+      ws.send(JSON.stringify({ type: 'connected', runtime } satisfies ServerEvent));
+    } catch {
+      // ignore
+    }
+
+    ws.on('error', () => {
+      clearAllTermBatches();
+      cleanupSocketResources(ws);
+    });
 
     ws.on('pong', () => {
       socketAlive.set(ws, true);
@@ -3337,35 +3529,33 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           return;
         }
         if (msg.type === 'terminal:exec') {
+          ownedTerminals.add(msg.terminalId);
           terminalService.exec(
             msg.terminalId,
             msg.cwd || config.defaultCwd,
             msg.command,
             (stream, data) => {
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(
-                  JSON.stringify({
-                    type: 'terminal:output',
-                    terminalId: msg.terminalId,
-                    stream,
-                    data,
-                  } satisfies ServerEvent),
-                );
-              }
+              queueTermOutput(msg.terminalId, stream, data);
             },
             (code) => {
+              flushTermBatch(msg.terminalId);
               if (ws.readyState === WebSocket.OPEN) {
-                ws.send(
-                  JSON.stringify({
-                    type: 'terminal:exit',
-                    terminalId: msg.terminalId,
-                    code,
-                  } satisfies ServerEvent),
-                );
+                try {
+                  ws.send(
+                    JSON.stringify({
+                      type: 'terminal:exit',
+                      terminalId: msg.terminalId,
+                      code,
+                    } satisfies ServerEvent),
+                  );
+                } catch {
+                  // ignore
+                }
               }
             },
           );
         } else if (msg.type === 'terminal:kill') {
+          flushTermBatch(msg.terminalId);
           terminalService.kill(msg.terminalId);
         }
       } catch {
@@ -3374,9 +3564,8 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     });
 
     ws.on('close', () => {
-      sockets.delete(ws);
-      socketSessions.delete(ws);
-      socketAlive.delete(ws);
+      clearAllTermBatches();
+      cleanupSocketResources(ws);
     });
   });
 
@@ -3440,7 +3629,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       await openaiBridge.close();
       await sessionManager.flush();
       await runtimePersistQueue;
+      staticCache.clear();
+      staticCacheBytes = 0;
       wss.close();
+      server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };

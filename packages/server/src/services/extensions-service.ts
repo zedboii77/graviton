@@ -1,7 +1,21 @@
-import { readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { McpServerDescriptor, SkillDescriptor } from '@graviton/shared';
+
+const MAX_SKILL_HEADER_BYTES = 8_192;
+const patternRegexCache = new Map<string, RegExp | null>();
+
+async function readFileHead(filePath: string, maxBytes = MAX_SKILL_HEADER_BYTES): Promise<string> {
+  const fh = await open(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytesRead).toString('utf8');
+  } finally {
+    await fh.close();
+  }
+}
 
 const BUILTIN_ANTIGRAVITY_SKILLS: SkillDescriptor[] = [
   {
@@ -261,11 +275,20 @@ function asStringArray(raw: unknown): string[] | undefined {
 function matchesPattern(name: string, pattern: string): boolean {
   if (name === pattern) return true;
   if (pattern.length > 200) return false;
-  try {
-    return new RegExp(`^(?:${pattern})$`).test(name);
-  } catch {
-    return false;
+  let re = patternRegexCache.get(pattern);
+  if (re === undefined) {
+    try {
+      re = new RegExp(`^(?:${pattern})$`);
+    } catch {
+      re = null;
+    }
+    if (patternRegexCache.size >= 256) {
+      const oldest = patternRegexCache.keys().next().value;
+      if (oldest !== undefined) patternRegexCache.delete(oldest);
+    }
+    patternRegexCache.set(pattern, re);
   }
+  return re ? re.test(name) : false;
 }
 
 function passesManifestFilters(
@@ -434,29 +457,38 @@ async function scanSkillsDir(
     return results;
   }
 
-  for (const entry of entries) {
-    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-    if (!passesManifestFilters(entry.name, options?.includeOnly, options?.exclude)) continue;
-    const skillFile = await resolveSkillMarkdownPath(path.join(dirPath, entry.name));
-    if (!skillFile) continue;
-    try {
-      const raw = await readFile(skillFile, 'utf8');
-      const parsed = parseSkillFrontmatter(raw, entry.name);
-      if (options?.skipDisabledSlashCommands && parsed.disableSlashCommand) {
-        continue;
+  const candidates = entries.filter(
+    (entry) =>
+      (entry.isDirectory() || entry.isSymbolicLink()) &&
+      passesManifestFilters(entry.name, options?.includeOnly, options?.exclude),
+  );
+  const discovered = await Promise.all(
+    candidates.map(async (entry): Promise<SkillDescriptor | null> => {
+      const skillFile = await resolveSkillMarkdownPath(path.join(dirPath, entry.name));
+      if (!skillFile) return null;
+      try {
+        const raw = await readFileHead(skillFile);
+        const parsed = parseSkillFrontmatter(raw, entry.name);
+        if (options?.skipDisabledSlashCommands && parsed.disableSlashCommand) {
+          return null;
+        }
+        return {
+          id: `${source}:${options?.pluginName ? `${options.pluginName}:` : ''}${parsed.name}:${skillFile}`,
+          name: parsed.name,
+          description: parsed.description,
+          source,
+          filePath: skillFile,
+          ...(parsed.disableSlashCommand ? { disableSlashCommand: true } : {}),
+          ...(options?.pluginName ? { pluginName: options.pluginName } : {}),
+        };
+      } catch {
+        // Directory does not contain a readable SKILL.md
+        return null;
       }
-      results.push({
-        id: `${source}:${options?.pluginName ? `${options.pluginName}:` : ''}${parsed.name}:${skillFile}`,
-        name: parsed.name,
-        description: parsed.description,
-        source,
-        filePath: skillFile,
-        ...(parsed.disableSlashCommand ? { disableSlashCommand: true } : {}),
-        ...(options?.pluginName ? { pluginName: options.pluginName } : {}),
-      });
-    } catch {
-      // Directory does not contain a readable SKILL.md
-    }
+    }),
+  );
+  for (const item of discovered) {
+    if (item) results.push(item);
   }
 
   return results;

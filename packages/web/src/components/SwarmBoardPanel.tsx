@@ -127,23 +127,23 @@ interface WorkerCardProps {
   nowTick: number;
   busy: boolean;
   lastRoute?: string;
-  onInspect: () => void;
-  onStop: (clean: boolean) => void;
-  onMessage: (text: string) => Promise<void>;
-  onRespawn: (preset: string, brief: string) => Promise<void>;
+  onInspectWorker: (workerId: string) => void;
+  onStopWorker: (worker: SwarmWorker, clean: boolean) => void;
+  onMessageWorker: (worker: SwarmWorker, text: string) => Promise<void>;
+  onRespawnWorker: (worker: SwarmWorker, preset: string, brief: string) => Promise<void>;
   presets: NonNullable<SwarmSnapshot['cswarmPresets']>;
   defaultModel?: string;
 }
 
-function WorkerCard({
+const WorkerCard = React.memo(function WorkerCard({
   worker,
   nowTick,
   busy,
   lastRoute,
-  onInspect,
-  onStop,
-  onMessage,
-  onRespawn,
+  onInspectWorker,
+  onStopWorker,
+  onMessageWorker,
+  onRespawnWorker,
   presets,
   defaultModel,
 }: WorkerCardProps) {
@@ -166,7 +166,7 @@ function WorkerCard({
     if (!text || sending) return;
     setSending(true);
     try {
-      await onMessage(text);
+      await onMessageWorker(worker, text);
       setDraft('');
       setMsgOpen(false);
     } catch {
@@ -180,7 +180,7 @@ function WorkerCard({
     if (respawning) return;
     setRespawning(true);
     try {
-      await onRespawn(respawnPreset, respawnBrief.trim());
+      await onRespawnWorker(worker, respawnPreset, respawnBrief.trim());
       setRespawnOpen(false);
     } catch {
       // Notice already shown by the parent.
@@ -195,7 +195,12 @@ function WorkerCard({
         <span className={`swb-status-ico swb-status-ico-${STATUS_TONE[worker.status]}`}>
           <SwarmStatusIcon status={worker.status} size={12} />
         </span>
-        <button type="button" className="swb-worker-name" onClick={onInspect} title={workerDisplayTitle(worker)}>
+        <button
+          type="button"
+          className="swb-worker-name"
+          onClick={() => onInspectWorker(worker.id)}
+          title={workerDisplayTitle(worker)}
+        >
           {worker.name}
         </button>
         {worker.role && worker.role !== worker.name && (
@@ -275,7 +280,7 @@ function WorkerCard({
       </div>
 
       <div className="swb-worker-actions">
-        <button type="button" className="swb-wbtn" onClick={onInspect}>
+        <button type="button" className="swb-wbtn" onClick={() => onInspectWorker(worker.id)}>
           <Search size={11} />
           <span>Inspect</span>
         </button>
@@ -295,7 +300,7 @@ function WorkerCard({
             type="button"
             className="swb-wbtn danger"
             disabled={busy}
-            onClick={() => onStop(false)}
+            onClick={() => onStopWorker(worker, false)}
           >
             <Square size={11} />
             <span>Stop</span>
@@ -306,7 +311,7 @@ function WorkerCard({
             type="button"
             className="swb-wbtn danger"
             disabled={busy}
-            onClick={() => onStop(true)}
+            onClick={() => onStopWorker(worker, true)}
           >
             <Trash2 size={11} />
             <span>Stop &amp; clean</span>
@@ -418,7 +423,7 @@ function WorkerCard({
       )}
     </div>
   );
-}
+});
 
 // ---------------------------------------------------------------------------
 // Board message card
@@ -431,7 +436,7 @@ interface MessageCardProps {
   onOpenFile: (path: string, line?: number) => void;
 }
 
-function MessageCard({ message, workerByName, onSelectWorker, onOpenFile }: MessageCardProps) {
+const MessageCard = React.memo(function MessageCard({ message, workerByName, onSelectWorker, onOpenFile }: MessageCardProps) {
   const kind = messageAuthorKind(message.author);
   const style =
     kind === 'worker'
@@ -507,7 +512,7 @@ function MessageCard({ message, workerByName, onSelectWorker, onOpenFile }: Mess
       )}
     </div>
   );
-}
+});
 
 // ---------------------------------------------------------------------------
 // Plan view
@@ -527,7 +532,7 @@ function workerForTask(
   );
 }
 
-function PlanView({
+const PlanView = React.memo(function PlanView({
   plan,
   workers,
   onSelectWorker,
@@ -615,7 +620,7 @@ function PlanView({
       )}
     </div>
   );
-}
+});
 
 // ---------------------------------------------------------------------------
 // Panel
@@ -755,10 +760,38 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
   const hasRunning = (snapshot?.workers ?? []).some((w) => w.status === 'running');
   useEffect(() => {
     if (!hasRunning) return;
-    setNowTick(Date.now());
-    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+    const start = () => {
+      if (timer !== null) return;
+      setNowTick(Date.now());
+      timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    };
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') stop();
+      else start();
+    };
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+      start();
+    }
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [hasRunning, syncNonce]);
+
+  const handleSelectWorkerId = useCallback(
+    (workerId: string) => {
+      onSelectWorker?.(workerId);
+    },
+    [onSelectWorker],
+  );
 
   const filteredWorkers = useMemo(() => {
     const workers = snapshot?.workers ?? [];
@@ -1204,13 +1237,13 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
         <WorkerCard
           key={`${worker.source}:${worker.id}`}
           worker={worker}
-          nowTick={nowTick}
+          nowTick={worker.status === 'running' ? nowTick : 0}
           busy={busyWorkerId === worker.id}
           lastRoute={routes[worker.id]}
-          onInspect={() => onSelectWorker?.(worker.id)}
-          onStop={(clean) => void handleStopWorker(worker, clean)}
-          onMessage={(text) => handleMessageWorker(worker, text)}
-          onRespawn={(preset, brief) => handleRespawnWorker(worker, preset, brief)}
+          onInspectWorker={handleSelectWorkerId}
+          onStopWorker={handleStopWorker}
+          onMessageWorker={handleMessageWorker}
+          onRespawnWorker={handleRespawnWorker}
           presets={presets}
           defaultModel={snapshot?.cswarmDefaultModel}
         />
@@ -1311,7 +1344,7 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
               key={`${msg.source}:${msg.id}`}
               message={msg}
               workerByName={workerByName}
-              onSelectWorker={(id) => onSelectWorker?.(id)}
+              onSelectWorker={handleSelectWorkerId}
               onOpenFile={onOpenFile}
             />
           ))}

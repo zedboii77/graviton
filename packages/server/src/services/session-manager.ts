@@ -1,4 +1,5 @@
-import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
@@ -91,7 +92,23 @@ interface DeletedSessionStatsRecord {
   byDay: Array<{ date: string; turns: number; tokens: number }>;
 }
 
+/** Lightweight per-session stats snapshot stored in RAM & disk index so cold sessions stay unloaded. */
+interface SessionStatsSnapshot {
+  sessionId: string;
+  workspaceId: string;
+  model: string;
+  archived: boolean;
+  turns: number;
+  toolCalls: number;
+  usage: TokenUsage;
+  byModel: Array<{ model: string; turns: number; tokens: number }>;
+  byDay: Array<{ date: string; turns: number; tokens: number }>;
+  updatedAt: number;
+}
+
 const SAVE_DEBOUNCE_MS = 500;
+const MID_TURN_SAVE_DEBOUNCE_MS = 1_500;
+const DEFAULT_MAX_HYDRATED_SESSIONS = 16;
 const DELTA_BATCH_MS = 24;
 /**
  * Minimum gap between live usage ticks for one session. Context/usage updates arrive per streamed
@@ -156,9 +173,26 @@ function computeDiffStats(diff?: string): { add: number; del: number } | undefin
   if (!diff) return undefined;
   let add = 0;
   let del = 0;
-  for (const line of diff.split('\n')) {
-    if (line.startsWith('+') && !line.startsWith('+++')) add += 1;
-    else if (line.startsWith('-') && !line.startsWith('---')) del += 1;
+  let pos = 0;
+  const len = diff.length;
+  while (pos <= len) {
+    const nl = diff.indexOf('\n', pos);
+    const end = nl === -1 ? len : nl;
+    const lineLen = end - pos;
+    if (lineLen > 0) {
+      const c0 = diff.charCodeAt(pos);
+      if (c0 === 43 /* '+' */) {
+        if (!(lineLen >= 3 && diff.charCodeAt(pos + 1) === 43 && diff.charCodeAt(pos + 2) === 43)) {
+          add += 1;
+        }
+      } else if (c0 === 45 /* '-' */) {
+        if (!(lineLen >= 3 && diff.charCodeAt(pos + 1) === 45 && diff.charCodeAt(pos + 2) === 45)) {
+          del += 1;
+        }
+      }
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
   }
   return { add, del };
 }
@@ -170,7 +204,11 @@ export function toCompactToolCall(tc: ToolCallItem): ToolCallItem {
   const hasDiff = diff !== undefined ? diff.length > 0 : Boolean(tc.hasDiff);
   const hasParameters =
     parameters !== undefined ? Object.keys(parameters).length > 0 : Boolean(tc.hasParameters);
-  const diffStats = diff !== undefined && diff.length > 0 ? computeDiffStats(diff) : tc.diffStats;
+  let diffStats = tc.diffStats;
+  if (!diffStats && diff !== undefined && diff.length > 0) {
+    diffStats = computeDiffStats(diff);
+    if (diffStats) tc.diffStats = diffStats;
+  }
 
   let compactParams: Record<string, unknown> | undefined;
   if (parameters) {
@@ -236,7 +274,31 @@ function deriveTitle(prompt: string): string {
   return clean.length > 56 ? `${clean.slice(0, 55)}…` : clean;
 }
 
-function extractDeletedSessionStats(s: Session): DeletedSessionStatsRecord | null {
+function toSessionSummary(s: Session): SessionSummary {
+  let pendingPermissionCount = 0;
+  for (const p of s.pendingPermissions) {
+    if (!p.resolved) pendingPermissionCount += 1;
+  }
+  return {
+    id: s.id,
+    workspaceId: s.workspaceId,
+    cwd: s.cwd,
+    title: s.title,
+    pinned: s.pinned,
+    archived: s.archived,
+    model: s.model,
+    effort: s.effort,
+    mode: s.mode,
+    status: s.status,
+    numTurns: s.numTurns,
+    pendingPermissionCount,
+    totalTokens: s.cumulativeUsage.totalTokens,
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+  };
+}
+
+function extractSessionStatsSnapshot(s: Session): SessionStatsSnapshot {
   let turns = 0;
   let toolCalls = 0;
   let turnTokenSum = 0;
@@ -260,6 +322,9 @@ function extractDeletedSessionStats(s: Session): DeletedSessionStatsRecord | nul
     }
     return entry;
   };
+
+  // Always register session.model so `byModel` counts sessions even with 0 turns.
+  const sessionModelEntry = ensureModel(s.model);
 
   for (const t of s.turns) {
     const turnModel = t.model || s.model;
@@ -290,9 +355,7 @@ function extractDeletedSessionStats(s: Session): DeletedSessionStatsRecord | nul
 
   const remainder = usage.totalTokens - turnTokenSum;
   if (remainder > 0) {
-    ensureModel(s.model).tokens += remainder;
-    const fallbackDate = new Date(s.updatedAt || s.createdAt).toISOString().slice(0, 10);
-    ensureDay(fallbackDate).tokens += remainder;
+    sessionModelEntry.tokens += remainder;
   }
 
   for (const sub of s.subagentUsage ?? []) {
@@ -310,22 +373,48 @@ function extractDeletedSessionStats(s: Session): DeletedSessionStatsRecord | nul
     dEntry.tokens += sub.totalTokens;
   }
 
-  // Skip recording completely empty sessions (no prompts, tool calls, or token usage)
-  if (turns === 0 && toolCalls === 0 && usage.totalTokens === 0) {
-    return null;
-  }
-
   return {
     sessionId: s.id,
     workspaceId: s.workspaceId || 'default',
     model: s.model,
-    deletedAt: Date.now(),
+    archived: Boolean(s.archived),
     turns,
     toolCalls,
     usage,
     byModel: [...modelMap.values()],
     byDay: [...dayMap.values()],
+    updatedAt: s.updatedAt || s.createdAt,
   };
+}
+
+function toDeletedSessionStatsFromSnapshot(snap: SessionStatsSnapshot): DeletedSessionStatsRecord | null {
+  if (snap.turns === 0 && snap.toolCalls === 0 && snap.usage.totalTokens === 0) {
+    return null;
+  }
+  const byDay = snap.byDay.map((d) => ({ ...d }));
+  const dayTokenSum = byDay.reduce((sum, d) => sum + d.tokens, 0);
+  const remainder = snap.usage.totalTokens - dayTokenSum;
+  if (remainder > 0) {
+    const fallbackDate = new Date(snap.updatedAt || Date.now()).toISOString().slice(0, 10);
+    const existing = byDay.find((d) => d.date === fallbackDate);
+    if (existing) existing.tokens += remainder;
+    else byDay.push({ date: fallbackDate, turns: 0, tokens: remainder });
+  }
+  return {
+    sessionId: snap.sessionId,
+    workspaceId: snap.workspaceId,
+    model: snap.model,
+    deletedAt: Date.now(),
+    turns: snap.turns,
+    toolCalls: snap.toolCalls,
+    usage: { ...snap.usage },
+    byModel: snap.byModel.map((m) => ({ ...m })),
+    byDay,
+  };
+}
+
+function extractDeletedSessionStats(s: Session): DeletedSessionStatsRecord | null {
+  return toDeletedSessionStatsFromSnapshot(extractSessionStatsSnapshot(s));
 }
 
 export interface SessionManagerOptions {
@@ -347,10 +436,17 @@ export interface SessionManagerOptions {
   onModelContextWindow?: (modelId: string, contextWindow: number) => void;
   onTurnCanceled?: (sessionId: string) => Promise<void> | void;
   onSessionDeleted?: (sessionId: string) => Promise<void> | void;
+  /** Maximum number of idle full Session transcripts retained in RAM simultaneously (default: 16). */
+  maxHydratedSessions?: number;
 }
 
 export class SessionManager {
+  /** LRU-bounded map of hydrated full sessions (insertion order = least → most recently used). */
   private readonly sessions = new Map<string, Session>();
+  /** Lightweight metadata summaries for ALL known sessions (including cold unloaded sessions). */
+  private readonly summaries = new Map<string, SessionSummary>();
+  /** Lightweight per-session stats snapshots for ALL known sessions (for zero-disk-read getStats). */
+  private readonly statsSnapshots = new Map<string, SessionStatsSnapshot>();
   private readonly deletedSessionStats = new Map<string, DeletedSessionStatsRecord>();
   private readonly pendingPermissions = new Map<string, PendingPermissionResolver>();
   private readonly pendingElicitations = new Map<string, PendingElicitationResolver>();
@@ -361,13 +457,22 @@ export class SessionManager {
   private readonly pendingHandoffReasonBySession = new Map<string, ConversationHandoffReason>();
   private readonly overflowRetriedTurnIds = new Set<string>();
   private readonly compactionCancelBySession = new Map<string, boolean>();
+  private readonly drainTimersBySession = new Map<string, NodeJS.Timeout>();
   private readonly dirtySessionIds = new Set<string>();
+  private readonly persistingSessionIds = new Set<string>();
   private readonly deltaBatches = new Map<string, DeltaBatch>();
   private readonly sessionsDir: string;
   private readonly deletedStatsPath: string;
+  private readonly indexPath: string;
+  private readonly statsIndexPath: string;
+  private readonly maxHydratedSessions: number;
   private indexDirty = false;
+  private statsIndexDirty = false;
   private deletedStatsDirty = false;
+  private statsVersion = 0;
+  private readonly statsCache = new Map<string, { version: number; dayKey: string; value: WorkspaceStats }>();
   private saveTimer?: NodeJS.Timeout;
+  private saveScheduledAt = 0;
   private persistQueue: Promise<void> = Promise.resolve();
 
   constructor(
@@ -378,6 +483,128 @@ export class SessionManager {
   ) {
     this.sessionsDir = path.join(this.dataDir, 'sessions');
     this.deletedStatsPath = path.join(this.dataDir, 'deleted-session-stats.json');
+    this.indexPath = path.join(this.dataDir, 'sessions-index.json');
+    this.statsIndexPath = path.join(this.dataDir, 'sessions-stats-index.json');
+    this.maxHydratedSessions =
+      options?.maxHydratedSessions !== undefined
+        ? Math.max(1, options.maxHydratedSessions)
+        : DEFAULT_MAX_HYDRATED_SESSIONS;
+  }
+
+  getHydratedCount(): number {
+    return this.sessions.size;
+  }
+
+  private bumpStatsVersion(): void {
+    this.statsVersion += 1;
+    if (this.statsCache.size > 0) this.statsCache.clear();
+  }
+
+  private syncSessionSummary(session: Session): void {
+    this.summaries.set(session.id, toSessionSummary(session));
+  }
+
+  private syncSessionStats(session: Session): void {
+    this.statsSnapshots.set(session.id, extractSessionStatsSnapshot(session));
+    this.statsIndexDirty = true;
+    this.bumpStatsVersion();
+  }
+
+  private touchHydratedSession(session: Session): void {
+    this.sessions.delete(session.id);
+    this.sessions.set(session.id, session);
+  }
+
+  private isSessionPinnedInMemory(id: string, s: Session): boolean {
+    if (this.dirtySessionIds.has(id) || this.persistingSessionIds.has(id)) return true;
+    if (this.activeTurnBySession.has(id) || this.activeTurnPromiseBySession.has(id)) return true;
+    if (s.status !== 'idle' && s.status !== 'error') return true;
+    if (s.pendingPermissions.some((p) => !p.resolved)) return true;
+    if ((s.pendingElicitations ?? []).some((e) => !e.resolved)) return true;
+    return false;
+  }
+
+  private evictColdSessions(keepSessionId?: string): void {
+    if (this.sessions.size <= this.maxHydratedSessions) return;
+    for (const [id, session] of this.sessions) {
+      if (this.sessions.size <= this.maxHydratedSessions) break;
+      if (id === keepSessionId) continue;
+      if (this.isSessionPinnedInMemory(id, session)) continue;
+      this.sessions.delete(id);
+    }
+  }
+
+  private readColdSessionSync(sessionId: string, rawPreFilterLower?: string): Session | undefined {
+    const filePath = this.sessionFilePath(sessionId);
+    if (!filePath) return undefined;
+    try {
+      const raw = readFileSync(filePath, 'utf8');
+      if (rawPreFilterLower && !raw.toLowerCase().includes(rawPreFilterLower)) {
+        return undefined;
+      }
+      const parsed = JSON.parse(raw) as Session;
+      if (!parsed || typeof parsed.id !== 'string') return undefined;
+      return normalizeLoadedSession(parsed);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Returns a hydrated Session from LRU RAM or transparently loads it from disk on cache miss. */
+  private hydrateSession(sessionId: string): Session | undefined {
+    const existing = this.sessions.get(sessionId);
+    if (existing) {
+      this.touchHydratedSession(existing);
+      return existing;
+    }
+    if (!this.summaries.has(sessionId)) return undefined;
+    const loaded = this.readColdSessionSync(sessionId);
+    if (!loaded) {
+      // Backing file missing or corrupt; prune stale index entry
+      this.summaries.delete(sessionId);
+      this.statsSnapshots.delete(sessionId);
+      this.indexDirty = true;
+      this.statsIndexDirty = true;
+      return undefined;
+    }
+    this.touchHydratedSession(loaded);
+    this.syncSessionSummary(loaded);
+    if (!this.statsSnapshots.has(loaded.id)) {
+      this.statsSnapshots.set(loaded.id, extractSessionStatsSnapshot(loaded));
+    }
+    this.evictColdSessions(loaded.id);
+    return loaded;
+  }
+
+  private createSessionHooks(sessionId: string): Pick<
+    import('../drivers/types.js').DriverCallbacks,
+    'onTitleUpdate' | 'onModeUpdate' | 'onAvailableCommands'
+  > {
+    return {
+      onTitleUpdate: (title: string) => {
+        const session = this.hydrateSession(sessionId);
+        if (!session) return;
+        const clean = title.trim();
+        if (clean && clean !== session.title) {
+          session.title = clean;
+          this.emitPatch(session, { title: session.title });
+        }
+      },
+      onModeUpdate: (mode: ExecutionMode) => {
+        const session = this.hydrateSession(sessionId);
+        if (!session) return;
+        if (mode !== session.mode) {
+          session.mode = mode;
+          this.emitPatch(session, { mode: session.mode });
+        }
+      },
+      onAvailableCommands: (commands: SlashCommandDescriptor[]) => {
+        const session = this.hydrateSession(sessionId);
+        if (!session) return;
+        session.availableCommands = commands;
+        this.emitPatch(session, { availableCommands: session.availableCommands });
+      },
+    };
   }
 
   private sessionFilePath(sessionId: string): string | undefined {
@@ -394,20 +621,96 @@ export class SessionManager {
   async init(): Promise<void> {
     await mkdir(this.dataDir, { recursive: true });
 
-    // Load per-session files from <dataDir>/sessions/*.json if present
+    // Load fast indexes if available so cold sessions stay unloaded on disk until accessed.
+    const indexedSummaries = new Map<string, SessionSummary>();
+    const indexedStats = new Map<string, SessionStatsSnapshot>();
+    let indexMtimeMs = 0;
+    let statsIndexMtimeMs = 0;
+
+    try {
+      const [st, raw] = await Promise.all([stat(this.indexPath), readFile(this.indexPath, 'utf8')]);
+      const parsed = JSON.parse(raw) as SessionSummary[];
+      if (Array.isArray(parsed)) {
+        indexMtimeMs = st.mtimeMs;
+        for (const item of parsed) {
+          if (item && typeof item.id === 'string') {
+            indexedSummaries.set(item.id, {
+              ...item,
+              status: 'idle',
+              pendingPermissionCount: 0,
+            });
+          }
+        }
+      }
+    } catch {
+      // Index missing or corrupt; will rebuild lazily from session files
+    }
+
+    try {
+      const [st, raw] = await Promise.all([
+        stat(this.statsIndexPath),
+        readFile(this.statsIndexPath, 'utf8'),
+      ]);
+      const parsed = JSON.parse(raw) as SessionStatsSnapshot[];
+      if (Array.isArray(parsed)) {
+        statsIndexMtimeMs = st.mtimeMs;
+        for (const item of parsed) {
+          if (item && typeof item.sessionId === 'string' && item.usage) {
+            indexedStats.set(item.sessionId, item);
+          }
+        }
+      }
+    } catch {
+      // Stats index missing; will build lazily from session files
+    }
+
+    const minIndexMtimeMs = Math.min(indexMtimeMs, statsIndexMtimeMs);
+    const hasFreshIndexes = indexMtimeMs > 0 && statsIndexMtimeMs > 0;
+
+    // Scan <dataDir>/sessions/*.json: skip parsing files already covered by fresh indexes.
     try {
       const entries = await readdir(this.sessionsDir, { withFileTypes: true });
+      let rebuiltAny = false;
       for (const entry of entries) {
         if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+        const sessionId = entry.name.slice(0, -5);
+        const filePath = path.join(this.sessionsDir, entry.name);
+        const cachedSummary = indexedSummaries.get(sessionId);
+        const cachedStats = indexedStats.get(sessionId);
+
+        if (hasFreshIndexes && cachedSummary && cachedStats) {
+          try {
+            const st = await stat(filePath);
+            if (st.mtimeMs <= minIndexMtimeMs + 10) {
+              this.summaries.set(sessionId, cachedSummary);
+              this.statsSnapshots.set(sessionId, cachedStats);
+              continue;
+            }
+          } catch {
+            continue;
+          }
+        }
+
         try {
-          const raw = await readFile(path.join(this.sessionsDir, entry.name), 'utf8');
+          const raw = await readFile(filePath, 'utf8');
           const parsed = JSON.parse(raw) as Session;
           if (parsed && typeof parsed.id === 'string') {
-            this.sessions.set(parsed.id, normalizeLoadedSession(parsed));
+            const normalized = normalizeLoadedSession(parsed);
+            this.summaries.set(normalized.id, toSessionSummary(normalized));
+            this.statsSnapshots.set(normalized.id, extractSessionStatsSnapshot(normalized));
+            // Only keep up to maxHydratedSessions in RAM during boot (most recently updated kept).
+            this.touchHydratedSession(normalized);
+            this.evictColdSessions();
+            rebuiltAny = true;
           }
         } catch {
           // Skip unreadable individual session file
         }
+      }
+
+      if (rebuiltAny || indexedSummaries.size !== this.summaries.size) {
+        this.indexDirty = true;
+        this.statsIndexDirty = true;
       }
     } catch {
       // First run or no sessions/ directory yet
@@ -422,14 +725,18 @@ export class SessionManager {
         let imported = 0;
         for (const s of parsed) {
           if (!s || typeof s.id !== 'string') continue;
-          if (!this.sessions.has(s.id)) {
-            this.sessions.set(s.id, normalizeLoadedSession(s));
-            this.dirtySessionIds.add(s.id);
+          if (!this.summaries.has(s.id)) {
+            const normalized = normalizeLoadedSession(s);
+            this.summaries.set(normalized.id, toSessionSummary(normalized));
+            this.statsSnapshots.set(normalized.id, extractSessionStatsSnapshot(normalized));
+            this.touchHydratedSession(normalized);
+            this.dirtySessionIds.add(normalized.id);
             imported += 1;
           }
         }
-        if (imported > 0 || this.sessions.size > 0) {
+        if (imported > 0 || this.summaries.size > 0) {
           this.indexDirty = true;
+          this.statsIndexDirty = true;
           await this.persistNow();
         }
         try {
@@ -452,7 +759,7 @@ export class SessionManager {
             rec &&
             typeof rec.sessionId === 'string' &&
             rec.usage &&
-            !this.sessions.has(rec.sessionId)
+            !this.summaries.has(rec.sessionId)
           ) {
             this.deletedSessionStats.set(rec.sessionId, rec);
           }
@@ -461,56 +768,106 @@ export class SessionManager {
     } catch {
       // No deleted-session-stats.json yet
     }
+
+    // Persist newly rebuilt indexes in the background so subsequent restarts skip parsing cold sessions.
+    if (this.indexDirty || this.statsIndexDirty) {
+      await this.persistNow();
+    }
+    this.bumpStatsVersion();
   }
 
-  private scheduleSave(sessionId?: string): void {
+  private scheduleSave(
+    sessionId?: string,
+    opts?: { indexDirty?: boolean; delayMs?: number },
+  ): void {
     if (sessionId) {
       this.dirtySessionIds.add(sessionId);
     }
-    this.indexDirty = true;
+    if (opts?.indexDirty !== false) {
+      this.indexDirty = true;
+    }
+    const delayMs = opts?.delayMs ?? SAVE_DEBOUNCE_MS;
+    const targetAt = Date.now() + delayMs;
+    // If a save is already scheduled to fire sooner (e.g. a 500ms turn-end save), don't delay it.
+    if (this.saveTimer && this.saveScheduledAt > 0 && this.saveScheduledAt <= targetAt) {
+      return;
+    }
     if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveScheduledAt = targetAt;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = undefined;
+      this.saveScheduledAt = 0;
       void this.persistNow();
-    }, SAVE_DEBOUNCE_MS);
+    }, delayMs);
+    this.saveTimer.unref?.();
+  }
+
+  private async atomicWriteJson(targetPath: string, payload: unknown): Promise<void> {
+    const tmpPath = `${targetPath}.tmp`;
+    await writeFile(tmpPath, JSON.stringify(payload), 'utf8');
+    await rename(tmpPath, targetPath);
   }
 
   private persistNow(): Promise<void> {
     const run = async () => {
-      if (this.dirtySessionIds.size === 0 && !this.indexDirty && !this.deletedStatsDirty) return;
+      if (
+        this.dirtySessionIds.size === 0 &&
+        !this.indexDirty &&
+        !this.statsIndexDirty &&
+        !this.deletedStatsDirty
+      ) {
+        return;
+      }
       const dirtyIds = [...this.dirtySessionIds];
+      const dirtyEntries: Array<[string, Session]> = [];
+      for (const id of dirtyIds) {
+        this.persistingSessionIds.add(id);
+        const session = this.sessions.get(id);
+        if (session) dirtyEntries.push([id, session]);
+      }
       this.dirtySessionIds.clear();
       const needIndex = this.indexDirty;
       this.indexDirty = false;
+      const needStatsIndex = this.statsIndexDirty;
+      this.statsIndexDirty = false;
       const needDeletedStats = this.deletedStatsDirty;
       this.deletedStatsDirty = false;
+      const failedIds: string[] = [];
       try {
         await mkdir(this.sessionsDir, { recursive: true });
-        for (const id of dirtyIds) {
-          const session = this.sessions.get(id);
-          if (!session) continue;
+        for (const [id, session] of dirtyEntries) {
           const filePath = this.sessionFilePath(id);
           if (!filePath) continue;
-          await writeFile(filePath, JSON.stringify(session), 'utf8');
+          try {
+            await this.atomicWriteJson(filePath, session);
+          } catch {
+            failedIds.push(id);
+          }
         }
         if (needDeletedStats) {
-          const tmpPath = `${this.deletedStatsPath}.tmp`;
-          await writeFile(
-            tmpPath,
-            JSON.stringify([...this.deletedSessionStats.values()]),
-            'utf8',
-          );
-          await rename(tmpPath, this.deletedStatsPath);
+          await this.atomicWriteJson(this.deletedStatsPath, [
+            ...this.deletedSessionStats.values(),
+          ]);
         }
         if (needIndex) {
-          await writeFile(
-            path.join(this.dataDir, 'sessions-index.json'),
-            JSON.stringify(this.listSummaries()),
-            'utf8',
-          );
+          await this.atomicWriteJson(this.indexPath, this.listSummaries());
+        }
+        if (needStatsIndex) {
+          await this.atomicWriteJson(this.statsIndexPath, [...this.statsSnapshots.values()]);
         }
       } catch {
-        // Non-fatal persistence failure
+        // Restore flags on transient I/O failure so next save retries instead of dropping data
+        if (needIndex) this.indexDirty = true;
+        if (needStatsIndex) this.statsIndexDirty = true;
+        if (needDeletedStats) this.deletedStatsDirty = true;
+      } finally {
+        for (const id of dirtyIds) {
+          this.persistingSessionIds.delete(id);
+        }
+        for (const id of failedIds) {
+          this.dirtySessionIds.add(id);
+        }
+        this.evictColdSessions();
       }
     };
     this.persistQueue = this.persistQueue.then(run, run);
@@ -521,6 +878,7 @@ export class SessionManager {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = undefined;
+      this.saveScheduledAt = 0;
     }
     this.flushAllDeltas();
     await this.persistNow();
@@ -616,7 +974,9 @@ export class SessionManager {
 
   private emitSession(session: Session): void {
     session.updatedAt = Date.now();
-    this.scheduleSave(session.id);
+    this.syncSessionSummary(session);
+    this.syncSessionStats(session);
+    this.scheduleSave(session.id, { indexDirty: true });
     this.broadcast({ type: 'session:updated', session: toCompactSession(session) });
   }
 
@@ -650,7 +1010,28 @@ export class SessionManager {
     >,
   ): void {
     session.updatedAt = Date.now();
-    this.scheduleSave(session.id);
+    const affectsSummary =
+      patch.title !== undefined ||
+      patch.pinned !== undefined ||
+      patch.archived !== undefined ||
+      patch.model !== undefined ||
+      patch.effort !== undefined ||
+      patch.mode !== undefined ||
+      patch.status !== undefined ||
+      patch.numTurns !== undefined ||
+      patch.cumulativeUsage !== undefined ||
+      patch.pendingPermissions !== undefined;
+    const isMidTurnMetadataOnly =
+      !affectsSummary &&
+      (session.status === 'running' || session.status === 'compacting');
+    this.syncSessionSummary(session);
+    if (patch.archived !== undefined || patch.model !== undefined || patch.cumulativeUsage !== undefined) {
+      this.syncSessionStats(session);
+    }
+    this.scheduleSave(session.id, {
+      indexDirty: affectsSummary,
+      ...(isMidTurnMetadataOnly ? { delayMs: MID_TURN_SAVE_DEBOUNCE_MS } : {}),
+    });
     this.broadcast({
       type: 'session:patch',
       sessionId: session.id,
@@ -662,40 +1043,27 @@ export class SessionManager {
   }
 
   listSummaries(workspaceId?: string): SessionSummary[] {
-    const items = [...this.sessions.values()]
-      .filter((s) => (!workspaceId || s.workspaceId === workspaceId))
-      .sort((a, b) => b.updatedAt - a.updatedAt);
-
-    return items.map((s) => ({
-      id: s.id,
-      workspaceId: s.workspaceId,
-      cwd: s.cwd,
-      title: s.title,
-      pinned: s.pinned,
-      archived: s.archived,
-      model: s.model,
-      effort: s.effort,
-      mode: s.mode,
-      status: s.status,
-      numTurns: s.numTurns,
-      pendingPermissionCount: s.pendingPermissions.filter((p) => !p.resolved).length,
-      totalTokens: s.cumulativeUsage.totalTokens,
-      createdAt: s.createdAt,
-      updatedAt: s.updatedAt,
-    }));
+    const items: SessionSummary[] = [];
+    for (const s of this.summaries.values()) {
+      if (!workspaceId || s.workspaceId === workspaceId) {
+        items.push(s);
+      }
+    }
+    items.sort((a, b) => b.updatedAt - a.updatedAt);
+    return items;
   }
 
   get(sessionId: string): Session | undefined {
-    return this.sessions.get(sessionId);
+    return this.hydrateSession(sessionId);
   }
 
   getCompact(sessionId: string): Session | undefined {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     return session ? toCompactSession(session) : undefined;
   }
 
   getToolDetails(sessionId: string, turnId: string, toolId: string): ToolCallDetails | undefined {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) return undefined;
     const turn = session.turns.find((t) => t.id === turnId);
     if (!turn) return undefined;
@@ -747,8 +1115,9 @@ export class SessionManager {
       createdAt: now,
       updatedAt: now,
     };
-    this.sessions.set(session.id, session);
+    this.touchHydratedSession(session);
     this.emitSession(session);
+    this.evictColdSessions(session.id);
     return session;
   }
 
@@ -767,7 +1136,7 @@ export class SessionManager {
       additionalDirectories: string[];
     }>,
   ): Promise<Session | undefined> {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) return undefined;
 
     const prevMode = session.mode;
@@ -893,7 +1262,7 @@ export class SessionManager {
   }
 
   async fork(sessionId: string, upToTurnId?: string): Promise<Session | undefined> {
-    const source = this.sessions.get(sessionId);
+    const source = this.hydrateSession(sessionId);
     if (!source) return undefined;
 
     const cloned = await this.create({
@@ -964,7 +1333,7 @@ export class SessionManager {
   }
 
   async rewind(sessionId: string, upToTurnId: string): Promise<Session | undefined> {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) return undefined;
 
     if (session.status === 'running' || session.status === 'waiting_permission') {
@@ -998,12 +1367,27 @@ export class SessionManager {
   }
 
   getStats(workspaceId?: string): WorkspaceStats {
-    const filtered = [...this.sessions.values()].filter(
-      (s) => !workspaceId || s.workspaceId === workspaceId,
-    );
-    const deletedFiltered = [...this.deletedSessionStats.values()].filter(
-      (r) => (!workspaceId || r.workspaceId === workspaceId) && !this.sessions.has(r.sessionId),
-    );
+    const today = new Date();
+    today.setUTCHours(0, 0, 0, 0);
+    const todayKey = today.toISOString().slice(0, 10);
+    const cacheKey = workspaceId || '*';
+    const cached = this.statsCache.get(cacheKey);
+    if (cached && cached.version === this.statsVersion && cached.dayKey === todayKey) {
+      return cached.value;
+    }
+
+    const filtered: SessionStatsSnapshot[] = [];
+    for (const snap of this.statsSnapshots.values()) {
+      if (!workspaceId || snap.workspaceId === workspaceId) {
+        filtered.push(snap);
+      }
+    }
+    const deletedFiltered: DeletedSessionStatsRecord[] = [];
+    for (const r of this.deletedSessionStats.values()) {
+      if ((!workspaceId || r.workspaceId === workspaceId) && !this.summaries.has(r.sessionId)) {
+        deletedFiltered.push(r);
+      }
+    }
 
     const deletedSessions = deletedFiltered.length;
     const totalSessions = filtered.length + deletedSessions;
@@ -1044,8 +1428,6 @@ export class SessionManager {
     };
 
     const dayMap = new Map<string, { date: string; turns: number; tokens: number }>();
-    const today = new Date();
-    today.setUTCHours(0, 0, 0, 0);
     for (let i = 13; i >= 0; i--) {
       const d = new Date(today.getTime() - i * 86_400_000);
       const iso = d.toISOString().slice(0, 10);
@@ -1055,65 +1437,37 @@ export class SessionManager {
     for (const s of filtered) {
       if (s.archived) archivedSessions += 1;
 
-      inputTokens += s.cumulativeUsage.inputTokens;
-      outputTokens += s.cumulativeUsage.outputTokens;
-      thinkingTokens += s.cumulativeUsage.thinkingTokens;
-      cacheReadTokens += s.cumulativeUsage.cacheReadTokens;
-      totalTokens += s.cumulativeUsage.totalTokens;
+      inputTokens += s.usage.inputTokens;
+      outputTokens += s.usage.outputTokens;
+      thinkingTokens += s.usage.thinkingTokens;
+      cacheReadTokens += s.usage.cacheReadTokens;
+      totalTokens += s.usage.totalTokens;
+      totalTurns += s.turns;
+      totalToolCalls += s.toolCalls;
 
       const wsEntry = ensureWorkspace(s.workspaceId || 'default');
       wsEntry.sessions += 1;
-      wsEntry.tokens += s.cumulativeUsage.totalTokens;
+      wsEntry.turns += s.turns;
+      wsEntry.tokens += s.usage.totalTokens;
 
-      const sessionModelEntry = ensureModel(s.model);
-      sessionModelEntry.sessionIds.add(s.id);
-
-      let turnTokenSum = 0;
-      for (const t of s.turns) {
-        const turnModel = t.model || s.model;
-        const mEntry = ensureModel(turnModel);
-        mEntry.sessionIds.add(s.id);
-
-        const dateKey = new Date(t.createdAt).toISOString().slice(0, 10);
-        const dayEntry = dayMap.get(dateKey);
-
-        if (t.role === 'user') {
-          totalTurns += 1;
-          mEntry.turns += 1;
-          wsEntry.turns += 1;
-          if (dayEntry) dayEntry.turns += 1;
-        } else if (t.role === 'assistant') {
-          totalToolCalls += t.toolCalls.length;
-          const tTokens = t.usage?.totalTokens ?? 0;
-          turnTokenSum += tTokens;
-          mEntry.tokens += tTokens;
-          if (dayEntry) dayEntry.tokens += tTokens;
+      if (s.byModel.length > 0) {
+        for (const m of s.byModel) {
+          const mEntry = ensureModel(m.model);
+          mEntry.sessionIds.add(s.sessionId);
+          mEntry.turns += m.turns;
+          mEntry.tokens += m.tokens;
         }
+      } else {
+        const mEntry = ensureModel(s.model);
+        mEntry.sessionIds.add(s.sessionId);
+        mEntry.tokens += s.usage.totalTokens;
       }
 
-      const remainder = s.cumulativeUsage.totalTokens - turnTokenSum;
-      if (remainder > 0) {
-        sessionModelEntry.tokens += remainder;
-      }
-
-      for (const sub of s.subagentUsage ?? []) {
-        inputTokens += sub.inputTokens;
-        outputTokens += sub.outputTokens;
-        thinkingTokens += sub.thinkingTokens;
-        cacheReadTokens += sub.cacheReadTokens;
-        totalTokens += sub.totalTokens;
-        totalToolCalls += sub.toolCalls;
-        wsEntry.tokens += sub.totalTokens;
-
-        const mEntry = ensureModel(sub.model);
-        mEntry.sessionIds.add(s.id);
-        mEntry.turns += 1;
-        mEntry.tokens += sub.totalTokens;
-
-        const dateKey = new Date(sub.timestamp).toISOString().slice(0, 10);
-        const dayEntry = dayMap.get(dateKey);
+      for (const d of s.byDay) {
+        const dayEntry = dayMap.get(d.date);
         if (dayEntry) {
-          dayEntry.tokens += sub.totalTokens;
+          dayEntry.turns += d.turns;
+          dayEntry.tokens += d.tokens;
         }
       }
     }
@@ -1172,7 +1526,7 @@ export class SessionManager {
 
     const byDay = [...dayMap.values()];
 
-    return {
+    const result: WorkspaceStats = {
       totalSessions,
       activeSessions,
       archivedSessions,
@@ -1189,28 +1543,69 @@ export class SessionManager {
       byWorkspace,
       byDay,
     };
+    this.statsCache.set(cacheKey, { version: this.statsVersion, dayKey: todayKey, value: result });
+    return result;
   }
 
   async delete(sessionId: string): Promise<boolean> {
-    const session = this.sessions.get(sessionId);
-    if (!session) return false;
+    if (!this.summaries.has(sessionId) && !this.sessions.has(sessionId)) return false;
+    const hydrated = this.sessions.get(sessionId);
+
+    const drainTimer = this.drainTimersBySession.get(sessionId);
+    if (drainTimer) {
+      clearTimeout(drainTimer);
+      this.drainTimersBySession.delete(sessionId);
+    }
+
+    // Reject and clean up any waiting permission/elicitation resolvers so driver frames unblock cleanly
+    if (hydrated) {
+      for (const perm of hydrated.pendingPermissions) {
+        const resolver = this.pendingPermissions.get(perm.id);
+        if (resolver) {
+          this.pendingPermissions.delete(perm.id);
+          resolver.reject(new Error('Session deleted'));
+        }
+      }
+      for (const el of hydrated.pendingElicitations ?? []) {
+        const resolver = this.pendingElicitations.get(el.id);
+        if (resolver) {
+          this.pendingElicitations.delete(el.id);
+          resolver.reject(new Error('Session deleted'));
+        }
+      }
+      for (const turn of hydrated.turns) {
+        this.overflowRetriedTurnIds.delete(turn.id);
+      }
+    }
+
     await Promise.resolve(this.options?.onSessionDeleted?.(sessionId)).catch(() => undefined);
     await this.getDriver().closeSession(sessionId);
     this.clearSessionDeltas(sessionId);
 
-    const archivedStats = extractDeletedSessionStats(session);
+    const existingSnap = this.statsSnapshots.get(sessionId);
+    const archivedStats = hydrated
+      ? extractDeletedSessionStats(hydrated)
+      : existingSnap
+        ? toDeletedSessionStatsFromSnapshot(existingSnap)
+        : null;
     if (archivedStats) {
       this.deletedSessionStats.set(sessionId, archivedStats);
       this.deletedStatsDirty = true;
     }
 
     this.sessions.delete(sessionId);
+    this.summaries.delete(sessionId);
+    this.statsSnapshots.delete(sessionId);
     this.compactionStateBySession.delete(sessionId);
     this.pendingHandoffBySession.delete(sessionId);
     this.pendingHandoffReasonBySession.delete(sessionId);
     this.compactionCancelBySession.delete(sessionId);
+    this.activeTurnBySession.delete(sessionId);
+    this.activeTurnPromiseBySession.delete(sessionId);
     this.dirtySessionIds.delete(sessionId);
     this.indexDirty = true;
+    this.statsIndexDirty = true;
+    this.bumpStatsVersion();
     // Persist the deleted-session usage snapshot before removing the session file so a crash cannot lose stats.
     await this.persistNow();
     const filePath = this.sessionFilePath(sessionId);
@@ -1230,14 +1625,19 @@ export class SessionManager {
     if (!trimmed) return [];
 
     const hits: MessageSearchHit[] = [];
-    const sortedSessions = [...this.sessions.values()].sort(
-      (a, b) => b.updatedAt - a.updatedAt,
-    );
+    const sortedSummaries = this.listSummaries();
+    // Safe ASCII substring pre-filter skips JSON.parse() for non-matching cold sessions on disk.
+    const rawPreFilter = /^[a-z0-9 _.,:/@\-+!?()[\]{}#]+$/i.test(trimmed) ? trimmed : undefined;
 
-    for (const session of sortedSessions) {
+    for (const summary of sortedSummaries) {
+      // Search hydrated sessions directly; for cold sessions read temporarily without pinning in RAM
+      const session =
+        this.sessions.get(summary.id) ?? this.readColdSessionSync(summary.id, rawPreFilter);
+      if (!session) continue;
       for (const turn of session.turns) {
         if (turn.role !== 'user' && turn.role !== 'assistant') continue;
         const content = turn.content || '';
+        if (!content) continue;
         const idx = content.toLowerCase().indexOf(trimmed);
         if (idx === -1) continue;
 
@@ -1272,7 +1672,7 @@ export class SessionManager {
   }
 
   exportSessionMarkdown(sessionId: string): string {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) throw new Error(`Session ${sessionId} not found`);
 
     const lines: string[] = [
@@ -1366,7 +1766,7 @@ export class SessionManager {
     images?: ImageAttachment[],
     quotes?: QuoteContext[],
   ): Promise<Session> {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) throw new Error(`Session ${sessionId} not found`);
 
     const trimmed = prompt.trim();
@@ -1390,7 +1790,7 @@ export class SessionManager {
   }
 
   removeQueuedPrompt(sessionId: string, queueId: string): Session | undefined {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) return undefined;
     const prev = session.queuedPrompts ?? [];
     const next = prev.filter((item) => item.id !== queueId);
@@ -1520,7 +1920,7 @@ export class SessionManager {
     const rounded = Math.round(contextWindow);
     this.options?.onModelContextWindow?.(modelId, rounded);
     if (!sessionId) return;
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) return;
     const nextUsed = session.contextUsage?.used ?? rounded;
     session.contextUsage = {
@@ -1533,7 +1933,7 @@ export class SessionManager {
 
   /** Resets a tripped auto-compaction circuit breaker for a session. */
   resetCompactionBreaker(sessionId: string): Session | undefined {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) return undefined;
     const state = this.getCompactionState(sessionId);
     resetSessionCompactionBreaker(state);
@@ -1549,7 +1949,7 @@ export class SessionManager {
     sessionId: string,
     instructions?: string,
   ): Promise<Session> {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) throw new Error(`Session ${sessionId} not found`);
     if (
       session.status === 'running' ||
@@ -1577,7 +1977,13 @@ export class SessionManager {
     const next = session.queuedPrompts.shift();
     if (!next) return;
     this.emitPatch(session, { queuedPrompts: session.queuedPrompts });
-    setTimeout(() => {
+    const prevTimer = this.drainTimersBySession.get(session.id);
+    if (prevTimer) clearTimeout(prevTimer);
+    const timer = setTimeout(() => {
+      if (this.drainTimersBySession.get(session.id) === timer) {
+        this.drainTimersBySession.delete(session.id);
+      }
+      if (!this.summaries.has(session.id)) return;
       void this.sendPrompt(
         session.id,
         next.prompt,
@@ -1587,6 +1993,8 @@ export class SessionManager {
         opts,
       );
     }, 100);
+    timer.unref?.();
+    this.drainTimersBySession.set(session.id, timer);
   }
 
   private startCompactionTurn(
@@ -1643,6 +2051,7 @@ export class SessionManager {
     session.status = 'compacting';
     session.updatedAt = Date.now();
     this.compactionCancelBySession.delete(session.id);
+    this.syncSessionSummary(session);
     this.scheduleSave(session.id);
     this.broadcast({
       type: 'turn:added',
@@ -2037,8 +2446,9 @@ export class SessionManager {
     }
 
     session.updatedAt = Date.now();
-    this.scheduleSave(session.id);
+    this.syncSessionStats(session);
     this.emitPatch(session, {
+      status: session.status,
       cliConversationId: session.cliConversationId,
       ...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
       compactionPausedReason: session.compactionPausedReason,
@@ -2066,7 +2476,7 @@ export class SessionManager {
     images?: ImageAttachment[],
     quotes?: QuoteContext[],
   ): Promise<Session> {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) throw new Error(`Session ${sessionId} not found`);
 
     const trimmed = prompt.trim();
@@ -2093,7 +2503,7 @@ export class SessionManager {
     quotes?: QuoteContext[],
     internalOpts?: { skipPreTurnCompact?: boolean },
   ): Promise<Session> {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) throw new Error(`Session ${sessionId} not found`);
 
     const trimmed = prompt.trim();
@@ -2221,6 +2631,8 @@ export class SessionManager {
     session.numTurns += 1;
     session.status = 'running';
     session.updatedAt = Date.now();
+    this.syncSessionSummary(session);
+    this.syncSessionStats(session);
     this.scheduleSave(session.id);
     this.broadcast({
       type: 'turn:added',
@@ -2364,13 +2776,14 @@ export class SessionManager {
       return Math.round(chars / CHARS_PER_TOKEN) + base;
     })();
 
-    const streamedTurnChars = (): number => {
-      let chars = (assistantTurn.content?.length ?? 0) + (assistantTurn.thinking?.length ?? 0);
-      for (const tc of assistantTurn.toolCalls) {
-        chars += (tc.output?.length ?? 0) + (tc.diff?.length ?? 0);
-      }
-      return chars;
-    };
+    const toolIndexById = new Map<string, number>();
+    const subagentIndexById = new Map<string, number>();
+    let toolOutputDiffChars = 0;
+
+    const streamedTurnChars = (): number =>
+      (assistantTurn.content?.length ?? 0) +
+      (assistantTurn.thinking?.length ?? 0) +
+      toolOutputDiffChars;
 
     /**
      * Current context occupancy: the latest agent-reported count when it is ahead of the
@@ -2497,6 +2910,11 @@ export class SessionManager {
 
     const canBuildConversationHandoff =
       handoffMeta.hasPriorHistory && !pendingHandoff && !isCompactCommand;
+    const incomingPromptChars =
+      prompt.length +
+      (quotes
+        ? quotes.reduce((sum, q) => sum + (q.text?.length ?? 0) + (q.source?.length ?? 0) + 48, 0)
+        : 0);
     const buildHandoffNow = (): string | undefined => {
       const built = buildConversationHandoff({
         session,
@@ -2509,6 +2927,7 @@ export class SessionManager {
         fromModel: handoffMeta.fromModel,
         systemPromptAppendChars: systemPromptAppend?.length ?? 0,
         incomingPromptTokens: handoffMeta.incomingTokens,
+        incomingPromptChars,
         activeSubagentSummary: this.options?.getActiveSubagentSummary?.(session.id),
       });
       return built?.text;
@@ -2520,6 +2939,8 @@ export class SessionManager {
       canBuildConversationHandoff && !session.cliConversationId ? buildHandoffNow() : undefined;
     const lazyConversationHandoff =
       canBuildConversationHandoff && session.cliConversationId ? buildHandoffNow : undefined;
+
+    const sessionHooks = this.createSessionHooks(session.id);
 
     await driver.sendPrompt(
       {
@@ -2541,6 +2962,7 @@ export class SessionManager {
       prompt,
       attachments,
       {
+        ...sessionHooks,
         onInit: (info) => {
           if (info.cliConversationId && info.cliConversationId !== session.cliConversationId) {
             session.cliConversationId = info.cliConversationId;
@@ -2551,7 +2973,7 @@ export class SessionManager {
             session.cliConversationBackend !== handoffMeta.targetBackend
           ) {
             session.cliConversationBackend = handoffMeta.targetBackend;
-            this.scheduleSave(session.id);
+            this.scheduleSave(session.id, { indexDirty: false, delayMs: MID_TURN_SAVE_DEBOUNCE_MS });
           }
         },
         onTextDelta: (delta) => {
@@ -2594,21 +3016,34 @@ export class SessionManager {
           );
         },
         onToolUpdate: (tool) => {
-          const idx = assistantTurn.toolCalls.findIndex((t) => t.id === tool.id);
+          const existingIdx = toolIndexById.get(tool.id);
+          const prevTool = existingIdx !== undefined ? assistantTurn.toolCalls[existingIdx] : undefined;
+          const prevChars = prevTool
+            ? (prevTool.output?.length ?? 0) + (prevTool.diff?.length ?? 0)
+            : 0;
           let normalizedTool = tool;
-          if (idx >= 0) {
-            normalizedTool = { ...tool, startedAt: assistantTurn.toolCalls[idx].startedAt };
-            assistantTurn.toolCalls[idx] = normalizedTool;
+          if (tool.diff && (!tool.diffStats || tool.diff !== prevTool?.diff)) {
+            const stats = computeDiffStats(tool.diff);
+            if (stats) normalizedTool = { ...tool, diffStats: stats };
+          }
+          if (existingIdx !== undefined && prevTool) {
+            normalizedTool = { ...normalizedTool, startedAt: prevTool.startedAt };
+            assistantTurn.toolCalls[existingIdx] = normalizedTool;
           } else {
             closeThinkingBlock();
             this.flushDelta(session.id, assistantTurn.id);
-            normalizedTool = { ...tool, startedAt: nextActivityTs(tool.startedAt) };
+            normalizedTool = { ...normalizedTool, startedAt: nextActivityTs(tool.startedAt) };
+            toolIndexById.set(tool.id, assistantTurn.toolCalls.length);
             assistantTurn.toolCalls.push(normalizedTool);
           }
+          const nextChars =
+            (normalizedTool.output?.length ?? 0) + (normalizedTool.diff?.length ?? 0);
+          toolOutputDiffChars += nextChars - prevChars;
+
           if (normalizedTool.status !== 'running' && normalizedTool.status !== 'waiting_permission') {
             closeThinkingBlock();
             this.flushDelta(session.id, assistantTurn.id);
-            this.scheduleSave(session.id);
+            this.scheduleSave(session.id, { indexDirty: false, delayMs: MID_TURN_SAVE_DEBOUNCE_MS });
           }
           this.broadcast({
             type: 'tool:update',
@@ -2619,15 +3054,17 @@ export class SessionManager {
           scheduleLiveUsage();
         },
         onSubagentUpdate: (subagent) => {
-          const idx = assistantTurn.subagents.findIndex((s) => s.id === subagent.id);
+          const existingIdx = subagentIndexById.get(subagent.id);
+          const prevSub = existingIdx !== undefined ? assistantTurn.subagents[existingIdx] : undefined;
           let normalizedSubagent = subagent;
-          if (idx >= 0) {
-            normalizedSubagent = { ...subagent, startedAt: assistantTurn.subagents[idx].startedAt };
-            assistantTurn.subagents[idx] = normalizedSubagent;
+          if (existingIdx !== undefined && prevSub) {
+            normalizedSubagent = { ...subagent, startedAt: prevSub.startedAt };
+            assistantTurn.subagents[existingIdx] = normalizedSubagent;
           } else {
             closeThinkingBlock();
             this.flushDelta(session.id, assistantTurn.id);
             normalizedSubagent = { ...subagent, startedAt: nextActivityTs(subagent.startedAt) };
+            subagentIndexById.set(subagent.id, assistantTurn.subagents.length);
             assistantTurn.subagents.push(normalizedSubagent);
           }
           if (
@@ -2637,7 +3074,7 @@ export class SessionManager {
           ) {
             closeThinkingBlock();
             this.flushDelta(session.id, assistantTurn.id);
-            this.scheduleSave(session.id);
+            this.scheduleSave(session.id, { indexDirty: false, delayMs: MID_TURN_SAVE_DEBOUNCE_MS });
           }
           this.broadcast({
             type: 'subagent:update',
@@ -2650,7 +3087,7 @@ export class SessionManager {
           assistantTurn.plan = plan;
           this.flushDelta(session.id, assistantTurn.id);
           session.updatedAt = Date.now();
-          this.scheduleSave(session.id);
+          this.scheduleSave(session.id, { indexDirty: false, delayMs: MID_TURN_SAVE_DEBOUNCE_MS });
           this.broadcast({
             type: 'turn:plan',
             sessionId: session.id,
@@ -2658,23 +3095,6 @@ export class SessionManager {
             plan,
             updatedAt: session.updatedAt,
           });
-        },
-        onTitleUpdate: (title) => {
-          const clean = title.trim();
-          if (clean && clean !== session.title) {
-            session.title = clean;
-            this.emitPatch(session, { title: session.title });
-          }
-        },
-        onModeUpdate: (mode) => {
-          if (mode !== session.mode) {
-            session.mode = mode;
-            this.emitPatch(session, { mode: session.mode });
-          }
-        },
-        onAvailableCommands: (commands: SlashCommandDescriptor[]) => {
-          session.availableCommands = commands;
-          this.emitPatch(session, { availableCommands: session.availableCommands });
         },
         onContextUsage: (contextUsage) => {
           contextUsageUpdated = true;
@@ -2823,7 +3243,20 @@ export class SessionManager {
           }
 
           session.updatedAt = Date.now();
-          this.scheduleSave(session.id);
+          // Prune already-resolved permission/elicitation history on turn settle so payloads stay lean.
+          const hadResolvedPerms = session.pendingPermissions.some((p) => Boolean(p.resolved));
+          if (hadResolvedPerms) {
+            session.pendingPermissions = session.pendingPermissions.filter((p) => !p.resolved);
+          }
+          const hadResolvedEl = (session.pendingElicitations ?? []).some((e) => Boolean(e.resolved));
+          if (hadResolvedEl) {
+            session.pendingElicitations = (session.pendingElicitations ?? []).filter(
+              (e) => !e.resolved,
+            );
+          }
+          this.syncSessionSummary(session);
+          this.syncSessionStats(session);
+          this.scheduleSave(session.id, { indexDirty: true });
           this.broadcast({
             type: 'turn:finished',
             sessionId: session.id,
@@ -2923,7 +3356,7 @@ export class SessionManager {
   }
 
   getActiveAssistantTurnId(sessionId: string): string | undefined {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) return undefined;
     for (let i = session.turns.length - 1; i >= 0; i -= 1) {
       const t = session.turns[i];
@@ -2941,7 +3374,7 @@ export class SessionManager {
     subagent: SubagentActivity,
     turnId?: string,
   ): void {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) return;
     const targetTurnId = turnId ?? this.getActiveAssistantTurnId(sessionId);
     const turn = targetTurnId
@@ -2965,7 +3398,7 @@ export class SessionManager {
       normalized.status === 'error' ||
       normalized.status === 'canceled'
     ) {
-      this.scheduleSave(session.id);
+      this.scheduleSave(session.id, { indexDirty: false, delayMs: MID_TURN_SAVE_DEBOUNCE_MS });
     }
 
     this.broadcast({
@@ -2977,18 +3410,19 @@ export class SessionManager {
   }
 
   recordSubagentUsage(sessionId: string, record: SubagentUsageRecord): void {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) return;
     if (!session.subagentUsage) session.subagentUsage = [];
     session.subagentUsage.push(record);
-    this.scheduleSave(session.id);
+    this.syncSessionStats(session);
+    this.scheduleSave(session.id, { indexDirty: false, delayMs: MID_TURN_SAVE_DEBOUNCE_MS });
   }
 
   requestPermission(
     sessionId: string,
     request: PermissionRequest,
   ): Promise<{ optionId: string; kind: PermissionOption['kind'] }> {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) {
       return Promise.reject(new Error(`Session ${sessionId} not found`));
     }
@@ -3011,7 +3445,7 @@ export class SessionManager {
   }
 
   resolvePermission(sessionId: string, permissionId: string, optionId: string): boolean {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) return false;
     const req = session.pendingPermissions.find((p) => p.id === permissionId);
     if (!req) return false;
@@ -3024,6 +3458,10 @@ export class SessionManager {
       kind: opt.kind,
       resolvedAt: Date.now(),
     };
+    // Drop bulky diff preview (up to 24 KB) once the permission decision is made
+    if (req.diffPreview !== undefined) {
+      delete req.diffPreview;
+    }
 
     const resolver = this.pendingPermissions.get(permissionId);
     if (resolver) {
@@ -3047,7 +3485,7 @@ export class SessionManager {
     sessionId: string,
     request: ElicitationRequest,
   ): Promise<ElicitationAnswerPayload> {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) {
       return Promise.reject(new Error(`Session ${sessionId} not found`));
     }
@@ -3077,7 +3515,7 @@ export class SessionManager {
     elicitationId: string,
     payload: ElicitationAnswerPayload,
   ): boolean {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) return false;
     const list = session.pendingElicitations ?? [];
     const req = list.find((e) => e.id === elicitationId);
@@ -3113,7 +3551,7 @@ export class SessionManager {
   }
 
   async cancelTurn(sessionId: string): Promise<boolean> {
-    const session = this.sessions.get(sessionId);
+    const session = this.hydrateSession(sessionId);
     if (!session) return false;
 
     if (session.status === 'compacting') {
@@ -3149,10 +3587,18 @@ export class SessionManager {
     await Promise.resolve(this.options?.onTurnCanceled?.(sessionId)).catch(() => undefined);
     await this.getDriver().cancelTurn(sessionId);
     if (inflightPromise) {
-      await Promise.race([
-        inflightPromise.catch(() => undefined),
-        new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
-      ]);
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          inflightPromise.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 2_000);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     }
     // Only reset to idle if no newer turn superseded the canceled one while awaiting settlement.
     if (
@@ -3161,6 +3607,9 @@ export class SessionManager {
       this.activeTurnBySession.get(sessionId) === inflightTurnId
     ) {
       session.status = 'idle';
+      // Clear resolved/canceled prompts so they don't bloat the session payload.
+      session.pendingPermissions = session.pendingPermissions.filter((p) => !p.resolved);
+      session.pendingElicitations = (session.pendingElicitations ?? []).filter((e) => !e.resolved);
     }
     // Drop any live mid-turn telemetry so a canceled turn never leaves a stale panel behind.
     if (session.liveUsage || session.liveContextUsage || session.liveUsageEstimated) {

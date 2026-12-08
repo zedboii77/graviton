@@ -106,6 +106,7 @@ function leadingTailOf(value: string, text: string): number {
 /**
  * Redacts every occurrence of every secret value (longest first, handling overlaps
  * and partial leading matches when output was truncated at the start).
+ * Uses sparse interval tracking instead of dense O(text.length) arrays.
  */
 export function redactSecrets(
   text: string,
@@ -113,39 +114,88 @@ export function redactSecrets(
   options: { cutAtStart?: boolean } = {},
 ): string {
   if (!text) return text;
-  const owner = new Array<string | null>(text.length).fill(null);
   const entries = Object.entries(values)
     .filter(([, value]) => value.length > 0)
     .sort(([, a], [, b]) => b.length - a.length);
+  if (entries.length === 0) return text;
+
+  // Claimed non-overlapping intervals sorted by start.
+  const claimed: Array<{ start: number; end: number; env: string }> = [];
 
   for (const [env, value] of entries) {
-    const ranges = occurrencesOf(value, text);
+    const rawRanges = occurrencesOf(value, text);
     if (options.cutAtStart) {
       const lead = leadingTailOf(value, text);
-      if (lead > 0) ranges.push([0, lead]);
+      if (lead > 0) rawRanges.push([0, lead]);
     }
-    if (ranges.length === 0) continue;
-    const depth = new Int32Array(text.length + 1);
-    for (const [start, end] of ranges) {
-      depth[start] = (depth[start] ?? 0) + 1;
-      depth[end] = (depth[end] ?? 0) - 1;
+    if (rawRanges.length === 0) continue;
+
+    // Sort and coalesce overlapping/touching ranges for this single secret first.
+    if (rawRanges.length > 1) {
+      rawRanges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     }
-    let open = 0;
-    for (let i = 0; i < text.length; i += 1) {
-      open += depth[i] ?? 0;
-      if (open > 0 && owner[i] === null) owner[i] = env;
+    const merged: Array<[number, number]> = [];
+    for (const [s, e] of rawRanges) {
+      const last = merged[merged.length - 1];
+      if (last && s <= last[1]) {
+        if (e > last[1]) last[1] = e;
+      } else {
+        merged.push([s, e]);
+      }
+    }
+
+    // Subtract already-claimed intervals (from longer/higher-priority secrets).
+    if (claimed.length === 0) {
+      for (const [start, end] of merged) {
+        claimed.push({ start, end, env });
+      }
+      continue;
+    }
+
+    const added: Array<{ start: number; end: number; env: string }> = [];
+    let cIdx = 0;
+    for (const [rStart, rEnd] of merged) {
+      let cur = rStart;
+      while (cIdx < claimed.length && claimed[cIdx]!.end <= cur) {
+        cIdx += 1;
+      }
+      let j = cIdx;
+      while (j < claimed.length && claimed[j]!.start < rEnd) {
+        const c = claimed[j]!;
+        if (c.start > cur) {
+          added.push({ start: cur, end: c.start, env });
+        }
+        cur = Math.max(cur, c.end);
+        if (cur >= rEnd) break;
+        j += 1;
+      }
+      if (cur < rEnd) {
+        added.push({ start: cur, end: rEnd, env });
+      }
+    }
+    if (added.length > 0) {
+      claimed.push(...added);
+      claimed.sort((a, b) => a.start - b.start);
     }
   }
 
+  if (claimed.length === 0) return text;
+
   const pieces: string[] = [];
   let shown = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const env = owner[i];
-    if (env === null || owner[i - 1] === env) continue;
-    pieces.push(text.slice(shown, i), `[secret:${env}]`);
-    shown = i;
-    while (shown < text.length && owner[shown] === env) shown += 1;
-    i = shown - 1;
+  let i = 0;
+  while (i < claimed.length) {
+    const first = claimed[i]!;
+    let end = first.end;
+    const env = first.env;
+    // Match dense-array semantics: immediately adjacent spans of the same env collapse into one marker.
+    while (i + 1 < claimed.length && claimed[i + 1]!.start === end && claimed[i + 1]!.env === env) {
+      i += 1;
+      end = claimed[i]!.end;
+    }
+    pieces.push(text.slice(shown, first.start), `[secret:${env}]`);
+    shown = end;
+    i += 1;
   }
   pieces.push(text.slice(shown));
   return pieces.join('');
@@ -416,28 +466,65 @@ export class SecretService {
         return;
       }
 
-      let stdoutBuf: Buffer = Buffer.alloc(0);
-      let stderrBuf: Buffer = Buffer.alloc(0);
-      let stdoutTruncated = false;
-      let stderrTruncated = false;
+      // O(N) bounded tail accumulator (avoids O(N^2) Buffer.concat on noisy stdout/stderr)
+      const makeTailCollector = () => {
+        const chunks: Buffer[] = [];
+        let headIdx = 0;
+        let total = 0;
+        let truncated = false;
+        return {
+          push(chunk: Buffer) {
+            if (chunk.length === 0) return;
+            if (chunk.length >= CAPTURE_BYTES) {
+              chunks.length = 0;
+              headIdx = 0;
+              const tail = Buffer.from(chunk.subarray(chunk.length - CAPTURE_BYTES));
+              chunks.push(tail);
+              total = tail.length;
+              truncated = true;
+              return;
+            }
+            chunks.push(chunk);
+            total += chunk.length;
+            while (total > CAPTURE_BYTES && headIdx < chunks.length) {
+              truncated = true;
+              const excess = total - CAPTURE_BYTES;
+              const head = chunks[headIdx]!;
+              if (head.length <= excess) {
+                total -= head.length;
+                headIdx += 1;
+              } else {
+                chunks[headIdx] = Buffer.from(head.subarray(excess));
+                total -= excess;
+                break;
+              }
+            }
+            if (headIdx > 64 && headIdx * 2 >= chunks.length) {
+              chunks.splice(0, headIdx);
+              headIdx = 0;
+            }
+          },
+          finish(): { buf: Buffer; truncated: boolean } {
+            const active = headIdx > 0 ? chunks.slice(headIdx) : chunks;
+            const buf = active.length === 0 ? Buffer.alloc(0) : active.length === 1 ? active[0]! : Buffer.concat(active, total);
+            chunks.length = 0;
+            headIdx = 0;
+            total = 0;
+            return { buf, truncated };
+          },
+        };
+      };
+
+      const stdoutCollector = makeTailCollector();
+      const stderrCollector = makeTailCollector();
       let timedOut = false;
       let settled = false;
 
-      const appendBounded = (cur: Buffer, chunk: Buffer): { buf: Buffer; truncated: boolean } => {
-        const merged = Buffer.concat([cur, chunk]);
-        if (merged.length <= CAPTURE_BYTES) return { buf: merged, truncated: false };
-        return { buf: merged.subarray(merged.length - CAPTURE_BYTES), truncated: true };
-      };
-
       child.stdout?.on('data', (chunk: Buffer) => {
-        const next = appendBounded(stdoutBuf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        stdoutBuf = next.buf;
-        if (next.truncated) stdoutTruncated = true;
+        stdoutCollector.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       });
       child.stderr?.on('data', (chunk: Buffer) => {
-        const next = appendBounded(stderrBuf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        stderrBuf = next.buf;
-        if (next.truncated) stderrTruncated = true;
+        stderrCollector.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       });
 
       const timer = setTimeout(() => {
@@ -465,13 +552,15 @@ export class SecretService {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        const out = stdoutCollector.finish();
+        const errOut = stderrCollector.finish();
         resolve({
           outcome,
           exitCode,
-          stdout: stdoutBuf.toString('utf8'),
-          stderr: stderrBuf.toString('utf8'),
-          stdoutTruncated,
-          stderrTruncated,
+          stdout: out.buf.toString('utf8'),
+          stderr: errOut.buf.toString('utf8'),
+          stdoutTruncated: out.truncated,
+          stderrTruncated: errOut.truncated,
           error,
         });
       };
@@ -986,6 +1075,7 @@ export class SecretMcpBridge {
     if (!this.server) return;
     const srv = this.server;
     this.server = undefined;
+    srv.closeAllConnections?.();
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 
@@ -1043,6 +1133,7 @@ export class SecretMcpBridge {
       total += b.length;
       if (total > 256 * 1024) {
         this.sendJson(res, 413, { error: 'Request body too large.' });
+        req.destroy();
         return;
       }
       chunks.push(b);

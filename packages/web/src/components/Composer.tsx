@@ -263,14 +263,16 @@ export const Composer = memo(function Composer({
   const draftKeyRef = useRef(draftKey);
   draftKeyRef.current = draftKey;
   const [draft, setDraft] = useState(() => getComposerDraft(draftKey));
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const lastExternalNonceRef = useRef<number | null>(null);
 
   const updateDraft = (nextOrUpdater: string | ((prev: string) => string)) => {
-    setDraft((prev) => {
-      const next = typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
-      setComposerDraft(draftKeyRef.current, next);
-      return next;
-    });
+    const next =
+      typeof nextOrUpdater === 'function' ? nextOrUpdater(draftRef.current) : nextOrUpdater;
+    draftRef.current = next;
+    setComposerDraft(draftKeyRef.current, next);
+    setDraft(next);
   };
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -419,21 +421,25 @@ export const Composer = memo(function Composer({
   }, []);
 
   const toggleFavorite = (id: string) => {
-    setFavorites((prev) => {
-      const next = prev.includes(id) ? prev.filter((f) => f !== id) : [...prev, id];
+    const next = favorites.includes(id) ? favorites.filter((f) => f !== id) : [...favorites, id];
+    setFavorites(next);
+    try {
       window.localStorage.setItem('gc-fav-models', JSON.stringify(next));
-      return next;
-    });
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
   };
 
   const recordPromptHistory = (text: string) => {
-    const clean = text.trim();
+    const clean = text.trim().slice(0, 4_000);
     if (!clean) return;
-    setPromptHistory((prev) => {
-      const next = [clean, ...prev.filter((p) => p !== clean)].slice(0, 60);
+    const next = [clean, ...promptHistory.filter((p) => p !== clean)].slice(0, 60);
+    setPromptHistory(next);
+    try {
       window.localStorage.setItem('gc-prompt-history', JSON.stringify(next));
-      return next;
-    });
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
     setHistoryIdx(-1);
   };
 
@@ -579,17 +585,43 @@ export const Composer = memo(function Composer({
     );
   }, [models, modelSearch]);
 
-  const favoriteModels = filteredModels.filter((m) => favorites.includes(m.id));
-  const otherModels = filteredModels.filter((m) => !favorites.includes(m.id));
-  const primaryOtherModels = otherModels.filter((m) => m.provider !== 'openai-compatible');
-  const openAiOtherModels = otherModels.filter((m) => m.provider === 'openai-compatible');
-  const hasMultipleProviders =
-    models.some((m) => m.provider !== 'openai-compatible') &&
-    models.some((m) => m.provider === 'openai-compatible');
-  const openAiProviderLabel =
-    models.find((m) => m.provider === 'openai-compatible')?.providerName ||
-    runtime?.openaiProvider?.name ||
-    'OpenAI-compatible';
+  const { favoriteModels, otherModels, primaryOtherModels, openAiOtherModels } = useMemo(() => {
+    const favSet = new Set(favorites);
+    const favs: ModelDescriptor[] = [];
+    const others: ModelDescriptor[] = [];
+    const primary: ModelDescriptor[] = [];
+    const openai: ModelDescriptor[] = [];
+    for (const m of filteredModels) {
+      if (favSet.has(m.id)) {
+        favs.push(m);
+      } else {
+        others.push(m);
+        if (m.provider === 'openai-compatible') openai.push(m);
+        else primary.push(m);
+      }
+    }
+    return {
+      favoriteModels: favs,
+      otherModels: others,
+      primaryOtherModels: primary,
+      openAiOtherModels: openai,
+    };
+  }, [filteredModels, favorites]);
+
+  const { hasMultipleProviders, openAiProviderLabel } = useMemo(() => {
+    let hasPrimary = false;
+    let hasOpenAi = false;
+    let label = runtime?.openaiProvider?.name || 'OpenAI-compatible';
+    for (const m of models) {
+      if (m.provider === 'openai-compatible') {
+        if (!hasOpenAi && m.providerName) label = m.providerName;
+        hasOpenAi = true;
+      } else {
+        hasPrimary = true;
+      }
+    }
+    return { hasMultipleProviders: hasPrimary && hasOpenAi, openAiProviderLabel: label };
+  }, [models, runtime?.openaiProvider?.name]);
 
   const formatCtxTooltip = (m: ModelDescriptor): string => {
     const n = m.contextWindow.toLocaleString();
@@ -1505,5 +1537,53 @@ export const Composer = memo(function Composer({
         </div>
       </div>
     </div>
+  );
+}, (prev, next) => {
+  const ps = prev.session;
+  const ns = next.session;
+  const sessionSame =
+    ps === ns ||
+    (ps !== null &&
+      ns !== null &&
+      ps.id === ns.id &&
+      ps.status === ns.status &&
+      ps.mode === ns.mode &&
+      ps.model === ns.model &&
+      ps.effort === ns.effort &&
+      ps.pendingPermissions === ns.pendingPermissions &&
+      ps.pendingElicitations === ns.pendingElicitations &&
+      ps.queuedPrompts === ns.queuedPrompts &&
+      ps.availableCommands === ns.availableCommands);
+  return (
+    sessionSame &&
+    prev.runtime === next.runtime &&
+    prev.externalDraft === next.externalDraft &&
+    prev.attachments === next.attachments &&
+    prev.images === next.images &&
+    prev.quotes === next.quotes &&
+    prev.models === next.models &&
+    prev.skills === next.skills &&
+    prev.pendingSecrets === next.pendingSecrets &&
+    prev.chatWidth === next.chatWidth &&
+    prev.onSend === next.onSend &&
+    prev.onCancel === next.onCancel &&
+    prev.onUpdateSessionConfig === next.onUpdateSessionConfig &&
+    prev.onOpenSettings === next.onOpenSettings &&
+    prev.onSearchFiles === next.onSearchFiles &&
+    prev.onResolvePermission === next.onResolvePermission &&
+    prev.onResolveElicitation === next.onResolveElicitation &&
+    prev.onAnswerSecret === next.onAnswerSecret &&
+    prev.onForgetSavedSecret === next.onForgetSavedSecret &&
+    prev.onRemoveQueuedPrompt === next.onRemoveQueuedPrompt &&
+    prev.onSendQueuedNow === next.onSendQueuedNow &&
+    prev.onRefreshModels === next.onRefreshModels &&
+    prev.onChatWidthChange === next.onChatWidthChange &&
+    prev.onAddAttachment === next.onAddAttachment &&
+    prev.onRemoveAttachment === next.onRemoveAttachment &&
+    prev.onAddImage === next.onAddImage &&
+    prev.onRemoveImage === next.onRemoveImage &&
+    prev.onAddQuote === next.onAddQuote &&
+    prev.onRemoveQuote === next.onRemoveQuote &&
+    prev.onConsumeExternalDraft === next.onConsumeExternalDraft
   );
 });

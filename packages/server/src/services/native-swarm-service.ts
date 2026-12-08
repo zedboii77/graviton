@@ -37,9 +37,13 @@ const WATCH_POLL_MAX_MS = 60_000;
 const TRANSCRIPT_TAIL_BYTES = 512 * 1024;
 const TRANSCRIPT_MAX_STEPS = 150;
 const MAX_JSON_BYTES = 8 * 1024 * 1024;
+const MAX_BOARD_TAIL_BYTES = 2 * 1024 * 1024;
+const MAX_BOARD_MESSAGES = 2_000;
 const MAX_TEXT_CHARS = 8_000;
 const MAX_TOOL_ARGS_CHARS = 4_000;
-const MAX_TRANSCRIPT_CACHE_ENTRIES = 128;
+const MAX_BOARD_CACHE_ENTRIES = 24;
+const MAX_JSON_CACHE_ENTRIES = 64;
+const MAX_TRANSCRIPT_CACHE_ENTRIES = 32;
 
 type RawRecord = Record<string, unknown>;
 
@@ -63,6 +67,7 @@ interface TranscriptCacheEntry {
   size: number;
   mtime: number;
   steps: RawRecord[];
+  summary?: WorkerTranscriptSummary;
 }
 
 interface WatchEntry {
@@ -833,69 +838,103 @@ export class NativeSwarmService {
     }
   }
 
-  /** Reads `board.jsonl`, appending only bytes past the last complete newline. */
-  private readBoardMessages(filePath: string): RawRecord[] {
+  private setLru<T>(cache: Map<string, T>, key: string, value: T, maxEntries: number): void {
+    cache.delete(key);
+    cache.set(key, value);
+    if (cache.size > maxEntries) {
+      const oldest = cache.keys().next();
+      if (!oldest.done) cache.delete(oldest.value);
+    }
+  }
+
+  /** Reads `board.jsonl`, appending only bytes past the last complete newline (LRU + size bounded). */
+  private readBoardMessages(filePath: string): { messages: RawRecord[]; mtime: number } {
     const stat = statFile(filePath);
     if (!stat) {
       this.boardCache.delete(filePath);
-      return [];
+      return { messages: [], mtime: 0 };
     }
     const cached = this.boardCache.get(filePath);
     if (cached && cached.ino === stat.ino && cached.size === stat.size && cached.mtime === stat.mtimeMs) {
-      return cached.messages;
+      this.setLru(this.boardCache, filePath, cached, MAX_BOARD_CACHE_ENTRIES);
+      return { messages: cached.messages, mtime: cached.mtime };
     }
-    if (cached && cached.ino === stat.ino && stat.size > cached.size && cached.readOffset <= stat.size) {
+    if (
+      cached &&
+      cached.ino === stat.ino &&
+      stat.size > cached.size &&
+      cached.readOffset <= stat.size &&
+      stat.size - cached.readOffset <= MAX_BOARD_TAIL_BYTES
+    ) {
       const delta = this.readRange(filePath, cached.readOffset, stat.size - cached.readOffset);
       if (delta) {
         const lastNewline = delta.lastIndexOf(0x0a);
         const complete = lastNewline >= 0 ? delta.subarray(0, lastNewline + 1) : Buffer.alloc(0);
         const appended = parseBoardLines(complete);
-        const messages = appended.length ? cached.messages.concat(appended) : cached.messages;
-        this.boardCache.set(filePath, {
+        if (appended.length > 0) {
+          cached.messages.push(...appended);
+          if (cached.messages.length > MAX_BOARD_MESSAGES) {
+            cached.messages.splice(0, cached.messages.length - MAX_BOARD_MESSAGES);
+          }
+        }
+        const entry: BoardCacheEntry = {
           ino: stat.ino,
           size: stat.size,
           mtime: stat.mtimeMs,
           readOffset: cached.readOffset + complete.length,
-          messages,
-        });
-        return messages;
+          messages: cached.messages,
+        };
+        this.setLru(this.boardCache, filePath, entry, MAX_BOARD_CACHE_ENTRIES);
+        return { messages: entry.messages, mtime: entry.mtime };
       }
     }
-    // Missing/truncated/replaced file: full read from the start.
-    const buffer = this.readRange(filePath, 0, stat.size);
+    // Missing/truncated/replaced file (or huge jump): read bounded tail.
+    const start = Math.max(0, stat.size - MAX_BOARD_TAIL_BYTES);
+    const buffer = this.readRange(filePath, start, stat.size - start);
     if (!buffer) {
       this.boardCache.delete(filePath);
-      return [];
+      return { messages: [], mtime: 0 };
+    }
+    let sliceStart = 0;
+    if (start > 0) {
+      const firstNl = buffer.indexOf(0x0a);
+      sliceStart = firstNl >= 0 ? firstNl + 1 : buffer.length;
     }
     const lastNewline = buffer.lastIndexOf(0x0a);
-    const complete = lastNewline >= 0 ? buffer.subarray(0, lastNewline + 1) : Buffer.alloc(0);
+    const complete =
+      lastNewline >= sliceStart ? buffer.subarray(sliceStart, lastNewline + 1) : Buffer.alloc(0);
     const messages = parseBoardLines(complete);
-    this.boardCache.set(filePath, {
+    if (messages.length > MAX_BOARD_MESSAGES) {
+      messages.splice(0, messages.length - MAX_BOARD_MESSAGES);
+    }
+    const entry: BoardCacheEntry = {
       ino: stat.ino,
       size: stat.size,
       mtime: stat.mtimeMs,
-      readOffset: complete.length,
+      readOffset: start + (lastNewline >= sliceStart ? lastNewline + 1 : sliceStart),
       messages,
-    });
-    return messages;
+    };
+    this.setLru(this.boardCache, filePath, entry, MAX_BOARD_CACHE_ENTRIES);
+    return { messages, mtime: entry.mtime };
   }
 
-  /** Reads a small JSON artifact, cached by (ino, size, mtime). */
-  private readJsonCached(filePath: string): unknown {
+  /** Reads a small JSON artifact, cached by (ino, size, mtime) in a bounded LRU. */
+  private readJsonCached(filePath: string): { value: unknown; mtime: number } {
     const stat = statFile(filePath);
     if (!stat) {
       this.jsonCache.delete(filePath);
-      return undefined;
+      return { value: undefined, mtime: 0 };
     }
     const cached = this.jsonCache.get(filePath);
     if (cached && cached.ino === stat.ino && cached.size === stat.size && cached.mtime === stat.mtimeMs) {
-      return cached.value;
+      this.setLru(this.jsonCache, filePath, cached, MAX_JSON_CACHE_ENTRIES);
+      return { value: cached.value, mtime: cached.mtime };
     }
-    if (stat.size > MAX_JSON_BYTES) return undefined;
+    if (stat.size > MAX_JSON_BYTES) return { value: undefined, mtime: stat.mtimeMs };
     const buffer = this.readRange(filePath, 0, stat.size);
     if (!buffer) {
       this.jsonCache.delete(filePath);
-      return undefined;
+      return { value: undefined, mtime: 0 };
     }
     let value: unknown;
     try {
@@ -903,24 +942,30 @@ export class NativeSwarmService {
     } catch {
       value = undefined;
     }
-    this.jsonCache.set(filePath, { ino: stat.ino, size: stat.size, mtime: stat.mtimeMs, value });
-    return value;
+    this.setLru(
+      this.jsonCache,
+      filePath,
+      { ino: stat.ino, size: stat.size, mtime: stat.mtimeMs, value },
+      MAX_JSON_CACHE_ENTRIES,
+    );
+    return { value, mtime: stat.mtimeMs };
   }
 
-  /** Reads the newest steps of a member transcript, bounded to the last 512 KB. */
-  private readTranscriptSteps(filePath: string): RawRecord[] {
+  /** Reads the newest steps of a member transcript, bounded to the last 512 KB, with true LRU. */
+  private readTranscriptEntry(filePath: string): TranscriptCacheEntry | null {
     const stat = statFile(filePath);
     if (!stat) {
       this.transcriptCache.delete(filePath);
-      return [];
+      return null;
     }
     const cached = this.transcriptCache.get(filePath);
     if (cached && cached.ino === stat.ino && cached.size === stat.size && cached.mtime === stat.mtimeMs) {
-      return cached.steps;
+      this.setLru(this.transcriptCache, filePath, cached, MAX_TRANSCRIPT_CACHE_ENTRIES);
+      return cached;
     }
     const start = Math.max(0, stat.size - TRANSCRIPT_TAIL_BYTES);
     const buffer = this.readRange(filePath, start, stat.size - start);
-    if (!buffer) return [];
+    if (!buffer) return null;
     let text = buffer.toString('utf8');
     if (start > 0) {
       // The window starts mid-line; drop that partial first line.
@@ -937,12 +982,13 @@ export class NativeSwarmService {
         // Torn final line or malformed entry: skip.
       }
     }
-    this.transcriptCache.set(filePath, { ino: stat.ino, size: stat.size, mtime: stat.mtimeMs, steps });
-    if (this.transcriptCache.size > MAX_TRANSCRIPT_CACHE_ENTRIES) {
-      const oldest = this.transcriptCache.keys().next();
-      if (!oldest.done) this.transcriptCache.delete(oldest.value);
-    }
-    return steps;
+    const entry: TranscriptCacheEntry = { ino: stat.ino, size: stat.size, mtime: stat.mtimeMs, steps };
+    this.setLru(this.transcriptCache, filePath, entry, MAX_TRANSCRIPT_CACHE_ENTRIES);
+    return entry;
+  }
+
+  private readTranscriptSteps(filePath: string): RawRecord[] {
+    return this.readTranscriptEntry(filePath)?.steps ?? [];
   }
 
   private summarizeTranscript(profileDir: string, conversationId: string | undefined): WorkerTranscriptSummary {
@@ -955,11 +1001,13 @@ export class NativeSwarmService {
     };
     const transcriptPath = this.transcriptPathFor(profileDir, conversationId);
     if (!transcriptPath) return empty;
-    const stat = statFile(transcriptPath);
-    if (!stat) return empty;
-    const steps = this.readTranscriptSteps(transcriptPath);
+    const entry = this.readTranscriptEntry(transcriptPath);
+    if (!entry) return empty;
+    if (entry.summary) return entry.summary;
+    const steps = entry.steps;
     if (!steps.length) {
-      return { ...empty, hasTranscript: true, updatedAt: stat.mtimeMs };
+      entry.summary = { ...empty, hasTranscript: true, updatedAt: entry.mtime };
+      return entry.summary;
     }
     let usage = emptyUsage();
     let toolCallCount = 0;
@@ -981,19 +1029,22 @@ export class NativeSwarmService {
       break;
     }
     const lastIndex = asNumber(latest.step_index);
-    return {
+    const activity = describeStepActivity(latest);
+    const summary: WorkerTranscriptSummary = {
       hasTranscript: true,
       stepCount: lastIndex !== undefined && lastIndex >= 0 ? Math.floor(lastIndex) + 1 : steps.length,
       usage,
       ...(asString(latest.status) ? { latestStepStatus: asString(latest.status) } : {}),
       ...(asString(latest.type) ? { latestStepType: asString(latest.type) } : {}),
-      ...(describeStepActivity(latest) ? { activity: describeStepActivity(latest) } : {}),
+      ...(activity ? { activity } : {}),
       ...(lastContent ? { lastContent } : {}),
       ...(model ? { model } : {}),
       toolCallCount,
       turnCount,
-      updatedAt: stat.mtimeMs,
+      updatedAt: entry.mtime,
     };
+    entry.summary = summary;
+    return summary;
   }
 
   // -- data assembly --------------------------------------------------------
@@ -1150,11 +1201,15 @@ export class NativeSwarmService {
     const boardPath = path.join(swarmDir, 'board.jsonl');
     const planPath = path.join(swarmDir, 'plan.json');
 
-    const rawSwarm = this.readJsonCached(swarmPath);
-    const swarm = isRecord(rawSwarm) ? rawSwarm : {};
-    const parsedMembers = parseMembers(this.readJsonCached(membersPath));
-    const rawMessages = this.readBoardMessages(boardPath);
-    const plan = parsePlan(this.readJsonCached(planPath));
+    const swarmRead = this.readJsonCached(swarmPath);
+    const membersRead = this.readJsonCached(membersPath);
+    const boardRead = this.readBoardMessages(boardPath);
+    const planRead = this.readJsonCached(planPath);
+
+    const swarm = isRecord(swarmRead.value) ? swarmRead.value : {};
+    const parsedMembers = parseMembers(membersRead.value);
+    const rawMessages = boardRead.messages;
+    const plan = parsePlan(planRead.value);
 
     const memberNames = [...parsedMembers.members.keys()];
     const messages = this.buildMessages(rawMessages, memberNames);
@@ -1178,12 +1233,8 @@ export class NativeSwarmService {
       (a, b) => this.workerSortRank(a) - this.workerSortRank(b) || a.name.localeCompare(b.name),
     );
 
-    let updatedAt = 0;
-    for (const filePath of [swarmPath, membersPath, boardPath, planPath]) {
-      const stat = statFile(filePath);
-      if (stat) updatedAt = Math.max(updatedAt, stat.mtimeMs);
-    }
-    if (!updatedAt) updatedAt = Date.now();
+    const updatedAt =
+      Math.max(swarmRead.mtime, membersRead.mtime, boardRead.mtime, planRead.mtime) || Date.now();
 
     const title = asString(swarm.title) ?? parsedMembers.title;
     const swarmId = asString(swarm.swarm_id) ?? cliConversationId;
@@ -1253,6 +1304,12 @@ export class NativeSwarmService {
 
   watchSession(sessionId: string, cliConversationId: string): void {
     if (typeof sessionId !== 'string' || !sessionId || !isConversationId(cliConversationId)) return;
+    const existing = this.watches.get(sessionId);
+    if (existing && existing.cliConversationId === cliConversationId) {
+      // Already watching this conversation: refresh idle timer without destroying active fs.watch or resetting poll budget.
+      this.armIdleTimer(existing);
+      return;
+    }
     this.unwatchSession(sessionId);
     const entry: WatchEntry = { sessionId, cliConversationId };
     this.watches.set(sessionId, entry);

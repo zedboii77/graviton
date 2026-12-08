@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useMemo } from 'react';
 import { AlertTriangle, ChevronRight, Loader2, Minimize2, Network, RotateCcw, Settings } from 'lucide-react';
 import {
   DEFAULT_AUTO_COMPACTION_SETTINGS,
@@ -57,6 +57,53 @@ export const ContextInspector = memo(function ContextInspector({
   onOpenSettings,
   onOpenSwarmBoard,
 }: ContextInspectorProps) {
+  const turnMetrics = useMemo(() => {
+    const turns = session?.turns ?? [];
+    let completedCompactionsCount = 0;
+    let lastCompaction: (typeof turns)[number]['compaction'];
+    let hasCompletedUserTurn = false;
+    let userChars = 0;
+    let assistantChars = 0;
+    let toolChars = 0;
+    let lastAssistant: (typeof turns)[number] | undefined;
+    let liveTurn: (typeof turns)[number] | undefined;
+    const allSubagents: (typeof turns)[number]['subagents'] = [];
+
+    for (let i = 0; i < turns.length; i += 1) {
+      const t = turns[i]!;
+      if (t.compaction && t.status === 'done') {
+        completedCompactionsCount += 1;
+        lastCompaction = t.compaction;
+      }
+      if (t.role === 'user') {
+        if (t.status === 'done') hasCompletedUserTurn = true;
+        userChars += t.content.length;
+      } else if (t.role === 'assistant') {
+        assistantChars += t.content.length + (t.thinking?.length ?? 0);
+        lastAssistant = t;
+        if (t.status === 'streaming') liveTurn = t;
+      }
+      for (const tc of t.toolCalls) {
+        toolChars += (tc.output?.length ?? 0) + (tc.diff?.length ?? 0) + 120;
+      }
+      if (t.subagents.length > 0) {
+        allSubagents.push(...t.subagents);
+      }
+    }
+
+    return {
+      completedCompactionsCount,
+      lastCompaction,
+      hasCompletedUserTurn,
+      userChars,
+      assistantChars,
+      toolChars,
+      lastAssistant,
+      liveTurn,
+      allSubagents,
+    };
+  }, [session?.turns]);
+
   if (!session) {
     return (
       <div className="inspector-body">
@@ -90,31 +137,20 @@ export const ContextInspector = memo(function ContextInspector({
   const autoCompactActive =
     sessionCompactOverride === 'on' ||
     (sessionCompactOverride === 'inherit' && compactSettings.enabled);
-  const completedCompactions = session.turns.filter((t) => t.compaction && t.status === 'done');
-  const lastCompaction = completedCompactions[completedCompactions.length - 1]?.compaction;
-  const canCompactNow =
-    Boolean(onCompactNow) &&
-    !isLive &&
-    session.turns.some((t) => t.role === 'user' && t.status === 'done');
+  const {
+    lastCompaction,
+    hasCompletedUserTurn,
+    userChars,
+    assistantChars,
+    toolChars,
+    lastAssistant,
+    allSubagents,
+  } = turnMetrics;
+  const completedCompactions = { length: turnMetrics.completedCompactionsCount };
+  const canCompactNow = Boolean(onCompactNow) && !isLive && hasCompletedUserTurn;
   const totalInputTokens = usage.inputTokens + usage.cacheReadTokens;
   const cacheHit = computeCacheHitRate(usage.inputTokens, usage.cacheReadTokens) * 100;
 
-  // Rough composition of the conversation by source
-  const userChars = session.turns
-    .filter((t) => t.role === 'user')
-    .reduce((acc, t) => acc + t.content.length, 0);
-  const assistantChars = session.turns
-    .filter((t) => t.role === 'assistant')
-    .reduce((acc, t) => acc + t.content.length + (t.thinking?.length ?? 0), 0);
-  const toolChars = session.turns.reduce(
-    (acc, t) =>
-      acc +
-      t.toolCalls.reduce(
-        (ta, tc) => ta + (tc.output?.length ?? 0) + (tc.diff?.length ?? 0) + 120,
-        0,
-      ),
-    0,
-  );
   const systemBase = Math.max(400, Math.round((userChars + assistantChars + toolChars) * 0.22));
   const totalWeight = Math.max(1, userChars + assistantChars + toolChars + systemBase);
   const segUser = Math.round((userChars / totalWeight) * 100);
@@ -122,7 +158,6 @@ export const ContextInspector = memo(function ContextInspector({
   const segTools = Math.round((toolChars / totalWeight) * 100);
   const segSystem = Math.max(0, 100 - segUser - segAssistant - segTools);
 
-  const lastAssistant = [...session.turns].reverse().find((t) => t.role === 'assistant');
   const lastTokPerSec =
     lastAssistant?.usage && lastAssistant.durationSeconds && lastAssistant.durationSeconds > 0.1
       ? Math.round(
@@ -130,14 +165,10 @@ export const ContextInspector = memo(function ContextInspector({
             lastAssistant.durationSeconds,
         )
       : undefined;
-  const liveTurn = isLive
-    ? [...session.turns].reverse().find((t) => t.role === 'assistant' && t.status === 'streaming')
-    : undefined;
+  const liveTurn = isLive ? turnMetrics.liveTurn : undefined;
   const liveTurnTokens = liveTurn?.usage
     ? liveTurn.usage.outputTokens + liveTurn.usage.thinkingTokens
     : undefined;
-
-  const allSubagents = session.turns.flatMap((t) => t.subagents);
 
   const authMethod: AntigravityAuthMethod = runtime?.authMethod ?? 'oauth-personal';
   const isOpenAiModel = modelMeta?.provider === 'openai-compatible';

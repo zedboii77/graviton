@@ -7,16 +7,22 @@ import {
   X,
 } from 'lucide-react';
 
+export interface TerminalLine {
+  id: string;
+  stream: 'stdout' | 'stderr' | 'system';
+  data: string;
+}
+
 export interface TerminalShellEntry {
   id: string;
   name: string;
-  lines: Array<{ id: string; stream: 'stdout' | 'stderr' | 'system'; data: string }>;
+  lines: TerminalLine[];
   running: boolean;
 }
 
 export interface TerminalPanelProps {
   cwd: string;
-  terminalOutput: Array<{ id: string; stream: 'stdout' | 'stderr' | 'system'; data: string }>;
+  terminalOutput: TerminalLine[];
   running: boolean;
   onRunCommand: (cmd: string) => void;
   onKillCommand: () => void;
@@ -120,7 +126,20 @@ export function renderAnsiText(text: string): React.ReactNode {
   return <>{nodes}</>;
 }
 
-export function TerminalPanel({
+const TerminalLineRow = React.memo(function TerminalLineRow({
+  entry,
+}: {
+  entry: TerminalLine;
+}) {
+  const rendered = useMemo(() => renderAnsiText(entry.data), [entry.data]);
+  return (
+    <pre className={`terminal-line terminal-stream-${entry.stream}`}>
+      {rendered}
+    </pre>
+  );
+});
+
+export const TerminalPanel = React.memo(function TerminalPanel({
   cwd,
   terminalOutput,
   running,
@@ -151,7 +170,7 @@ export function TerminalPanel({
   const effectiveRunning = activeShell ? activeShell.running : running;
 
   useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    logEndRef.current?.scrollIntoView({ behavior: 'auto' });
   }, [effectiveOutput]);
 
   const executeCommand = (cmd: string) => {
@@ -264,12 +283,7 @@ export function TerminalPanel({
             </div>
           ) : (
             effectiveOutput.map((entry) => (
-              <pre
-                key={entry.id}
-                className={`terminal-line terminal-stream-${entry.stream}`}
-              >
-                {renderAnsiText(entry.data)}
-              </pre>
+              <TerminalLineRow key={entry.id} entry={entry} />
             ))
           )}
           <div ref={logEndRef} />
@@ -323,4 +337,4 @@ export function TerminalPanel({
       </div>
     </div>
   );
-}
+});

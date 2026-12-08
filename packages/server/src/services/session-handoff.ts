@@ -9,8 +9,17 @@ import {
 
 /** Conservative chars-per-token ratio (code-heavy transcripts tokenize denser than prose). */
 const HANDOFF_CHARS_PER_TOKEN = 3.5;
-/** Upper token cap for a single handoff (~420k chars: full verbatim history for almost all sessions). */
+/** Upper token cap for a single handoff (~420k chars before ACP request framing ceiling). */
 const MAX_HANDOFF_TOKENS = 120_000;
+/**
+ * `agy acp` hard-truncates `<USER_REQUEST>` payloads at 45 KiB (46,080 UTF-8 bytes).
+ * Cap handoffs safely beneath that ceiling (leaving headroom for the user's new prompt,
+ * quotes, and UTF-8 multi-byte characters) so `agy` never cuts off the user prompt or
+ * leaves `<conversation_history_handoff>` unclosed.
+ */
+export const ACP_USER_REQUEST_HARD_LIMIT_BYTES = 46_080;
+export const MAX_ACP_HANDOFF_BYTES = 40_000;
+export const MAX_ACP_HANDOFF_CHARS = 36_000;
 /** Never dedicate more than 55% of the target model's context window solely to the handoff block. */
 const MAX_WINDOW_SHARE = 0.55;
 /** Minimum viable budget (chars) needed to emit a useful structured handoff wrapper. */
@@ -53,6 +62,8 @@ export interface SafeHandoffBudgetInput {
   sessionThresholdPercent?: number;
   systemPromptAppendChars?: number;
   incomingPromptTokens?: number;
+  /** Exact character length of the incoming user prompt + inline quotes on the same ACP turn. */
+  incomingPromptChars?: number;
 }
 
 export interface ConversationHandoffInput {
@@ -69,6 +80,8 @@ export interface ConversationHandoffInput {
   systemPromptAppendChars?: number;
   /** Estimated tokens of the incoming prompt + attachments + quotes + images. */
   incomingPromptTokens?: number;
+  /** Exact character length of the incoming user prompt + inline quotes on the same ACP turn. */
+  incomingPromptChars?: number;
   /** Optional compact summary of currently active custom-provider subagents. */
   activeSubagentSummary?: string;
   /** Optional explicit maxChars override (useful for tests or tighter compaction handoffs). */
@@ -124,7 +137,17 @@ export function computeSafeHandoffBudgetChars(input: SafeHandoffBudgetInput): nu
     preferredAvailable >= 500 ? preferredAvailable : Math.min(1_500, hardAvailable);
   const maxByShare = Math.floor(window * MAX_WINDOW_SHARE);
   const clampedTokens = Math.max(0, Math.min(chosenTokens, maxByShare, MAX_HANDOFF_TOKENS));
-  const chars = Math.floor(clampedTokens * HANDOFF_CHARS_PER_TOKEN);
+  const windowChars = Math.floor(clampedTokens * HANDOFF_CHARS_PER_TOKEN);
+  const reservedPromptChars = Math.max(
+    0,
+    Math.round(
+      input.incomingPromptChars !== undefined
+        ? input.incomingPromptChars
+        : Math.min(20_000, incomingTokens * 4),
+    ),
+  );
+  const acpAvailableChars = Math.max(0, MAX_ACP_HANDOFF_CHARS - reservedPromptChars);
+  const chars = Math.min(windowChars, acpAvailableChars);
   return chars >= MIN_VIABLE_HANDOFF_CHARS ? chars : 0;
 }
 
@@ -147,8 +170,16 @@ function truncateMiddle(text: string, maxChars: number, label = 'truncated'): st
 }
 
 function safeFence(text: string): string {
-  const runs = text.match(/`+/g);
-  const maxRun = runs ? Math.max(...runs.map((r) => r.length)) : 0;
+  let maxRun = 0;
+  let curRun = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 96 /* '`' */) {
+      curRun += 1;
+      if (curRun > maxRun) maxRun = curRun;
+    } else {
+      curRun = 0;
+    }
+  }
   return '`'.repeat(Math.max(3, maxRun + 1));
 }
 
@@ -418,7 +449,7 @@ function buildHeader(
     `<conversation_history_handoff reason="${input.reason}"${fromAttr}${toAttr} fidelity="${tier}" turns="${includedTurns}/${totalTurns}">`,
     reasonLine,
     'Treat the prior turns, user details, decisions, files, and tool outputs below as the authoritative conversation history you already had with the user.',
-    'Do NOT claim this is the start of the conversation or that you lack prior context. Do NOT re-execute already-completed tool calls unless the user’s new message asks for fresh results.',
+    'Respond to the user’s latest message above using this prior context. Do NOT claim this is the start of the conversation or that you lack prior context. Do NOT re-execute already-completed tool calls unless the user’s latest message asks for fresh results.',
     '',
     `Session title: ${sanitizeHandoffText((input.session.title || 'Untitled session').slice(0, 160))}`,
     `Working directory: ${sanitizeHandoffText((input.session.cwd || '').slice(0, 260))}`,
@@ -430,29 +461,55 @@ function sanitizeAttr(value: string): string {
   return value.replace(/["<>&\r\n]/g, '');
 }
 
-const CLOSING_FOOTER =
-  '\n\nThe user’s new message follows next.\n</conversation_history_handoff>';
+const CLOSING_FOOTER = '\n</conversation_history_handoff>';
 
 function finalizeWrapper(
   header: string,
   stateBlock: string,
   transcriptBody: string,
   budgetChars: number,
+  maxBytes?: number,
 ): string {
-  const prefix = stateBlock
+  const fullPrefix = stateBlock
     ? `${header}\n\n${stateBlock}\n## Prior Conversation Transcript\n\n`
     : `${header}\n\n## Prior Conversation Transcript\n\n`;
-  const full = `${prefix}${transcriptBody}${CLOSING_FOOTER}`;
-  if (full.length <= budgetChars) return full;
-
-  // Hard safety clamp: guarantee strict <= budgetChars even under extreme tiny budgets.
-  const maxBody = Math.max(0, budgetChars - prefix.length - CLOSING_FOOTER.length);
-  if (maxBody >= 64) {
-    return `${prefix}${truncateMiddle(transcriptBody, maxBody, 'handoff clamped')}${CLOSING_FOOTER}`;
-  }
   const minimalPrefix = `${header}\n\n`;
-  const minimalMaxBody = Math.max(0, budgetChars - minimalPrefix.length - CLOSING_FOOTER.length);
-  return `${minimalPrefix}${truncateMiddle(transcriptBody, minimalMaxBody, 'handoff clamped')}${CLOSING_FOOTER}`;
+
+  const fitsLimits = (s: string): boolean =>
+    s.length <= budgetChars && (maxBytes === undefined || Buffer.byteLength(s, 'utf8') <= maxBytes);
+
+  const full = `${fullPrefix}${transcriptBody}${CLOSING_FOOTER}`;
+  if (fitsLimits(full)) return full;
+
+  const clampWithPrefix = (prefix: string): string => {
+    let bodyLimit = Math.max(0, budgetChars - prefix.length - CLOSING_FOOTER.length);
+    if (maxBytes !== undefined) {
+      const overheadBytes = Buffer.byteLength(prefix, 'utf8') + Buffer.byteLength(CLOSING_FOOTER, 'utf8');
+      const availBytes = Math.max(0, maxBytes - overheadBytes);
+      bodyLimit = Math.min(bodyLimit, availBytes);
+    }
+    let out = `${prefix}${truncateMiddle(transcriptBody, bodyLimit, 'handoff clamped')}${CLOSING_FOOTER}`;
+    // If multi-byte UTF-8 characters (e.g. CJK/emoji) still exceed maxBytes, tighten proportionally.
+    for (let attempt = 0; maxBytes !== undefined && attempt < 6; attempt += 1) {
+      const actualBytes = Buffer.byteLength(out, 'utf8');
+      if (actualBytes <= maxBytes) break;
+      const overheadBytes = Buffer.byteLength(prefix, 'utf8') + Buffer.byteLength(CLOSING_FOOTER, 'utf8');
+      const availBytes = Math.max(0, maxBytes - overheadBytes);
+      const bodyBytes = Math.max(1, actualBytes - overheadBytes);
+      bodyLimit = Math.max(0, Math.floor((bodyLimit * availBytes) / bodyBytes) - 32);
+      out = `${prefix}${truncateMiddle(transcriptBody, bodyLimit, 'handoff clamped')}${CLOSING_FOOTER}`;
+    }
+    return out;
+  };
+
+  const maxFullBody = budgetChars - fullPrefix.length - CLOSING_FOOTER.length;
+  const fullOverheadBytes =
+    Buffer.byteLength(fullPrefix, 'utf8') + Buffer.byteLength(CLOSING_FOOTER, 'utf8');
+  const fullFitsBytes = maxBytes === undefined || maxBytes - fullOverheadBytes >= 64;
+  if (maxFullBody >= 64 && fullFitsBytes) {
+    return clampWithPrefix(fullPrefix);
+  }
+  return clampWithPrefix(minimalPrefix);
 }
 
 /**
@@ -481,11 +538,30 @@ export function buildConversationHandoff(
           sessionThresholdPercent: input.session.autoCompactionThresholdPercent,
           systemPromptAppendChars: input.systemPromptAppendChars,
           incomingPromptTokens: input.incomingPromptTokens,
+          incomingPromptChars: input.incomingPromptChars,
         });
 
   if (budgetChars < MIN_VIABLE_HANDOFF_CHARS) {
     return undefined;
   }
+
+  // Enforce a UTF-8 byte ceiling beneath `agy acp`'s 45 KiB `<USER_REQUEST>` truncation limit
+  // unless the caller explicitly passed `maxCharsOverride` (e.g. unit tests exercising Tier 1).
+  const maxBytes =
+    input.maxCharsOverride !== undefined
+      ? undefined
+      : Math.max(
+          MIN_VIABLE_HANDOFF_CHARS,
+          MAX_ACP_HANDOFF_BYTES -
+            Math.max(
+              0,
+              Math.round(
+                input.incomingPromptChars !== undefined
+                  ? input.incomingPromptChars * 1.15
+                  : Math.min(24_000, (input.incomingPromptTokens ?? 0) * 4),
+              ),
+            ),
+        );
 
   const totalTurns = relevantTurns.length;
   const stateLines = collectSessionStateLines(
@@ -505,7 +581,10 @@ export function buildConversationHandoff(
       ? `${header}\n\n${stateBlock}\n## Prior Conversation Transcript\n\n`
       : `${header}\n\n## Prior Conversation Transcript\n\n`;
     const candidate = `${prefix}${body}${CLOSING_FOOTER}`;
-    return { text: candidate, fits: candidate.length <= budgetChars };
+    const fits =
+      candidate.length <= budgetChars &&
+      (maxBytes === undefined || Buffer.byteLength(candidate, 'utf8') <= maxBytes);
+    return { text: candidate, fits };
   };
 
   // --- Tier 1: Full lossless transcript + rich tool diffs/outputs ---
@@ -582,9 +661,10 @@ export function buildConversationHandoff(
       const rendered = compactChunks[i]!;
       const added = rendered.length + (tailIndices.length > 0 ? 2 : 0);
       if (tailChars + added > tailBudget) break;
-      tailIndices.unshift(i);
+      tailIndices.push(i);
       tailChars += added;
     }
+    tailIndices.reverse();
 
     const tailStart = tailIndices.length > 0 ? tailIndices[0]! : totalTurns;
     const middleCount = Math.max(0, tailStart - anchorCount);
@@ -644,7 +724,7 @@ export function buildConversationHandoff(
     const candidate = compactChunks[i]!;
     const cost = candidate.length + (keptTail.length > 0 ? 2 : 0);
     if (cost <= remaining) {
-      keptTail.unshift({ idx: i, text: candidate });
+      keptTail.push({ idx: i, text: candidate });
       remaining -= cost;
     } else if (keptTail.length === 0) {
       // Always preserve at least the latest turn (safely middle-truncated if individually massive).
@@ -654,7 +734,7 @@ export function buildConversationHandoff(
         maxTextChars: singleBudget,
         maxQuoteChars: 240,
       });
-      keptTail.unshift({
+      keptTail.push({
         idx: i,
         text: truncateMiddle(compactLatest, singleBudget, 'latest turn trimmed'),
       });
@@ -663,6 +743,7 @@ export function buildConversationHandoff(
       break;
     }
   }
+  keptTail.reverse();
 
   const keptSet = new Set<number>(keptTail.map((k) => k.idx));
   if (anchorIdx >= 0) keptSet.add(anchorIdx);
@@ -687,6 +768,7 @@ export function buildConversationHandoff(
     stateBlock,
     sections.join('\n\n'),
     budgetChars,
+    maxBytes,
   );
   return {
     text: finalText,
