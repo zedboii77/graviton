@@ -724,6 +724,29 @@ const ActivityFold = React.memo(function ActivityFold({
     `fold:${turn.id}`,
     defaultExpanded,
   );
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const pendingRailCollapseRef = useRef(false);
+
+  const handleCollapseFromRail = useCallback(() => {
+    pendingRailCollapseRef.current = true;
+    setExpanded(false);
+  }, [setExpanded]);
+
+  useLayoutEffect(() => {
+    if (!pendingRailCollapseRef.current || expanded) return;
+    pendingRailCollapseRef.current = false;
+    const triggerEl = triggerRef.current;
+    const scrollEl = triggerEl?.closest('.timeline-scroll') as HTMLElement | null;
+    if (!triggerEl || !scrollEl) return;
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const scrollRect = scrollEl.getBoundingClientRect();
+    if (triggerRect.top < scrollRect.top) {
+      scrollEl.scrollTop = Math.max(
+        0,
+        scrollEl.scrollTop + (triggerRect.top - scrollRect.top) - 16,
+      );
+    }
+  }, [expanded]);
 
   const timelineItems = useMemo<ActivityTimelineItem[]>(() => {
     const items: ActivityTimelineItem[] = [];
@@ -809,6 +832,7 @@ const ActivityFold = React.memo(function ActivityFold({
   return (
     <div className="oc-activity-fold">
       <button
+        ref={triggerRef}
         type="button"
         className={`oc-activity-trigger${streaming ? ' is-streaming' : ''}`}
         aria-expanded={expanded}
@@ -841,6 +865,13 @@ const ActivityFold = React.memo(function ActivityFold({
 
       {expanded && (
         <div className="oc-activity-rail">
+          <button
+            type="button"
+            className="oc-activity-rail-toggle"
+            aria-label="Collapse agent activity"
+            title="Collapse activity"
+            onClick={handleCollapseFromRail}
+          />
           {turn.plan && turn.plan.length > 0 && (
             <div className="oc-act-plan">
               {turn.plan.map((step) => (

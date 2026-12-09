@@ -1985,12 +1985,64 @@
 }
 
 .oc-activity-rail {
+  position: relative;
   margin-left: 4px;
-  padding-left: 12px;
-  border-left: 1px solid var(--border-subtle);
+  padding-left: 13px;
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.oc-activity-rail-toggle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -8px;
+  width: 18px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.oc-activity-rail-toggle::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 8px;
+  width: 1px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+  transition:
+    background var(--transition-fast),
+    width var(--transition-fast),
+    left var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.oc-activity-rail-toggle:hover::before,
+.oc-activity-rail-toggle:focus-visible::before {
+  left: 7px;
+  width: 2px;
+  background: var(--accent);
+}
+
+.oc-activity-rail-toggle:active::before {
+  background: var(--accent-active);
+}
+
+.oc-activity-rail-toggle:focus-visible {
+  outline: none;
+}
+
+.oc-activity-rail-toggle:focus-visible::before {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.oc-activity-fold:has(> .oc-activity-rail > .oc-activity-rail-toggle:hover) > .oc-activity-trigger {
+  color: var(--text-primary);
 }
 
 .oc-act-row-head {
@@ -5211,6 +5263,10 @@ label.option-row:hover {
   .oc-starter-title { font-size: 14px; }
   .turn-action-btn { width: 36px; height: 36px; }
   .oc-activity-trigger { min-height: 36px; }
+  .oc-activity-rail-toggle { left: -10px; width: 22px; }
+  .oc-activity-rail-toggle::before { left: 10px; }
+  .oc-activity-rail-toggle:hover::before,
+  .oc-activity-rail-toggle:focus-visible::before { left: 9px; }
   .turn-footer { flex-wrap: nowrap; gap: 6px; }
   .turn-footer-meta { flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; white-space: nowrap; overflow: hidden; }
   .turn-footer-meta > span { flex-shrink: 0; }
