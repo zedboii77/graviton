@@ -2568,6 +2568,49 @@ export function SettingsModal({
                 </SettingsGroup>
 
                 <SettingsGroup
+                  title="Conversation timeline"
+                  desc="Control whether agent activity folds and reasoning blocks expand automatically."
+                >
+                  <label className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Auto-expand agent activity</div>
+                      <div className="settings-row-help">
+                        Automatically open each turn&rsquo;s agent activity fold (tools, subagents, plan, and thinking) instead of keeping it collapsed.
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        checked={uiPrefs.autoExpandActivity}
+                        onChange={(e) =>
+                          onChangeUiPrefs({ autoExpandActivity: e.target.checked })
+                        }
+                      />
+                    </div>
+                  </label>
+
+                  <label className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Auto-expand reasoning blocks</div>
+                      <div className="settings-row-help">
+                        Automatically expand thinking and reasoning blocks inside activity folds, reasoning-only turns, and worker inspectors.
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        checked={uiPrefs.autoExpandReasoning}
+                        onChange={(e) =>
+                          onChangeUiPrefs({ autoExpandReasoning: e.target.checked })
+                        }
+                      />
+                    </div>
+                  </label>
+                </SettingsGroup>
+
+                <SettingsGroup
                   title="Top bar & panels"
                   desc="Choose which chrome controls remain visible while chatting."
                 >

@@ -168,8 +168,15 @@ const ToolRow = React.memo(function ToolRow({
   );
 });
 
-const NativeStep = React.memo(function NativeStep({ step }: { step: SwarmTranscriptStep }) {
-  const [openThinking, setOpenThinking] = useState(false);
+const NativeStep = React.memo(function NativeStep({
+  step,
+  autoExpandReasoning = false,
+}: {
+  step: SwarmTranscriptStep;
+  autoExpandReasoning?: boolean;
+}) {
+  const [thinkingOverride, setThinkingOverride] = useState<boolean | undefined>(undefined);
+  const openThinking = thinkingOverride ?? autoExpandReasoning;
   return (
     <div className="swb-step">
       <div className="swb-step-head">
@@ -192,7 +199,12 @@ const NativeStep = React.memo(function NativeStep({ step }: { step: SwarmTranscr
           <button
             type="button"
             className="swb-thinking-toggle"
-            onClick={() => setOpenThinking((v) => !v)}
+            onClick={() =>
+              setThinkingOverride((prev) => {
+                const next = !(prev ?? autoExpandReasoning);
+                return next === autoExpandReasoning ? undefined : next;
+              })
+            }
             aria-expanded={openThinking}
           >
             {openThinking ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
@@ -222,6 +234,32 @@ const NativeStep = React.memo(function NativeStep({ step }: { step: SwarmTranscr
   );
 });
 
+const InspectorTurnThinking = React.memo(function InspectorTurnThinking({
+  thinking,
+  autoExpandReasoning = false,
+}: {
+  thinking: string;
+  autoExpandReasoning?: boolean;
+}) {
+  const [override, setOverride] = useState<boolean | undefined>(undefined);
+  const open = override ?? autoExpandReasoning;
+  return (
+    <details
+      className="swb-thinking"
+      open={open}
+      onToggle={(e) => {
+        const next = e.currentTarget.open;
+        if (next !== open) {
+          setOverride(next === autoExpandReasoning ? undefined : next);
+        }
+      }}
+    >
+      <summary>Reasoning</summary>
+      <pre className="oc-act-pre oc-act-thinking-pre">{thinking}</pre>
+    </details>
+  );
+});
+
 export interface SwarmWorkerInspectorProps {
   sessionId: string;
   worker: SwarmWorker;
@@ -234,6 +272,7 @@ export interface SwarmWorkerInspectorProps {
   presets?: SwarmPresetOption[];
   defaultModel?: string;
   syncNonce?: number;
+  autoExpandReasoning?: boolean;
 }
 
 export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
@@ -247,6 +286,7 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
   presets,
   defaultModel,
   syncNonce = 0,
+  autoExpandReasoning = false,
 }: SwarmWorkerInspectorProps) {
   const [detail, setDetail] = useState<SwarmWorkerDetail | null>(null);
   const [loading, setLoading] = useState(false);
@@ -685,7 +725,13 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
         {detail && tab === 'transcript' && (
           <>
             {showNativeSteps &&
-              nativeSteps.map((step) => <NativeStep key={`step-${step.index}`} step={step} />)}
+              nativeSteps.map((step) => (
+                <NativeStep
+                  key={`step-${step.index}`}
+                  step={step}
+                  autoExpandReasoning={autoExpandReasoning}
+                />
+              ))}
 
             {!showNativeSteps && turns.length === 0 && (
               <div className="swb-loading">
@@ -706,10 +752,10 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
                 </div>
 
                 {turn.thinking && turn.thinking.trim() && (
-                  <details className="swb-thinking">
-                    <summary>Reasoning</summary>
-                    <pre className="oc-act-pre oc-act-thinking-pre">{turn.thinking.trim()}</pre>
-                  </details>
+                  <InspectorTurnThinking
+                    thinking={turn.thinking.trim()}
+                    autoExpandReasoning={autoExpandReasoning}
+                  />
                 )}
 
                 {turn.toolCalls.length > 0 && (

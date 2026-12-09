@@ -4233,6 +4233,8 @@ export function App() {
                       onOpenInSwarmBoard={handleOpenSwarmBoard}
                       onCancelCompaction={handleCancelTurn}
                       onSendQuickPrompt={handleSendQuickPrompt}
+                      autoExpandActivity={uiPrefs.autoExpandActivity}
+                      autoExpandReasoning={uiPrefs.autoExpandReasoning}
                     />
                   </ErrorBoundary>
 
@@ -4438,6 +4440,7 @@ export function App() {
                           onOpenSubagentSettings={handleOpenSubagentSettings}
                           isExpanded={rightExpanded}
                           syncNonce={resumeSyncNonce}
+                          autoExpandReasoning={uiPrefs.autoExpandReasoning}
                         />
                       </Suspense>
                     )}

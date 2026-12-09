@@ -639,6 +639,7 @@ export interface SwarmBoardPanelProps {
   onOpenSubagentSettings: () => void;
   isExpanded?: boolean;
   syncNonce?: number;
+  autoExpandReasoning?: boolean;
 }
 
 export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
@@ -654,6 +655,7 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
   onOpenSubagentSettings,
   isExpanded = false,
   syncNonce = 0,
+  autoExpandReasoning = false,
 }: SwarmBoardPanelProps) {
   const [view, setView] = useState<SwarmView | null>(null);
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
@@ -1448,6 +1450,7 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
       presets={presets}
       defaultModel={snapshot?.cswarmDefaultModel}
       syncNonce={syncNonce}
+      autoExpandReasoning={autoExpandReasoning}
     />
   ) : null;
 

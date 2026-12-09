@@ -74,6 +74,8 @@ export interface ChatTimelineProps {
   onOpenInSwarmBoard?: (workerId: string) => void;
   onCancelCompaction?: () => void;
   onSendQuickPrompt?: (prompt: string) => void;
+  autoExpandActivity?: boolean;
+  autoExpandReasoning?: boolean;
 }
 
 const INITIAL_VISIBLE_TURNS = 24;
@@ -619,13 +621,19 @@ const ThinkingRow = React.memo(function ThinkingRow({
   turnId,
   block,
   isStreaming,
+  autoExpandReasoning = false,
 }: {
   sessionId: string;
   turnId: string;
   block: ThinkingBlock;
   isStreaming: boolean;
+  autoExpandReasoning?: boolean;
 }) {
-  const [open, setOpen] = useTimelineExpanded(sessionId, `thinking:${turnId}:${block.id}`);
+  const [open, setOpen] = useTimelineExpanded(
+    sessionId,
+    `thinking:${turnId}:${block.id}`,
+    autoExpandReasoning,
+  );
   if (!block.content || !block.content.trim()) return null;
 
   // Slice only the leading window before normalizing whitespace so multi-KB thoughts aren't regex-scanned every frame.
@@ -677,16 +685,18 @@ const ActivityFold = React.memo(function ActivityFold({
   onOpenFile,
   onLoadToolDetails,
   onOpenInSwarmBoard,
+  autoExpandActivity = false,
+  autoExpandReasoning = false,
 }: {
   sessionId: string;
   turn: MessageTurn;
   onOpenFile: (path: string, line?: number) => void;
   onLoadToolDetails?: (sessionId: string, turnId: string, toolId: string) => Promise<ToolCallDetails | null>;
   onOpenInSwarmBoard?: (workerId: string) => void;
+  autoExpandActivity?: boolean;
+  autoExpandReasoning?: boolean;
 }) {
   const summary = useMemo(() => summarizeTurnActivity(turn), [turn]);
-  // Always collapsed by default — never auto-expand, but preserve user-expanded state across session switches.
-  const [expanded, setExpanded] = useTimelineExpanded(sessionId, `fold:${turn.id}`);
 
   const thinkingBlocks = useMemo<ThinkingBlock[]>(() => {
     if (turn.thinkingBlocks && turn.thinkingBlocks.length > 0) {
@@ -697,6 +707,23 @@ const ActivityFold = React.memo(function ActivityFold({
     }
     return [];
   }, [turn.id, turn.createdAt, turn.thinking, turn.thinkingBlocks]);
+
+  const hasThinking = thinkingBlocks.length > 0;
+  const toolCount = turn.toolCalls.length;
+  const steerCount = turn.steeredMessages?.length ?? 0;
+  const isThinkingOnly =
+    hasThinking &&
+    toolCount === 0 &&
+    summary.subagents === 0 &&
+    !turn.plan?.length &&
+    steerCount === 0;
+  const defaultExpanded = autoExpandActivity || (autoExpandReasoning && isThinkingOnly);
+  // Collapsed by default unless auto-expand is enabled; preserves manual toggles across session switches.
+  const [expanded, setExpanded] = useTimelineExpanded(
+    sessionId,
+    `fold:${turn.id}`,
+    defaultExpanded,
+  );
 
   const timelineItems = useMemo<ActivityTimelineItem[]>(() => {
     const items: ActivityTimelineItem[] = [];
@@ -746,8 +773,6 @@ const ActivityFold = React.memo(function ActivityFold({
   if (summary.totalItems === 0) return null;
 
   const streaming = turn.status === 'streaming';
-  const hasThinking = thinkingBlocks.length > 0;
-  const toolCount = turn.toolCalls.length;
   const toolSeconds = turn.toolCalls.reduce((sum, tc) => sum + (tc.durationSeconds ?? 0), 0);
 
   const parts: string[] = [];
@@ -771,7 +796,6 @@ const ActivityFold = React.memo(function ActivityFold({
   if (summary.subagents > 0) {
     parts.push(`${summary.subagents} ${summary.subagents === 1 ? 'subagent' : 'subagents'}`);
   }
-  const steerCount = turn.steeredMessages?.length ?? 0;
   if (steerCount > 0) {
     parts.push(`${steerCount} ${steerCount === 1 ? 'steer' : 'steers'}`);
   }
@@ -848,6 +872,7 @@ const ActivityFold = React.memo(function ActivityFold({
                   turnId={turn.id}
                   block={item.block}
                   isStreaming={isBlockStreaming}
+                  autoExpandReasoning={autoExpandReasoning}
                 />
               );
             }
@@ -860,6 +885,7 @@ const ActivityFold = React.memo(function ActivityFold({
                   subagent={item.subagent}
                   onOpenFile={onOpenFile}
                   onOpenInSwarmBoard={onOpenInSwarmBoard}
+                  autoExpandReasoning={autoExpandReasoning}
                 />
               );
             }
@@ -910,7 +936,9 @@ const ActivityFold = React.memo(function ActivityFold({
     pt.plan === nt.plan &&
     prev.onOpenFile === next.onOpenFile &&
     prev.onLoadToolDetails === next.onLoadToolDetails &&
-    prev.onOpenInSwarmBoard === next.onOpenInSwarmBoard
+    prev.onOpenInSwarmBoard === next.onOpenInSwarmBoard &&
+    prev.autoExpandActivity === next.autoExpandActivity &&
+    prev.autoExpandReasoning === next.autoExpandReasoning
   );
 });
 
@@ -1009,6 +1037,8 @@ const TurnView = React.memo(function TurnView({
   onOpenInSwarmBoard,
   onCancelCompaction,
   onSendQuickPrompt,
+  autoExpandActivity,
+  autoExpandReasoning,
 }: {
   sessionId: string;
   turn: MessageTurn;
@@ -1026,6 +1056,8 @@ const TurnView = React.memo(function TurnView({
   onOpenInSwarmBoard?: (workerId: string) => void;
   onCancelCompaction?: () => void;
   onSendQuickPrompt?: (prompt: string) => void;
+  autoExpandActivity?: boolean;
+  autoExpandReasoning?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const [statsOpen, setStatsOpen] = useTimelineExpanded(sessionId, `stats:${turn.id}`);
@@ -1290,6 +1322,8 @@ const TurnView = React.memo(function TurnView({
           onOpenFile={onOpenFile}
           onLoadToolDetails={onLoadToolDetails}
           onOpenInSwarmBoard={onOpenInSwarmBoard}
+          autoExpandActivity={autoExpandActivity}
+          autoExpandReasoning={autoExpandReasoning}
         />
       )}
 
@@ -1607,6 +1641,8 @@ export const ChatTimeline = React.memo(function ChatTimeline({
   onOpenInSwarmBoard,
   onCancelCompaction,
   onSendQuickPrompt,
+  autoExpandActivity = false,
+  autoExpandReasoning = false,
 }: ChatTimelineProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const topSentinelRef = useRef<HTMLDivElement>(null);
@@ -1924,6 +1960,8 @@ export const ChatTimeline = React.memo(function ChatTimeline({
                   onOpenInSwarmBoard={onOpenInSwarmBoard}
                   onCancelCompaction={onCancelCompaction}
                   onSendQuickPrompt={onSendQuickPrompt}
+                  autoExpandActivity={autoExpandActivity}
+                  autoExpandReasoning={autoExpandReasoning}
                 />
               </TurnErrorBoundary>
             );

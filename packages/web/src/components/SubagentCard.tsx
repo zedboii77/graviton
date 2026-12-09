@@ -31,17 +31,23 @@ const WorkerTurnThinking = React.memo(function WorkerTurnThinking({
   sessionId,
   itemKey,
   thinking,
+  autoExpandReasoning = false,
 }: {
   sessionId: string;
   itemKey: string;
   thinking: string;
+  autoExpandReasoning?: boolean;
 }) {
-  const [open, setOpen] = useTimelineExpanded(sessionId, itemKey);
+  const [open, setOpen] = useTimelineExpanded(sessionId, itemKey, autoExpandReasoning);
   return (
     <details
       className="sw-turn-thinking"
       open={open}
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onToggle={(e) => {
+        if (e.currentTarget.open !== open) {
+          setOpen(e.currentTarget.open);
+        }
+      }}
     >
       <summary>Reasoning</summary>
       <pre className="oc-act-pre oc-act-thinking-pre">{thinking}</pre>
@@ -151,6 +157,7 @@ export interface SubagentCardProps {
   onOpenFile: (path: string, line?: number) => void;
   /** Jump to this worker in the Swarm Board side panel. */
   onOpenInSwarmBoard?: (workerId: string) => void;
+  autoExpandReasoning?: boolean;
 }
 
 export const SubagentCard = React.memo(function SubagentCard({
@@ -159,6 +166,7 @@ export const SubagentCard = React.memo(function SubagentCard({
   subagent: sa,
   onOpenFile,
   onOpenInSwarmBoard,
+  autoExpandReasoning = false,
 }: SubagentCardProps) {
   const scopeKey = turnId ? `subagent:${turnId}:${sa.id}` : `subagent:${sa.id}`;
   const [expanded, setExpanded] = useTimelineExpanded(sessionId, scopeKey);
@@ -504,6 +512,7 @@ export const SubagentCard = React.memo(function SubagentCard({
                     sessionId={sessionId}
                     itemKey={`${scopeKey}:t${idx}:thinking`}
                     thinking={turn.thinking.trim()}
+                    autoExpandReasoning={autoExpandReasoning}
                   />
                 )}
 

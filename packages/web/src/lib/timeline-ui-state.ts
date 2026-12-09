@@ -7,12 +7,14 @@ const SCROLL_PERSIST_DEBOUNCE_MS = 250;
 
 interface SessionTimelineState {
   expanded: Set<string>;
+  collapsed: Set<string>;
   scrollTop?: number;
   visibleCount?: number;
 }
 
 interface SerializedSessionTimelineState {
   e?: string[];
+  c?: string[];
   s?: number;
   v?: number;
 }
@@ -70,6 +72,19 @@ function loadStore(): Map<string, SessionTimelineState> {
                 for (const k of trimmed) expanded.add(k);
               }
             }
+            const collapsed = new Set<string>();
+            if (Array.isArray(rec.c)) {
+              for (const key of rec.c) {
+                if (typeof key === 'string' && key.length > 0 && !expanded.has(key)) {
+                  collapsed.add(key);
+                }
+              }
+              if (collapsed.size > MAX_EXPANDED_KEYS_PER_SESSION) {
+                const trimmed = Array.from(collapsed).slice(-MAX_EXPANDED_KEYS_PER_SESSION);
+                collapsed.clear();
+                for (const k of trimmed) collapsed.add(k);
+              }
+            }
             const scrollTop =
               typeof rec.s === 'number' && Number.isFinite(rec.s) && rec.s >= 0
                 ? rec.s
@@ -78,9 +93,15 @@ function loadStore(): Map<string, SessionTimelineState> {
               typeof rec.v === 'number' && Number.isInteger(rec.v) && rec.v > 0
                 ? rec.v
                 : undefined;
-            if (expanded.size > 0 || scrollTop !== undefined || visibleCount !== undefined) {
+            if (
+              expanded.size > 0 ||
+              collapsed.size > 0 ||
+              scrollTop !== undefined ||
+              visibleCount !== undefined
+            ) {
               map.set(sessionId, {
                 expanded,
+                collapsed,
                 ...(scrollTop !== undefined ? { scrollTop } : {}),
                 ...(visibleCount !== undefined ? { visibleCount } : {}),
               });
@@ -123,9 +144,10 @@ function flushStore(): void {
     for (const [sessionId, entry] of memoryStore.entries()) {
       const rec: SerializedSessionTimelineState = {};
       if (entry.expanded.size > 0) rec.e = Array.from(entry.expanded);
+      if (entry.collapsed.size > 0) rec.c = Array.from(entry.collapsed);
       if (entry.scrollTop !== undefined) rec.s = entry.scrollTop;
       if (entry.visibleCount !== undefined) rec.v = entry.visibleCount;
-      if (rec.e || rec.s !== undefined || rec.v !== undefined) {
+      if (rec.e || rec.c || rec.s !== undefined || rec.v !== undefined) {
         serialized[sessionId] = rec;
       }
     }
@@ -160,7 +182,7 @@ function touchEntry(
     store.set(sessionId, existing);
     return existing;
   }
-  const fresh: SessionTimelineState = { expanded: new Set() };
+  const fresh: SessionTimelineState = { expanded: new Set(), collapsed: new Set() };
   store.set(sessionId, fresh);
   pruneSessionLru(store);
   return fresh;
@@ -171,6 +193,7 @@ function deleteIfEmpty(store: Map<string, SessionTimelineState>, sessionId: stri
   if (
     entry &&
     entry.expanded.size === 0 &&
+    entry.collapsed.size === 0 &&
     entry.scrollTop === undefined &&
     entry.visibleCount === undefined
   ) {
@@ -178,24 +201,49 @@ function deleteIfEmpty(store: Map<string, SessionTimelineState>, sessionId: stri
   }
 }
 
+export function getTimelineExpandedOverride(
+  sessionId: string | null | undefined,
+  itemKey: string,
+): boolean | undefined {
+  if (!sessionId || !itemKey) return undefined;
+  const entry = loadStore().get(sessionId);
+  if (!entry) return undefined;
+  if (entry.expanded.has(itemKey)) return true;
+  if (entry.collapsed.has(itemKey)) return false;
+  return undefined;
+}
+
 export function getTimelineExpanded(
   sessionId: string | null | undefined,
   itemKey: string,
+  defaultExpanded = false,
 ): boolean {
-  if (!sessionId || !itemKey) return false;
-  return loadStore().get(sessionId)?.expanded.has(itemKey) ?? false;
+  const override = getTimelineExpandedOverride(sessionId, itemKey);
+  return override ?? defaultExpanded;
 }
 
 export function setTimelineExpanded(
   sessionId: string | null | undefined,
   itemKey: string,
   expanded: boolean,
+  defaultExpanded = false,
 ): void {
   if (!sessionId || !itemKey) return;
   const store = loadStore();
+  if (expanded === defaultExpanded) {
+    const entry = store.get(sessionId);
+    if (!entry) return;
+    const removedExpanded = entry.expanded.delete(itemKey);
+    const removedCollapsed = entry.collapsed.delete(itemKey);
+    if (!removedExpanded && !removedCollapsed) return;
+    deleteIfEmpty(store, sessionId);
+    flushStore();
+    return;
+  }
+  const entry = touchEntry(store, sessionId);
   if (expanded) {
-    const entry = touchEntry(store, sessionId);
-    if (entry.expanded.has(itemKey)) return;
+    const removedCollapsed = entry.collapsed.delete(itemKey);
+    if (entry.expanded.has(itemKey) && !removedCollapsed) return;
     entry.expanded.add(itemKey);
     while (entry.expanded.size > MAX_EXPANDED_KEYS_PER_SESSION) {
       const oldest = entry.expanded.values().next().value;
@@ -204,10 +252,14 @@ export function setTimelineExpanded(
     }
     flushStore();
   } else {
-    const entry = store.get(sessionId);
-    if (!entry || !entry.expanded.has(itemKey)) return;
-    entry.expanded.delete(itemKey);
-    deleteIfEmpty(store, sessionId);
+    const removedExpanded = entry.expanded.delete(itemKey);
+    if (entry.collapsed.has(itemKey) && !removedExpanded) return;
+    entry.collapsed.add(itemKey);
+    while (entry.collapsed.size > MAX_EXPANDED_KEYS_PER_SESSION) {
+      const oldest = entry.collapsed.values().next().value;
+      if (oldest === undefined) break;
+      entry.collapsed.delete(oldest);
+    }
     flushStore();
   }
 }
@@ -262,38 +314,43 @@ export function clearTimelineSessionState(sessionId: string): void {
 export function useTimelineExpanded(
   sessionId: string | null | undefined,
   itemKey: string,
+  defaultExpanded = false,
 ): [boolean, (updater: boolean | ((prev: boolean) => boolean)) => void] {
   const lookupKey = sessionId ? `${sessionId}\0${itemKey}` : '';
-  const [state, setState] = useState<{ key: string; value: boolean }>(() => ({
+  const [state, setState] = useState<{ key: string; override: boolean | undefined }>(() => ({
     key: lookupKey,
-    value: sessionId ? getTimelineExpanded(sessionId, itemKey) : false,
+    override: sessionId ? getTimelineExpandedOverride(sessionId, itemKey) : undefined,
   }));
 
-  const expanded =
+  const override =
     state.key === lookupKey
-      ? state.value
+      ? state.override
       : sessionId
-        ? getTimelineExpanded(sessionId, itemKey)
-        : false;
+        ? getTimelineExpandedOverride(sessionId, itemKey)
+        : undefined;
+
+  const expanded = override ?? defaultExpanded;
 
   const setExpanded = useCallback(
     (updater: boolean | ((prev: boolean) => boolean)) => {
       setState((prev) => {
-        const current =
+        const currentOverride =
           prev.key === lookupKey
-            ? prev.value
+            ? prev.override
             : sessionId
-              ? getTimelineExpanded(sessionId, itemKey)
-              : false;
+              ? getTimelineExpandedOverride(sessionId, itemKey)
+              : undefined;
+        const current = currentOverride ?? defaultExpanded;
         const next = typeof updater === 'function' ? updater(current) : updater;
+        const nextOverride = next === defaultExpanded ? undefined : next;
         if (sessionId) {
-          setTimelineExpanded(sessionId, itemKey, next);
+          setTimelineExpanded(sessionId, itemKey, next, defaultExpanded);
         }
-        if (prev.key === lookupKey && prev.value === next) return prev;
-        return { key: lookupKey, value: next };
+        if (prev.key === lookupKey && prev.override === nextOverride) return prev;
+        return { key: lookupKey, override: nextOverride };
       });
     },
-    [sessionId, itemKey, lookupKey],
+    [sessionId, itemKey, lookupKey, defaultExpanded],
   );
 
   return [expanded, setExpanded];
