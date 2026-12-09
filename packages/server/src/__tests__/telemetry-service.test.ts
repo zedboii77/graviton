@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TelemetryStatus } from '@graviton/shared';
 import {
+  DEFAULT_TELEMETRY_ENDPOINT,
   TelemetryService,
   buildTelemetryPayload,
   detectTelemetryEnvOptOut,
@@ -28,6 +29,8 @@ describe('TelemetryService (anonymous opt-out server heartbeat)', () => {
   });
 
   it('keeps placeholder or empty endpoints dormant and validates real URLs', () => {
+    assert.equal(DEFAULT_TELEMETRY_ENDPOINT, 'https://telemetry.gravitonsite.web.id/v1/ping');
+    assert.equal(resolveTelemetryEndpoint(undefined, {}), DEFAULT_TELEMETRY_ENDPOINT);
     assert.equal(resolveTelemetryEndpoint('', {}), null);
     assert.equal(resolveTelemetryEndpoint('https://telemetry.example.com/v1/ping', {}), null);
     assert.equal(resolveTelemetryEndpoint('https://placeholder.yourdomain.com/v1/ping', {}), null);
@@ -126,7 +129,9 @@ describe('TelemetryService (anonymous opt-out server heartbeat)', () => {
       assert.equal(r1.status, 200);
       const st1 = (await r1.json()) as TelemetryStatus;
       assert.equal(st1.enabled, true);
-      assert.equal(st1.endpointConfigured, false);
+      assert.equal(st1.endpointConfigured, true);
+      assert.equal(st1.active, false);
+      assert.equal(st1.disabledByEnv, 'test');
       assert.equal(isValidInstallId(st1.previewPayload.installId), true);
       firstInstallId = st1.previewPayload.installId;
 

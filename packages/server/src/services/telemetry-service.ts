@@ -14,11 +14,11 @@ import type { TelemetryPayload, TelemetrySettings, TelemetryStatus } from '@grav
 import { SERVER_VERSION } from '../version.js';
 
 /**
- * Placeholder collector URL. Replace with your deployed Cloudflare Worker endpoint once live
- * (for example: `'https://telemetry.yourdomain.com/v1/ping'`). Leave empty while unhosted;
- * can always be overridden with the `GRAVITON_TELEMETRY_URL` environment variable.
+ * Default Graviton telemetry collector URL (Cloudflare Worker + D1).
+ * Can always be overridden with the `GRAVITON_TELEMETRY_URL` environment variable,
+ * or disabled via `GRAVITON_TELEMETRY=0`, `DO_NOT_TRACK=1`, or Settings → Runtime.
  */
-export const DEFAULT_TELEMETRY_ENDPOINT = '';
+export const DEFAULT_TELEMETRY_ENDPOINT = 'https://telemetry.gravitonsite.web.id/v1/ping';
 
 const INITIAL_PING_DELAY_MS = 30_000; // 30s after server startup
 const HEARTBEAT_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
