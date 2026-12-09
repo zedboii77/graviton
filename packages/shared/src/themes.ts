@@ -14,9 +14,13 @@ export interface ThemePalette {
   bgSubtle: string;
   bgCode: string;
   userBubble: string;
+  userBubbleText?: string;
   foreground: string;
   mutedForeground: string;
+  textMuted?: string;
+  mdBody?: string;
   border: string;
+  borderSubtle?: string;
   borderHover: string;
   selection: string;
   hover: string;
@@ -44,7 +48,9 @@ export interface ThemePalette {
     operator: string;
   };
   diffAdded: string;
+  diffAddedText?: string;
   diffRemoved: string;
+  diffRemovedText?: string;
 }
 
 export const THEME_PRESETS: ThemePalette[] = [

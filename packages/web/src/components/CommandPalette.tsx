@@ -25,6 +25,7 @@ import {
   type MessageSearchHit,
   type ModelDescriptor,
   type SessionSummary,
+  type ThemePalette,
   type WorkspaceProject,
 } from '@graviton/shared';
 import { formatRelativeTime } from '../lib/format';
@@ -46,6 +47,7 @@ export interface CommandPaletteProps {
   workspaces: WorkspaceProject[];
   models: ModelDescriptor[];
   activeThemeId: string;
+  themes?: ThemePalette[];
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
   onNavigatePage: (page: CommandPalettePage) => void;
@@ -109,6 +111,7 @@ export function CommandPalette({
   workspaces,
   models,
   activeThemeId,
+  themes: themesProp,
   onSelectSession,
   onNewSession,
   onNavigatePage,
@@ -457,7 +460,7 @@ export function CommandPalette({
       },
     }));
 
-    const themeItems: PaletteItem[] = THEME_PRESETS.map((theme) => ({
+    const themeItems: PaletteItem[] = (themesProp ?? THEME_PRESETS).map((theme) => ({
       id: `theme-${theme.id}`,
       group: 'Themes',
       label: theme.name,
@@ -483,6 +486,7 @@ export function CommandPalette({
     ];
   }, [
     activeThemeId,
+    themesProp,
     fileMatches,
     messageHits,
     models,

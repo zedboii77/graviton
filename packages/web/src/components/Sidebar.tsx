@@ -27,6 +27,7 @@ import {
   type AccountQuotaSnapshot,
   type RuntimeStatus,
   type SessionSummary,
+  type ThemePalette,
   type WorkspaceProject,
 } from '@graviton/shared';
 import { formatRelativeTime } from '../lib/format';
@@ -68,6 +69,7 @@ export interface SidebarProps {
   onRefreshQuota: () => void;
   wsConnected: boolean;
   themeId: string;
+  themes?: ThemePalette[];
   onSelectTheme: (id: string) => void;
   archivedCount: number;
   showQuota?: boolean;
@@ -105,6 +107,7 @@ export const Sidebar = memo(function Sidebar({
   onRefreshQuota,
   wsConnected,
   themeId,
+  themes: themesProp,
   onSelectTheme,
   archivedCount,
   showQuota = true,
@@ -559,7 +562,7 @@ export const Sidebar = memo(function Sidebar({
                 <div className="popover-scrim" onClick={() => setThemeMenuOpen(false)} />
                 <div className="oc-popover theme-popover" role="menu">
                   <div className="oc-popover-header">Theme</div>
-                  {THEME_PRESETS.map((t) => (
+                  {(themesProp ?? THEME_PRESETS).map((t) => (
                     <button
                       key={t.id}
                       type="button"

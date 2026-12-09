@@ -40,14 +40,17 @@ import {
   type OpenAiWebSearchProvider,
   type RuntimeStatus,
   type TelemetryStatus,
+  type ThemePalette,
   type ToolPermissionPreset,
   type UpdatesStatus,
   type WorkspaceProject,
 } from '@graviton/shared';
 import { api } from '../lib/api';
+import { isBuiltinPreset, isPresetModified, type ThemeStoreState } from '../lib/theme';
 import type { FontSizeScale, UiDensity, UiPreferences } from '../lib/ui-prefs';
 import { GoogleSignIn } from './GoogleSignIn';
 import { mergeDiscoveredCatalog } from './OpenAiModelManager';
+import { ThemeEditor } from './ThemeEditor';
 import {
   CustomProviderPanel,
   buildOpenAiDraftFromSaved,
@@ -124,7 +127,14 @@ export interface SettingsModalProps {
   onRemoveWorkspace: (id: string) => Promise<void>;
   onBrowseWorkspace?: () => void;
   themeId: string;
+  themes?: ThemePalette[];
+  themeStore?: ThemeStoreState;
   onSelectTheme: (id: string) => void;
+  onUpdateTheme?: (updated: ThemePalette) => void;
+  onDuplicateTheme?: (base: ThemePalette, nameOverride?: string) => void;
+  onResetPreset?: (presetId: string) => void;
+  onDeleteCustomTheme?: (themeId: string) => void;
+  onImportTheme?: (theme: ThemePalette) => void;
   chatWidth: ChatWidth;
   onChatWidthChange: (width: ChatWidth) => void;
   uiPrefs: UiPreferences;
@@ -362,7 +372,14 @@ export function SettingsModal({
   onRemoveWorkspace,
   onBrowseWorkspace,
   themeId,
+  themes: themesProp,
+  themeStore: themeStoreProp,
   onSelectTheme,
+  onUpdateTheme,
+  onDuplicateTheme,
+  onResetPreset,
+  onDeleteCustomTheme,
+  onImportTheme,
   chatWidth,
   onChatWidthChange,
   uiPrefs,
@@ -370,7 +387,15 @@ export function SettingsModal({
   onResetUiPrefs,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'account');
+  const [themeEditorOpen, setThemeEditorOpen] = useState(true);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const availableThemes = themesProp ?? THEME_PRESETS;
+  const effectiveThemeStore = themeStoreProp ?? { customThemes: [], presetOverrides: {} };
+  const activeTheme = useMemo(
+    () => availableThemes.find((t) => t.id === themeId) ?? availableThemes[0] ?? THEME_PRESETS[0],
+    [availableThemes, themeId],
+  );
+  const allThemeIds = useMemo(() => new Set(availableThemes.map((t) => t.id)), [availableThemes]);
 
   // Runtime / CLI & Updates state
   const [agyBin, setAgyBin] = useState(runtime?.agyPath ?? '');
@@ -2443,11 +2468,32 @@ export function SettingsModal({
 
                 <SettingsGroup
                   title="Color theme"
-                  desc="Sets interface surfaces, accents, and code syntax colors."
+                  desc="Sets interface surfaces, text colors, accents, and code syntax colors."
+                  action={
+                    onDuplicateTheme ? (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        onClick={() => {
+                          onDuplicateTheme(activeTheme, `${activeTheme.name} Custom`);
+                          setThemeEditorOpen(true);
+                          setFeedback({
+                            kind: 'ok',
+                            text: `Created a custom theme based on "${activeTheme.name}".`,
+                          });
+                        }}
+                      >
+                        <Plus size={14} />
+                        <span>New theme</span>
+                      </button>
+                    ) : undefined
+                  }
                 >
                   <div className="settings-theme-grid" role="radiogroup" aria-label="Color theme">
-                    {THEME_PRESETS.map((t) => {
+                    {availableThemes.map((t) => {
                       const active = t.id === themeId;
+                      const custom = !isBuiltinPreset(t.id);
+                      const modified = !custom && isPresetModified(t.id, effectiveThemeStore);
                       return (
                         <button
                           key={t.id}
@@ -2479,7 +2525,9 @@ export function SettingsModal({
                           <div className="settings-theme-meta">
                             <span className="settings-theme-name">{t.name}</span>
                             <span className="settings-theme-tag">
-                              {active ? <Check size={13} /> : t.variant}
+                              {custom && <span className="settings-theme-badge">Custom</span>}
+                              {modified && <span className="settings-theme-badge">Edited</span>}
+                              {!custom && !modified && (active ? <Check size={13} /> : t.variant)}
                             </span>
                           </div>
                         </button>
@@ -2487,6 +2535,57 @@ export function SettingsModal({
                     })}
                   </div>
                 </SettingsGroup>
+
+                {onUpdateTheme && onDuplicateTheme && onResetPreset && onDeleteCustomTheme && onImportTheme && (
+                  <SettingsGroup
+                    title="Theme editor"
+                    desc="Customize every text color, surface, accent, border, status, diff, and syntax token live."
+                    action={
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        onClick={() => setThemeEditorOpen((o) => !o)}
+                        aria-expanded={themeEditorOpen}
+                      >
+                        <Pencil size={13} />
+                        <span>{themeEditorOpen ? 'Hide editor' : 'Edit palette'}</span>
+                      </button>
+                    }
+                  >
+                    {themeEditorOpen ? (
+                      <ThemeEditor
+                        activeTheme={activeTheme}
+                        themeStore={effectiveThemeStore}
+                        allThemeIds={allThemeIds}
+                        onUpdateTheme={onUpdateTheme}
+                        onDuplicateTheme={onDuplicateTheme}
+                        onResetPreset={onResetPreset}
+                        onDeleteCustomTheme={onDeleteCustomTheme}
+                        onImportTheme={onImportTheme}
+                        onFeedback={setFeedback}
+                      />
+                    ) : (
+                      <div className="settings-row">
+                        <div className="settings-row-text">
+                          <div className="settings-row-label">Editing &ldquo;{activeTheme.name}&rdquo;</div>
+                          <div className="settings-row-help">
+                            Open the theme editor to tweak all text colors, surfaces, accents, syntax highlighting, or import/export JSON.
+                          </div>
+                        </div>
+                        <div className="settings-row-control">
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            onClick={() => setThemeEditorOpen(true)}
+                          >
+                            <Palette size={14} />
+                            <span>Customize colors</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </SettingsGroup>
+                )}
 
                 <SettingsGroup
                   title="Reading & density"

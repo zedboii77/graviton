@@ -37,6 +37,7 @@ import {
   type ThinkingBlock,
   type TokenUsage,
   type ToolCallDetails,
+  type ThemePalette,
   type ToolCallItem,
   type UpdatesStatus,
   type WorkspaceProject,
@@ -56,7 +57,15 @@ import { api, HarnessSocket, subscribeUnauthorized } from './lib/api';
 import { useAppResume } from './lib/page-lifecycle';
 import { clearComposerDraft, draftKeyForSession, getComposerDraft } from './lib/composer-drafts';
 import { clearTimelineSessionState } from './lib/timeline-ui-state';
-import { applyThemePalette } from './lib/theme';
+import {
+  applyThemePalette,
+  createCustomTheme,
+  getAllThemes,
+  isBuiltinPreset,
+  loadThemeStore,
+  saveThemeStore,
+  type ThemeStoreState,
+} from './lib/theme';
 import {
   DEFAULT_UI_PREFS,
   applyUiPreferencesToDom,
@@ -472,6 +481,8 @@ export function App() {
   const [themeId, setThemeId] = useState<string>(() => {
     return safeLocalStorageGet('graviton-theme-id') || 'openchamber-dark';
   });
+  const [themeStore, setThemeStore] = useState<ThemeStoreState>(loadThemeStore);
+  const allThemes = useMemo(() => getAllThemes(themeStore), [themeStore]);
   const [chatWidth, setChatWidth] = useState<ChatWidth>(() => {
     const saved = safeLocalStorageGet('graviton-chat-width');
     return saved === 'wider' || saved === 'full' ? saved : 'standard';
@@ -601,9 +612,75 @@ export function App() {
 
   // Apply OpenChamber theme palette & chat width
   useEffect(() => {
-    applyThemePalette(themeId);
+    applyThemePalette(themeId, themeStore);
     safeLocalStorageSet('graviton-theme-id', themeId);
-  }, [themeId]);
+  }, [themeId, themeStore]);
+
+  useEffect(() => {
+    saveThemeStore(themeStore);
+  }, [themeStore]);
+
+  const handleUpdateTheme = useCallback((updated: ThemePalette) => {
+    setThemeStore((prev) => {
+      if (isBuiltinPreset(updated.id)) {
+        return {
+          ...prev,
+          presetOverrides: {
+            ...prev.presetOverrides,
+            [updated.id]: updated,
+          },
+        };
+      }
+      const idx = prev.customThemes.findIndex((t) => t.id === updated.id);
+      if (idx === -1) {
+        return { ...prev, customThemes: [...prev.customThemes, updated] };
+      }
+      const nextCustom = [...prev.customThemes];
+      nextCustom[idx] = updated;
+      return { ...prev, customThemes: nextCustom };
+    });
+  }, []);
+
+  const themeStoreRef = useRef(themeStore);
+  themeStoreRef.current = themeStore;
+
+  const handleDuplicateTheme = useCallback((base: ThemePalette, nameOverride?: string) => {
+    const existingIds = new Set(getAllThemes(themeStoreRef.current).map((t) => t.id));
+    const created = createCustomTheme(base, existingIds, nameOverride);
+    setThemeStore((prev) => ({
+      ...prev,
+      customThemes: [...prev.customThemes, created],
+    }));
+    setThemeId(created.id);
+  }, []);
+
+  const handleResetPreset = useCallback((presetId: string) => {
+    setThemeStore((prev) => {
+      if (!prev.presetOverrides[presetId]) return prev;
+      const nextOverrides = { ...prev.presetOverrides };
+      delete nextOverrides[presetId];
+      return {
+        ...prev,
+        presetOverrides: nextOverrides,
+      };
+    });
+  }, []);
+
+  const handleDeleteCustomTheme = useCallback((targetId: string) => {
+    setThemeStore((prev) => ({
+      ...prev,
+      customThemes: prev.customThemes.filter((t) => t.id !== targetId),
+    }));
+    setThemeId((curr) => (curr === targetId ? 'openchamber-dark' : curr));
+  }, []);
+
+  const handleImportTheme = useCallback((imported: ThemePalette) => {
+    setThemeStore((prev) => ({
+      ...prev,
+      customThemes: [...prev.customThemes, imported],
+    }));
+    setThemeId(imported.id);
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-chat-width', chatWidth);
@@ -4181,6 +4258,7 @@ export function App() {
         onRefreshQuota={handleRefreshQuota}
         wsConnected={wsConnected}
         themeId={themeId}
+        themes={allThemes}
         onSelectTheme={setThemeId}
         archivedCount={archivedSessions.length}
         showQuota={uiPrefs.showSidebarQuota}
@@ -4526,6 +4604,7 @@ export function App() {
               workspaces={workspaces}
               models={models}
               activeThemeId={themeId}
+              themes={allThemes}
               onSelectSession={(id) => void handleSelectSession(id)}
               onNewSession={() => void handleNewSession()}
               onNavigatePage={(page) => {
@@ -4679,7 +4758,14 @@ export function App() {
                 if (activeWorkspaceId === id && list[0]) setActiveWorkspaceId(list[0].id);
               }}
               themeId={themeId}
+              themes={allThemes}
+              themeStore={themeStore}
               onSelectTheme={setThemeId}
+              onUpdateTheme={handleUpdateTheme}
+              onDuplicateTheme={handleDuplicateTheme}
+              onResetPreset={handleResetPreset}
+              onDeleteCustomTheme={handleDeleteCustomTheme}
+              onImportTheme={handleImportTheme}
               chatWidth={chatWidth}
               onChatWidthChange={setChatWidth}
               uiPrefs={uiPrefs}
