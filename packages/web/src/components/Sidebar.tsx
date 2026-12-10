@@ -27,12 +27,14 @@ import {
   type AccountQuotaSnapshot,
   type RuntimeStatus,
   type SessionSummary,
+  type SystemResourcesSnapshot,
   type ThemePalette,
   type WorkspaceProject,
 } from '@graviton/shared';
 import { formatRelativeTime } from '../lib/format';
 import { Logo } from './Logo';
 import { SidebarQuota } from './SidebarQuota';
+import { SidebarResources } from './SidebarResources';
 
 export type ActivePage =
   | 'chat'
@@ -67,12 +69,14 @@ export interface SidebarProps {
   switchingProfile?: boolean;
   onSwitchProfile?: (profileId: string) => void;
   onRefreshQuota: () => void;
+  systemResources?: SystemResourcesSnapshot | null;
   wsConnected: boolean;
   themeId: string;
   themes?: ThemePalette[];
   onSelectTheme: (id: string) => void;
   archivedCount: number;
   showQuota?: boolean;
+  showResources?: boolean;
   showThemeButton?: boolean;
   showTimestamps?: boolean;
   onLogout?: () => void;
@@ -105,12 +109,14 @@ export const Sidebar = memo(function Sidebar({
   switchingProfile,
   onSwitchProfile,
   onRefreshQuota,
+  systemResources = null,
   wsConnected,
   themeId,
   themes: themesProp,
   onSelectTheme,
   archivedCount,
   showQuota = true,
+  showResources = true,
   showThemeButton = true,
   showTimestamps = true,
   onLogout,
@@ -524,6 +530,10 @@ export const Sidebar = memo(function Sidebar({
           onOpenSettings={handleQuotaOpenSettings}
           syncNonce={syncNonce}
         />
+      )}
+
+      {showResources && (
+        <SidebarResources resources={systemResources} connected={wsConnected} />
       )}
 
       <div className="sidebar-footer">

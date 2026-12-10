@@ -82,6 +82,7 @@ import {
 } from './services/web-search.js';
 import { ProfileRegistry, ProfileRegistryError } from './services/profile-registry.js';
 import { QuotaService } from './services/quota-service.js';
+import { SystemMetricsService } from './services/system-metrics.js';
 import {
   TelemetryService,
   generateInstallId,
@@ -800,7 +801,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     maybeWatchNativeSwarmForEvent(event);
     if (sockets.size === 0) return;
     const data = JSON.stringify(event);
-    const isEphemeral = event.type === 'session:usage';
+    const isEphemeral = event.type === 'session:usage' || event.type === 'system:resources';
     for (const ws of sockets) {
       if (ws.readyState !== WebSocket.OPEN) continue;
       if (ws.bufferedAmount > WS_TERMINATE_BUFFERED_BYTES) {
@@ -1529,6 +1530,15 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       await persistRuntimeSettings();
     },
   });
+  const systemMetricsService = new SystemMetricsService({
+    storagePath: config.defaultCwd || config.dataDir,
+    intervalMs: 2_000,
+    onSample: (resources) => {
+      if (sockets.size > 0) {
+        broadcast({ type: 'system:resources', resources });
+      }
+    },
+  });
   resolveSecretProjectId = async (sessionId, cwd) => {
     const sess = sessionManager.get(sessionId);
     if (sess?.workspaceId) return sess.workspaceId;
@@ -1661,6 +1671,12 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         if (pathname === '/api/runtime/quota' && method === 'GET') {
           const forceRefresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
           sendJson(res, 200, await quotaService.getQuota(forceRefresh));
+          return;
+        }
+
+        if (pathname === '/api/runtime/resources' && method === 'GET') {
+          const forceRefresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
+          await sendJson(res, 200, await systemMetricsService.getSnapshot(forceRefresh));
           return;
         }
 
@@ -3398,6 +3414,9 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
 
   const cleanupSocketResources = (ws: WebSocket): void => {
     sockets.delete(ws);
+    if (sockets.size === 0) {
+      systemMetricsService.stop();
+    }
     socketSessions.delete(ws);
     socketAlive.delete(ws);
     const ownedTerminals = socketTerminals.get(ws);
@@ -3505,6 +3524,22 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     } catch {
       // ignore
     }
+
+    systemMetricsService.start();
+    void systemMetricsService
+      .getSnapshot()
+      .then((resources) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'system:resources', resources } satisfies ServerEvent));
+          } catch {
+            // ignore
+          }
+        }
+      })
+      .catch(() => {
+        // ignore transient sampling errors
+      });
 
     ws.on('error', () => {
       clearAllTermBatches();
@@ -3618,6 +3653,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       }
       swarmBroadcastTimers.clear();
       nativeSwarmService.dispose();
+      systemMetricsService.dispose();
       telemetryService.dispose();
       updateService.dispose();
       authService.clearSessions();

@@ -34,6 +34,7 @@ import {
   type SkillDescriptor,
   type SteeredMessage,
   type SwarmSnapshot,
+  type SystemResourcesSnapshot,
   type ThinkingBlock,
   type TokenUsage,
   type ToolCallDetails,
@@ -513,6 +514,7 @@ export function App() {
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
   const [quota, setQuota] = useState<AccountQuotaSnapshot | null>(null);
   const [quotaLoading, setQuotaLoading] = useState(false);
+  const [systemResources, setSystemResources] = useState<SystemResourcesSnapshot | null>(null);
   const [switchingProfile, setSwitchingProfile] = useState(false);
   const [hasGeminiApiKey, setHasGeminiApiKey] = useState(false);
   const [authMethod, setAuthMethod] = useState<AntigravityAuthMethod>('oauth-personal');
@@ -1291,6 +1293,7 @@ export function App() {
 
     void refreshStats();
     void refreshQuota(false);
+    void api.getSystemResources().then(setSystemResources).catch(() => {});
     void refreshExtensions(initialCwd);
   }, [syncSummaryFromSession, refreshStats, refreshQuota, refreshExtensions]);
 
@@ -1515,6 +1518,9 @@ export function App() {
           break;
         case 'updates:status':
           setUpdatesStatus(evt.updates);
+          break;
+        case 'system:resources':
+          setSystemResources(evt.resources);
           break;
         case 'compaction:settings':
           setRuntime((prev) => (prev ? { ...prev, autoCompaction: evt.settings } : prev));
@@ -4256,12 +4262,14 @@ export function App() {
         onSwitchProfile={handleSwitchProfile}
         activeModelId={activeSession?.model}
         onRefreshQuota={handleRefreshQuota}
+        systemResources={systemResources}
         wsConnected={wsConnected}
         themeId={themeId}
         themes={allThemes}
         onSelectTheme={setThemeId}
         archivedCount={archivedSessions.length}
         showQuota={uiPrefs.showSidebarQuota}
+        showResources={uiPrefs.showSidebarResources}
         showThemeButton={uiPrefs.showSidebarThemeButton}
         showTimestamps={uiPrefs.showSidebarTimestamps}
         onLogout={authState.required ? handleLogoutClick : undefined}

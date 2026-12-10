@@ -37,6 +37,7 @@ import type {
   SwarmSnapshot,
   SwarmSource,
   SwarmWorkerDetail,
+  SystemResourcesSnapshot,
   TelemetrySettings,
   TelemetryStatus,
   ToolCallDetails,
@@ -108,6 +109,10 @@ export const api = {
   getQuota: (refresh = false) =>
     request<AccountQuotaSnapshot>(
       refresh ? '/api/runtime/quota?refresh=1' : '/api/runtime/quota',
+    ),
+  getSystemResources: (refresh = false) =>
+    request<SystemResourcesSnapshot>(
+      refresh ? '/api/runtime/resources?refresh=1' : '/api/runtime/resources',
     ),
   getUpdatesStatus: () => request<UpdatesStatus>('/api/runtime/updates'),
   checkForUpdates: () =>

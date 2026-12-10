@@ -2788,6 +2788,25 @@ export function SettingsModal({
 
                   <label className="settings-row">
                     <div className="settings-row-text">
+                      <div className="settings-row-label">System resource monitor</div>
+                      <div className="settings-row-help">
+                        Show live host CPU, RAM, and storage usage in the sidebar.
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        checked={uiPrefs.showSidebarResources}
+                        onChange={(e) =>
+                          onChangeUiPrefs({ showSidebarResources: e.target.checked })
+                        }
+                      />
+                    </div>
+                  </label>
+
+                  <label className="settings-row">
+                    <div className="settings-row-text">
                       <div className="settings-row-label">Session timestamps</div>
                       <div className="settings-row-help">
                         Show relative last-active times (e.g. 5m ago) on each session row.

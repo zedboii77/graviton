@@ -6,6 +6,7 @@ export interface UiPreferences {
   showContextUsage: boolean;
   showSideRail: boolean;
   showSidebarQuota: boolean;
+  showSidebarResources: boolean;
   showSidebarThemeButton: boolean;
   showSidebarTimestamps: boolean;
   autoExpandActivity: boolean;
@@ -19,6 +20,7 @@ export const DEFAULT_UI_PREFS: UiPreferences = {
   showContextUsage: true,
   showSideRail: true,
   showSidebarQuota: true,
+  showSidebarResources: true,
   showSidebarThemeButton: true,
   showSidebarTimestamps: true,
   autoExpandActivity: false,
@@ -51,6 +53,10 @@ export function loadUiPreferences(): UiPreferences {
         typeof parsed.showSidebarQuota === 'boolean'
           ? parsed.showSidebarQuota
           : DEFAULT_UI_PREFS.showSidebarQuota,
+      showSidebarResources:
+        typeof parsed.showSidebarResources === 'boolean'
+          ? parsed.showSidebarResources
+          : DEFAULT_UI_PREFS.showSidebarResources,
       showSidebarThemeButton:
         typeof parsed.showSidebarThemeButton === 'boolean'
           ? parsed.showSidebarThemeButton

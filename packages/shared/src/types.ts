@@ -1069,6 +1069,47 @@ export interface AccountQuotaSnapshot {
   error?: string;
 }
 
+export interface CpuUsageMetrics {
+  /** Overall CPU utilization percentage in [0, 100]. */
+  usagePercent: number;
+  /** Number of logical CPU cores. */
+  cores: number;
+  /** 1-minute load average on POSIX systems (omitted on Windows). */
+  loadAvg1m?: number;
+}
+
+export interface MemoryUsageMetrics {
+  /** Bytes currently in use (excluding reclaimable buffers/cache on Linux). */
+  usedBytes: number;
+  /** Total physical memory in bytes. */
+  totalBytes: number;
+  /** Available memory in bytes. */
+  availableBytes: number;
+  /** Utilization percentage in [0, 100]. */
+  usagePercent: number;
+}
+
+export interface StorageUsageMetrics {
+  /** Mount point or root path measured (e.g. "/" or "C:\\"). */
+  path: string;
+  /** Bytes currently used on the filesystem. */
+  usedBytes: number;
+  /** Total filesystem capacity in bytes. */
+  totalBytes: number;
+  /** Available bytes for non-privileged users. */
+  availableBytes: number;
+  /** Utilization percentage in [0, 100]. */
+  usagePercent: number;
+}
+
+export interface SystemResourcesSnapshot {
+  cpu: CpuUsageMetrics;
+  memory: MemoryUsageMetrics;
+  storage?: StorageUsageMetrics;
+  /** Timestamp (ms) when this snapshot was sampled. */
+  sampledAt: number;
+}
+
 export type ServerEvent =
   | { type: 'connected'; runtime: RuntimeStatus }
   | { type: 'session:updated'; session: Session }
@@ -1179,6 +1220,7 @@ export type ServerEvent =
   | { type: 'secret:updated'; request: PendingSecretRequest }
   | { type: 'secret:resolved'; sessionId: string; requestId: string }
   | { type: 'updates:status'; updates: UpdatesStatus }
+  | { type: 'system:resources'; resources: SystemResourcesSnapshot }
   | { type: 'compaction:settings'; settings: AutoCompactionSettings }
   | {
       type: 'compaction:notice';
