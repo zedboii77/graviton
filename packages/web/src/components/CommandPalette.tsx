@@ -14,6 +14,7 @@ import {
   Pencil,
   Plus,
   Search,
+  Server,
   Settings,
   StickyNote,
   Terminal,
@@ -25,6 +26,7 @@ import {
   type MessageSearchHit,
   type ModelDescriptor,
   type SessionSummary,
+  type SshHost,
   type ThemePalette,
   type WorkspaceProject,
 } from '@graviton/shared';
@@ -61,6 +63,9 @@ export interface CommandPaletteProps {
   onRenameSession?: () => void;
   onOpenShortcuts?: () => void;
   onOpenNotes?: () => void;
+  onOpenSshHosts?: () => void;
+  sshHosts?: SshHost[];
+  onMentionSshHost?: (host: SshHost) => void;
 }
 
 interface PaletteItem {
@@ -125,6 +130,9 @@ export function CommandPalette({
   onRenameSession,
   onOpenShortcuts,
   onOpenNotes,
+  onOpenSshHosts,
+  sshHosts = [],
+  onMentionSshHost,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -273,6 +281,25 @@ export function CommandPalette({
               icon: <StickyNote size={16} strokeWidth={1.75} />,
               onSelect: () => {
                 onOpenNotes();
+                onClose();
+              },
+            },
+          ]
+        : []),
+      ...(onOpenSshHosts
+        ? [
+            {
+              id: 'cmd-open-ssh',
+              group: 'Commands',
+              label: 'Open SSH VMs',
+              subtitle:
+                sshHosts.length > 0
+                  ? `${sshHosts.length} saved VM${sshHosts.length === 1 ? '' : 's'} — manage keys & credentials`
+                  : 'Manage VM SSH keys and credentials for agents',
+              keywords: 'ssh vm server host credential key bastion',
+              icon: <Server size={16} strokeWidth={1.75} />,
+              onSelect: () => {
+                onOpenSshHosts();
                 onClose();
               },
             },
@@ -475,8 +502,25 @@ export function CommandPalette({
       },
     }));
 
+    const sshItems: PaletteItem[] = onMentionSshHost
+      ? sshHosts.map((vm) => ({
+          id: `ssh-vm-${vm.id}`,
+          group: 'SSH VMs',
+          label: `@vm:${vm.name}`,
+          subtitle: `${vm.username}@${vm.host}${vm.port !== 22 ? `:${vm.port}` : ''}${vm.notes ? ` · ${vm.notes}` : ''}`,
+          keywords: `ssh vm server ${vm.name} ${vm.host} ${vm.username} ${(vm.tags ?? []).join(' ')}`,
+          badge: vm.authType === 'key_path' ? 'key' : vm.authType,
+          icon: <Server size={16} strokeWidth={1.75} />,
+          onSelect: () => {
+            onMentionSshHost(vm);
+            onClose();
+          },
+        }))
+      : [];
+
     return [
       ...commandItems,
+      ...sshItems,
       ...messageItems,
       ...pageItems,
       ...fileItems,
@@ -496,6 +540,8 @@ export function CommandPalette({
     onNewSession,
     onOpenFile,
     onOpenNotes,
+    onOpenSshHosts,
+    onMentionSshHost,
     onOpenSettings,
     onOpenShortcuts,
     onRenameSession,
@@ -503,6 +549,7 @@ export function CommandPalette({
     onSelectSession,
     onSelectTheme,
     sessions,
+    sshHosts,
     workspaceMap,
   ]);
 

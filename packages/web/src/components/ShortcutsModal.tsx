@@ -36,7 +36,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { label: 'Previous or next prompt', keys: [['↑'], ['↓']] },
       { label: 'Cycle execution mode (incl. Turbo)', keys: [['Shift', 'Tab']] },
       { label: 'Slash commands', keys: [['/']] },
-      { label: 'Mention a file', keys: [['@']] },
+      { label: 'Mention a file or SSH VM', keys: [['@']] },
     ],
   },
   {

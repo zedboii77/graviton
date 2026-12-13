@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  Server,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -44,6 +45,7 @@ import {
   type SecretAnswerPayload,
   type Session,
   type SkillDescriptor,
+  type SshHost,
 } from '@graviton/shared';
 import type { SettingsTab } from './SettingsModal';
 import { formatTokens } from '../lib/format';
@@ -69,6 +71,7 @@ export interface ComposerProps {
   onRemoveQuote: (id: string) => void;
   models: ModelDescriptor[];
   skills: SkillDescriptor[];
+  sshHosts?: SshHost[];
   onRefreshModels?: () => Promise<void> | void;
   onOpenSettings?: (tab?: SettingsTab) => void;
   onSearchFiles: (q: string) => Promise<string[]>;
@@ -243,6 +246,7 @@ export const Composer = memo(function Composer({
   onRemoveQuote,
   models,
   skills,
+  sshHosts = [],
   onRefreshModels,
   onOpenSettings,
   onSearchFiles,
@@ -543,6 +547,23 @@ export const Composer = memo(function Composer({
       .slice(0, 8);
   }, [draft, skills]);
 
+  // `@` VM SSH mentions (synchronous, supports `@<name>` and `@vm:<name>`)
+  const vmMentionMatches = useMemo(() => {
+    if (mentionQuery === null || sshHosts.length === 0) return [];
+    const raw = mentionQuery.toLowerCase();
+    const q = raw.startsWith('vm:') ? raw.slice(3) : raw;
+    return sshHosts
+      .filter(
+        (h) =>
+          !q ||
+          h.name.toLowerCase().includes(q) ||
+          h.host.toLowerCase().includes(q) ||
+          h.username.toLowerCase().includes(q) ||
+          (h.tags?.some((t) => t.toLowerCase().includes(q)) ?? false),
+      )
+      .slice(0, 6);
+  }, [mentionQuery, sshHosts]);
+
   // `@` file mentions (debounced ~120ms so fast typing doesn't spam HTTP)
   useEffect(() => {
     const match = draft.match(/(?:^|\s)@([^\s@]*)$/);
@@ -553,6 +574,10 @@ export const Composer = memo(function Composer({
     }
     const q = match[1] ?? '';
     setMentionQuery(q);
+    if (q.toLowerCase().startsWith('vm:')) {
+      setMentionMatches([]);
+      return;
+    }
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void onSearchFiles(q)
@@ -701,6 +726,16 @@ export const Composer = memo(function Composer({
       prev.replace(/(?:^|\s)@[^\s@]*$/, (m) => (m.startsWith(' ') ? ' ' : '')).trimStart(),
     );
     onAddAttachment(filePath);
+    setMentionQuery(null);
+    textareaRef.current?.focus();
+  };
+
+  const applyVmMention = (hostName: string) => {
+    updateDraft((prev) =>
+      prev.replace(/(?:^|\s)@[^\s@]*$/, (m) =>
+        m.startsWith(' ') ? ` @vm:${hostName} ` : `@vm:${hostName} `,
+      ),
+    );
     setMentionQuery(null);
     textareaRef.current?.focus();
   };
@@ -994,21 +1029,47 @@ export const Composer = memo(function Composer({
             </div>
           )}
 
-          {mentionQuery !== null && mentionMatches.length > 0 && (
-            <div className="composer-popover" role="listbox" aria-label="Workspace file mentions">
-              <div className="composer-popover-title">
-                <AtSign size={14} /> Files
-              </div>
-              {mentionMatches.map((filePath) => (
-                <button
-                  key={filePath}
-                  type="button"
-                  className="composer-popover-item"
-                  onClick={() => applyMention(filePath)}
-                >
-                  <span className="popover-cmd">{filePath}</span>
-                </button>
-              ))}
+          {mentionQuery !== null && (vmMentionMatches.length > 0 || mentionMatches.length > 0) && (
+            <div className="composer-popover" role="listbox" aria-label="Mentions">
+              {vmMentionMatches.length > 0 && (
+                <>
+                  <div className="composer-popover-title">
+                    <Server size={14} /> SSH VMs
+                  </div>
+                  {vmMentionMatches.map((vm) => (
+                    <button
+                      key={`vm-${vm.id}`}
+                      type="button"
+                      className="composer-popover-item"
+                      onClick={() => applyVmMention(vm.name)}
+                    >
+                      <span className="popover-cmd">@vm:{vm.name}</span>
+                      <span className="oc-badge">{vm.authType === 'key_path' ? 'key' : vm.authType}</span>
+                      <span className="popover-desc">
+                        {vm.username}@{vm.host}
+                        {vm.port !== 22 ? `:${vm.port}` : ''}
+                      </span>
+                    </button>
+                  ))}
+                </>
+              )}
+              {mentionMatches.length > 0 && (
+                <>
+                  <div className="composer-popover-title">
+                    <AtSign size={14} /> Files
+                  </div>
+                  {mentionMatches.map((filePath) => (
+                    <button
+                      key={filePath}
+                      type="button"
+                      className="composer-popover-item"
+                      onClick={() => applyMention(filePath)}
+                    >
+                      <span className="popover-cmd">{filePath}</span>
+                    </button>
+                  ))}
+                </>
+              )}
             </div>
           )}
 
@@ -1563,6 +1624,7 @@ export const Composer = memo(function Composer({
     prev.quotes === next.quotes &&
     prev.models === next.models &&
     prev.skills === next.skills &&
+    prev.sshHosts === next.sshHosts &&
     prev.pendingSecrets === next.pendingSecrets &&
     prev.chatWidth === next.chatWidth &&
     prev.onSend === next.onSend &&

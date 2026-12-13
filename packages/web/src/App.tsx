@@ -32,6 +32,7 @@ import {
   type SessionStatus,
   type SessionSummary,
   type SkillDescriptor,
+  type SshHost,
   type SteeredMessage,
   type SwarmSnapshot,
   type SystemResourcesSnapshot,
@@ -51,6 +52,7 @@ import {
   Network,
   NotebookPen,
   PieChart,
+  Server,
   Terminal,
   X,
 } from 'lucide-react';
@@ -95,6 +97,9 @@ const TerminalPanel = lazyWithRetry(() =>
 );
 const NotesPanel = lazyWithRetry(() =>
   import('./components/NotesPanel').then((m) => ({ default: m.NotesPanel })),
+);
+const SshHostsPanel = lazyWithRetry(() =>
+  import('./components/SshHostsPanel').then((m) => ({ default: m.SshHostsPanel })),
 );
 const SwarmBoardPanel = lazyWithRetry(() =>
   import('./components/SwarmBoardPanel').then((m) => ({ default: m.SwarmBoardPanel })),
@@ -233,6 +238,7 @@ const SURFACE_TABS: Array<{ id: ContextSurfaceId; icon: typeof PieChart }> = [
   { id: 'files', icon: FileCode2 },
   { id: 'terminal', icon: Terminal },
   { id: 'notes', icon: NotebookPen },
+  { id: 'ssh', icon: Server },
 ];
 
 const SURFACE_LABELS: Record<ContextSurfaceId, string> = {
@@ -241,11 +247,12 @@ const SURFACE_LABELS: Record<ContextSurfaceId, string> = {
   files: 'Files',
   terminal: 'Terminal',
   notes: 'Notes',
+  ssh: 'SSH VMs',
 };
 
 const PANEL_OPEN_KEY = 'graviton-panel-open';
 const PANEL_SURFACE_KEY = 'graviton-panel-surface';
-const SURFACE_IDS: ContextSurfaceId[] = ['context', 'swarm', 'files', 'terminal', 'notes'];
+const SURFACE_IDS: ContextSurfaceId[] = ['context', 'swarm', 'files', 'terminal', 'notes', 'ssh'];
 
 function readStored(key: string): string | null {
   try {
@@ -552,6 +559,8 @@ export function App() {
   const [statsLoading, setStatsLoading] = useState(false);
   const [skills, setSkills] = useState<SkillDescriptor[]>([]);
   const [mcpServers, setMcpServers] = useState<McpServerDescriptor[]>([]);
+  const [sshHosts, setSshHosts] = useState<SshHost[]>([]);
+  const [sshHostsLoading, setSshHostsLoading] = useState(false);
 
   // Interactive Swarm Board (side panel surface)
   const [swarmBySession, setSwarmBySession] = useState<Record<string, SwarmSnapshot>>({});
@@ -1346,6 +1355,30 @@ export function App() {
     };
   }, [activeWorkspaceId]);
 
+  // Load saved SSH VM hosts on auth & resume so Composer `@` mentions and the SSH rail badge stay fresh
+  useEffect(() => {
+    if (!authState.authed) {
+      setSshHosts([]);
+      return;
+    }
+    let cancelled = false;
+    setSshHostsLoading(true);
+    void api
+      .listSshHosts()
+      .then((list) => {
+        if (!cancelled) setSshHosts(list);
+      })
+      .catch(() => {
+        /* ignore transient load errors */
+      })
+      .finally(() => {
+        if (!cancelled) setSshHostsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authState.authed, resumeSyncNonce]);
+
   // Load workspace notes whenever activeWorkspaceId changes or the Notes panel is opened
   const notesPanelOpen = rightSurface === 'notes';
   useEffect(() => {
@@ -1919,6 +1952,10 @@ export function App() {
         }
         case 'secret:resolved': {
           setPendingSecrets((prev) => prev.filter((r) => r.id !== evt.requestId));
+          break;
+        }
+        case 'ssh:hosts': {
+          setSshHosts(evt.hosts);
           break;
         }
         case 'turn:delta': {
@@ -4166,6 +4203,34 @@ export function App() {
     [handleAddQuote, pushToast],
   );
 
+  const handleMentionSshHost = useCallback(
+    (host: SshHost) => {
+      setActivePage('chat');
+      setRightExpanded(false);
+      if (isMobile) setRightSurface(null);
+      setExternalDraft({
+        text: `@vm:${host.name} `,
+        mode: 'append',
+        nonce: externalDraftNonceRef.current++,
+      });
+    },
+    [isMobile],
+  );
+
+  const handleConnectSshHost = useCallback(
+    (host: SshHost) => {
+      setActivePage('chat');
+      setRightExpanded(false);
+      if (isMobile) setRightSurface(null);
+      setExternalDraft({
+        text: `Connect to ${host.name} `,
+        mode: 'append',
+        nonce: externalDraftNonceRef.current++,
+      });
+    },
+    [isMobile],
+  );
+
   if (!authState.checked) {
     return (
       <main className="auth-screen">
@@ -4342,6 +4407,7 @@ export function App() {
                     onRemoveQuote={handleRemoveQuote}
                     models={models}
                     skills={skills}
+                    sshHosts={sshHosts}
                     onRefreshModels={handleRefreshModels}
                     onOpenSettings={handleOpenSettings}
                     onSearchFiles={handleSearchFiles}
@@ -4574,6 +4640,19 @@ export function App() {
                         />
                       </Suspense>
                     )}
+
+                    {rightSurface === 'ssh' && (
+                      <Suspense fallback={null}>
+                        <SshHostsPanel
+                          hosts={sshHosts}
+                          loading={sshHostsLoading}
+                          onHostsChange={setSshHosts}
+                          onMentionHost={handleMentionSshHost}
+                          onConnectHost={handleConnectSshHost}
+                          onNotify={pushToast}
+                        />
+                      </Suspense>
+                    )}
                   </ErrorBoundary>
                 </div>
               </section>
@@ -4591,6 +4670,7 @@ export function App() {
               hasSwarmActivity={hasSwarmActivity}
               contextUsedPct={railContext.pct}
               contextLive={railContext.live}
+              sshHostCount={sshHosts.length}
             />
           )}
         </div>
@@ -4639,6 +4719,12 @@ export function App() {
                 setActivePage('chat');
                 setRightSurface('notes');
               }}
+              onOpenSshHosts={() => {
+                setActivePage('chat');
+                setRightSurface('ssh');
+              }}
+              sshHosts={sshHosts}
+              onMentionSshHost={handleMentionSshHost}
             />
           </Suspense>
         </ErrorBoundary>

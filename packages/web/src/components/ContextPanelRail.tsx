@@ -5,10 +5,11 @@ import {
   Keyboard,
   Network,
   PieChart,
+  Server,
   Terminal,
 } from 'lucide-react';
 
-export type ContextSurfaceId = 'context' | 'swarm' | 'files' | 'terminal' | 'notes';
+export type ContextSurfaceId = 'context' | 'swarm' | 'files' | 'terminal' | 'notes' | 'ssh';
 
 export interface ContextPanelRailProps {
   activeSurface: ContextSurfaceId | null;
@@ -23,6 +24,8 @@ export interface ContextPanelRailProps {
   contextUsedPct?: number;
   /** True while a turn is running, so the context badge reads as live. */
   contextLive?: boolean;
+  /** Number of saved VM SSH hosts. */
+  sshHostCount?: number;
 }
 
 function ContextBadge({ pct, live }: { pct: number; live: boolean }) {
@@ -66,6 +69,7 @@ export const ContextPanelRail = memo(function ContextPanelRail({
   hasSwarmActivity = false,
   contextUsedPct = 0,
   contextLive = false,
+  sshHostCount = 0,
 }: ContextPanelRailProps) {
   const btn = (
     id: ContextSurfaceId,
@@ -110,6 +114,11 @@ export const ContextPanelRail = memo(function ContextPanelRail({
         {btn('files', 'Files', <FileCode2 size={16} strokeWidth={1.75} />)}
         {btn('terminal', 'Terminal', <Terminal size={16} strokeWidth={1.75} />)}
         {btn('notes', 'Notes', <BookMarked size={16} strokeWidth={1.75} />)}
+        {btn(
+          'ssh',
+          sshHostCount > 0 ? `SSH VMs (${sshHostCount})` : 'SSH VMs',
+          <Server size={16} strokeWidth={1.75} />,
+        )}
       </div>
 
       <div className="oc-rail-spacer" />

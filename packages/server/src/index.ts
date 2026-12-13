@@ -27,6 +27,7 @@ import {
   type SecretAnswerPayload,
   type ServerEvent,
   type Session,
+  type SshHostInput,
   type SubagentBridgeConfig,
   type SubagentWorkspaceMode,
   type SwarmActionResult,
@@ -107,6 +108,11 @@ import {
   SecretService,
   SecretServiceError,
 } from './services/secret-service.js';
+import {
+  SshHostError,
+  SshHostService,
+  SshMcpBridge,
+} from './services/ssh-host-service.js';
 import {
   SubagentBridgeError,
   SubagentBridgeService,
@@ -247,6 +253,8 @@ export interface GravitonServer {
   port: number;
   host: string;
   secretBridge: SecretMcpBridge;
+  sshHostService: SshHostService;
+  sshBridge: SshMcpBridge;
   subagentBridge: SubagentMcpBridge;
   subagentService: SubagentBridgeService;
   nativeSwarmService: NativeSwarmService;
@@ -958,6 +966,14 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   const secretBridge = new SecretMcpBridge(secretService);
   await secretBridge.start();
 
+  const sshHostService = new SshHostService({
+    dataDir: config.dataDir,
+    emit: broadcast,
+    userHome: config.userHome,
+  });
+  const sshBridge = new SshMcpBridge(sshHostService);
+  await sshBridge.start();
+
   let sessionManagerRef: SessionManager | undefined;
   let driver!: CliDriver;
   const getDriver = (): CliDriver => driver;
@@ -1303,10 +1319,11 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       },
       getSessionMcpServers: (sessionId, cwd) => {
         const searchSpec = getSearchMcpServerSpec(sessionId, cwd);
+        const sshSpec = sshBridge.getMcpServerSpec(sessionId, cwd);
         // Recursion guard: custom worker slots (`sub:...`) never receive graviton-subagents (or parent-bound secret cards),
-        // but they do receive Graviton's built-in ripgrep search server.
-        if (isSubagentSlotId(sessionId)) return [searchSpec];
-        const specs = [searchSpec, secretBridge.getMcpServerSpec(sessionId, cwd)];
+        // but they do receive Graviton's built-in ripgrep search and SSH host servers.
+        if (isSubagentSlotId(sessionId)) return [searchSpec, sshSpec];
+        const specs = [searchSpec, sshSpec, secretBridge.getMcpServerSpec(sessionId, cwd)];
         if (subagentService.isAvailableForSession(sessionId)) {
           specs.push(subagentBridge.getMcpServerSpec(sessionId, cwd));
         }
@@ -1470,6 +1487,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     getWorkspaceNote: async (workspaceId) => (await notesService.getNote(workspaceId)).content,
     getSubagentGuidance: (session) => subagentService.getCoordinatorGuidance(session.id),
     getSearchGuidance: () => getSearchToolGuidance(),
+    getSshGuidance: () => sshHostService.formatHostsForSystemPrompt(),
     onModeChanged: async (session, prevMode, nextMode) => {
       await syncTurboCliSettings(session, prevMode, nextMode);
       await subagentService.updateParentMode(session.id, nextMode);
@@ -2416,6 +2434,44 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           return;
         }
 
+        // ---- SSH Hosts (VM Credential Manager) ----
+        if (pathname === '/api/ssh-hosts' && method === 'GET') {
+          await sendJson(res, 200, await sshHostService.list());
+          return;
+        }
+
+        if (pathname === '/api/ssh-hosts' && method === 'POST') {
+          const body = await readJsonBody<SshHostInput>(req, { maxBytes: 256 * 1024 });
+          await sendJson(res, 201, await sshHostService.create(body));
+          return;
+        }
+
+        if (pathname === '/api/ssh-hosts/discover-config' && method === 'GET') {
+          await sendJson(res, 200, await sshHostService.discoverFromSshConfig());
+          return;
+        }
+
+        const sshHostTestMatch = pathname.match(/^\/api\/ssh-hosts\/([^/]+)\/test$/);
+        if (sshHostTestMatch && method === 'POST') {
+          const id = decodeURIComponent(sshHostTestMatch[1]!);
+          await sendJson(res, 200, await sshHostService.testHost(id));
+          return;
+        }
+
+        const sshHostMatch = pathname.match(/^\/api\/ssh-hosts\/([^/]+)$/);
+        if (sshHostMatch) {
+          const id = decodeURIComponent(sshHostMatch[1]!);
+          if (method === 'PUT') {
+            const body = await readJsonBody<SshHostInput>(req, { maxBytes: 256 * 1024 });
+            await sendJson(res, 200, await sshHostService.update(id, body));
+            return;
+          }
+          if (method === 'DELETE') {
+            await sendJson(res, 200, await sshHostService.delete(id));
+            return;
+          }
+        }
+
         // ---- Sessions ----
         if (pathname === '/api/sessions' && method === 'GET') {
           const workspaceId = url.searchParams.get('workspaceId') || undefined;
@@ -3277,6 +3333,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         await sendJson(res, err.statusCode, { error: err.message });
         return;
       }
+      if (err instanceof SshHostError) {
+        await sendJson(res, err.statusCode, { error: err.message });
+        return;
+      }
       if (err instanceof SubagentBridgeError) {
         await sendJson(res, err.statusCode, { error: err.message });
         return;
@@ -3642,6 +3702,8 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     port: actualPort,
     host: config.host,
     secretBridge,
+    sshHostService,
+    sshBridge,
     subagentBridge,
     subagentService,
     nativeSwarmService,
@@ -3661,6 +3723,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       await subagentBridge.close();
       secretService.dispose();
       await secretBridge.close();
+      await sshBridge.close();
       terminalService.dispose();
       await googleSignIn.dispose();
       await driver.dispose();

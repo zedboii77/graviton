@@ -1219,6 +1219,7 @@ export type ServerEvent =
   | { type: 'secret:requested'; request: PendingSecretRequest }
   | { type: 'secret:updated'; request: PendingSecretRequest }
   | { type: 'secret:resolved'; sessionId: string; requestId: string }
+  | { type: 'ssh:hosts'; hosts: SshHost[] }
   | { type: 'updates:status'; updates: UpdatesStatus }
   | { type: 'system:resources'; resources: SystemResourcesSnapshot }
   | { type: 'compaction:settings'; settings: AutoCompactionSettings }
@@ -1342,4 +1343,84 @@ export interface GoogleSignInStatus {
   startedAt?: number;
   /** Milliseconds until the flow times out, when active. */
   expiresInMs?: number;
+}
+
+export type SshAuthType = 'key' | 'key_path' | 'password' | 'agent';
+export type SshStrictHostKeyChecking = 'accept-new' | 'yes' | 'no';
+
+/**
+ * Public (non-secret) descriptor for a saved VM SSH connection.
+ * Raw private keys, passphrases, and passwords remain server-side in 0600 storage.
+ */
+export interface SshHost {
+  id: string;
+  /** Short unique alias used in `@vm:<name>` mentions and natural prompts (e.g. "connect to prod-api"). */
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authType: SshAuthType;
+  /** Server-local path to a private key file when `authType === 'key_path'`. */
+  keyPath?: string;
+  hasPrivateKey: boolean;
+  hasPassword: boolean;
+  hasPassphrase: boolean;
+  /** Optional ProxyJump target (another saved VM name or `user@host[:port]`). */
+  jumpHost?: string;
+  /** Optional default remote working directory when running commands. */
+  defaultDir?: string;
+  /** Optional short labels (e.g. `prod`, `gpu`, `docker`). */
+  tags?: string[];
+  /** Non-secret notes shared with agents (OS, services, sudo conventions, etc.). */
+  notes?: string;
+  strictHostKeyChecking: SshStrictHostKeyChecking;
+  createdAt: number;
+  updatedAt: number;
+  lastTestedAt?: number;
+  lastTestOk?: boolean;
+  lastTestLatencyMs?: number;
+  lastTestError?: string;
+}
+
+export interface SshHostInput {
+  name: string;
+  host: string;
+  port?: number;
+  username: string;
+  authType: SshAuthType;
+  /** Pasted/imported PEM or OpenSSH private key content (when `authType === 'key'`). Omit on update to keep existing. */
+  privateKey?: string;
+  /** Path to an existing key file on the Graviton host (when `authType === 'key_path'`). */
+  keyPath?: string;
+  /** SSH login password (when `authType === 'password'`). Omit on update to keep existing. */
+  password?: string;
+  /** Optional passphrase for an encrypted private key. Omit on update to keep existing. */
+  passphrase?: string;
+  /** Set true on update to remove a stored key passphrase. */
+  clearPassphrase?: boolean;
+  jumpHost?: string;
+  defaultDir?: string;
+  tags?: string[];
+  notes?: string;
+  strictHostKeyChecking?: SshStrictHostKeyChecking;
+}
+
+export interface SshHostTestResult {
+  ok: boolean;
+  latencyMs: number;
+  output?: string;
+  error?: string;
+  testedAt: number;
+  host: SshHost;
+}
+
+export interface SshConfigImportCandidate {
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authType: 'key_path' | 'agent';
+  keyPath?: string;
+  jumpHost?: string;
+  alreadyExists: boolean;
 }

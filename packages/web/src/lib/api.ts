@@ -27,6 +27,10 @@ import type {
   SessionAutoCompactionOverride,
   SessionSummary,
   SkillDescriptor,
+  SshConfigImportCandidate,
+  SshHost,
+  SshHostInput,
+  SshHostTestResult,
   SubagentActivity,
   SubagentBoardEntry,
   SubagentBridgeConfig,
@@ -616,6 +620,29 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ workspaceId, content }),
     }),
+
+  // SSH Hosts (VM Credential Manager)
+  listSshHosts: () => request<SshHost[]>('/api/ssh-hosts'),
+  createSshHost: (input: SshHostInput) =>
+    request<SshHost>('/api/ssh-hosts', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateSshHost: (id: string, input: SshHostInput) =>
+    request<SshHost>(`/api/ssh-hosts/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  deleteSshHost: (id: string) =>
+    request<{ deleted: true; id: string }>(`/api/ssh-hosts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testSshHost: (id: string) =>
+    request<SshHostTestResult>(`/api/ssh-hosts/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  discoverSshConfig: () => request<SshConfigImportCandidate[]>('/api/ssh-hosts/discover-config'),
 
   // Files
   getFileTree: (cwd: string) =>

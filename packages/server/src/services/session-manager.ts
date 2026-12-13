@@ -429,6 +429,7 @@ export interface SessionManagerOptions {
   getWorkspaceNote?: (workspaceId: string) => Promise<string | undefined> | string | undefined;
   getSubagentGuidance?: (session: Session) => string | undefined;
   getSearchGuidance?: (session: Session) => string | undefined;
+  getSshGuidance?: (session: Session) => Promise<string | undefined> | string | undefined;
   onModeChanged?: (
     session: Session,
     prevMode: ExecutionMode,
@@ -3138,6 +3139,16 @@ export class SessionManager {
     const searchGuidance = this.options?.getSearchGuidance?.(session);
     if (searchGuidance) {
       systemPromptParts.push(searchGuidance);
+    }
+    if (this.options?.getSshGuidance) {
+      try {
+        const sshGuidance = await this.options.getSshGuidance(session);
+        if (sshGuidance) {
+          systemPromptParts.push(sshGuidance);
+        }
+      } catch {
+        // Non-fatal: never block a prompt turn if reading SSH hosts fails
+      }
     }
     const pendingHandoff = this.pendingHandoffBySession.get(session.id);
     if (pendingHandoff) {
