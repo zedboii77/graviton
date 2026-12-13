@@ -84,7 +84,10 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     if (res.status === 401 && !url.startsWith('/api/auth/login')) {
       notifyUnauthorized();
     }
-    let msg = `HTTP ${res.status}`;
+    let msg =
+      res.status === 413
+        ? 'Request too large (HTTP 413). Try smaller or fewer attachments.'
+        : `HTTP ${res.status}`;
     try {
       const data = (await res.json()) as { error?: string };
       if (data.error) msg = data.error;

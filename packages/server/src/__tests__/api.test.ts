@@ -1002,4 +1002,108 @@ describe('Server performance optimizations', () => {
       await rm(tmpStatic, { recursive: true, force: true });
     }
   });
+
+  it('accepts multi-MB image prompts up to 25 MiB and cleanly rejects >25 MiB with 413 + Connection: close', async () => {
+    const tmpWorkspace = await mkdtemp(path.join(os.tmpdir(), 'gc-large-img-ws-'));
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'gc-large-img-data-'));
+    const tmpStatic = await mkdtemp(path.join(os.tmpdir(), 'gc-large-img-dist-'));
+    const fakeAgy = await createFakeAgy(tmpData);
+    const srv = await startServer({
+      port: 0,
+      host: '127.0.0.1',
+      defaultCwd: tmpWorkspace,
+      dataDir: tmpData,
+      staticDir: tmpStatic,
+      agyBin: fakeAgy,
+      userHome: tmpData,
+    });
+
+    const base = `http://127.0.0.1:${srv.port}`;
+    const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+
+      const createRes = await fetch(`${base}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cwd: tmpWorkspace }),
+      });
+      assert.equal(createRes.status, 201);
+      const session = (await createRes.json()) as Session;
+
+      // 1. Oversized prompt (> 25 MiB declared Content-Length) returns 413 cleanly with Connection: close
+      const httpMod = await import('node:http');
+      const rejectRes = await new Promise<{ status: number; connection: string; body: string }>(
+        (resolve, reject) => {
+          const req = httpMod.request(
+            {
+              host: '127.0.0.1',
+              port: srv.port,
+              path: `/api/sessions/${session.id}/prompt`,
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': String(26 * 1024 * 1024),
+              },
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on('data', (c: Buffer) => chunks.push(c));
+              res.on('end', () => {
+                resolve({
+                  status: res.statusCode ?? 0,
+                  connection: String(res.headers.connection ?? ''),
+                  body: Buffer.concat(chunks).toString('utf8'),
+                });
+              });
+            },
+          );
+          req.on('error', reject);
+          req.write('{"prompt":"oversized"}');
+        },
+      );
+      assert.equal(rejectRes.status, 413);
+      assert.equal(rejectRes.connection.toLowerCase(), 'close');
+      const rejectJson = JSON.parse(rejectRes.body) as { error?: string };
+      assert.match(rejectJson.error ?? '', /Request body too large \(max 25 MB\)/);
+
+      // Session must still be clean/empty after rejected 413
+      const after413Res = await fetch(`${base}/api/sessions/${session.id}`);
+      const after413 = (await after413Res.json()) as Session;
+      assert.equal(after413.numTurns, 0);
+
+      // 2. An 11 MiB image prompt (> old 10 MiB default cap, < 25 MiB prompt cap) succeeds
+      //    and keeps the WebSocket open.
+      const largeBase64 = 'A'.repeat(11 * 1024 * 1024);
+      const promptRes = await fetch(`${base}/api/sessions/${session.id}/prompt?compact=1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: 'Inspect large screenshot',
+          images: [
+            {
+              id: 'img-large',
+              name: '4k.jpg',
+              mimeType: 'image/jpeg',
+              dataBase64: largeBase64,
+            },
+          ],
+        }),
+      });
+      assert.equal(promptRes.status, 200);
+      const sent = (await promptRes.json()) as Session;
+      assert.equal(sent.numTurns, 1);
+      assert.equal(sent.turns[0]?.images?.[0]?.name, '4k.jpg');
+      assert.equal(ws.readyState, WebSocket.OPEN);
+    } finally {
+      if (ws.readyState === WebSocket.OPEN) ws.close();
+      await srv.close();
+      await rm(tmpWorkspace, { recursive: true, force: true });
+      await rm(tmpData, { recursive: true, force: true });
+      await rm(tmpStatic, { recursive: true, force: true });
+    }
+  });
 });

@@ -131,7 +131,7 @@ const STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const STATIC_CACHE_MAX_ENTRY_BYTES = 2 * 1024 * 1024;
 const WS_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024;
 const WS_DROP_EPHEMERAL_BUFFERED_BYTES = 1 * 1024 * 1024;
-const WS_TERMINATE_BUFFERED_BYTES = 8 * 1024 * 1024;
+const WS_TERMINATE_BUFFERED_BYTES = 32 * 1024 * 1024;
 const TERMINAL_BATCH_MS = 24;
 
 interface StaticAssetCacheEntry {
@@ -164,7 +164,16 @@ function acceptsGzip(req: IncomingMessage): boolean {
 }
 
 const DEFAULT_MAX_JSON_BYTES = 10 * 1024 * 1024;
+const PROMPT_MAX_JSON_BYTES = 25 * 1024 * 1024;
 const LOGIN_MAX_JSON_BYTES = 4 * 1024;
+
+function formatBodyTooLargeError(maxBytes: number): string {
+  if (maxBytes >= 1024 * 1024) {
+    const mb = Math.round(maxBytes / (1024 * 1024));
+    return `Request body too large (max ${mb} MB). Try attaching smaller or fewer images.`;
+  }
+  return 'Request body too large';
+}
 
 class HttpError extends Error {
   constructor(
@@ -187,7 +196,7 @@ async function readJsonBody<T>(
   }
   const declaredLen = Number(req.headers['content-length']);
   if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-    throw new HttpError(413, 'Request body too large');
+    throw new HttpError(413, formatBodyTooLargeError(maxBytes));
   }
 
   const chunks: Buffer[] = [];
@@ -196,7 +205,7 @@ async function readJsonBody<T>(
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
-      throw new HttpError(413, 'Request body too large');
+      throw new HttpError(413, formatBodyTooLargeError(maxBytes));
     }
     chunks.push(buf);
   }
@@ -224,6 +233,12 @@ async function sendJsonResponse(
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
   };
+  // When rejecting before the request body finishes (e.g. HTTP 413), close the keep-alive
+  // connection cleanly so reverse proxies and browsers receive the error immediately.
+  if (status === 413 || (status >= 400 && !req.complete)) {
+    headers['Connection'] = 'close';
+    res.shouldKeepAlive = false;
+  }
   if (body.length > GZIP_MIN_BYTES) {
     headers['Vary'] = 'Accept-Encoding';
     if (acceptsGzip(req)) {
@@ -242,6 +257,7 @@ async function sendJsonResponse(
     }
   }
   if (!res.writableEnded) {
+    headers['Content-Length'] = String(body.length);
     res.writeHead(status, headers);
     res.end(body);
   }
@@ -2586,7 +2602,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             attachments?: string[];
             images?: ImageAttachment[];
             quotes?: QuoteContext[];
-          }>(req);
+          }>(req, { maxBytes: PROMPT_MAX_JSON_BYTES });
           const updated = await sessionManager.enqueuePrompt(
             sessionId,
             body.prompt,
@@ -2611,16 +2627,16 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         const steerMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/steer$/);
         if (steerMatch && method === 'POST') {
           const sessionId = decodeURIComponent(steerMatch[1]);
-          const existing = sessionManager.get(sessionId);
-          if (!existing || existing.status === 'idle' || existing.status === 'error') {
-            secretService.cancelSession(sessionId);
-          }
           const body = await readJsonBody<{
             prompt: string;
             attachments?: string[];
             images?: ImageAttachment[];
             quotes?: QuoteContext[];
-          }>(req);
+          }>(req, { maxBytes: PROMPT_MAX_JSON_BYTES });
+          const existing = sessionManager.get(sessionId);
+          if (!existing || existing.status === 'idle' || existing.status === 'error') {
+            secretService.cancelSession(sessionId);
+          }
           const updated = await sessionManager.steerPrompt(
             sessionId,
             body.prompt,
@@ -2635,13 +2651,13 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         const promptMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/prompt$/);
         if (promptMatch && method === 'POST') {
           const sessionId = decodeURIComponent(promptMatch[1]);
-          secretService.cancelSession(sessionId);
           const body = await readJsonBody<{
             prompt: string;
             attachments?: string[];
             images?: ImageAttachment[];
             quotes?: QuoteContext[];
-          }>(req);
+          }>(req, { maxBytes: PROMPT_MAX_JSON_BYTES });
+          secretService.cancelSession(sessionId);
           const updated = await sessionManager.sendPrompt(
             sessionId,
             body.prompt,

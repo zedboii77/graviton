@@ -51,15 +51,25 @@ import type { SettingsTab } from './SettingsModal';
 import { formatTokens } from '../lib/format';
 import { FileTypeIcon } from '../lib/file-icons';
 import { draftKeyForSession, getComposerDraft, setComposerDraft } from '../lib/composer-drafts';
+import { formatByteSize, prepareImageAttachment } from '../lib/image-attachment';
 import { ElicitationCard } from './ElicitationCard';
 import { SecretRequestCard } from './SecretRequestCard';
 import { ModelIcon } from './ModelIcon';
 
+export interface ExternalDraftPayload {
+  text: string;
+  mode: 'replace' | 'append';
+  nonce: number;
+  targetDraftKey?: string;
+  onlyIfEmpty?: boolean;
+}
+
 export interface ComposerProps {
   session: Session | null;
   runtime?: RuntimeStatus | null;
-  externalDraft?: { text: string; mode: 'replace' | 'append'; nonce: number } | null;
+  externalDraft?: ExternalDraftPayload | null;
   onConsumeExternalDraft?: () => void;
+  onNotify?: (text: string, kind?: 'info' | 'success' | 'warning' | 'error') => void;
   attachments: string[];
   onAddAttachment: (path: string) => void;
   onRemoveAttachment: (path: string) => void;
@@ -206,35 +216,12 @@ async function readFileAsQuoteAttachment(file: File): Promise<QuoteContext | nul
   }
 }
 
-function readFileAsImageAttachment(file: File): Promise<ImageAttachment | null> {
-  if (!file.type.startsWith('image/')) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result ?? '');
-      const commaIdx = dataUrl.indexOf(',');
-      const dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
-      if (!dataBase64) {
-        resolve(null);
-        return;
-      }
-      resolve({
-        id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        name: file.name || 'pasted-image.png',
-        mimeType: file.type,
-        dataBase64,
-      });
-    };
-    reader.onerror = () => resolve(null);
-    reader.readAsDataURL(file);
-  });
-}
-
 export const Composer = memo(function Composer({
   session,
   runtime,
   externalDraft,
   onConsumeExternalDraft,
+  onNotify,
   attachments,
   onAddAttachment,
   onRemoveAttachment,
@@ -266,6 +253,8 @@ export const Composer = memo(function Composer({
   const draftKey = draftKeyForSession(session?.id);
   const draftKeyRef = useRef(draftKey);
   draftKeyRef.current = draftKey;
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
   const [draft, setDraft] = useState(() => getComposerDraft(draftKey));
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -358,20 +347,26 @@ export const Composer = memo(function Composer({
     if (!externalDraft) return;
     if (lastExternalNonceRef.current === externalDraft.nonce) return;
     lastExternalNonceRef.current = externalDraft.nonce;
-    updateDraft((prev) =>
-      externalDraft.mode === 'replace'
-        ? externalDraft.text
-        : `${prev ? `${prev}${/\s$/.test(prev) ? '' : ' '}` : ''}${externalDraft.text}`,
-    );
-    setHistoryIdx(-1);
+    const matchesTarget =
+      !externalDraft.targetDraftKey || externalDraft.targetDraftKey === draftKeyRef.current;
+    const blockedByExisting =
+      Boolean(externalDraft.onlyIfEmpty) && draftRef.current.trim().length > 0;
+    if (matchesTarget && !blockedByExisting) {
+      updateDraft((prev) =>
+        externalDraft.mode === 'replace'
+          ? externalDraft.text
+          : `${prev ? `${prev}${/\s$/.test(prev) ? '' : ' '}` : ''}${externalDraft.text}`,
+      );
+      setHistoryIdx(-1);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      });
+    }
     onConsumeExternalDraft?.();
-    window.requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (!el) return;
-      el.focus();
-      const len = el.value.length;
-      el.setSelectionRange(len, len);
-    });
   }, [externalDraft, onConsumeExternalDraft]);
 
   useEffect(() => {
@@ -451,7 +446,10 @@ export const Composer = memo(function Composer({
     if (!hasPayload) return;
     const text = draft;
     recordPromptHistory(text);
-    updateDraft('');
+    // Clear the visible textarea immediately; App stashes the draft in localStorage
+    // until the server accepts the request so failed sends or mid-upload refreshes recover cleanly.
+    draftRef.current = '';
+    setDraft('');
     setMentionQuery(null);
     setMentionMatches([]);
     if (isRunning) {
@@ -741,11 +739,27 @@ export const Composer = memo(function Composer({
   };
 
   const handleFilesAdded = async (files: FileList | File[]) => {
+    const runningImages = [...imagesRef.current];
     for (const file of Array.from(files)) {
       if (file.type.startsWith('image/')) {
-        const img = await readFileAsImageAttachment(file);
-        if (img) onAddImage(img);
+        const res = await prepareImageAttachment(file, runningImages);
+        if (res.error) {
+          onNotify?.(res.error, 'error');
+        } else if (res.attachment) {
+          runningImages.push(res.attachment);
+          onAddImage(res.attachment);
+          if (res.notice) {
+            onNotify?.(res.notice, 'info');
+          }
+        }
       } else if (isTextOrMarkdownFile(file)) {
+        if (file.size > MAX_TEXT_ATTACHMENT_BYTES) {
+          onNotify?.(
+            `"${file.name || 'file'}" is too large (${formatByteSize(file.size)}). Max text attachment size is ${formatByteSize(MAX_TEXT_ATTACHMENT_BYTES)}.`,
+            'error',
+          );
+          continue;
+        }
         const doc = await readFileAsQuoteAttachment(file);
         if (doc) onAddQuote(doc);
       }
@@ -1646,6 +1660,7 @@ export const Composer = memo(function Composer({
     prev.onRemoveImage === next.onRemoveImage &&
     prev.onAddQuote === next.onAddQuote &&
     prev.onRemoveQuote === next.onRemoveQuote &&
-    prev.onConsumeExternalDraft === next.onConsumeExternalDraft
+    prev.onConsumeExternalDraft === next.onConsumeExternalDraft &&
+    prev.onNotify === next.onNotify
   );
 });

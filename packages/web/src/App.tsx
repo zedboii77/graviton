@@ -58,7 +58,18 @@ import {
 } from 'lucide-react';
 import { api, HarnessSocket, subscribeUnauthorized } from './lib/api';
 import { useAppResume } from './lib/page-lifecycle';
-import { clearComposerDraft, draftKeyForSession, getComposerDraft } from './lib/composer-drafts';
+import {
+  clearComposerDraft,
+  clearInFlightDrafts,
+  commitInFlightDraft,
+  consumeRecoveredInFlightDraftIfMatches,
+  draftKeyForSession,
+  getComposerDraft,
+  hasInFlightDraft,
+  moveInFlightDraft,
+  restoreInFlightDraft,
+  stashInFlightDraft,
+} from './lib/composer-drafts';
 import { clearTimelineSessionState } from './lib/timeline-ui-state';
 import {
   applyThemePalette,
@@ -80,7 +91,7 @@ import { Sidebar, type ActivePage } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { ContextPanelRail, type ContextSurfaceId } from './components/ContextPanelRail';
 import { ChatTimeline } from './components/ChatTimeline';
-import { Composer } from './components/Composer';
+import { Composer, type ExternalDraftPayload } from './components/Composer';
 import { ContextInspector } from './components/ContextInspector';
 import { RuntimeNotice } from './components/RuntimeNotice';
 import { Logo } from './components/Logo';
@@ -469,6 +480,32 @@ function trimTerminalLines(
   return result;
 }
 
+const ACTIVE_SESSION_STORAGE_KEY = 'graviton-active-session-id';
+
+function safeSessionStorageGet(key: string): string | null {
+  try {
+    return window.sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSessionStorageSet(key: string, value: string): void {
+  try {
+    window.sessionStorage.setItem(key, value);
+  } catch {
+    // Ignore quota / privacy mode storage errors
+  }
+}
+
+function safeSessionStorageRemove(key: string): void {
+  try {
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function safeLocalStorageGet(key: string): string | null {
   try {
     return window.localStorage.getItem(key);
@@ -567,11 +604,7 @@ export function App() {
   const [swarmLoading, setSwarmLoading] = useState(false);
   const [selectedSwarmWorkerId, setSelectedSwarmWorkerId] = useState<string | null>(null);
 
-  const [externalDraft, setExternalDraft] = useState<{
-    text: string;
-    mode: 'replace' | 'append';
-    nonce: number;
-  } | null>(null);
+  const [externalDraft, setExternalDraft] = useState<ExternalDraftPayload | null>(null);
   const externalDraftNonceRef = useRef(1);
   const [attachmentsByKey, setAttachmentsByKey] = useState<Record<string, string[]>>({});
   const [imagesByKey, setImagesByKey] = useState<Record<string, ImageAttachment[]>>({});
@@ -614,9 +647,10 @@ export function App() {
     (text: string, kind: ToastItem['kind'] = 'info') => {
       const id = `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+      const durationMs = kind === 'error' ? 8000 : kind === 'warning' ? 6000 : 3600;
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((item) => item.id !== id));
-      }, 3600);
+      }, durationMs);
     },
     [],
   );
@@ -1254,6 +1288,16 @@ export function App() {
     [syncSummaryFromSession],
   );
 
+  const bootstrappedRef = useRef(false);
+  useEffect(() => {
+    if (!bootstrappedRef.current) return;
+    if (activeSessionId) {
+      safeSessionStorageSet(ACTIVE_SESSION_STORAGE_KEY, activeSessionId);
+    } else {
+      safeSessionStorageRemove(ACTIVE_SESSION_STORAGE_KEY);
+    }
+  }, [activeSessionId]);
+
   const bootstrapData = useCallback(async () => {
     const [rt, rtEnv, wsList, settings, secretsPending] = await Promise.all([
       api.getRuntime(),
@@ -1282,23 +1326,36 @@ export function App() {
     const activeOnes = summaries.filter((s) => !s.archived);
     let initialCwd = firstWs?.path;
     if (activeOnes.length > 0) {
-      const first = await api.getSession(activeOnes[0].id);
+      const savedActiveId = safeSessionStorageGet(ACTIVE_SESSION_STORAGE_KEY);
+      const initialTarget =
+        (savedActiveId ? activeOnes.find((s) => s.id === savedActiveId) : undefined) ??
+        activeOnes[0];
+      const first = await api.getSession(initialTarget.id);
+      const lastUserTurn = [...first.turns].reverse().find((t) => t.role === 'user');
+      consumeRecoveredInFlightDraftIfMatches(first.id, lastUserTurn?.content);
       lastServerUpdatedAtRef.current[first.id] = first.updatedAt;
       setSessionsById((prev) => ({ ...prev, [first.id]: first }));
       setActiveSessionId(first.id);
+      safeSessionStorageSet(ACTIVE_SESSION_STORAGE_KEY, first.id);
       if (first.workspaceId && wsList.some((w) => w.id === first.workspaceId)) {
         setActiveWorkspaceId(first.workspaceId);
       }
       initialCwd = first.cwd || initialCwd;
-      setOpenTabIds(activeOnes.slice(0, 4).map((s) => s.id));
+      const initialTabs = [
+        first.id,
+        ...activeOnes.filter((s) => s.id !== first.id).slice(0, 3).map((s) => s.id),
+      ];
+      setOpenTabIds(initialTabs);
     } else if (firstWs) {
       const created = await api.createSession({ workspaceId: firstWs.id, cwd: firstWs.path });
       lastServerUpdatedAtRef.current[created.id] = created.updatedAt;
       setSessionsById((prev) => ({ ...prev, [created.id]: created }));
       syncSummaryFromSession(created);
       setActiveSessionId(created.id);
+      safeSessionStorageSet(ACTIVE_SESSION_STORAGE_KEY, created.id);
       setOpenTabIds([created.id]);
     }
+    bootstrappedRef.current = true;
 
     void refreshStats();
     void refreshQuota(false);
@@ -1894,6 +1951,7 @@ export function App() {
           delete swarmReqSeqRef.current[evt.sessionId];
           delete swarmFallbackAtRef.current[evt.sessionId];
           clearComposerDraft(evt.sessionId);
+          clearInFlightDrafts(evt.sessionId);
           clearTimelineSessionState(evt.sessionId);
           setSwarmBySession((prev) => {
             if (!(evt.sessionId in prev)) return prev;
@@ -2443,6 +2501,7 @@ export function App() {
               delete swarmFallbackAtRef.current[id];
               pruneLoadedToolDetailsForSession(id);
               clearComposerDraft(id);
+              clearInFlightDrafts(id);
               clearTimelineSessionState(id);
               for (const key of deltaBufferRef.current.keys()) {
                 if (key.startsWith(`${id}\0`)) {
@@ -2717,6 +2776,7 @@ export function App() {
     if (title && title !== 'New session') return false;
 
     if (getComposerDraft(sessionId).trim().length > 0) return false;
+    if (hasInFlightDraft(sessionId)) return false;
     if ((attachmentsByKeyRef.current[sessionId]?.length ?? 0) > 0) return false;
     if ((imagesByKeyRef.current[sessionId]?.length ?? 0) > 0) return false;
     if ((quotesByKeyRef.current[sessionId]?.length ?? 0) > 0) return false;
@@ -2737,6 +2797,7 @@ export function App() {
       pruneLoadedToolDetailsForSession(sessionId);
       sessionLruRef.current = sessionLruRef.current.filter((id) => id !== sessionId);
       clearComposerDraft(sessionId);
+      clearInFlightDrafts(sessionId);
       clearTimelineSessionState(sessionId);
       setSessionSummaries((prev) => prev.filter((s) => s.id !== sessionId));
       setOpenTabIds((prev) => prev.filter((id) => id !== sessionId));
@@ -2902,6 +2963,7 @@ export function App() {
     setSessionsById((prev) => ({ ...prev, [created.id]: created }));
     syncSummaryFromSession(created);
     setActiveSessionId(created.id);
+    safeSessionStorageSet(ACTIVE_SESSION_STORAGE_KEY, created.id);
     openSessionTab(created.id);
     return created;
   }, [openSessionTab, syncSummaryFromSession]);
@@ -2933,7 +2995,8 @@ export function App() {
             ? 'Please review the attached file(s).'
             : 'Please inspect the attached file(s).');
       const sentDraftKey = activeDraftKeyRef.current;
-      clearComposerDraft(sentDraftKey);
+      let inFlightKey = sentDraftKey;
+      const inFlightToken = stashInFlightDraft(sentDraftKey, text);
       setAttachmentsByKey((prev) => {
         if (!(sentDraftKey in prev)) return prev;
         const copy = { ...prev };
@@ -2953,6 +3016,48 @@ export function App() {
         return copy;
       });
 
+      const restoreFailedSend = (restoreKey: string) => {
+        const restoredText = restoreInFlightDraft(restoreKey, inFlightToken, text);
+        if (restoredText) {
+          setExternalDraft({
+            text: restoredText,
+            mode: 'replace',
+            nonce: externalDraftNonceRef.current++,
+            targetDraftKey: restoreKey,
+            onlyIfEmpty: true,
+          });
+        }
+        if (attached.length > 0) {
+          setAttachmentsByKey((prev) => {
+            const cur = prev[restoreKey] ?? [];
+            return {
+              ...prev,
+              [restoreKey]: [...attached, ...cur.filter((p) => !attached.includes(p))],
+            };
+          });
+        }
+        if (attachedImgs.length > 0) {
+          setImagesByKey((prev) => {
+            const cur = prev[restoreKey] ?? [];
+            const ids = new Set(attachedImgs.map((i) => i.id));
+            return {
+              ...prev,
+              [restoreKey]: [...attachedImgs, ...cur.filter((i) => !ids.has(i.id))],
+            };
+          });
+        }
+        if (attachedQuotes.length > 0) {
+          setQuotesByKey((prev) => {
+            const cur = prev[restoreKey] ?? [];
+            const ids = new Set(attachedQuotes.map((q) => q.id));
+            return {
+              ...prev,
+              [restoreKey]: [...attachedQuotes, ...cur.filter((q) => !ids.has(q.id))],
+            };
+          });
+        }
+      };
+
       let targetSession = activeSessionIdRef.current
         ? sessionsRef.current[activeSessionIdRef.current]
         : undefined;
@@ -2960,11 +3065,16 @@ export function App() {
         try {
           targetSession = await ensureActiveSession();
         } catch (err) {
+          restoreFailedSend(sentDraftKey);
           pushToast(err instanceof Error ? err.message : 'Failed to create session', 'error');
           return;
         }
       }
       const targetId = targetSession.id;
+      if (inFlightKey !== targetId) {
+        moveInFlightDraft(inFlightKey, targetId, inFlightToken);
+        inFlightKey = targetId;
+      }
 
       if (behavior === 'queue') {
         try {
@@ -2975,9 +3085,11 @@ export function App() {
             attachedImgs,
             attachedQuotes,
           );
+          commitInFlightDraft(inFlightKey, inFlightToken);
           pushToast('Message queued — will send automatically when the current turn finishes.', 'info');
           reconcileSessionFromServer(updated);
         } catch (err) {
+          restoreFailedSend(targetId);
           pushToast(err instanceof Error ? err.message : 'Failed to queue message', 'error');
         }
         return;
@@ -3038,6 +3150,7 @@ export function App() {
               attachedImgs,
               attachedQuotes,
             );
+            commitInFlightDraft(inFlightKey, inFlightToken);
             // Strip our optimistic steer marker before reconciling so server-authoritative entries take over cleanly.
             setSessionsById((prev) => {
               const cur = prev[targetId];
@@ -3056,6 +3169,7 @@ export function App() {
             });
             reconcileSessionFromServer(updated);
           } catch (err) {
+            restoreFailedSend(targetId);
             setSessionsById((prev) => {
               const cur = prev[targetId];
               if (!cur) return prev;
@@ -3124,11 +3238,12 @@ export function App() {
         pendingEntry,
       ];
 
+      const prevTitle = targetSession.title;
       const optimisticTitle =
         targetSession.numTurns === 0 &&
-        (targetSession.title === 'New session' || !targetSession.title)
+        (prevTitle === 'New session' || !prevTitle)
           ? deriveOptimisticTitle(effectivePrompt)
-          : targetSession.title;
+          : prevTitle;
 
       setSessionsById((prev) => {
         const cur = prev[targetId];
@@ -3162,6 +3277,8 @@ export function App() {
             ? await api.steerPrompt(targetId, effectivePrompt, attached, attachedImgs, attachedQuotes)
             : await api.sendPrompt(targetId, effectivePrompt, attached, attachedImgs, attachedQuotes);
 
+        commitInFlightDraft(inFlightKey, inFlightToken);
+
         // If WS turn:added hasn't consumed this optimistic pair yet, consume it now for HTTP reconciliation
         const currentPending = pendingOptimisticRef.current[targetId];
         let consumed: Set<string> | undefined;
@@ -3176,6 +3293,7 @@ export function App() {
         }
         reconcileSessionFromServer(updated, consumed);
       } catch (err) {
+        restoreFailedSend(targetId);
         const currentPending = pendingOptimisticRef.current[targetId];
         if (currentPending) {
           const rest = currentPending.filter((p) => p.optUserId !== optUserId);
@@ -3196,6 +3314,7 @@ export function App() {
             ...prev,
             [targetId]: {
               ...cur,
+              ...(cur.title === optimisticTitle ? { title: prevTitle } : {}),
               turns: remainingTurns,
               numTurns: Math.max(0, cur.numTurns - 1),
               status: hasOtherRunning ? 'running' : prevStatus === 'running' ? 'idle' : prevStatus,
@@ -3207,6 +3326,7 @@ export function App() {
             sum.id === targetId
               ? {
                   ...sum,
+                  ...(sum.title === optimisticTitle ? { title: prevTitle } : {}),
                   numTurns: Math.max(0, sum.numTurns - 1),
                   status: prevStatus === 'running' ? 'idle' : prevStatus,
                 }
@@ -3774,6 +3894,7 @@ export function App() {
     try {
       await api.deleteSession(id);
       clearComposerDraft(id);
+      clearInFlightDrafts(id);
       clearTimelineSessionState(id);
       setAttachmentsByKey((prev) => {
         if (!(id in prev)) return prev;
@@ -4396,6 +4517,7 @@ export function App() {
                     runtime={runtime}
                     externalDraft={externalDraft}
                     onConsumeExternalDraft={handleConsumeExternalDraft}
+                    onNotify={pushToast}
                     attachments={attachments}
                     onAddAttachment={handleAddAttachment}
                     onRemoveAttachment={handleRemoveAttachment}
