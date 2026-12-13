@@ -62,6 +62,10 @@ import {
 
 export interface ChatTimelineProps {
   session: Session | null;
+  sessionLoading?: boolean;
+  loadingSessionTitle?: string;
+  sessionLoadError?: string;
+  onRetryLoadSession?: () => void;
   models?: ModelDescriptor[];
   workspaceName: string;
   onForkFromTurn: (turnId: string) => void;
@@ -82,6 +86,15 @@ const INITIAL_VISIBLE_TURNS = 24;
 const VISIBLE_TURNS_STEP = 24;
 const MAX_INITIAL_DIFF_LINES = 300;
 const MAX_INITIAL_OUTPUT_CHARS = 32_000;
+
+function resolveImageSrc(img: ImageAttachment, sessionId?: string | null): string {
+  if (img.dataBase64) return `data:${img.mimeType};base64,${img.dataBase64}`;
+  if (img.url) return img.url;
+  if (sessionId) {
+    return `/api/sessions/${encodeURIComponent(sessionId)}/images/${encodeURIComponent(img.id)}`;
+  }
+  return '';
+}
 
 const TurnErrorBoundary = React.memo(function TurnErrorBoundary({
   sessionId,
@@ -1169,7 +1182,7 @@ const TurnView = React.memo(function TurnView({
                   onClick={() => onOpenImage(img)}
                 >
                   <img
-                    src={`data:${img.mimeType};base64,${img.dataBase64}`}
+                    src={resolveImageSrc(img, sessionId)}
                     alt={img.name}
                     className="user-image-thumb"
                     loading="lazy"
@@ -1394,9 +1407,10 @@ const TurnView = React.memo(function TurnView({
                       >
                         <img
                           className="user-image-thumb"
-                          src={`data:${img.mimeType};base64,${img.dataBase64}`}
+                          src={resolveImageSrc(img, sessionId)}
                           alt={img.name}
                           loading="lazy"
+                          decoding="async"
                         />
                       </button>
                     ))}
@@ -1660,6 +1674,10 @@ const TurnView = React.memo(function TurnView({
 
 export const ChatTimeline = React.memo(function ChatTimeline({
   session,
+  sessionLoading = false,
+  loadingSessionTitle,
+  sessionLoadError,
+  onRetryLoadSession,
   models,
   workspaceName,
   onForkFromTurn,
@@ -1915,6 +1933,51 @@ export const ChatTimeline = React.memo(function ChatTimeline({
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   }, []);
 
+  if (!session && sessionLoadError) {
+    return (
+      <div className="timeline-wrap">
+        <div className="timeline-scroll">
+          <div className="oc-session-state-card" role="alert">
+            <AlertCircle size={22} className="oc-session-state-icon error" />
+            <h2 className="oc-session-state-title">
+              {loadingSessionTitle ? `Couldn't open “${loadingSessionTitle}”` : "Couldn't open session"}
+            </h2>
+            <p className="oc-session-state-sub">{sessionLoadError}</p>
+            {onRetryLoadSession && (
+              <button
+                type="button"
+                className="btn btn-primary oc-session-state-retry"
+                onClick={onRetryLoadSession}
+              >
+                <RotateCcw size={14} />
+                <span>Retry</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!session && sessionLoading) {
+    return (
+      <div className="timeline-wrap">
+        <div className="timeline-scroll">
+          <div className="oc-session-state-card" role="status" aria-live="polite">
+            <Loader2 size={22} className="spin oc-session-state-icon" />
+            <h2 className="oc-session-state-title">{loadingSessionTitle || 'Loading session'}</h2>
+            <p className="oc-session-state-sub">Loading conversation…</p>
+            <div className="oc-session-skeleton" aria-hidden="true">
+              <div className="oc-skeleton-bar wide" />
+              <div className="oc-skeleton-bar medium" />
+              <div className="oc-skeleton-bar short" />
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!session || session.turns.length === 0) {
     return (
       <div className="timeline-wrap">
@@ -2034,7 +2097,7 @@ export const ChatTimeline = React.memo(function ChatTimeline({
               </button>
             </div>
             <img
-              src={`data:${lightboxImage.mimeType};base64,${lightboxImage.dataBase64}`}
+              src={resolveImageSrc(lightboxImage, sessionId)}
               alt={lightboxImage.name}
               className="oc-lightbox-img"
             />

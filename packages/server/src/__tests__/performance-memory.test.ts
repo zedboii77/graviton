@@ -3,11 +3,13 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import type { Session } from '@graviton/shared';
+import { startServer } from '../index.js';
 import { AcpCliDriver } from '../drivers/acp-driver.js';
 import type { CliDriver, DriverCallbacks, DriverSessionConfig } from '../drivers/types.js';
 import { PERSONAL_AUTH } from '../services/agy-profile.js';
 import { trimOpenAiRequestForEmergencyCompact } from '../services/openai-bridge.js';
-import { SessionManager } from '../services/session-manager.js';
+import { SessionManager, toCompactSession, toCompactToolCall } from '../services/session-manager.js';
 import { writeFakeAgy } from './fake-agy.js';
 
 async function waitFor(predicate: () => boolean, timeoutMs = 4_000, stepMs = 20): Promise<void> {
@@ -245,5 +247,187 @@ describe('Performance & RAM optimizations', () => {
       '/compact summarize everything cleanly',
     );
     assert.ok(elapsedMs < 500, `expected linear-time emergency trim (<500ms), took ${elapsedMs.toFixed(1)}ms`);
+  });
+
+  it('strips inline image base64 and caps oversized tool titles in compact sessions, serves binary images lazily, and supports ETag/304', async () => {
+    // 1. Unit check: toCompactToolCall caps oversized titles without mutating the source
+    const oversizedTitle = 'x'.repeat(1_000);
+    const fullTool = {
+      id: 'tc-1',
+      name: 'run_command',
+      kind: 'command' as const,
+      status: 'done' as const,
+      title: oversizedTitle,
+      startedAt: 1,
+      finishedAt: 2,
+    };
+    const compactTool = toCompactToolCall(fullTool);
+    assert.ok(compactTool.title.length <= 320, `expected compact title <= 320, got ${compactTool.title.length}`);
+    assert.ok(compactTool.title.endsWith('…'));
+    assert.equal(fullTool.title.length, 1_000, 'source tool call title must not be mutated');
+
+    // 2. End-to-end HTTP check: ?compact=1 strips dataBase64, /images/:imageId serves binary with immutable caching, and ETag/304 works
+    const tmpWorkspace = await mkdtemp(path.join(os.tmpdir(), 'graviton-img-ws-'));
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'graviton-img-data-'));
+    const fakeAgy = await writeFakeAgy(tmpData);
+    const srv = await startServer({
+      port: 0,
+      host: '127.0.0.1',
+      defaultCwd: tmpWorkspace,
+      dataDir: tmpData,
+      agyBin: fakeAgy,
+      userHome: tmpData,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    try {
+      const createRes = await fetch(`${base}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Image Session' }),
+      });
+      assert.equal(createRes.status, 201);
+      const created = (await createRes.json()) as Session;
+
+      // 1x1 PNG plus extra padding (~48 KB raw -> ~64 KB base64)
+      const imgBytes = Buffer.alloc(48 * 1024, 0xab);
+      const imgBase64 = imgBytes.toString('base64');
+
+      const promptRes = await fetch(`${base}/api/sessions/${created.id}/prompt?compact=1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: 'Check this screenshot',
+          images: [
+            {
+              id: 'img-big-1',
+              name: 'screen.png',
+              mimeType: 'image/png',
+              dataBase64: imgBase64,
+            },
+          ],
+        }),
+      });
+      assert.equal(promptRes.status, 200);
+      const promptCompact = (await promptRes.json()) as Session;
+      assert.equal(promptCompact.turns[0]?.images?.length, 1);
+      assert.equal(promptCompact.turns[0]?.images?.[0]?.dataBase64, '');
+      assert.equal(
+        promptCompact.turns[0]?.images?.[0]?.url,
+        `/api/sessions/${encodeURIComponent(created.id)}/images/img-big-1`,
+      );
+
+      // Wait for fake agy turn to finish so session becomes idle and cacheable
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const listRes = await fetch(`${base}/api/sessions`);
+        const summaries = (await listRes.json()) as Array<{ id: string; status: string }>;
+        if (summaries.find((s) => s.id === created.id)?.status === 'idle') break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+
+      // Compact GET omits inline base64 and emits weak ETag
+      const compactGet = await fetch(`${base}/api/sessions/${created.id}?compact=1`);
+      assert.equal(compactGet.status, 200);
+      const etag = compactGet.headers.get('etag');
+      assert.ok(etag, 'expected ETag header on idle GET /api/sessions/:id?compact=1');
+      assert.equal(compactGet.headers.get('cache-control'), 'private, no-cache');
+      const compactBodyText = await compactGet.text();
+      assert.ok(
+        compactBodyText.length < 16_000,
+        `expected compact JSON without 64KB base64 image, got ${compactBodyText.length} bytes`,
+      );
+      const compactSession = JSON.parse(compactBodyText) as Session;
+      assert.equal(compactSession.turns[0]?.images?.[0]?.dataBase64, '');
+      assert.equal(
+        compactSession.turns[0]?.images?.[0]?.url,
+        `/api/sessions/${encodeURIComponent(created.id)}/images/img-big-1`,
+      );
+
+      // Full (non-compact) GET preserves original dataBase64 for backward compatibility
+      const fullGet = await fetch(`${base}/api/sessions/${created.id}`);
+      assert.equal(fullGet.status, 200);
+      const fullSession = (await fullGet.json()) as Session;
+      assert.equal(fullSession.turns[0]?.images?.[0]?.dataBase64, imgBase64);
+
+      // Conditional GET with matching If-None-Match returns 304 Not Modified
+      const notModified = await fetch(`${base}/api/sessions/${created.id}?compact=1`, {
+        headers: { 'If-None-Match': etag! },
+      });
+      assert.equal(notModified.status, 304);
+
+      // Mutating the session invalidates the ETag even within the same millisecond
+      const patchRes = await fetch(`${base}/api/sessions/${created.id}?compact=1`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Renamed Image Session' }),
+      });
+      assert.equal(patchRes.status, 200);
+      const afterPatch = await fetch(`${base}/api/sessions/${created.id}?compact=1`, {
+        headers: { 'If-None-Match': etag! },
+      });
+      assert.equal(afterPatch.status, 200);
+      assert.notEqual(afterPatch.headers.get('etag'), etag);
+
+      // Lazy binary image endpoint returns exact bytes with immutable cache & sandbox CSP
+      const imgRes = await fetch(`${base}/api/sessions/${created.id}/images/img-big-1`);
+      assert.equal(imgRes.status, 200);
+      assert.equal(imgRes.headers.get('content-type'), 'image/png');
+      assert.match(imgRes.headers.get('cache-control') ?? '', /immutable/);
+      assert.match(imgRes.headers.get('content-security-policy') ?? '', /sandbox/);
+      const imgEtag = imgRes.headers.get('etag');
+      assert.ok(imgEtag);
+      const dlBuf = Buffer.from(await imgRes.arrayBuffer());
+      assert.ok(dlBuf.equals(imgBytes), 'downloaded image bytes must match original upload');
+
+      // Conditional GET on image returns 304
+      const img304 = await fetch(`${base}/api/sessions/${created.id}/images/img-big-1`, {
+        headers: { 'If-None-Match': imgEtag! },
+      });
+      assert.equal(img304.status, 304);
+
+      // Unknown image returns 404
+      const img404 = await fetch(`${base}/api/sessions/${created.id}/images/does-not-exist`);
+      assert.equal(img404.status, 404);
+
+      // Also verify toCompactSession directly strips steered message images too
+      const withSteer: Session = {
+        ...fullSession,
+        turns: [
+          ...fullSession.turns,
+          {
+            id: 'turn-steer',
+            role: 'assistant',
+            content: 'working',
+            toolCalls: [],
+            subagents: [],
+            status: 'done',
+            createdAt: Date.now(),
+            steeredMessages: [
+              {
+                id: 'steer-1',
+                content: 'look here',
+                createdAt: Date.now(),
+                status: 'delivered',
+                images: [
+                  { id: 'img-steer-1', name: 's.jpg', mimeType: 'image/jpeg', dataBase64: imgBase64 },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+      const compactedSteer = toCompactSession(withSteer);
+      const steerImg = compactedSteer.turns.at(-1)?.steeredMessages?.[0]?.images?.[0];
+      assert.equal(steerImg?.dataBase64, '');
+      assert.equal(
+        steerImg?.url,
+        `/api/sessions/${encodeURIComponent(created.id)}/images/img-steer-1`,
+      );
+    } finally {
+      await srv.close();
+      await rm(tmpWorkspace, { recursive: true, force: true });
+      await rm(tmpData, { recursive: true, force: true });
+    }
   });
 });

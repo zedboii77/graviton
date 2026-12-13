@@ -309,62 +309,16 @@ export const Sidebar = memo(function Sidebar({
               <span className="oc-session-row-time">{formatRelativeTime(s.updatedAt)}</span>
             )}
 
-            <div className="oc-session-row-actions" onClick={(e) => e.stopPropagation()}>
-              <button
-                type="button"
-                className="icon-btn xs"
-                title="Rename"
-                aria-label="Rename session"
-                onClick={() => startRename(s)}
-              >
-                <Pencil size={13} />
-              </button>
-              <button
-                type="button"
-                className="icon-btn xs"
-                title={s.pinned ? 'Unpin' : 'Pin'}
-                aria-label={s.pinned ? 'Unpin session' : 'Pin session'}
-                onClick={() => onPinSession(s.id, !s.pinned)}
-              >
-                {s.pinned ? <PinOff size={13} /> : <Pin size={13} />}
-              </button>
-              <button
-                type="button"
-                className="icon-btn xs"
-                title="Fork"
-                aria-label="Fork session"
-                onClick={() => onForkSession(s.id)}
-              >
-                <GitFork size={13} />
-              </button>
-              <button
-                type="button"
-                className="icon-btn xs"
-                title="Archive"
-                aria-label="Archive session"
-                onClick={() => onArchiveSession(s.id)}
-              >
-                <Archive size={13} />
-              </button>
-              <button
-                type="button"
-                className="icon-btn xs danger"
-                title="Delete"
-                aria-label="Delete session"
-                onClick={() => onDeleteSession(s.id)}
-              >
-                <Trash2 size={13} />
-              </button>
-            </div>
             <button
               type="button"
               className="icon-btn xs oc-session-more"
+              title="Session actions"
               aria-label="Session actions"
               aria-haspopup="menu"
               aria-expanded={menu?.id === s.id}
               onClick={(e) => openRowMenu(e, s.id)}
             >
-              <MoreHorizontal size={16} />
+              <MoreHorizontal size={15} />
             </button>
           </>
         )}

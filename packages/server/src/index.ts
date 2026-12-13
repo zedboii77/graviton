@@ -221,17 +221,43 @@ async function readJsonBody<T>(
   }
 }
 
+const SAFE_INLINE_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'image/bmp',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+]);
+
+function matchesIfNoneMatch(header: string | string[] | undefined, etag: string): boolean {
+  if (!header) return false;
+  const raw = Array.isArray(header) ? header.join(',') : header;
+  const target = etag.replace(/^W\//, '').trim();
+  for (const part of raw.split(',')) {
+    const token = part.trim();
+    if (token === '*') return true;
+    if (token === etag || token.replace(/^W\//, '') === target) return true;
+  }
+  return false;
+}
+
 async function sendJsonResponse(
   req: IncomingMessage,
   res: ServerResponse,
   status: number,
   payload: unknown,
+  extraHeaders?: Record<string, string>,
 ): Promise<void> {
   const json = JSON.stringify(payload) ?? 'null';
   const body = Buffer.from(json, 'utf8');
   const headers: Record<string, string> = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...(extraHeaders ?? {}),
   };
   // When rejecting before the request body finishes (e.g. HTTP 413), close the keep-alive
   // connection cleanly so reverse proxies and browsers receive the error immediately.
@@ -240,7 +266,11 @@ async function sendJsonResponse(
     res.shouldKeepAlive = false;
   }
   if (body.length > GZIP_MIN_BYTES) {
-    headers['Vary'] = 'Accept-Encoding';
+    if (!headers['Vary']) {
+      headers['Vary'] = 'Accept-Encoding';
+    } else if (!/\baccept-encoding\b/i.test(headers['Vary'])) {
+      headers['Vary'] = `${headers['Vary']}, Accept-Encoding`;
+    }
     if (acceptsGzip(req)) {
       try {
         const gz = await gzipAsync(body);
@@ -1593,8 +1623,12 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
   const server = http.createServer(async (req, res) => {
-    const sendJson = (targetRes: ServerResponse, status: number, payload: unknown): Promise<void> =>
-      sendJsonResponse(req, targetRes, status, payload);
+    const sendJson = (
+      targetRes: ServerResponse,
+      status: number,
+      payload: unknown,
+      extraHeaders?: Record<string, string>,
+    ): Promise<void> => sendJsonResponse(req, targetRes, status, payload, extraHeaders);
 
     // Baseline browser security headers (no wildcard CORS)
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -2545,9 +2579,52 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           const sessionId = decodeURIComponent(toolDetailsMatch[1]);
           const turnId = decodeURIComponent(toolDetailsMatch[2]);
           const toolId = decodeURIComponent(toolDetailsMatch[3]);
-          const details = sessionManager.getToolDetails(sessionId, turnId, toolId);
+          const details = await sessionManager.getToolDetailsAsync(sessionId, turnId, toolId);
           if (!details) await sendJson(res, 404, { error: 'Tool call not found' });
           else await sendJson(res, 200, details);
+          return;
+        }
+
+        const sessionImageMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/images\/([^/]+)$/);
+        if (sessionImageMatch && method === 'GET') {
+          const sessionId = decodeURIComponent(sessionImageMatch[1]);
+          const imageId = decodeURIComponent(sessionImageMatch[2]);
+          const img = await sessionManager.getSessionImageAsync(sessionId, imageId);
+          if (!img) {
+            await sendJson(res, 404, { error: 'Image not found' });
+            return;
+          }
+          const etag = `"img-${sessionId}-${imageId}"`;
+          if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
+            res.writeHead(304, {
+              'Cache-Control': 'private, max-age=31536000, immutable',
+              ETag: etag,
+              Vary: 'Cookie',
+            });
+            res.end();
+            return;
+          }
+          const mime = img.mimeType.toLowerCase().split(';')[0]!.trim();
+          const isSafeInline = SAFE_INLINE_IMAGE_MIMES.has(mime);
+          const safeContentType = isSafeInline
+            ? mime === 'image/jpg'
+              ? 'image/jpeg'
+              : mime
+            : 'application/octet-stream';
+          const imgHeaders: Record<string, string> = {
+            'Content-Type': safeContentType,
+            'Content-Length': String(img.data.length),
+            'Cache-Control': 'private, max-age=31536000, immutable',
+            ETag: etag,
+            Vary: 'Cookie',
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "default-src 'none'; sandbox",
+          };
+          if (!isSafeInline) {
+            imgHeaders['Content-Disposition'] = 'attachment';
+          }
+          res.writeHead(200, imgHeaders);
+          res.end(img.data);
           return;
         }
 
@@ -2555,9 +2632,48 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         if (sessionMatch) {
           const sessionId = decodeURIComponent(sessionMatch[1]);
           if (method === 'GET') {
-            const s = isCompact ? sessionManager.getCompact(sessionId) : sessionManager.get(sessionId);
-            if (!s) await sendJson(res, 404, { error: 'Session not found' });
-            else await sendJson(res, 200, s);
+            const summary = sessionManager.getSummary(sessionId);
+            if (!summary) {
+              await sendJson(res, 404, { error: 'Session not found' });
+              return;
+            }
+            const canCacheBySummary =
+              (summary.status === 'idle' || summary.status === 'error') &&
+              !sessionManager.hasActiveTurn(sessionId);
+            if (canCacheBySummary) {
+              const etag = `W/"s-${summary.id}-${summary.updatedAt}-${sessionManager.getRevision(sessionId)}-${isCompact ? 'c' : 'f'}"`;
+              if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
+                res.writeHead(304, {
+                  ETag: etag,
+                  'Cache-Control': 'private, no-cache',
+                  Vary: 'Accept-Encoding, Cookie',
+                });
+                res.end();
+                return;
+              }
+            }
+            const s = isCompact
+              ? await sessionManager.getCompactAsync(sessionId)
+              : await sessionManager.getAsync(sessionId);
+            if (!s) {
+              await sendJson(res, 404, { error: 'Session not found' });
+              return;
+            }
+            const canTag =
+              (s.status === 'idle' || s.status === 'error') &&
+              !sessionManager.hasActiveTurn(sessionId);
+            await sendJson(
+              res,
+              200,
+              s,
+              canTag
+                ? {
+                    ETag: `W/"s-${s.id}-${s.updatedAt}-${sessionManager.getRevision(sessionId)}-${isCompact ? 'c' : 'f'}"`,
+                    'Cache-Control': 'private, no-cache',
+                    Vary: 'Accept-Encoding, Cookie',
+                  }
+                : undefined,
+            );
             return;
           }
           if (method === 'PATCH') {
@@ -2578,7 +2694,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         const exportMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/export$/);
         if (exportMatch && method === 'GET') {
           const sessionId = decodeURIComponent(exportMatch[1]);
-          const s = sessionManager.get(sessionId);
+          const s = await sessionManager.getAsync(sessionId);
           if (!s) {
             await sendJson(res, 404, { error: 'Session not found' });
             return;
@@ -2732,7 +2848,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         const subagentListMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/subagents$/);
         if (subagentListMatch && method === 'GET') {
           const sessionId = decodeURIComponent(subagentListMatch[1]);
-          if (!sessionManager.get(sessionId)) {
+          if (!sessionManager.getSummary(sessionId)) {
             await sendJson(res, 404, { error: 'Session not found' });
             return;
           }
@@ -2772,7 +2888,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         const swarmSnapshotMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/swarm$/);
         if (swarmSnapshotMatch && method === 'GET') {
           const sessionId = decodeURIComponent(swarmSnapshotMatch[1]);
-          const session = sessionManager.get(sessionId);
+          const session = await sessionManager.getAsync(sessionId);
           if (!session) {
             await sendJson(res, 404, { error: 'Session not found' });
             return;

@@ -121,6 +121,7 @@ const CHARS_PER_TOKEN = 4;
 /** Fixed per-turn overhead (system prompt, tool schemas) for the fallback context estimate. */
 const CONTEXT_ESTIMATE_BASE_TOKENS = 2_500;
 const COMPACT_PARAM_PREVIEW_MAX_CHARS = 256;
+const COMPACT_TITLE_MAX_CHARS = 320;
 export const WORKSPACE_NOTES_MAX_CHARS = 32_000;
 
 export function formatWorkspaceNotesForSystemPrompt(content: string): string | undefined {
@@ -222,8 +223,14 @@ export function toCompactToolCall(tc: ToolCallItem): ToolCallItem {
     }
   }
 
+  const compactTitle =
+    rest.title.length > COMPACT_TITLE_MAX_CHARS
+      ? `${rest.title.slice(0, COMPACT_TITLE_MAX_CHARS - 1)}…`
+      : rest.title;
+
   return {
     ...rest,
+    title: compactTitle,
     ...(compactParams ? { parameters: compactParams } : {}),
     ...(diffStats ? { diffStats } : {}),
     hasOutput,
@@ -232,18 +239,50 @@ export function toCompactToolCall(tc: ToolCallItem): ToolCallItem {
   };
 }
 
-function toCompactTurn(turn: MessageTurn): MessageTurn {
+/** Projects an ImageAttachment for compact wire/WS payloads, stripping inline base64 in favor of a lazy URL. */
+export function toCompactImage(sessionId: string, img: ImageAttachment): ImageAttachment {
+  const url =
+    img.url ||
+    `/api/sessions/${encodeURIComponent(sessionId)}/images/${encodeURIComponent(img.id)}`;
   return {
-    ...turn,
-    toolCalls: turn.toolCalls.map(toCompactToolCall),
+    id: img.id,
+    name: img.name,
+    mimeType: img.mimeType,
+    dataBase64: '',
+    url,
   };
 }
 
-/** Projects a full Session with compact tool calls while preserving turns, thinking, and user images. */
+function toCompactSteeredMessage(sessionId: string, sm: SteeredMessage): SteeredMessage {
+  if (!sm.images || sm.images.length === 0) return { ...sm };
+  return {
+    ...sm,
+    images: sm.images.map((img) => toCompactImage(sessionId, img)),
+  };
+}
+
+function toCompactTurn(turn: MessageTurn, sessionId?: string): MessageTurn {
+  return {
+    ...turn,
+    toolCalls: turn.toolCalls.map(toCompactToolCall),
+    ...(sessionId && turn.images && turn.images.length > 0
+      ? { images: turn.images.map((img) => toCompactImage(sessionId, img)) }
+      : {}),
+    ...(sessionId && turn.steeredMessages && turn.steeredMessages.length > 0
+      ? {
+          steeredMessages: turn.steeredMessages.map((sm) =>
+            toCompactSteeredMessage(sessionId, sm),
+          ),
+        }
+      : {}),
+  };
+}
+
+/** Projects a full Session with compact tool calls and lazy image URLs while preserving turns & thinking. */
 export function toCompactSession(session: Session): Session {
   return {
     ...session,
-    turns: session.turns.map(toCompactTurn),
+    turns: session.turns.map((turn) => toCompactTurn(turn, session.id)),
   };
 }
 
@@ -471,6 +510,8 @@ export class SessionManager {
   private readonly drainTimersBySession = new Map<string, NodeJS.Timeout>();
   private readonly dirtySessionIds = new Set<string>();
   private readonly persistingSessionIds = new Set<string>();
+  private readonly hydratingPromises = new Map<string, Promise<Session | undefined>>();
+  private readonly sessionRevisions = new Map<string, number>();
   private readonly deltaBatches = new Map<string, DeltaBatch>();
   private readonly sessionsDir: string;
   private readonly deletedStatsPath: string;
@@ -511,8 +552,20 @@ export class SessionManager {
     if (this.statsCache.size > 0) this.statsCache.clear();
   }
 
-  private syncSessionSummary(session: Session): void {
-    this.summaries.set(session.id, toSessionSummary(session));
+  private syncSessionSummary(session: Session, opts?: { bumpRevision?: boolean }): void {
+    const prev = this.summaries.get(session.id);
+    const next = toSessionSummary(session);
+    this.summaries.set(session.id, next);
+    const shouldBump =
+      opts?.bumpRevision !== false ||
+      !prev ||
+      prev.updatedAt !== next.updatedAt ||
+      prev.status !== next.status ||
+      prev.numTurns !== next.numTurns ||
+      prev.title !== next.title;
+    if (shouldBump) {
+      this.sessionRevisions.set(session.id, (this.sessionRevisions.get(session.id) ?? 0) + 1);
+    }
   }
 
   private syncSessionStats(session: Session): void {
@@ -561,6 +614,62 @@ export class SessionManager {
     }
   }
 
+  /** Asynchronously hydrates a cold Session from disk, coalescing concurrent reads for the same ID. */
+  private async hydrateSessionAsync(sessionId: string): Promise<Session | undefined> {
+    const existing = this.sessions.get(sessionId);
+    if (existing) {
+      this.touchHydratedSession(existing);
+      return existing;
+    }
+    if (!this.summaries.has(sessionId)) return undefined;
+
+    const inFlight = this.hydratingPromises.get(sessionId);
+    if (inFlight) return inFlight;
+
+    const loadPromise = (async (): Promise<Session | undefined> => {
+      const filePath = this.sessionFilePath(sessionId);
+      if (!filePath) return undefined;
+      let loaded: Session | undefined;
+      try {
+        const raw = await readFile(filePath, 'utf8');
+        const parsed = JSON.parse(raw) as Session;
+        if (parsed && typeof parsed.id === 'string') {
+          loaded = normalizeLoadedSession(parsed);
+        }
+      } catch {
+        loaded = undefined;
+      }
+
+      // If another synchronous path hydrated or deleted this session while reading disk, respect live state.
+      const raced = this.sessions.get(sessionId);
+      if (raced) {
+        this.touchHydratedSession(raced);
+        return raced;
+      }
+      if (!this.summaries.has(sessionId)) return undefined;
+
+      if (!loaded) {
+        this.summaries.delete(sessionId);
+        this.statsSnapshots.delete(sessionId);
+        this.indexDirty = true;
+        this.statsIndexDirty = true;
+        return undefined;
+      }
+      this.touchHydratedSession(loaded);
+      this.syncSessionSummary(loaded, { bumpRevision: false });
+      if (!this.statsSnapshots.has(loaded.id)) {
+        this.statsSnapshots.set(loaded.id, extractSessionStatsSnapshot(loaded));
+      }
+      this.evictColdSessions(loaded.id);
+      return loaded;
+    })().finally(() => {
+      this.hydratingPromises.delete(sessionId);
+    });
+
+    this.hydratingPromises.set(sessionId, loadPromise);
+    return loadPromise;
+  }
+
   /** Returns a hydrated Session from LRU RAM or transparently loads it from disk on cache miss. */
   private hydrateSession(sessionId: string): Session | undefined {
     const existing = this.sessions.get(sessionId);
@@ -579,7 +688,7 @@ export class SessionManager {
       return undefined;
     }
     this.touchHydratedSession(loaded);
-    this.syncSessionSummary(loaded);
+    this.syncSessionSummary(loaded, { bumpRevision: false });
     if (!this.statsSnapshots.has(loaded.id)) {
       this.statsSnapshots.set(loaded.id, extractSessionStatsSnapshot(loaded));
     }
@@ -1064,8 +1173,27 @@ export class SessionManager {
     return items;
   }
 
+  getSummary(sessionId: string): SessionSummary | undefined {
+    return this.summaries.get(sessionId);
+  }
+
+  getRevision(sessionId: string): number {
+    return this.sessionRevisions.get(sessionId) ?? 0;
+  }
+
+  hasActiveTurn(sessionId: string): boolean {
+    return (
+      this.activeTurnBySession.has(sessionId) ||
+      this.activeTurnPromiseBySession.has(sessionId)
+    );
+  }
+
   get(sessionId: string): Session | undefined {
     return this.hydrateSession(sessionId);
+  }
+
+  async getAsync(sessionId: string): Promise<Session | undefined> {
+    return this.hydrateSessionAsync(sessionId);
   }
 
   getCompact(sessionId: string): Session | undefined {
@@ -1073,9 +1201,32 @@ export class SessionManager {
     return session ? toCompactSession(session) : undefined;
   }
 
+  async getCompactAsync(sessionId: string): Promise<Session | undefined> {
+    const session = await this.hydrateSessionAsync(sessionId);
+    return session ? toCompactSession(session) : undefined;
+  }
+
   getToolDetails(sessionId: string, turnId: string, toolId: string): ToolCallDetails | undefined {
     const session = this.hydrateSession(sessionId);
     if (!session) return undefined;
+    return this.extractToolDetails(session, turnId, toolId);
+  }
+
+  async getToolDetailsAsync(
+    sessionId: string,
+    turnId: string,
+    toolId: string,
+  ): Promise<ToolCallDetails | undefined> {
+    const session = await this.hydrateSessionAsync(sessionId);
+    if (!session) return undefined;
+    return this.extractToolDetails(session, turnId, toolId);
+  }
+
+  private extractToolDetails(
+    session: Session,
+    turnId: string,
+    toolId: string,
+  ): ToolCallDetails | undefined {
     const turn = session.turns.find((t) => t.id === turnId);
     if (!turn) return undefined;
     const tc = turn.toolCalls.find((t) => t.id === toolId);
@@ -1086,6 +1237,45 @@ export class SessionManager {
       ...(tc.diff !== undefined ? { diff: tc.diff } : {}),
       ...(tc.parameters !== undefined ? { parameters: tc.parameters } : {}),
       ...(tc.error !== undefined ? { error: tc.error } : {}),
+    };
+  }
+
+  async getSessionImageAsync(
+    sessionId: string,
+    imageId: string,
+  ): Promise<{ mimeType: string; data: Buffer; name: string } | undefined> {
+    if (!imageId) return undefined;
+    const session = await this.hydrateSessionAsync(sessionId);
+    if (!session) return undefined;
+    let found: ImageAttachment | undefined;
+    for (const turn of session.turns) {
+      if (turn.images) {
+        found = turn.images.find((img) => img.id === imageId && Boolean(img.dataBase64));
+        if (found) break;
+      }
+      if (turn.steeredMessages) {
+        for (const sm of turn.steeredMessages) {
+          if (sm.images) {
+            found = sm.images.find((img) => img.id === imageId && Boolean(img.dataBase64));
+            if (found) break;
+          }
+        }
+        if (found) break;
+      }
+    }
+    if (!found && session.queuedPrompts) {
+      for (const qp of session.queuedPrompts) {
+        if (qp.images) {
+          found = qp.images.find((img) => img.id === imageId && Boolean(img.dataBase64));
+          if (found) break;
+        }
+      }
+    }
+    if (!found || !found.dataBase64) return undefined;
+    return {
+      mimeType: found.mimeType || 'application/octet-stream',
+      data: Buffer.from(found.dataBase64, 'base64'),
+      name: found.name || 'image',
     };
   }
 
@@ -2090,7 +2280,7 @@ export class SessionManager {
     this.broadcast({
       type: 'turn:added',
       sessionId: session.id,
-      turns: [toCompactTurn(compactionTurn)],
+      turns: [toCompactTurn(compactionTurn, session.id)],
       status: session.status,
       numTurns: session.numTurns,
       updatedAt: session.updatedAt,
@@ -2490,7 +2680,7 @@ export class SessionManager {
     this.broadcast({
       type: 'turn:finished',
       sessionId: session.id,
-      turn: toCompactTurn(compactionTurn),
+      turn: toCompactTurn(compactionTurn, session.id),
       status: session.status,
       cumulativeUsage: session.cumulativeUsage,
       ...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
@@ -2523,7 +2713,7 @@ export class SessionManager {
       type: 'turn:steered',
       sessionId: session.id,
       turnId: assistantTurn.id,
-      steeredMessage: { ...steered },
+      steeredMessage: toCompactSteeredMessage(session.id, steered),
       updatedAt: session.updatedAt,
     });
   }
@@ -2865,7 +3055,7 @@ export class SessionManager {
     this.broadcast({
       type: 'turn:added',
       sessionId: session.id,
-      turns: [toCompactTurn(userTurn), toCompactTurn(assistantTurn)],
+      turns: [toCompactTurn(userTurn, session.id), toCompactTurn(assistantTurn, session.id)],
       status: session.status,
       numTurns: session.numTurns,
       ...(titleUpdated ? { title: titleUpdated } : {}),
@@ -3549,7 +3739,7 @@ export class SessionManager {
           this.broadcast({
             type: 'turn:finished',
             sessionId: session.id,
-            turn: toCompactTurn(assistantTurn),
+            turn: toCompactTurn(assistantTurn, session.id),
             status: session.status,
             cumulativeUsage: session.cumulativeUsage,
             ...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),

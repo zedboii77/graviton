@@ -29,6 +29,8 @@ export interface TopBarProps {
   openTabIds: string[];
   sessions: SessionSummary[];
   activeSession: Session | null;
+  activeSessionId?: string | null;
+  loadingSessionId?: string | null;
   onSelectSession: (id: string) => void;
   onCloseTab: (id: string) => void;
   onNewSession: () => void;
@@ -75,6 +77,8 @@ export const TopBar = memo(function TopBar({
   openTabIds,
   sessions,
   activeSession,
+  activeSessionId,
+  loadingSessionId,
   onSelectSession,
   onCloseTab,
   onNewSession,
@@ -118,7 +122,8 @@ export const TopBar = memo(function TopBar({
     activeSession?.autoCompaction === 'on' ||
     (activeSession?.autoCompaction !== 'off' && compactSettings.enabled);
 
-  const activeId = activeSession?.id;
+  const activeId = activeSession?.id ?? activeSessionId ?? undefined;
+  const activeSummary = activeId ? sessions.find((s) => s.id === activeId) : undefined;
   useEffect(() => {
     setRenaming(false);
   }, [activeId, activePage]);
@@ -236,8 +241,9 @@ export const TopBar = memo(function TopBar({
         ) : showSessionTabs ? (
           <div className="oc-tabs-strip" role="tablist" aria-label="Open sessions">
             {openTabs.map((tab) => {
-              const isActive = tab.id === activeSession?.id;
+              const isActive = tab.id === activeId;
               const isEditingThis = isActive && renaming;
+              const isLoadingTab = tab.id === loadingSessionId && activeSession?.id !== tab.id;
               return (
                 <div
                   key={tab.id}
@@ -256,11 +262,17 @@ export const TopBar = memo(function TopBar({
                     }
                   }}
                 >
-                  {tab.status === 'running' || tab.status === 'compacting' ? (
+                  {isLoadingTab || tab.status === 'running' || tab.status === 'compacting' ? (
                     <Loader2
                       size={12}
                       className="spin tab-run-icon"
-                      aria-label={tab.status === 'compacting' ? 'Compacting' : 'Running'}
+                      aria-label={
+                        isLoadingTab
+                          ? 'Loading'
+                          : tab.status === 'compacting'
+                            ? 'Compacting'
+                            : 'Running'
+                      }
                     />
                   ) : tab.status === 'waiting_permission' ? (
                     <span className="status-dot status-waiting_permission" aria-label="Needs approval" />
@@ -345,6 +357,15 @@ export const TopBar = memo(function TopBar({
                     )}
                   </>
                 )}
+              </>
+            ) : activeSummary ? (
+              <>
+                {loadingSessionId === activeSummary.id && (
+                  <Loader2 size={13} className="spin tab-run-icon" aria-label="Loading" />
+                )}
+                <span className="topbar-session-title" title={activeSummary.title}>
+                  {activeSummary.title}
+                </span>
               </>
             ) : (
               <span className="topbar-session-title">New session</span>

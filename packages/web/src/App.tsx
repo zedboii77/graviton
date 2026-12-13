@@ -1,6 +1,5 @@
 import {
   Suspense,
-  startTransition,
   useCallback,
   useEffect,
   useMemo,
@@ -570,6 +569,11 @@ export function App() {
   const [sessionsById, setSessionsById] = useState<Record<string, Session>>({});
   const [openTabIds, setOpenTabIds] = useState<string[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [loadingSessionId, setLoadingSessionId] = useState<string | null>(null);
+  const [sessionLoadError, setSessionLoadError] = useState<{
+    sessionId: string;
+    message: string;
+  } | null>(null);
 
   // OpenChamber parity pages & surfaces
   const [activePage, setActivePage] = useState<ActivePage>('chat');
@@ -940,6 +944,12 @@ export function App() {
   const configReqSeqRef = useRef<Record<string, number>>({});
   const loadedToolDetailsRef = useRef<Set<string>>(new Set());
   const inFlightToolDetailsRef = useRef<Map<string, Promise<ToolCallDetails | null>>>(new Map());
+  const activeSessionFetchRef = useRef<{
+    sessionId: string;
+    controller: AbortController;
+    promise: Promise<Session | null>;
+  } | null>(null);
+  const flushDeltaBufferRef = useRef<() => void>(() => {});
   const deltaBufferRef = useRef<Map<string, BufferedTurnDelta>>(new Map());
   const deltaRafRef = useRef<number | null>(null);
   const deltaFallbackTimerRef = useRef<number | null>(null);
@@ -1298,6 +1308,71 @@ export function App() {
     }
   }, [activeSessionId]);
 
+  const loadSessionForView = useCallback(
+    (id: string, opts?: { silent?: boolean; force?: boolean }): Promise<Session | null> => {
+      const existing = activeSessionFetchRef.current;
+      if (existing && existing.sessionId === id && !existing.controller.signal.aborted && !opts?.force) {
+        return existing.promise;
+      }
+      if (existing && !existing.controller.signal.aborted) {
+        existing.controller.abort();
+      }
+
+      const controller = new AbortController();
+      const hasCached = Boolean(sessionsRef.current[id]);
+      if (!hasCached) {
+        setLoadingSessionId(id);
+      }
+      setSessionLoadError((prev) => (prev && prev.sessionId === id ? null : prev));
+
+      const promise = (async (): Promise<Session | null> => {
+        try {
+          const full = await api.getSession(id, { signal: controller.signal });
+          if (controller.signal.aborted) return null;
+          const lastUserTurn = [...full.turns].reverse().find((t) => t.role === 'user');
+          consumeRecoveredInFlightDraftIfMatches(full.id, lastUserTurn?.content);
+          flushDeltaBufferRef.current();
+          reconcileSessionFromServer(full);
+          setSessionLoadError((prev) => (prev && prev.sessionId === id ? null : prev));
+          if (activeSessionIdRef.current === id && full.workspaceId) {
+            setActiveWorkspaceId(full.workspaceId);
+          }
+          return full;
+        } catch (err) {
+          if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+            return null;
+          }
+          const msg = err instanceof Error ? err.message : 'Failed to load session';
+          if (!sessionsRef.current[id]) {
+            if (activeSessionIdRef.current === id) {
+              setSessionLoadError({ sessionId: id, message: msg });
+            }
+            if (!opts?.silent) {
+              pushToast(msg, 'error');
+            }
+          }
+          return null;
+        } finally {
+          if (activeSessionFetchRef.current?.controller === controller) {
+            activeSessionFetchRef.current = null;
+          }
+          setLoadingSessionId((cur) => (cur === id ? null : cur));
+        }
+      })();
+
+      activeSessionFetchRef.current = { sessionId: id, controller, promise };
+      return promise;
+    },
+    [pushToast, reconcileSessionFromServer],
+  );
+
+  useEffect(() => {
+    return () => {
+      activeSessionFetchRef.current?.controller.abort();
+      activeSessionFetchRef.current = null;
+    };
+  }, []);
+
   const bootstrapData = useCallback(async () => {
     const [rt, rtEnv, wsList, settings, secretsPending] = await Promise.all([
       api.getRuntime(),
@@ -1324,44 +1399,46 @@ export function App() {
     setSessionSummaries(summaries);
 
     const activeOnes = summaries.filter((s) => !s.archived);
-    let initialCwd = firstWs?.path;
-    if (activeOnes.length > 0) {
-      const savedActiveId = safeSessionStorageGet(ACTIVE_SESSION_STORAGE_KEY);
-      const initialTarget =
-        (savedActiveId ? activeOnes.find((s) => s.id === savedActiveId) : undefined) ??
-        activeOnes[0];
-      const first = await api.getSession(initialTarget.id);
-      const lastUserTurn = [...first.turns].reverse().find((t) => t.role === 'user');
-      consumeRecoveredInFlightDraftIfMatches(first.id, lastUserTurn?.content);
-      lastServerUpdatedAtRef.current[first.id] = first.updatedAt;
-      setSessionsById((prev) => ({ ...prev, [first.id]: first }));
-      setActiveSessionId(first.id);
-      safeSessionStorageSet(ACTIVE_SESSION_STORAGE_KEY, first.id);
-      if (first.workspaceId && wsList.some((w) => w.id === first.workspaceId)) {
-        setActiveWorkspaceId(first.workspaceId);
-      }
-      initialCwd = first.cwd || initialCwd;
-      const initialTabs = [
-        first.id,
-        ...activeOnes.filter((s) => s.id !== first.id).slice(0, 3).map((s) => s.id),
-      ];
-      setOpenTabIds(initialTabs);
-    } else if (firstWs) {
-      const created = await api.createSession({ workspaceId: firstWs.id, cwd: firstWs.path });
-      lastServerUpdatedAtRef.current[created.id] = created.updatedAt;
-      setSessionsById((prev) => ({ ...prev, [created.id]: created }));
-      syncSummaryFromSession(created);
-      setActiveSessionId(created.id);
-      safeSessionStorageSet(ACTIVE_SESSION_STORAGE_KEY, created.id);
-      setOpenTabIds([created.id]);
-    }
-    bootstrappedRef.current = true;
+    const savedActiveId = safeSessionStorageGet(ACTIVE_SESSION_STORAGE_KEY);
+    const initialSummary =
+      (savedActiveId ? activeOnes.find((s) => s.id === savedActiveId) : undefined) ??
+      activeOnes[0];
+    const initialCwd = initialSummary?.cwd || firstWs?.path;
 
+    // Kick off secondary surfaces immediately without waiting for the initial session payload.
     void refreshStats();
     void refreshQuota(false);
     void api.getSystemResources().then(setSystemResources).catch(() => {});
     void refreshExtensions(initialCwd);
-  }, [syncSummaryFromSession, refreshStats, refreshQuota, refreshExtensions]);
+
+    if (initialSummary) {
+      // Respect a session the user already clicked while bootstrap was in flight.
+      if (!activeSessionIdRef.current) {
+        setActiveSessionId(initialSummary.id);
+        safeSessionStorageSet(ACTIVE_SESSION_STORAGE_KEY, initialSummary.id);
+        if (initialSummary.workspaceId && wsList.some((w) => w.id === initialSummary.workspaceId)) {
+          setActiveWorkspaceId(initialSummary.workspaceId);
+        }
+        const initialTabs = [
+          initialSummary.id,
+          ...activeOnes.filter((s) => s.id !== initialSummary.id).slice(0, 3).map((s) => s.id),
+        ];
+        setOpenTabIds((prev) => (prev.length > 0 ? prev : initialTabs));
+        void loadSessionForView(initialSummary.id);
+      }
+    } else if (firstWs && !activeSessionIdRef.current) {
+      const created = await api.createSession({ workspaceId: firstWs.id, cwd: firstWs.path });
+      lastServerUpdatedAtRef.current[created.id] = created.updatedAt;
+      setSessionsById((prev) => ({ ...prev, [created.id]: created }));
+      syncSummaryFromSession(created);
+      if (!activeSessionIdRef.current) {
+        setActiveSessionId(created.id);
+        safeSessionStorageSet(ACTIVE_SESSION_STORAGE_KEY, created.id);
+        setOpenTabIds((prev) => (prev.length > 0 ? prev : [created.id]));
+      }
+    }
+    bootstrappedRef.current = true;
+  }, [syncSummaryFromSession, refreshStats, refreshQuota, refreshExtensions, loadSessionForView]);
 
   const checkAuthStatus = useCallback(async () => {
     setAuthState((prev) => (prev.loadError ? { ...prev, loadError: '' } : prev));
@@ -1396,6 +1473,10 @@ export function App() {
 
   useEffect(() => {
     return subscribeUnauthorized(() => {
+      activeSessionFetchRef.current?.controller.abort();
+      activeSessionFetchRef.current = null;
+      setLoadingSessionId(null);
+      setSessionLoadError(null);
       setPasswordInput('');
       setAuthError('Session expired. Please sign in again.');
       setAuthState({ checked: true, required: true, authed: false, loadError: '' });
@@ -1595,6 +1676,7 @@ export function App() {
       return next ?? prev;
     });
   }, []);
+  flushDeltaBufferRef.current = flushDeltaBuffer;
 
   // WebSocket live event stream
   useEffect(() => {
@@ -2433,14 +2515,12 @@ export function App() {
           ? sessionsRef.current[targetSessionId]?.status
           : undefined;
 
-        const [rtRes, wsRes, summariesRes, secretsRes, activeSessionRes] =
-          await Promise.allSettled([
-            api.getRuntime(),
-            api.listWorkspaces(),
-            api.listSessions(),
-            api.listPendingSecrets(),
-            targetSessionId ? api.getSession(targetSessionId) : Promise.resolve(null),
-          ]);
+        const [rtRes, wsRes, summariesRes, secretsRes] = await Promise.allSettled([
+          api.getRuntime(),
+          api.listWorkspaces(),
+          api.listSessions(),
+          api.listPendingSecrets(),
+        ]);
 
         if (rtRes.status === 'fulfilled') {
           setRuntime(rtRes.value);
@@ -2464,10 +2544,11 @@ export function App() {
         }
 
         let liveIds: Set<string> | null = null;
+        let serverSummaries: SessionSummary[] | null = null;
         let resolvedActiveId = targetSessionId;
 
         if (summariesRes.status === 'fulfilled') {
-          const serverSummaries = summariesRes.value;
+          serverSummaries = summariesRes.value;
           liveIds = new Set(serverSummaries.map((s) => s.id));
 
           // Preserve optimistic `running` status for any in-flight prompt send not yet on server.
@@ -2559,13 +2640,6 @@ export function App() {
             setActiveSessionId(fallbackId);
             if (fallbackId) {
               openSessionTab(fallbackId);
-              void api
-                .getSession(fallbackId)
-                .then((full) => {
-                  flushDeltaBuffer();
-                  reconcileSessionFromServer(full);
-                })
-                .catch(() => {});
             }
           } else if (
             !currentActive &&
@@ -2578,38 +2652,49 @@ export function App() {
               resolvedActiveId = firstActive.id;
               setActiveSessionId(firstActive.id);
               setOpenTabIds(serverSummaries.filter((s) => !s.archived).slice(0, 4).map((s) => s.id));
-              void api
-                .getSession(firstActive.id)
-                .then((full) => {
-                  reconcileSessionFromServer(full);
-                  if (activeSessionIdRef.current === full.id) {
-                    setActiveWorkspaceId(full.workspaceId);
-                  }
-                })
-                .catch(() => {});
             }
           }
         } else {
           coreFailed = true;
         }
 
+        // Only re-fetch the active session if it isn't cached, is active/streaming, or its summary changed.
         let freshActiveSession: Session | null = null;
-        if (targetSessionId) {
-          const stillExists = liveIds === null || liveIds.has(targetSessionId);
-          if (stillExists && !discardingSessionsRef.current.has(targetSessionId)) {
-            if (activeSessionRes.status === 'fulfilled' && activeSessionRes.value) {
-              const fresh = activeSessionRes.value;
-              freshActiveSession = fresh;
-              flushDeltaBuffer();
-              reconcileSessionFromServer(fresh);
-              if (
-                (prevActiveStatus === 'running' || prevActiveStatus === 'waiting_permission') &&
-                fresh.status === 'idle'
-              ) {
-                turnCompletedWhileAway = true;
+        if (resolvedActiveId) {
+          const stillExists = liveIds === null || liveIds.has(resolvedActiveId);
+          if (stillExists && !discardingSessionsRef.current.has(resolvedActiveId)) {
+            const cached = sessionsRef.current[resolvedActiveId];
+            const summary = serverSummaries?.find((s) => s.id === resolvedActiveId);
+            const cachedPendingCount = cached
+              ? cached.pendingPermissions.filter((p) => !p.resolved).length
+              : 0;
+            const activeNeedsFetch =
+              !cached ||
+              cached.status === 'running' ||
+              cached.status === 'compacting' ||
+              cached.status === 'waiting_permission' ||
+              !summary ||
+              summary.updatedAt > cached.updatedAt ||
+              summary.status !== cached.status ||
+              summary.numTurns !== cached.numTurns ||
+              summary.totalTokens !== cached.cumulativeUsage.totalTokens ||
+              summary.pendingPermissionCount !== cachedPendingCount ||
+              summary.title !== cached.title;
+
+            if (activeNeedsFetch && activeSessionIdRef.current === resolvedActiveId) {
+              const fresh = await loadSessionForView(resolvedActiveId, { silent: Boolean(cached) });
+              if (fresh) {
+                freshActiveSession = fresh;
+                if (
+                  resolvedActiveId === targetSessionId &&
+                  (prevActiveStatus === 'running' || prevActiveStatus === 'waiting_permission') &&
+                  fresh.status === 'idle'
+                ) {
+                  turnCompletedWhileAway = true;
+                }
+              } else if (!cached && activeSessionIdRef.current === resolvedActiveId) {
+                coreFailed = true;
               }
-            } else if (activeSessionRes.status === 'rejected') {
-              coreFailed = true;
             }
           }
         }
@@ -2694,9 +2779,9 @@ export function App() {
     [
       bootstrapData,
       checkAuthStatus,
-      flushDeltaBuffer,
+      loadSessionForView,
       openSessionTab,
-      reconcileSessionFromServer,
+      pruneLoadedToolDetailsForSession,
       refreshExtensions,
       refreshQuota,
       refreshStats,
@@ -2851,12 +2936,10 @@ export function App() {
       const cached = sessionsRef.current[id];
       const summary = sessionSummariesRef.current.find((s) => s.id === id);
 
-      startTransition(() => {
-        setActiveSessionId(id);
-        setActivePage('chat');
-        const wsId = cached?.workspaceId ?? summary?.workspaceId;
-        if (wsId) setActiveWorkspaceId(wsId);
-      });
+      setActiveSessionId(id);
+      setActivePage('chat');
+      const wsId = cached?.workspaceId ?? summary?.workspaceId;
+      if (wsId) setActiveWorkspaceId(wsId);
       openSessionTab(id);
       touchAndEvictBrowserSessions(id);
 
@@ -2879,22 +2962,24 @@ export function App() {
         );
 
       if (needsRefresh) {
-        try {
-          const full = await api.getSession(id);
-          flushDeltaBuffer();
-          reconcileSessionFromServer(full);
-          if (activeSessionIdRef.current === id) {
-            setActiveWorkspaceId(full.workspaceId);
-          }
-        } catch (err) {
-          if (!cached) {
-            pushToast(err instanceof Error ? err.message : 'Failed to load session', 'error');
-          }
+        await loadSessionForView(id);
+      } else {
+        if (activeSessionFetchRef.current && activeSessionFetchRef.current.sessionId !== id) {
+          activeSessionFetchRef.current.controller.abort();
         }
+        setLoadingSessionId(null);
+        setSessionLoadError((prev) => (prev && prev.sessionId === id ? null : prev));
       }
     },
-    [flushDeltaBuffer, openSessionTab, pushToast, reconcileSessionFromServer],
+    [loadSessionForView, openSessionTab, touchAndEvictBrowserSessions],
   );
+
+  const handleRetryLoadSession = useCallback(() => {
+    const id = activeSessionIdRef.current;
+    if (id) {
+      void loadSessionForView(id, { force: true });
+    }
+  }, [loadSessionForView]);
 
   const handleNewSession = useCallback(
     async (workspaceIdOverride?: string) => {
@@ -2943,19 +3028,36 @@ export function App() {
     (id: string) => {
       const nextTabs = openTabIdsRef.current.filter((t) => t !== id);
       setOpenTabIds(nextTabs);
-      if (activeSessionIdRef.current === id) {
-        setActiveSessionId(nextTabs[nextTabs.length - 1] ?? null);
+      const closingActive = activeSessionIdRef.current === id;
+      const nextActiveId = closingActive
+        ? nextTabs[nextTabs.length - 1] ?? null
+        : activeSessionIdRef.current;
+      if (closingActive) {
+        setActiveSessionId(nextActiveId);
+        if (nextActiveId && !sessionsRef.current[nextActiveId]) {
+          void loadSessionForView(nextActiveId);
+        } else if (!nextActiveId) {
+          activeSessionFetchRef.current?.controller.abort();
+          setLoadingSessionId(null);
+          setSessionLoadError(null);
+        }
       }
       discardEmptySession(id);
-      touchAndEvictBrowserSessions(activeSessionIdRef.current === id ? nextTabs[nextTabs.length - 1] ?? null : activeSessionIdRef.current);
+      touchAndEvictBrowserSessions(nextActiveId);
     },
-    [discardEmptySession, touchAndEvictBrowserSessions],
+    [discardEmptySession, loadSessionForView, touchAndEvictBrowserSessions],
   );
 
   const ensureActiveSession = useCallback(async (): Promise<Session> => {
     const curId = activeSessionIdRef.current;
     if (curId && sessionsRef.current[curId]) {
       return sessionsRef.current[curId];
+    }
+    if (curId && sessionSummariesRef.current.some((s) => s.id === curId)) {
+      const loaded = await loadSessionForView(curId);
+      if (loaded) return loaded;
+      if (sessionsRef.current[curId]) return sessionsRef.current[curId];
+      throw new Error('Selected session failed to load. Please retry opening it.');
     }
     const ws = activeWorkspaceRef.current;
     const created = await api.createSession({ workspaceId: ws?.id, cwd: ws?.path });
@@ -2966,7 +3068,7 @@ export function App() {
     safeSessionStorageSet(ACTIVE_SESSION_STORAGE_KEY, created.id);
     openSessionTab(created.id);
     return created;
-  }, [openSessionTab, syncSummaryFromSession]);
+  }, [loadSessionForView, openSessionTab, syncSummaryFromSession]);
 
   const sendTextPrompt = useCallback(
     async (text: string, attachedFiles?: string[], attachedImages?: ImageAttachment[]) => {
@@ -4255,6 +4357,10 @@ export function App() {
   };
 
   const handleLogout = useCallback(async () => {
+    activeSessionFetchRef.current?.controller.abort();
+    activeSessionFetchRef.current = null;
+    setLoadingSessionId(null);
+    setSessionLoadError(null);
     try {
       await api.logout();
     } catch {
@@ -4469,6 +4575,8 @@ export function App() {
           openTabIds={openTabIds}
           sessions={sessionSummaries}
           activeSession={activeSession}
+          activeSessionId={activeSessionId}
+          loadingSessionId={loadingSessionId}
           onSelectSession={handleSelectSession}
           onCloseTab={handleCloseTab}
           onNewSession={handleNewSessionDefault}
@@ -4493,6 +4601,24 @@ export function App() {
                   <ErrorBoundary variant="panel" title="Chat timeline" resetKeys={[activeSessionId]}>
                     <ChatTimeline
                       session={activeSession}
+                      sessionLoading={Boolean(
+                        activeSessionId &&
+                          !activeSession &&
+                          sessionLoadError?.sessionId !== activeSessionId,
+                      )}
+                      loadingSessionTitle={
+                        activeSessionId && !activeSession
+                          ? sessionSummaries.find((s) => s.id === activeSessionId)?.title
+                          : undefined
+                      }
+                      sessionLoadError={
+                        activeSessionId &&
+                        !activeSession &&
+                        sessionLoadError?.sessionId === activeSessionId
+                          ? sessionLoadError.message
+                          : undefined
+                      }
+                      onRetryLoadSession={handleRetryLoadSession}
                       models={models}
                       workspaceName={activeWorkspaceName}
                       onForkFromTurn={handleForkFromTurn}

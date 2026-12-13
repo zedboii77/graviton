@@ -1321,6 +1321,8 @@ export interface ImageAttachment {
   name: string;
   mimeType: string;
   dataBase64: string;
+  /** Authenticated binary URL for lazy loading when `dataBase64` is omitted in compact payloads. */
+  url?: string;
 }
 
 export type GoogleSignInPhase =

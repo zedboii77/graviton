@@ -447,7 +447,11 @@ export const api = {
     ),
   searchMessages: (q: string) =>
     request<MessageSearchHit[]>(`/api/sessions/search?q=${encodeURIComponent(q)}`),
-  getSession: (id: string) => request<Session>(`/api/sessions/${encodeURIComponent(id)}?compact=1`),
+  getSession: (id: string, opts?: { signal?: AbortSignal }) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}?compact=1`, {
+      cache: 'no-cache',
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    }),
   getToolDetails: (sessionId: string, turnId: string, toolId: string) =>
     request<ToolCallDetails>(
       `/api/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/tools/${encodeURIComponent(toolId)}`,
@@ -490,12 +494,12 @@ export const api = {
   deleteSession: (id: string) =>
     request<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   forkSession: (id: string, upToTurnId?: string) =>
-    request<Session>(`/api/sessions/${encodeURIComponent(id)}/fork`, {
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/fork?compact=1`, {
       method: 'POST',
       body: JSON.stringify({ upToTurnId }),
     }),
   rewindSession: (id: string, upToTurnId: string) =>
-    request<Session>(`/api/sessions/${encodeURIComponent(id)}/rewind`, {
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/rewind?compact=1`, {
       method: 'POST',
       body: JSON.stringify({ upToTurnId }),
     }),
