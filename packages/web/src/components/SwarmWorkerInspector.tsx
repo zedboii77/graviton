@@ -23,6 +23,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  ModelDescriptor,
   SwarmPresetOption,
   SwarmSnapshot,
   SwarmTranscriptStep,
@@ -35,6 +36,7 @@ import { api } from '../lib/api';
 import { formatDuration, formatTokens } from '../lib/format';
 import { MarkdownView } from '../lib/markdown';
 import { ModelIcon } from './ModelIcon';
+import { SwarmWorkerWorkingBar } from './AgentWorkingBar';
 
 const STATUS_LABEL: Record<SwarmWorkerStatus, string> = {
   running: 'Running',
@@ -273,6 +275,8 @@ export interface SwarmWorkerInspectorProps {
   defaultModel?: string;
   syncNonce?: number;
   autoExpandReasoning?: boolean;
+  models?: ModelDescriptor[];
+  playfulWorkingStatus?: boolean;
 }
 
 export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
@@ -287,6 +291,8 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
   defaultModel,
   syncNonce = 0,
   autoExpandReasoning = false,
+  models,
+  playfulWorkingStatus = true,
 }: SwarmWorkerInspectorProps) {
   const [detail, setDetail] = useState<SwarmWorkerDetail | null>(null);
   const [loading, setLoading] = useState(false);
@@ -844,6 +850,14 @@ export const SwarmWorkerInspector = React.memo(function SwarmWorkerInspector({
           </div>
         )}
       </div>
+
+      {worker.status === 'running' && (
+        <SwarmWorkerWorkingBar
+          worker={worker}
+          models={models}
+          playful={playfulWorkingStatus}
+        />
+      )}
 
       {worker.canMessage && (
         <div className="swb-insp-composer">

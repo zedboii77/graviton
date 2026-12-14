@@ -27,6 +27,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  ModelDescriptor,
   SwarmBoardMessage,
   SwarmPlan,
   SwarmSnapshot,
@@ -640,6 +641,8 @@ export interface SwarmBoardPanelProps {
   isExpanded?: boolean;
   syncNonce?: number;
   autoExpandReasoning?: boolean;
+  models?: ModelDescriptor[];
+  playfulWorkingStatus?: boolean;
 }
 
 export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
@@ -656,6 +659,8 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
   isExpanded = false,
   syncNonce = 0,
   autoExpandReasoning = false,
+  models,
+  playfulWorkingStatus = true,
 }: SwarmBoardPanelProps) {
   const [view, setView] = useState<SwarmView | null>(null);
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
@@ -1451,6 +1456,8 @@ export const SwarmBoardPanel = React.memo(function SwarmBoardPanel({
       defaultModel={snapshot?.cswarmDefaultModel}
       syncNonce={syncNonce}
       autoExpandReasoning={autoExpandReasoning}
+      models={models}
+      playfulWorkingStatus={playfulWorkingStatus}
     />
   ) : null;
 

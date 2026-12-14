@@ -93,6 +93,7 @@ import { ChatTimeline } from './components/ChatTimeline';
 import { Composer, type ExternalDraftPayload } from './components/Composer';
 import { ContextInspector } from './components/ContextInspector';
 import { RuntimeNotice } from './components/RuntimeNotice';
+import { AgentWorkingBar } from './components/AgentWorkingBar';
 import { Logo } from './components/Logo';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import type { SettingsTab } from './components/SettingsModal';
@@ -4638,6 +4639,13 @@ export function App() {
 
                   <RuntimeNotice runtime={runtime} onOpenSettings={handleOpenRuntimeSettings} />
 
+                  <AgentWorkingBar
+                    session={activeSession}
+                    models={models}
+                    pendingSecrets={activePendingSecrets}
+                    playful={uiPrefs.playfulWorkingStatus}
+                  />
+
                   <Composer
                     session={activeSession}
                     runtime={runtime}
@@ -4841,6 +4849,8 @@ export function App() {
                           isExpanded={rightExpanded}
                           syncNonce={resumeSyncNonce}
                           autoExpandReasoning={uiPrefs.autoExpandReasoning}
+                          models={models}
+                          playfulWorkingStatus={uiPrefs.playfulWorkingStatus}
                         />
                       </Suspense>
                     )}

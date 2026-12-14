@@ -2707,6 +2707,25 @@ export function SettingsModal({
                       />
                     </div>
                   </label>
+
+                  <label className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">Playful working status</div>
+                      <div className="settings-row-help">
+                        Show rotating humorous status messages above the composer while agents are working. Turn off for concise factual labels.
+                      </div>
+                    </div>
+                    <div className="settings-row-control">
+                      <input
+                        type="checkbox"
+                        className="gc-switch"
+                        checked={uiPrefs.playfulWorkingStatus}
+                        onChange={(e) =>
+                          onChangeUiPrefs({ playfulWorkingStatus: e.target.checked })
+                        }
+                      />
+                    </div>
+                  </label>
                 </SettingsGroup>
 
                 <SettingsGroup

@@ -1,0 +1,685 @@
+/* =========================================================
+   Agent Working State Bar (docked directly above Composer)
+   ========================================================= */
+
+.aw-wrap {
+  flex-shrink: 0;
+  padding: 0 20px;
+}
+
+.aw-bar {
+  --aw-tone: var(--accent);
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  margin-bottom: 4px;
+  padding: 6px 10px 6px 9px;
+  border-radius: var(--radius-md);
+  background:
+    radial-gradient(
+      140px 56px at 18px 50%,
+      color-mix(in srgb, var(--aw-tone) 15%, transparent),
+      transparent 72%
+    ),
+    color-mix(in srgb, var(--aw-tone) 4.5%, color-mix(in srgb, var(--foreground) 3.5%, var(--bg-canvas)));
+  border: 1px solid color-mix(in srgb, var(--aw-tone) 22%, var(--border-subtle));
+  box-shadow:
+    inset 0 1px 0 0 color-mix(in srgb, var(--foreground) 5%, transparent),
+    0 2px 10px -4px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+  animation: aw-bar-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition:
+    border-color 240ms ease,
+    background 240ms ease;
+}
+
+/* Model family palette matching ModelIcon */
+.aw-bar[data-family='gemini'] { --aw-tone: #8fa8f5; }
+.aw-bar[data-family='claude'] { --aw-tone: #d4926f; }
+.aw-bar[data-family='openai'] { --aw-tone: #8fc9ad; }
+.aw-bar[data-family='deepseek'] { --aw-tone: #7aa7ee; }
+.aw-bar[data-family='qwen'] { --aw-tone: #a99bdd; }
+.aw-bar[data-family='kimi'] { --aw-tone: #b9a7dd; }
+.aw-bar[data-family='glm'] { --aw-tone: #79c3bd; }
+.aw-bar[data-family='grok'] { --aw-tone: #b6b9c1; }
+.aw-bar[data-family='mistral'] { --aw-tone: #e0a05c; }
+.aw-bar[data-family='llama'] { --aw-tone: #8f9ce8; }
+.aw-bar[data-family='minimax'] { --aw-tone: #dd8f8f; }
+.aw-bar[data-family='generic'] { --aw-tone: var(--accent); }
+
+/* Waiting for user approval overrides tone to warm amber */
+.aw-bar[data-phase='waiting_permission'] {
+  --aw-tone: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--border-subtle));
+}
+
+:root[data-theme='light'] .aw-bar {
+  background:
+    radial-gradient(
+      140px 56px at 18px 50%,
+      color-mix(in srgb, var(--aw-tone) 13%, transparent),
+      transparent 72%
+    ),
+    color-mix(in srgb, var(--aw-tone) 4%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--aw-tone) 28%, var(--border-subtle));
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.72),
+    0 2px 8px -3px rgba(0, 0, 0, 0.06);
+}
+
+:root[data-theme='light'] .aw-bar[data-phase='waiting_permission'] {
+  border-color: color-mix(in srgb, var(--warn) 44%, var(--border-subtle));
+}
+
+/* Razor-thin animated gravity wave ribbon along the top edge */
+.aw-ribbon {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  pointer-events: none;
+  overflow: hidden;
+  opacity: 0.92;
+}
+
+.aw-ribbon::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 44%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--aw-tone) 65%, transparent) 30%,
+    var(--aw-tone) 52%,
+    color-mix(in srgb, var(--foreground) 75%, var(--aw-tone)) 64%,
+    color-mix(in srgb, var(--aw-tone) 55%, transparent) 80%,
+    transparent 100%
+  );
+  will-change: transform;
+  animation: aw-ribbon-sweep 2.6s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+.aw-bar[data-phase='command'] .aw-ribbon::before,
+.aw-bar[data-phase='editing'] .aw-ribbon::before {
+  animation-duration: 1.85s;
+}
+
+.aw-bar[data-phase='writing'] .aw-ribbon::before {
+  animation-duration: 2.1s;
+}
+
+.aw-bar[data-phase='compacting'] .aw-ribbon::before {
+  animation: aw-ribbon-breathe 2.2s ease-in-out infinite;
+  width: 100%;
+  background: linear-gradient(
+    90deg,
+    transparent 4%,
+    color-mix(in srgb, var(--aw-tone) 80%, transparent) 50%,
+    transparent 96%
+  );
+}
+
+.aw-bar[data-phase='waiting_permission'] .aw-ribbon::before {
+  width: 100%;
+  animation: aw-ribbon-breathe 2.8s ease-in-out infinite;
+  background: linear-gradient(
+    90deg,
+    transparent 6%,
+    color-mix(in srgb, var(--warn) 78%, transparent) 50%,
+    transparent 94%
+  );
+}
+
+/* =========================================================
+   Orbital Graviton Core Emblem
+   ========================================================= */
+
+.aw-orb {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  color: var(--aw-tone);
+}
+
+:root[data-theme='light'] .aw-orb {
+  color: color-mix(in srgb, var(--aw-tone) 78%, var(--foreground));
+}
+
+.aw-orb-halo {
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--aw-tone) 34%, transparent) 0%,
+    color-mix(in srgb, var(--aw-tone) 10%, transparent) 48%,
+    transparent 74%
+  );
+  pointer-events: none;
+  animation: aw-halo-breathe 3s ease-in-out infinite;
+}
+
+.aw-orb-svg {
+  position: relative;
+  z-index: 1;
+  width: 28px;
+  height: 28px;
+  display: block;
+  overflow: visible;
+  transform-origin: center;
+}
+
+.aw-orbit-spin {
+  transform-origin: 0px 0px;
+  will-change: transform;
+}
+
+.aw-orbit-primary {
+  animation: aw-spin-cw 2.9s linear infinite;
+}
+
+.aw-orbit-secondary {
+  animation: aw-spin-ccw 4.6s linear infinite;
+}
+
+.aw-bar[data-phase='command'] .aw-orbit-primary,
+.aw-bar[data-phase='editing'] .aw-orbit-primary {
+  animation-duration: 1.95s;
+}
+
+.aw-bar[data-phase='command'] .aw-orbit-secondary,
+.aw-bar[data-phase='editing'] .aw-orbit-secondary {
+  animation-duration: 3.1s;
+}
+
+.aw-bar[data-phase='subagent'] .aw-orbit-primary {
+  animation-duration: 2.3s;
+}
+
+.aw-bar[data-phase='subagent'] .aw-orbit-secondary {
+  animation-duration: 3.4s;
+}
+
+.aw-bar[data-phase='compacting'] .aw-orb-svg {
+  animation: aw-compact-pulse 1.9s ease-in-out infinite;
+}
+
+.aw-bar[data-phase='waiting_permission'] .aw-orbit-primary,
+.aw-bar[data-phase='waiting_permission'] .aw-orbit-secondary {
+  animation-duration: 11s;
+  opacity: 0.65;
+}
+
+.aw-orb-core {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  animation: aw-core-float 2.6s ease-in-out infinite;
+}
+
+.aw-bar[data-phase='waiting_permission'] .aw-orb-core {
+  animation: aw-core-calm 2.8s ease-in-out infinite;
+}
+
+.aw-orb-core .model-icon {
+  vertical-align: 0;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--aw-tone) 45%, transparent));
+}
+
+:root[data-theme='light'] .aw-orb-core .model-icon {
+  filter: brightness(0.8) saturate(1.12);
+}
+
+/* =========================================================
+   Model Name + Rotating Hilarious Status Copy
+   ========================================================= */
+
+.aw-copy-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  text-align: left;
+  font-size: 13px;
+  line-height: 1.38;
+  cursor: pointer;
+  overflow: hidden;
+  transition: background var(--transition-fast);
+}
+
+.aw-copy-btn:hover {
+  background: color-mix(in srgb, var(--foreground) 4%, transparent);
+}
+
+.aw-copy-btn.static {
+  cursor: default;
+}
+
+.aw-copy-btn.static:hover {
+  background: transparent;
+}
+
+.aw-model {
+  flex: 0 1 auto;
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: -0.005em;
+}
+
+.aw-phrase-track {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 1px;
+  overflow: hidden;
+  animation: aw-phrase-enter 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.aw-phrase-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+/* Subtle luminous sheen across active phrase while keeping full legibility */
+@supports ((-webkit-background-clip: text) or (background-clip: text)) {
+  .aw-bar:not([data-phase='waiting_permission']) .aw-phrase-text {
+    background-image: linear-gradient(
+      105deg,
+      var(--text-secondary) 0%,
+      var(--text-secondary) 36%,
+      color-mix(in srgb, var(--text-primary) 92%, var(--aw-tone)) 50%,
+      var(--text-secondary) 64%,
+      var(--text-secondary) 100%
+    );
+    background-size: 240% 100%;
+    background-position: 100% 0;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: aw-text-sheen 3.8s ease-in-out infinite;
+  }
+}
+
+/* Animated cascading ellipsis dots */
+.aw-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 2px;
+  flex-shrink: 0;
+  transform: translateY(-1px);
+}
+
+.aw-dot {
+  width: 2.5px;
+  height: 2.5px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--aw-tone) 75%, var(--text-secondary));
+  animation: aw-dot-wave 1.35s ease-in-out infinite;
+}
+
+.aw-dot:nth-child(2) {
+  animation-delay: 180ms;
+}
+
+.aw-dot:nth-child(3) {
+  animation-delay: 360ms;
+}
+
+/* =========================================================
+   Right Cluster: Phase Badge + Live Elapsed Timer
+   ========================================================= */
+
+.aw-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.aw-phase-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--foreground) 6%, transparent);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.aw-phase-pill svg {
+  flex-shrink: 0;
+}
+
+.aw-phase-pill[data-phase='thinking'] svg { color: var(--oc-series-4); }
+.aw-phase-pill[data-phase='exploring'] svg { color: var(--info); }
+.aw-phase-pill[data-phase='editing'] svg { color: var(--accent); }
+.aw-phase-pill[data-phase='command'] svg { color: var(--ok); }
+.aw-phase-pill[data-phase='subagent'] svg { color: var(--oc-series-4); }
+.aw-phase-pill[data-phase='writing'] svg { color: var(--aw-tone); }
+.aw-phase-pill[data-phase='compacting'] svg { color: var(--accent); }
+
+.aw-phase-pill[data-phase='waiting_permission'] {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
+}
+
+.aw-phase-pill[data-phase='waiting_permission'] svg {
+  color: var(--warn);
+}
+
+.aw-timer {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--aw-tone) 10%, color-mix(in srgb, var(--foreground) 5%, transparent));
+  border: 1px solid color-mix(in srgb, var(--aw-tone) 18%, transparent);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+:root[data-theme='light'] .aw-timer {
+  background: color-mix(in srgb, var(--aw-tone) 10%, var(--bg-canvas));
+  border-color: color-mix(in srgb, var(--aw-tone) 24%, transparent);
+}
+
+.aw-timer-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--aw-tone);
+  flex-shrink: 0;
+  animation: aw-live-dot 1.6s ease-in-out infinite;
+}
+
+.aw-bar[data-phase='waiting_permission'] .aw-timer-dot {
+  background: var(--warn);
+  animation-duration: 2.4s;
+}
+
+/* =========================================================
+   Compact Variant (Swarm Worker Inspector above composer)
+   ========================================================= */
+
+.aw-bar.aw-compact {
+  min-height: 34px;
+  margin: 0;
+  padding: 5px 8px 5px 7px;
+  gap: 8px;
+  border-radius: var(--radius-sm);
+  box-shadow: none;
+}
+
+.aw-bar.aw-compact .aw-orb,
+.aw-bar.aw-compact .aw-orb-svg {
+  width: 22px;
+  height: 22px;
+}
+
+.aw-bar.aw-compact .aw-copy-btn {
+  font-size: 12px;
+}
+
+.aw-bar.aw-compact .aw-phase-pill {
+  display: none;
+}
+
+.aw-bar.aw-compact .aw-timer {
+  height: 20px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.swb-insp-working {
+  padding: 6px 12px;
+  flex-shrink: 0;
+}
+
+/* =========================================================
+   Compact Density & Responsive Breakpoints
+   ========================================================= */
+
+:root[data-density='compact'] .aw-bar:not(.aw-compact) {
+  min-height: 35px;
+  padding: 4px 9px 4px 8px;
+  margin-bottom: 5px;
+}
+
+:root[data-density='compact'] .aw-bar:not(.aw-compact) .aw-orb,
+:root[data-density='compact'] .aw-bar:not(.aw-compact) .aw-orb-svg {
+  width: 24px;
+  height: 24px;
+}
+
+@media (max-width: 860px) {
+  .aw-wrap {
+    padding: 0 max(10px, env(safe-area-inset-right)) 0 max(10px, env(safe-area-inset-left));
+  }
+  .aw-bar:not(.aw-compact) {
+    min-height: 38px;
+    gap: 8px;
+    padding: 5px 8px;
+    margin-bottom: 5px;
+  }
+  .aw-copy-btn {
+    font-size: 12.5px;
+  }
+}
+
+@media (max-width: 600px) {
+  .aw-phase-pill {
+    display: none;
+  }
+  .aw-bar[data-phase='waiting_permission'] .aw-phase-pill {
+    display: inline-flex;
+  }
+  .aw-model {
+    max-width: 38%;
+  }
+  .aw-timer {
+    padding: 0 6px;
+    font-size: 11px;
+  }
+}
+
+/* =========================================================
+   Keyframes
+   ========================================================= */
+
+@keyframes aw-bar-enter {
+  from {
+    opacity: 0;
+    transform: translateY(5px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes aw-ribbon-sweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(240%);
+  }
+}
+
+@keyframes aw-ribbon-breathe {
+  0%, 100% {
+    opacity: 0.3;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+@keyframes aw-spin-cw {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes aw-spin-ccw {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes aw-halo-breathe {
+  0%, 100% {
+    opacity: 0.52;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+@keyframes aw-core-float {
+  0%, 100% {
+    transform: translateY(0.5px) scale(0.96);
+  }
+  50% {
+    transform: translateY(-1px) scale(1.06);
+  }
+}
+
+@keyframes aw-core-calm {
+  0%, 100% {
+    transform: scale(0.97);
+    opacity: 0.85;
+  }
+  50% {
+    transform: scale(1.03);
+    opacity: 1;
+  }
+}
+
+@keyframes aw-compact-pulse {
+  0%, 100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(0.86);
+  }
+}
+
+@keyframes aw-phrase-enter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes aw-text-sheen {
+  0% {
+    background-position: 115% 0;
+  }
+  60%, 100% {
+    background-position: -35% 0;
+  }
+}
+
+@keyframes aw-dot-wave {
+  0%, 80%, 100% {
+    opacity: 0.25;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-1.5px);
+  }
+}
+
+@keyframes aw-live-dot {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+
+/* Full reduced-motion respect: clean static emblem + solid legible text */
+@media (prefers-reduced-motion: reduce) {
+  .aw-bar,
+  .aw-ribbon::before,
+  .aw-orb-halo,
+  .aw-orbit-primary,
+  .aw-orbit-secondary,
+  .aw-orb-core,
+  .aw-orb-svg,
+  .aw-phrase-track,
+  .aw-phrase-text,
+  .aw-dot,
+  .aw-timer-dot {
+    animation: none !important;
+  }
+
+  .aw-bar:not([data-phase='waiting_permission']) .aw-phrase-text {
+    background-image: none;
+    color: var(--text-secondary);
+    -webkit-background-clip: initial;
+    background-clip: initial;
+  }
+
+  .aw-ribbon::before {
+    width: 100%;
+    opacity: 0.45;
+  }
+
+  .aw-dot {
+    opacity: 0.7;
+  }
+}

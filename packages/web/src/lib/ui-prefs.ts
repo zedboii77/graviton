@@ -11,6 +11,7 @@ export interface UiPreferences {
   showSidebarTimestamps: boolean;
   autoExpandActivity: boolean;
   autoExpandReasoning: boolean;
+  playfulWorkingStatus: boolean;
   fontSize: FontSizeScale;
   density: UiDensity;
 }
@@ -25,6 +26,7 @@ export const DEFAULT_UI_PREFS: UiPreferences = {
   showSidebarTimestamps: true,
   autoExpandActivity: false,
   autoExpandReasoning: false,
+  playfulWorkingStatus: true,
   fontSize: 'default',
   density: 'comfortable',
 };
@@ -73,6 +75,10 @@ export function loadUiPreferences(): UiPreferences {
         typeof parsed.autoExpandReasoning === 'boolean'
           ? parsed.autoExpandReasoning
           : DEFAULT_UI_PREFS.autoExpandReasoning,
+      playfulWorkingStatus:
+        typeof parsed.playfulWorkingStatus === 'boolean'
+          ? parsed.playfulWorkingStatus
+          : DEFAULT_UI_PREFS.playfulWorkingStatus,
       fontSize:
         parsed.fontSize === 'small' || parsed.fontSize === 'default' || parsed.fontSize === 'large'
           ? parsed.fontSize

@@ -1357,6 +1357,20 @@ const TurnView = React.memo(function TurnView({
     ? Math.round(computeCacheHitRate(turn.usage.inputTokens, turn.usage.cacheReadTokens) * 100)
     : 0;
 
+  const hasSteered = Boolean(turn.steeredMessages && turn.steeredMessages.length > 0);
+
+  if (
+    turn.status === 'streaming' &&
+    !turn.content &&
+    !hasActivity &&
+    !hasSteered &&
+    !effectiveCompaction &&
+    !turn.error
+  ) {
+    // Live working indicator is rendered persistently above the Composer.
+    return null;
+  }
+
   return (
     <article className="turn turn-assistant">
       {hasActivity && (
@@ -1485,13 +1499,6 @@ const TurnView = React.memo(function TurnView({
               {formatCompactionDetail(effectiveCompaction)}
             </span>
           </div>
-        </div>
-      )}
-
-      {turn.status === 'streaming' && !turn.content && !hasActivity && (
-        <div className="streaming-placeholder">
-          <Loader2 size={14} className="spin" />
-          <span>{isCompactCommand ? 'Compacting conversation…' : 'Thinking…'}</span>
         </div>
       )}
 
