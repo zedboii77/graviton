@@ -249,7 +249,7 @@ export function inferOpenAiModelMetadata(id: string): InferredOpenAiModelMeta {
 
   let family: ModelDescriptor['family'] = 'Custom';
   if (lower.includes('claude')) family = 'Claude';
-  else if (lower.includes('gemini-4')) family = 'Gemini 4';
+  else if (lower.includes('gemini-4') || lower.includes('gemini-helium')) family = 'Gemini 4';
   else if (lower.includes('gemini')) family = 'Gemini 3';
   else if (
     lower.includes('gpt') ||
@@ -264,11 +264,11 @@ export function inferOpenAiModelMetadata(id: string): InferredOpenAiModelMeta {
   let tools = true;
   let reasoning = /think|reason|r1\b|qwq|o1\b|o3\b|o4\b/i.test(lower);
 
-  if (lower.includes('gemini-4') || lower.includes('gemini-3') || lower.includes('gemini-2.5') || lower.includes('gemini-2') || lower.includes('gemini-1.5')) {
+  if (lower.includes('gemini-4') || lower.includes('gemini-helium') || lower.includes('gemini-3') || lower.includes('gemini-2.5') || lower.includes('gemini-2') || lower.includes('gemini-1.5')) {
     contextWindow = 1_048_576;
     vision = true;
     tools = true;
-    reasoning = /neon|carbon|argon|hydrogen|2\.5|gemini-3|gemini-4|thinking|pro/i.test(lower);
+    reasoning = /neon|carbon|argon|hydrogen|helium|2\.5|gemini-3|gemini-4|thinking|pro/i.test(lower);
   } else if (lower.includes('claude')) {
     contextWindow = /1m|1000k/i.test(lower) ? 1_000_000 : 200_000;
     vision = true;

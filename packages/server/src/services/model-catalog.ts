@@ -40,7 +40,7 @@ function sortEfforts(efforts: Iterable<ReasoningEffort>): ReasoningEffort[] {
 export function inferModelFamily(id: string): ModelDescriptor['family'] {
   const lower = id.toLowerCase();
   if (lower.includes('orchestrator')) return 'Orchestrator';
-  if (lower.includes('gemini-4')) return 'Gemini 4';
+  if (lower.includes('gemini-4') || lower.includes('gemini-helium')) return 'Gemini 4';
   if (lower.includes('gemini-3')) return 'Gemini 3';
   if (lower.includes('claude')) return 'Claude';
   if (lower.includes('gpt') || lower.includes('openai')) return 'OpenAI';
@@ -57,6 +57,10 @@ const KNOWN_MODEL_META: Record<string, KnownModelMeta> = {
     contextWindow: 1_000_000,
     description: 'Frontier reasoning and coding model for deep engineering tasks',
   },
+  'gemini-helium': {
+    contextWindow: 1_000_000,
+    description: 'Best-in-class intelligence with speed for high-frequency loops and parallel subagents',
+  },
   'gemini-4-hydrogen': {
     contextWindow: 1_000_000,
     description: 'Fast, cost-efficient agentic model for rapid loops and edits',
@@ -67,7 +71,7 @@ const KNOWN_MODEL_META: Record<string, KnownModelMeta> = {
   },
   'gemini-4-argon': {
     contextWindow: 1_000_000,
-    description: 'Long-context workhorse for large repositories and cross-file analysis',
+    description: 'Long-context workhorse for large repositories (Gemini Enterprise only)',
   },
   'gemini-pro-orchestrator-neon': {
     contextWindow: 1_000_000,

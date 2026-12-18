@@ -294,9 +294,9 @@ export const Composer = memo(function Composer({
       const saved = window.localStorage.getItem('gc-fav-models');
       return saved
         ? (JSON.parse(saved) as string[])
-        : ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-pro-orchestrator-neon'];
+        : ['gemini-4-neon', 'gemini-helium', 'gemini-pro-orchestrator-neon'];
     } catch {
-      return ['gemini-4-neon', 'gemini-4-hydrogen'];
+      return ['gemini-4-neon', 'gemini-helium'];
     }
   });
 

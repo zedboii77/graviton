@@ -370,6 +370,16 @@ export const DEFAULT_MODELS: ModelDescriptor[] = [
     badge: 'Deep',
   },
   {
+    id: 'gemini-helium-high',
+    label: 'Gemini Helium',
+    family: 'Gemini 4',
+    contextWindow: 1_000_000,
+    efforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultEffort: 'high',
+    description: 'Best-in-class intelligence with speed — built for high-frequency loops and parallel subagents',
+    badge: 'New',
+  },
+  {
     id: 'gemini-4-hydrogen-medium',
     label: 'Gemini 4 Hydrogen',
     family: 'Gemini 4',
@@ -404,7 +414,7 @@ export const DEFAULT_MODELS: ModelDescriptor[] = [
     contextWindow: 1_000_000,
     efforts: ['low', 'medium', 'high'],
     defaultEffort: 'high',
-    description: '1M-context workhorse for large repositories and cross-file analysis',
+    description: '1M-context workhorse for large repositories (Gemini Enterprise only; deprecated in the Gemini API)',
   },
   {
     id: 'gemini-pro-orchestrator-neon',
@@ -432,7 +442,7 @@ export const DEFAULT_MODELS: ModelDescriptor[] = [
     contextWindow: 1_000_000,
     efforts: ['medium', 'high'],
     defaultEffort: 'medium',
-    description: 'Lightweight legacy fast model for quick questions and scripting',
+    description: 'Lightweight legacy fast model for quick questions and scripting (Gemini Enterprise only)',
   },
 ];
 
