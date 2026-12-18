@@ -21,6 +21,7 @@ import type {
 } from '@graviton/shared';
 import { api } from '../lib/api';
 import { ModelIcon } from './ModelIcon';
+import { SettingsActionBar } from './settings/SettingsPrimitives';
 
 const PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const RESERVED_IDS = new Set(['default', 'all']);
@@ -81,24 +82,66 @@ export interface SubagentSettingsPanelProps {
   runtime: RuntimeStatus | null;
   onRuntimeChange?: (runtime: RuntimeStatus) => void;
   onOpenProviders: () => void;
+  onOpenAccount?: () => void;
   onFeedback: (feedback: { kind: 'ok' | 'err'; text: string } | null) => void;
+  persistedDraft?: SubagentBridgeConfig | null;
+  onPersistDraft?: (next: SubagentBridgeConfig | null) => void;
+  onDirtyChange?: (dirty: boolean) => void;
+}
+
+let presetKeyCounter = 1;
+function makePresetKey(): string {
+  return `subagent-preset-${presetKeyCounter++}`;
 }
 
 export function SubagentSettingsPanel({
   runtime,
   onRuntimeChange,
   onOpenProviders,
+  onOpenAccount,
   onFeedback,
+  persistedDraft,
+  onPersistDraft,
+  onDirtyChange,
 }: SubagentSettingsPanelProps) {
   const [status, setStatus] = useState<SubagentBridgeStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [draft, setDraft] = useState<SubagentBridgeConfig>(
-    runtime?.subagentBridge ?? DEFAULT_CONFIG,
+  const [localDraft, setLocalDraft] = useState<SubagentBridgeConfig>(
+    () => persistedDraft ?? runtime?.subagentBridge ?? DEFAULT_CONFIG,
+  );
+  const draft = persistedDraft ?? localDraft;
+  const setDraft = useCallback(
+    (updater: (prev: SubagentBridgeConfig) => SubagentBridgeConfig) => {
+      if (onPersistDraft) {
+        onPersistDraft(updater(draft));
+      } else {
+        setLocalDraft(updater);
+      }
+    },
+    [draft, onPersistDraft],
+  );
+  const setDraftValue = useCallback(
+    (next: SubagentBridgeConfig) => {
+      if (onPersistDraft) onPersistDraft(next);
+      else setLocalDraft(next);
+    },
+    [onPersistDraft],
   );
   const [savedSnapshot, setSavedSnapshot] = useState<SubagentBridgeConfig>(
     runtime?.subagentBridge ?? DEFAULT_CONFIG,
   );
+  const presetKeysRef = useRef<string[]>([]);
+  const syncPresetKeys = (len: number) => {
+    while (presetKeysRef.current.length < len) {
+      presetKeysRef.current.push(makePresetKey());
+    }
+    if (presetKeysRef.current.length > len) {
+      presetKeysRef.current = presetKeysRef.current.slice(0, len);
+    }
+    return presetKeysRef.current;
+  };
+  const presetKeys = syncPresetKeys(draft.presets.length);
   const timeoutMinutes = Math.max(1, Math.round((draft.defaultTimeoutMs || 300_000) / 60_000));
   const [maxConcurrentDraft, setMaxConcurrentDraft] = useState(() => String(draft.maxConcurrent));
   const [timeoutMinutesDraft, setTimeoutMinutesDraft] = useState(() => String(timeoutMinutes));
@@ -123,6 +166,12 @@ export function SubagentSettingsPanel({
   );
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
+  const persistedDraftRef = useRef(persistedDraft);
+  persistedDraftRef.current = persistedDraft;
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
 
   const loadConfig = useCallback(async () => {
     setLoading(true);
@@ -130,8 +179,8 @@ export function SubagentSettingsPanel({
       const res = await api.getSubagentConfig();
       setStatus(res);
       setSavedSnapshot(res.config);
-      if (!dirtyRef.current) {
-        setDraft(res.config);
+      if (!dirtyRef.current && !persistedDraftRef.current) {
+        setDraftValue(res.config);
       }
     } catch (err) {
       onFeedback({
@@ -141,7 +190,7 @@ export function SubagentSettingsPanel({
     } finally {
       setLoading(false);
     }
-  }, [onFeedback]);
+  }, [onFeedback, setDraftValue]);
 
   useEffect(() => {
     void loadConfig();
@@ -255,6 +304,7 @@ export function SubagentSettingsPanel({
       effort: fallbackMeta?.defaultEffort ?? 'medium',
       systemPrompt: '',
     };
+    presetKeysRef.current = [...presetKeysRef.current, makePresetKey()];
     setDraft((prev) => ({ ...prev, presets: [...prev.presets, entry] }));
   };
 
@@ -295,6 +345,7 @@ export function SubagentSettingsPanel({
           'Audit diffs for correctness, edge cases, regressions, and security issues.',
       },
     ];
+    presetKeysRef.current = starters.map(() => makePresetKey());
     setDraft((prev) => ({
       ...prev,
       defaultModel: prev.defaultModel || first.id,
@@ -311,6 +362,7 @@ export function SubagentSettingsPanel({
   };
 
   const removePreset = (index: number) => {
+    presetKeysRef.current = presetKeysRef.current.filter((_, idx) => idx !== index);
     setDraft((prev) => ({
       ...prev,
       presets: prev.presets.filter((_, idx) => idx !== index),
@@ -351,7 +403,7 @@ export function SubagentSettingsPanel({
       };
       const res = await api.saveSubagentConfig(cleaned);
       setStatus(res);
-      setDraft(res.config);
+      setDraftValue(res.config);
       setSavedSnapshot(res.config);
       if (res.runtime) onRuntimeChange?.(res.runtime);
       onFeedback({
@@ -461,10 +513,18 @@ export function SubagentSettingsPanel({
               : 'Sign in with your Google account or configure an OpenAI-compatible Custom Provider so /cswarm workers have models to run.'}
           </p>
         </div>
-        <button type="button" className="btn btn-ghost sm" onClick={onOpenProviders}>
-          <span>Custom Provider</span>
-          <ArrowRight size={13} />
-        </button>
+        <div className="subagent-banner-actions">
+          {!status?.googleReady && onOpenAccount && (
+            <button type="button" className="btn btn-ghost sm" onClick={onOpenAccount}>
+              <span>Account</span>
+              <ArrowRight size={13} />
+            </button>
+          )}
+          <button type="button" className="btn btn-ghost sm" onClick={onOpenProviders}>
+            <span>Custom Provider</span>
+            <ArrowRight size={13} />
+          </button>
+        </div>
       </div>
 
       {/* Master toggle + Default worker */}
@@ -652,9 +712,9 @@ export function SubagentSettingsPanel({
                 const presetMeta = resolveModelMeta(preset.model, preset.provider);
                 const presetIsGoogle = (presetMeta?.provider ?? preset.provider) === 'google';
                 return (
-                  <div key={idx} className="subagent-preset-card">
+                  <div key={presetKeys[idx]} className="subagent-preset-card">
                     <div className="subagent-preset-grid">
-                      <label className="subagent-preset-field">
+                      <label className="subagent-preset-field subagent-field-id">
                         <span>Preset ID</span>
                         <input
                           type="text"
@@ -669,7 +729,7 @@ export function SubagentSettingsPanel({
                           spellCheck={false}
                         />
                       </label>
-                      <label className="subagent-preset-field">
+                      <label className="subagent-preset-field subagent-field-label">
                         <span>Label</span>
                         <input
                           type="text"
@@ -710,7 +770,18 @@ export function SubagentSettingsPanel({
                           {renderModelOptions(preset.model, preset.provider)}
                         </select>
                       </label>
-                      <label className="subagent-preset-field">
+                      <div className="subagent-preset-remove">
+                        <button
+                          type="button"
+                          className="icon-btn danger"
+                          title={`Delete preset ${preset.id || idx + 1}`}
+                          aria-label={`Delete preset ${preset.id || idx + 1}`}
+                          onClick={() => removePreset(idx)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                      <label className="subagent-preset-field subagent-field-effort">
                         <span>Effort</span>
                         <select
                           className="field-select"
@@ -729,7 +800,7 @@ export function SubagentSettingsPanel({
                           ))}
                         </select>
                       </label>
-                      <label className="subagent-preset-field">
+                      <label className="subagent-preset-field subagent-field-workspace">
                         <span>Workspace</span>
                         <select
                           className="field-select"
@@ -749,17 +820,6 @@ export function SubagentSettingsPanel({
                           <option value="inherit">Shared (inherit)</option>
                         </select>
                       </label>
-                      <div className="subagent-preset-remove">
-                        <button
-                          type="button"
-                          className="icon-btn danger"
-                          title={`Delete preset ${preset.id || idx + 1}`}
-                          aria-label={`Delete preset ${preset.id || idx + 1}`}
-                          onClick={() => removePreset(idx)}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
                     </div>
                     <label className="subagent-preset-prompt">
                       <span>Standing instructions (optional)</span>
@@ -909,34 +969,17 @@ export function SubagentSettingsPanel({
 
       {validationError && <div className="cli-json-error">{validationError}</div>}
 
-      <div className="settings-actions">
-        {dirty && (
-          <span className="settings-dirty-hint">
-            <span className="settings-dirty-dot" aria-hidden="true" />
-            Unsaved changes
-          </span>
-        )}
-        <div className="settings-actions-btns">
-          {dirty && (
-            <button
-              type="button"
-              className="btn btn-ghost"
-              disabled={saving}
-              onClick={() => setDraft(savedSnapshot)}
-            >
-              Discard
-            </button>
-          )}
-          <button
-            type="submit"
-            className="btn btn-primary"
-            disabled={saving || Boolean(validationError)}
-          >
-            <Check size={14} />
-            <span>{saving ? 'Saving…' : 'Save subagents'}</span>
-          </button>
-        </div>
-      </div>
+      <SettingsActionBar
+        dirty={dirty}
+        busy={saving}
+        cleanLabel="All changes saved"
+        saveLabel="Save subagents"
+        saveDisabled={saving || !dirty || Boolean(validationError)}
+        onDiscard={() => {
+          presetKeysRef.current = savedSnapshot.presets.map(() => makePresetKey());
+          setDraftValue(savedSnapshot);
+        }}
+      />
     </form>
   );
 }

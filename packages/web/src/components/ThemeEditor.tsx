@@ -31,8 +31,18 @@ import {
   type ThemeColorPath,
   type ThemeStoreState,
 } from '../lib/theme';
+import { handleTablistKeyDown } from './settings/SettingsPrimitives';
 
 type TokenCategory = 'text' | 'surfaces' | 'accent' | 'borders' | 'status' | 'syntax' | 'all';
+const TOKEN_CATEGORY_IDS: readonly TokenCategory[] = [
+  'text',
+  'surfaces',
+  'accent',
+  'borders',
+  'status',
+  'syntax',
+  'all',
+];
 
 interface TokenSpec {
   key: ThemeColorPath;
@@ -655,6 +665,20 @@ export function ThemeEditor({
     }
   }, [activeTheme.id]);
 
+  // Intercept Escape to close nested import drawer / delete confirmation before the modal closes.
+  useEffect(() => {
+    if (!importOpen && !confirmDelete) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (confirmDelete) setConfirmDelete(false);
+      else if (importOpen) setImportOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [importOpen, confirmDelete]);
+
   const builtin = isBuiltinPreset(activeTheme.id);
   const baselinePreset = useMemo(
     () => (builtin ? getBuiltinPreset(activeTheme.id) ?? null : null),
@@ -1188,22 +1212,38 @@ export function ThemeEditor({
 
       {/* Category Tabs + Search + Accent Auto-Derive */}
       <div className="te-filter-bar">
-        <div className="te-cat-tabs" role="tablist" aria-label="Color token categories">
-          {TOKEN_CATEGORIES.map((cat) => (
-            <button
-              key={cat.id}
-              type="button"
-              role="tab"
-              aria-selected={!search.trim() && category === cat.id}
-              className={`te-cat-tab${!search.trim() && category === cat.id ? ' active' : ''}`}
-              onClick={() => {
-                setSearch('');
-                setCategory(cat.id);
-              }}
-            >
-              {cat.label}
-            </button>
-          ))}
+        <div
+          className="te-cat-tabs"
+          role="tablist"
+          aria-label="Color token categories"
+          onKeyDown={(e) =>
+            handleTablistKeyDown(e, TOKEN_CATEGORY_IDS, category, (next) => {
+              setSearch('');
+              setCategory(next);
+            })
+          }
+        >
+          {TOKEN_CATEGORIES.map((cat) => {
+            const selected = !search.trim() && category === cat.id;
+            return (
+              <button
+                key={cat.id}
+                id={`te-cat-tab-${cat.id}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls="te-token-list-panel"
+                tabIndex={selected || (search.trim() !== '' && cat.id === 'all') ? 0 : -1}
+                className={`te-cat-tab${selected ? ' active' : ''}`}
+                onClick={() => {
+                  setSearch('');
+                  setCategory(cat.id);
+                }}
+              >
+                {cat.label}
+              </button>
+            );
+          })}
         </div>
 
         <div className="te-search-wrap">
@@ -1247,7 +1287,12 @@ export function ThemeEditor({
       )}
 
       {/* Token List */}
-      <div className="te-token-list">
+      <div
+        id="te-token-list-panel"
+        role="tabpanel"
+        aria-labelledby={search.trim() ? undefined : `te-cat-tab-${category}`}
+        className="te-token-list"
+      >
         {filteredSpecs.length === 0 ? (
           <div className="te-empty">No color tokens match &ldquo;{search}&rdquo;.</div>
         ) : (

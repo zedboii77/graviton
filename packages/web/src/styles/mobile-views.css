@@ -81,34 +81,15 @@
   .modal-body { -webkit-overflow-scrolling: touch; overscroll-behavior: contain; min-height: 0; }
 
   /* Settings */
-  .settings-tabs {
-    padding: 6px 10px 0;
-    gap: 4px;
-    overflow-x: auto;
-    flex-shrink: 0;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-  }
-  .settings-tabs::-webkit-scrollbar { display: none; }
-  .settings-tab {
-    flex: 0 0 auto;
-    min-height: 42px;
-    white-space: nowrap;
-  }
-  .settings-body { padding: 14px; gap: 14px; }
   .settings-actions { flex-wrap: wrap; }
   .settings-actions .btn { flex: 1 1 auto; }
   .settings-auth-key-row,
-  .settings-auth-row,
-  .cli-rule-input-row,
-  .cli-mcp-add-row { flex-wrap: wrap; }
-  .settings-auth-key-row .field-input,
-  .cli-rule-input-row .field-input,
-  .cli-mcp-add-row .field-input { flex: 1 1 160px; min-width: 0; }
+  .cli-rule-input-row { flex-wrap: wrap; }
+  .settings-auth-key-row .settings-secret-wrap,
+  .cli-rule-input-row .field-input { flex: 1 1 160px; min-width: 0; }
   .cli-settings-topbar { flex-wrap: wrap; }
   .cli-settings-path,
   .workspace-row-path { overflow-wrap: anywhere; word-break: break-word; }
-  .runtime-status-row { flex-wrap: wrap; gap: 4px 10px; }
 
   /* Command palette */
   .palette-search-row { padding: 6px 10px 6px 14px; min-height: 52px; }

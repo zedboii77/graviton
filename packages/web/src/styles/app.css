@@ -19,6 +19,12 @@
   white-space: nowrap;
 }
 
+.btn.sm {
+  padding: 4px 10px;
+  min-height: 28px;
+  font-size: 12.5px;
+}
+
 .btn.xs {
   padding: 2px 8px;
   min-height: 24px;
@@ -4657,87 +4663,12 @@ label.option-row:hover {
 .modal-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--border-subtle); }
 .modal-title-row { display: flex; align-items: center; gap: 8px; }
 .modal-title-row h2 { margin: 0; font-size: 15px; font-weight: 650; }
-.settings-tabs { display: flex; gap: 6px; padding: 8px 18px 0; border-bottom: 1px solid var(--border-subtle); }
-.settings-tab { padding: 7px 12px; border: none; border-bottom: 2px solid transparent; border-radius: 7px 7px 0 0; background: transparent; color: var(--text-secondary); font-size: 13px; font-weight: 500; cursor: pointer; }
-.settings-tab.active { color: var(--text-primary); border-bottom-color: var(--accent); background: transparent; }
 .settings-body { flex: 1; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 16px; }
 .settings-section { display: flex; flex-direction: column; gap: 12px; }
 .settings-feedback { padding: 9px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; border: 1px solid transparent; }
 .settings-feedback-ok { background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 35%, transparent); color: var(--ok); }
 .settings-feedback-err { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 35%, transparent); color: var(--danger); }
 
-.runtime-status-card { padding: 12px 14px; border-radius: 10px; background: var(--bg-elevated); border: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 10px; }
-.runtime-status-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px 16px; }
-.runtime-status-grid small { display: block; font-size: 11px; color: var(--text-muted); }
-.runtime-status-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: 12.5px; color: var(--text-secondary); }
-.runtime-status-row strong { color: var(--text-primary); font-family: var(--font-mono); }
-.runtime-auth-hint { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 7px; background: var(--warn-soft); color: var(--warn); font-size: 12px; }
-.badge-success { background: var(--ok-soft); color: var(--ok); }
-
-.settings-card-heading {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-/* Compliance & Auth Cards */
-.settings-compliance-card {
-  border-color: var(--border-default);
-}
-
-.settings-compliance-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.settings-compliance-badge.safe {
-  background: var(--ok-soft);
-  color: var(--ok);
-  border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent);
-}
-
-.settings-compliance-badge.harness {
-  background: var(--info-soft);
-  color: var(--info);
-  border: 1px solid color-mix(in srgb, var(--info) 35%, transparent);
-}
-
-.settings-compliance-badge.sim {
-  background: var(--warn-soft);
-  color: var(--warn);
-  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
-}
-
-.settings-compliance-note {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-}
-
-.settings-auth-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.settings-auth-status {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12.5px;
-}
-
-.settings-auth-row,
 .settings-auth-key-row {
   display: flex;
   align-items: center;
@@ -4749,69 +4680,11 @@ label.option-row:hover {
   min-width: 0;
 }
 
-.settings-auth-methods {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.settings-auth-method-btn {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 3px;
-  padding: 9px 11px;
-  border-radius: 9px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  text-align: left;
-  cursor: pointer;
-  transition: border-color var(--transition-fast), background var(--transition-fast);
-}
-
-.settings-auth-method-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
-}
-
-.settings-auth-method-btn.active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
-
-.settings-auth-method-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.settings-auth-method-btn strong {
-  font-size: 12.5px;
-  color: var(--text-primary);
-}
-
-.settings-auth-method-btn span {
-  font-size: 11.5px;
-  color: var(--text-secondary);
-  line-height: 1.35;
-}
-
-.driver-radio-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.driver-radio-card { display: flex; align-items: flex-start; gap: 9px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border-subtle); background: var(--bg-elevated); cursor: pointer; }
-.driver-radio-card.selected { border-color: var(--accent); background: var(--accent-soft); }
-.driver-radio-content { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }
-.driver-radio-content span,
-.driver-radio-content small { color: var(--text-secondary); font-size: 11.5px; }
-.install-cmd-box { padding: 10px 12px; border-radius: 10px; background: var(--bg-code); border: 1px solid var(--border-subtle); font-size: 12px; }
 .install-cmd-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; }
 .install-cmd-row code { overflow-x: auto; }
-.settings-field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--text-secondary); }
 .settings-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .cli-settings-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .cli-settings-path { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); }
-.cli-structured-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.cli-checkbox-row { display: flex; flex-direction: column; gap: 8px; }
-.settings-checkbox { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
-.cli-rules-group { display: flex; flex-direction: column; gap: 6px; }
 .cli-rule-input-row { display: flex; gap: 6px; }
 .cli-rule-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
 .cli-rule-item { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; background: var(--bg-elevated); border: 1px solid var(--border-subtle); font-family: var(--font-mono); font-size: 11.5px; }
@@ -4819,14 +4692,6 @@ label.option-row:hover {
 .cli-json-error { color: var(--danger); font-size: 12px; }
 
 /* Settings CLI MCP Servers */
-.cli-mcp-section,
-.cli-mcp-editor {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.cli-mcp-add,
 .cli-mcp-add-row {
   display: flex;
   flex-wrap: wrap;
@@ -4853,15 +4718,6 @@ label.option-row:hover {
   gap: 6px;
 }
 
-.cli-mcp-empty {
-  padding: 8px 10px;
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--foreground) 2.5%, transparent);
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.cli-mcp-row,
 .cli-mcp-item {
   display: flex;
   align-items: center;
@@ -4909,7 +4765,6 @@ label.option-row:hover {
 .workspace-row-info { min-width: 0; }
 .workspace-row-title { display: flex; align-items: center; gap: 7px; font-size: 13px; }
 .workspace-row-path { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); word-break: break-all; }
-.workspace-empty { padding: 12px; text-align: center; font-size: 12.5px; color: var(--text-muted); }
 .workspace-add-form { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
 
 /* Shortcuts Modal */
@@ -5551,7 +5406,6 @@ label.option-row:hover {
   .toast-stack { left: 12px; right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); max-width: none; }
 
   .panel-split { flex-direction: column; }
-  .driver-radio-grid, .cli-structured-grid, .runtime-status-grid, .settings-auth-methods { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 600px) {

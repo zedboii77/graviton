@@ -18,6 +18,7 @@ import type { OpenAiModelConfig, ReasoningEffort } from '@graviton/shared';
 import { api } from '../lib/api';
 import { formatTokens } from '../lib/format';
 import { ModelIcon } from './ModelIcon';
+import { handleTablistKeyDown } from './settings/SettingsPrimitives';
 
 const CONTEXT_PRESETS: Array<{ label: string; value: number }> = [
   { label: '32K', value: 32_768 },
@@ -37,6 +38,8 @@ const EFFORT_CHOICES: Array<{ id: ReasoningEffort; label: string }> = [
 ];
 
 type FilterMode = 'all' | 'visible' | 'hidden';
+const FILTER_MODES: readonly FilterMode[] = ['all', 'visible', 'hidden'];
+const INITIAL_MODEL_PAGE = 50;
 
 function parseTokenCount(raw: string, min = 256, max = 100_000_000): number | undefined {
   const clean = raw.trim().toLowerCase().replace(/[\s,_]/g, '');
@@ -154,6 +157,7 @@ export function OpenAiModelManager({
 }: OpenAiModelManagerProps) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<FilterMode>('all');
+  const [displayLimit, setDisplayLimit] = useState(INITIAL_MODEL_PAGE);
   const [localFetching, setLocalFetching] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [newModelId, setNewModelId] = useState('');
@@ -409,7 +413,17 @@ export function OpenAiModelManager({
           </div>
 
           <div className="oai-manager-filters">
-            <div className="oai-filter-pills" role="tablist" aria-label="Model visibility filter">
+            <div
+              className="oai-filter-pills"
+              role="tablist"
+              aria-label="Model visibility filter"
+              onKeyDown={(e) =>
+                handleTablistKeyDown(e, FILTER_MODES, filter, (next) => {
+                  setFilter(next);
+                  setDisplayLimit(INITIAL_MODEL_PAGE);
+                })
+              }
+            >
               {(
                 [
                   { id: 'all', label: `All (${catalog.length})` },
@@ -419,11 +433,17 @@ export function OpenAiModelManager({
               ).map((tab) => (
                 <button
                   key={tab.id}
+                  id={`oai-filter-tab-${tab.id}`}
                   type="button"
                   role="tab"
                   aria-selected={filter === tab.id}
+                  aria-controls="oai-model-list-panel"
+                  tabIndex={filter === tab.id ? 0 : -1}
                   className={`oai-filter-pill${filter === tab.id ? ' active' : ''}`}
-                  onClick={() => setFilter(tab.id)}
+                  onClick={() => {
+                    setFilter(tab.id);
+                    setDisplayLimit(INITIAL_MODEL_PAGE);
+                  }}
                 >
                   {tab.label}
                 </button>
@@ -464,8 +484,15 @@ export function OpenAiModelManager({
       ) : filtered.length === 0 ? (
         <div className="oai-empty">No models match the current filter.</div>
       ) : (
-        <ul className="oai-model-list" aria-label="Managed OpenAI-compatible models">
-          {filtered.map((m) => {
+        <>
+        <ul
+          id="oai-model-list-panel"
+          role="tabpanel"
+          aria-labelledby={`oai-filter-tab-${filter}`}
+          className="oai-model-list"
+          aria-label="Managed OpenAI-compatible models"
+        >
+          {filtered.slice(0, displayLimit).map((m) => {
             const isDefault = defaultModel === m.id;
             const isFast = fastModel === m.id;
             const isEditing = editingId === m.id;
@@ -599,6 +626,25 @@ export function OpenAiModelManager({
             );
           })}
         </ul>
+        {filtered.length > displayLimit && (
+          <div className="oai-show-more">
+            <button
+              type="button"
+              className="btn btn-ghost xs"
+              onClick={() => setDisplayLimit((n) => n + INITIAL_MODEL_PAGE)}
+            >
+              Show {Math.min(INITIAL_MODEL_PAGE, filtered.length - displayLimit)} more ({filtered.length - displayLimit} remaining)
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost xs"
+              onClick={() => setDisplayLimit(filtered.length)}
+            >
+              Show all ({filtered.length})
+            </button>
+          </div>
+        )}
+        </>
       )}
     </div>
   );

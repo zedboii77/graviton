@@ -3,8 +3,6 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
-  Eye,
-  EyeOff,
   FileText,
   Globe,
   KeyRound,
@@ -26,8 +24,15 @@ import type {
 } from '@graviton/shared';
 import { ModelIcon } from './ModelIcon';
 import { OpenAiModelManager } from './OpenAiModelManager';
+import {
+  InlineConfirmButton,
+  SecretInput,
+  SettingsActionBar,
+  handleTablistKeyDown,
+} from './settings/SettingsPrimitives';
 
 export type CustomProviderSubTab = 'connection' | 'models' | 'advanced';
+const SUB_TAB_IDS: readonly CustomProviderSubTab[] = ['connection', 'models', 'advanced'];
 
 export interface OpenAiSystemPromptDraftRule {
   key: string;
@@ -533,8 +538,6 @@ export function CustomProviderPanel({
   onFetchModels,
   onOpenAccountTab,
 }: CustomProviderPanelProps) {
-  const [showApiKey, setShowApiKey] = useState(false);
-  const [showWsApiKey, setShowWsApiKey] = useState(false);
   const [urlTouched, setUrlTouched] = useState(false);
   const [wsUrlTouched, setWsUrlTouched] = useState(false);
   const [submitAttempted, setSubmitAttempted] = useState(false);
@@ -783,8 +786,18 @@ export function CustomProviderPanel({
           {isSoleProvider ? (
             <span className="badge badge-ok">Sole provider</span>
           ) : (
-            <label className="oai-header-toggle">
-              <span>{draft.enabled ? 'Enabled' : 'Disabled'}</span>
+            <label
+              className="oai-header-toggle"
+              title={
+                dirty
+                  ? 'You have unsaved edits — click Save provider to apply this toggle'
+                  : 'Quick-toggle Custom Provider visibility in the model picker'
+              }
+            >
+              <span>
+                {draft.enabled ? 'Enabled' : 'Disabled'}
+                {dirty ? ' (unsaved)' : ''}
+              </span>
               <input
                 type="checkbox"
                 className="gc-switch"
@@ -842,11 +855,19 @@ export function CustomProviderPanel({
       </div>
 
       {/* Sub-navigation bar */}
-      <div className="oai-subnav" role="tablist" aria-label="Custom provider sections">
+      <div
+        className="oai-subnav"
+        role="tablist"
+        aria-label="Custom provider sections"
+        onKeyDown={(e) => handleTablistKeyDown(e, SUB_TAB_IDS, subTab, onChangeSubTab)}
+      >
         <button
+          id="oai-tab-connection"
           type="button"
           role="tab"
           aria-selected={subTab === 'connection'}
+          aria-controls="oai-panel-connection"
+          tabIndex={subTab === 'connection' ? 0 : -1}
           className={`oai-subnav-tab${subTab === 'connection' ? ' active' : ''}`}
           onClick={() => onChangeSubTab('connection')}
         >
@@ -857,9 +878,12 @@ export function CustomProviderPanel({
           )}
         </button>
         <button
+          id="oai-tab-models"
           type="button"
           role="tab"
           aria-selected={subTab === 'models'}
+          aria-controls="oai-panel-models"
+          tabIndex={subTab === 'models' ? 0 : -1}
           className={`oai-subnav-tab${subTab === 'models' ? ' active' : ''}`}
           onClick={() => onChangeSubTab('models')}
         >
@@ -872,9 +896,12 @@ export function CustomProviderPanel({
           ) : null}
         </button>
         <button
+          id="oai-tab-advanced"
           type="button"
           role="tab"
           aria-selected={subTab === 'advanced'}
+          aria-controls="oai-panel-advanced"
+          tabIndex={subTab === 'advanced' ? 0 : -1}
           className={`oai-subnav-tab${subTab === 'advanced' ? ' active' : ''}`}
           onClick={() => onChangeSubTab('advanced')}
         >
@@ -888,7 +915,12 @@ export function CustomProviderPanel({
 
       {/* ================= SUB-TAB 1: CONNECTION ================= */}
       {subTab === 'connection' && (
-        <div className="oai-subtab-body" role="tabpanel">
+        <div
+          id="oai-panel-connection"
+          className="oai-subtab-body"
+          role="tabpanel"
+          aria-labelledby="oai-tab-connection"
+        >
           <section className="settings-group">
             <header className="settings-group-head">
               <div>
@@ -1013,40 +1045,28 @@ export function CustomProviderPanel({
                 </div>
                 <div className="settings-row-control">
                   <div className="settings-auth-key-row">
-                    <div className="oai-input-with-action oai-key-input-wrap">
-                      <input
-                        type={showApiKey ? 'text' : 'password'}
-                        className="field-input"
-                        placeholder={
-                          savedConfig?.hasApiKey ? '•••••••• (saved on server)' : 'sk-...'
-                        }
-                        aria-label="OpenAI-compatible API key"
-                        value={draft.apiKey}
-                        onChange={(e) => patchDraft({ apiKey: e.target.value })}
-                        autoComplete="off"
-                        spellCheck={false}
-                      />
-                      <button
-                        type="button"
-                        className="icon-btn xs oai-input-inline-btn"
-                        aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
-                        title={showApiKey ? 'Hide key' : 'Show key'}
-                        onClick={() => setShowApiKey((v) => !v)}
-                      >
-                        {showApiKey ? <EyeOff size={13} /> : <Eye size={13} />}
-                      </button>
-                    </div>
+                    <SecretInput
+                      value={draft.apiKey}
+                      onChange={(val) => patchDraft({ apiKey: val })}
+                      placeholder={
+                        savedConfig?.hasApiKey ? '•••••••• (saved on server)' : 'sk-...'
+                      }
+                      ariaLabel="OpenAI-compatible API key"
+                      showLabel="Show API key"
+                      hideLabel="Hide API key"
+                    />
                     {savedConfig?.hasApiKey && (
-                      <button
-                        type="button"
+                      <InlineConfirmButton
+                        confirmLabel="Clear key"
                         className="btn btn-ghost"
                         disabled={busy}
-                        onClick={() => void onClearApiKey()}
-                        title="Remove saved API key from server without discarding form edits"
+                        ariaLabel="Remove saved OpenAI-compatible API key"
+                        title="Remove saved API key from server immediately"
+                        onConfirm={() => onClearApiKey()}
                       >
                         <X size={14} />
                         <span>Clear saved key</span>
-                      </button>
+                      </InlineConfirmButton>
                     )}
                   </div>
                 </div>
@@ -1117,7 +1137,12 @@ export function CustomProviderPanel({
 
       {/* ================= SUB-TAB 2: MODELS ================= */}
       {subTab === 'models' && (
-        <div className="oai-subtab-body" role="tabpanel">
+        <div
+          id="oai-panel-models"
+          className="oai-subtab-body"
+          role="tabpanel"
+          aria-labelledby="oai-tab-models"
+        >
           {!draft.baseUrl.trim() && (
             <div className="settings-banner warn" role="status">
               <AlertTriangle size={15} />
@@ -1193,7 +1218,12 @@ export function CustomProviderPanel({
 
       {/* ================= SUB-TAB 3: SEARCH & BRIDGE ================= */}
       {subTab === 'advanced' && (
-        <div className="oai-subtab-body" role="tabpanel">
+        <div
+          id="oai-panel-advanced"
+          className="oai-subtab-body"
+          role="tabpanel"
+          aria-labelledby="oai-tab-advanced"
+        >
           <section className="settings-group">
             <header className="settings-group-head">
               <div>
@@ -1279,41 +1309,30 @@ export function CustomProviderPanel({
                   </div>
                   <div className="settings-row-control">
                     <div className="settings-auth-key-row">
-                      <div className="oai-input-with-action oai-key-input-wrap">
-                        <input
-                          type={showWsApiKey ? 'text' : 'password'}
-                          className="field-input"
-                          placeholder={
-                            savedConfig?.webSearch?.hasApiKey
-                              ? '•••••••• (saved on server)'
-                              : (activeWsOpt.keyPlaceholder ?? 'API key')
-                          }
-                          aria-label="Web search API key"
-                          value={draft.webSearchApiKey}
-                          onChange={(e) => patchDraft({ webSearchApiKey: e.target.value })}
-                          autoComplete="off"
-                          spellCheck={false}
-                        />
-                        <button
-                          type="button"
-                          className="icon-btn xs oai-input-inline-btn"
-                          aria-label={showWsApiKey ? 'Hide web search API key' : 'Show web search API key'}
-                          title={showWsApiKey ? 'Hide key' : 'Show key'}
-                          onClick={() => setShowWsApiKey((v) => !v)}
-                        >
-                          {showWsApiKey ? <EyeOff size={13} /> : <Eye size={13} />}
-                        </button>
-                      </div>
+                      <SecretInput
+                        value={draft.webSearchApiKey}
+                        onChange={(val) => patchDraft({ webSearchApiKey: val })}
+                        placeholder={
+                          savedConfig?.webSearch?.hasApiKey
+                            ? '•••••••• (saved on server)'
+                            : (activeWsOpt.keyPlaceholder ?? 'API key')
+                        }
+                        ariaLabel="Web search API key"
+                        showLabel="Show web search API key"
+                        hideLabel="Hide web search API key"
+                      />
                       {savedConfig?.webSearch?.hasApiKey && (
-                        <button
-                          type="button"
+                        <InlineConfirmButton
+                          confirmLabel="Clear key"
                           className="btn btn-ghost"
                           disabled={busy}
-                          onClick={() => void onClearWebSearchApiKey()}
+                          ariaLabel="Remove saved web search API key"
+                          title="Remove saved web search API key from server immediately"
+                          onConfirm={() => onClearWebSearchApiKey()}
                         >
                           <X size={14} />
                           <span>Clear saved key</span>
-                        </button>
+                        </InlineConfirmButton>
                       )}
                     </div>
                   </div>
@@ -1702,41 +1721,19 @@ export function CustomProviderPanel({
       )}
 
       {/* Persistent sticky action footer across all sub-tabs */}
-      <div className="settings-actions">
-        {dirty ? (
-          <span className="settings-dirty-hint">
-            <span className="settings-dirty-dot" aria-hidden="true" />
-            Unsaved changes
-          </span>
-        ) : (
-          <span className="oai-saved-hint">All changes saved</span>
-        )}
-        <div className="settings-actions-btns">
-          {dirty && (
-            <button
-              type="button"
-              className="btn btn-ghost"
-              disabled={busy}
-              onClick={() => {
-                setUrlTouched(false);
-                setWsUrlTouched(false);
-                setSubmitAttempted(false);
-                onDiscard();
-              }}
-            >
-              Discard
-            </button>
-          )}
-          <button
-            type="submit"
-            className="btn btn-primary"
-            disabled={busy}
-          >
-            <Check size={14} />
-            <span>{busy ? 'Saving…' : 'Save provider'}</span>
-          </button>
-        </div>
-      </div>
+      <SettingsActionBar
+        dirty={dirty}
+        busy={busy}
+        cleanLabel="All changes saved"
+        saveLabel="Save provider"
+        saveDisabled={busy || !dirty}
+        onDiscard={() => {
+          setUrlTouched(false);
+          setWsUrlTouched(false);
+          setSubmitAttempted(false);
+          onDiscard();
+        }}
+      />
     </form>
   );
 }
