@@ -32,13 +32,13 @@ import {
   type OpenAiConnectionTestResult,
   type OpenAiDraftState,
 } from './CustomProviderPanel';
-import { SubagentSettingsPanel } from './SubagentSettingsPanel';
+import { SubagentSettingsPanel, type SubagentDraftState } from './SubagentSettingsPanel';
 import {
   AutoCompactionSettingsCard,
   type CompactionDraftState,
 } from './AutoCompactionSettingsCard';
 import { AccountTab } from './settings/AccountTab';
-import { CliToolsTab } from './settings/CliToolsTab';
+import { CliToolsTab, EMPTY_CLI_TOOLS_UI_STATE, isCliToolsUiPending, type CliToolsUiState } from './settings/CliToolsTab';
 import { WorkspacesTab } from './settings/WorkspacesTab';
 import { AppearanceTab } from './settings/AppearanceTab';
 import { RuntimeTab } from './settings/RuntimeTab';
@@ -236,11 +236,15 @@ export function SettingsModal({
   const [rawJsonMode, setRawJsonMode] = useState(false);
   const [rawJsonText, setRawJsonText] = useState(() => JSON.stringify(cliSettings, null, 2));
   const [jsonError, setJsonError] = useState<string | null>(null);
+  const [cliUi, setCliUi] = useState<CliToolsUiState>(EMPTY_CLI_TOOLS_UI_STATE);
+
+  // Bumped after a successful agy path save so the field adopts the resolved path.
+  const [agyAdoptTick, setAgyAdoptTick] = useState(0);
 
   // Persisted drafts & dirty flags for child-managed tabs (Compaction + Subagents)
   const [compactionDraft, setCompactionDraft] = useState<CompactionDraftState | null>(null);
   const [compactionDirty, setCompactionDirty] = useState(false);
-  const [subagentDraft, setSubagentDraft] = useState<SubagentBridgeConfig | null>(null);
+  const [subagentDraft, setSubagentDraft] = useState<SubagentDraftState | null>(null);
   const [subagentsDirty, setSubagentsDirty] = useState(false);
 
   const savedOaiSnapshot = useMemo(
@@ -258,13 +262,18 @@ export function SettingsModal({
   }, [oaiDraft, savedOaiSnapshot]);
 
   const cliDirty = useMemo(() => {
+    if (!rawJsonMode && isCliToolsUiPending(cliUi)) return true;
     if (rawJsonMode) return rawJsonText !== savedCliSnapshot;
     return JSON.stringify(draftSettings, null, 2) !== savedCliSnapshot;
-  }, [savedCliSnapshot, draftSettings, rawJsonMode, rawJsonText]);
+  }, [savedCliSnapshot, draftSettings, rawJsonMode, rawJsonText, cliUi]);
 
+  const currentAuth = authMethod ?? runtime?.authMethod ?? 'oauth-personal';
+  // GCP inputs are only shown (and discardable) for these auth methods.
+  const gcpFieldsVisible = currentAuth === 'oauth-business' || currentAuth === 'agent-platform';
   const gcpDirty =
-    gcpProjectInput.trim() !== (gcpProject ?? '') ||
-    gcpLocationInput.trim() !== (gcpLocation ?? '');
+    gcpFieldsVisible &&
+    (gcpProjectInput.trim() !== (gcpProject ?? '') ||
+      gcpLocationInput.trim() !== (gcpLocation ?? ''));
 
   const agyBinDirty = agyBin.trim() !== (runtime?.agyPath ?? '').trim();
 
@@ -391,6 +400,7 @@ export function SettingsModal({
     setRawJsonText(savedCliSnapshot);
     lastSyncedCliSnapRef.current = savedCliSnapshot;
     setJsonError(null);
+    setCliUi(EMPTY_CLI_TOOLS_UI_STATE);
     setFeedback(null);
     setNavSearch('');
     setConfirmingClose(false);
@@ -454,10 +464,17 @@ export function SettingsModal({
   }, [open, gcpProject, gcpLocation]);
 
   // Dirty-aware background sync for agy binary path and valid sign-in target profile.
+  const lastAgyAdoptTickRef = useRef(agyAdoptTick);
   useEffect(() => {
     if (!open) return;
     const nextAgyPath = runtime?.agyPath ?? '';
-    if (nextAgyPath !== lastSyncedAgyBinRef.current) {
+    if (agyAdoptTick !== lastAgyAdoptTickRef.current) {
+      // Just saved: show the path the server actually resolved (e.g. `agy` -> /usr/bin/agy,
+      // or blank -> the current binary) so the field does not stay falsely dirty.
+      lastAgyAdoptTickRef.current = agyAdoptTick;
+      setAgyBin(nextAgyPath);
+      lastSyncedAgyBinRef.current = nextAgyPath;
+    } else if (nextAgyPath !== lastSyncedAgyBinRef.current) {
       if (agyBinRef.current === lastSyncedAgyBinRef.current) {
         setAgyBin(nextAgyPath);
       }
@@ -468,7 +485,7 @@ export function SettingsModal({
       if (list.some((p) => p.id === prev)) return prev;
       return runtime?.activeProfileId ?? 'default';
     });
-  }, [open, runtime?.agyPath, runtime?.profiles, runtime?.activeProfileId]);
+  }, [open, runtime?.agyPath, runtime?.profiles, runtime?.activeProfileId, agyAdoptTick]);
 
   // Capture opener focus once on open and restore it on close.
   useEffect(() => {
@@ -555,10 +572,21 @@ export function SettingsModal({
     setActiveTab(next);
     setFeedback(null);
     setConfirmingClose(false);
+    // The rename draft lives in the Account tab; drop an in-progress rename when leaving it.
+    if (next !== 'account') setRenamingProfileId(null);
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
   };
 
-  const currentAuth = authMethod ?? runtime?.authMethod ?? 'oauth-personal';
+  const handleSaveAgyBin = async (agyBinValue?: string) => {
+    await onSaveAgyBin(agyBinValue);
+    setAgyAdoptTick((t) => t + 1);
+  };
+
+  const handleRecheckRuntime = async () => {
+    const next = await api.refreshRuntime();
+    onRuntimeChange?.(next);
+  };
+
   const visibleOaiCount = oaiDraft.catalog.filter((m) => m.visible).length;
   const oaiConfiguredAndOn = Boolean(
     (effectiveOpenAi?.baseUrl?.trim() || oaiDraft.baseUrl.trim()) &&
@@ -1082,6 +1110,8 @@ export function SettingsModal({
                   jsonError={jsonError}
                   onChangeJsonError={setJsonError}
                   cliDirty={cliDirty}
+                  uiState={cliUi}
+                  onChangeUiState={setCliUi}
                   onSaveCliSettings={onSaveCliSettings}
                   onFeedback={setFeedback}
                 />
@@ -1156,7 +1186,8 @@ export function SettingsModal({
                   agyBinDirty={agyBinDirty}
                   onChangeAgyBin={setAgyBin}
                   onDiscardAgyBin={() => setAgyBin(runtime?.agyPath ?? '')}
-                  onSaveAgyBin={onSaveAgyBin}
+                  onSaveAgyBin={handleSaveAgyBin}
+                  onRecheck={handleRecheckRuntime}
                   onFeedback={setFeedback}
                 />
               )}

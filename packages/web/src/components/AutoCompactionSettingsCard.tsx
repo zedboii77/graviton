@@ -18,14 +18,20 @@ export interface CompactionDraftState {
   reserveText: string;
   maxCapText: string;
   oaiPctText: string;
+  /** Server settings this draft was built from; lets a remounted tab tell real edits from stale data. */
+  base: AutoCompactionSettings;
 }
 
-export function buildCompactionDraft(saved: AutoCompactionSettings): CompactionDraftState {
+export function buildCompactionDraft(
+  values: AutoCompactionSettings,
+  base: AutoCompactionSettings = values,
+): CompactionDraftState {
   return {
-    draft: saved,
-    reserveText: String(saved.reserveTokens),
-    maxCapText: saved.maxContextTokens ? String(saved.maxContextTokens) : '',
-    oaiPctText: saved.openaiThresholdPercent ? String(saved.openaiThresholdPercent) : '',
+    draft: values,
+    reserveText: String(values.reserveTokens),
+    maxCapText: values.maxContextTokens ? String(values.maxContextTokens) : '',
+    oaiPctText: values.openaiThresholdPercent ? String(values.openaiThresholdPercent) : '',
+    base,
   };
 }
 
@@ -34,7 +40,8 @@ export function isCompactionDraftDirty(
   saved: AutoCompactionSettings,
 ): boolean {
   const { draft, reserveText, maxCapText, oaiPctText } = state;
-  const parsedReserve = reserveText.trim() ? Number(reserveText.trim()) : undefined;
+  // A blank reserve field saves as the current value, so it is not a change.
+  const parsedReserve = reserveText.trim() ? Number(reserveText.trim()) : saved.reserveTokens;
   const parsedMax = maxCapText.trim() ? Number(maxCapText.trim()) : undefined;
   const parsedOaiPct = oaiPctText.trim() ? Number(oaiPctText.trim()) : undefined;
   return (
@@ -80,7 +87,11 @@ export function AutoCompactionSettingsCard({
 }: AutoCompactionSettingsCardProps) {
   const saved = runtime?.autoCompaction ?? DEFAULT_AUTO_COMPACTION_SETTINGS;
   const savedKey = useMemo(() => JSON.stringify(saved), [saved]);
-  const lastSavedKeyRef = useRef(savedKey);
+  // Start from the settings the persisted draft was built from, so changes that
+  // arrived while this tab was unmounted are still detected and synced below.
+  const lastSavedKeyRef = useRef(
+    persistedDraft ? JSON.stringify(persistedDraft.base) : savedKey,
+  );
 
   const [localState, setLocalState] = useState<CompactionDraftState>(
     () => persistedDraft ?? buildCompactionDraft(saved),
@@ -98,8 +109,9 @@ export function AutoCompactionSettingsCard({
   const [busy, setBusy] = useState(false);
 
   const dirty = useMemo(() => isCompactionDraftDirty(state, saved), [state, saved]);
-  const dirtyRef = useRef(dirty);
-  dirtyRef.current = dirty;
+  // Whether the user changed anything relative to the draft's own baseline.
+  const editedRef = useRef(false);
+  editedRef.current = isCompactionDraftDirty(state, state.base);
 
   useEffect(() => {
     onDirtyChange?.(dirty);
@@ -109,7 +121,7 @@ export function AutoCompactionSettingsCard({
   useEffect(() => {
     if (savedKey === lastSavedKeyRef.current) return;
     lastSavedKeyRef.current = savedKey;
-    if (!dirtyRef.current) {
+    if (!editedRef.current) {
       const next = buildCompactionDraft(saved);
       if (onPersistDraft) onPersistDraft(next);
       else setLocalState(next);
@@ -132,6 +144,15 @@ export function AutoCompactionSettingsCard({
     (!Number.isFinite(parsedMaxCapNum) || parsedMaxCapNum < 16_000 || parsedMaxCapNum > 10_000_000);
 
   const hasValidationError = reserveInvalid || oaiPctInvalid || maxCapInvalid;
+
+  // The Advanced disclosure opens by default when it holds non-default values, then
+  // follows the user's toggle. It is never auto-collapsed while the user is typing.
+  const [advancedOpen, setAdvancedOpen] = useState(() =>
+    Boolean(maxCapText || oaiPctText || draft.customInstructions?.trim() || hasValidationError),
+  );
+  useEffect(() => {
+    if (hasValidationError) setAdvancedOpen(true);
+  }, [hasValidationError]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -178,7 +199,7 @@ export function AutoCompactionSettingsCard({
   };
 
   const handleReset = () => {
-    const defaults = buildCompactionDraft(DEFAULT_AUTO_COMPACTION_SETTINGS);
+    const defaults = buildCompactionDraft(DEFAULT_AUTO_COMPACTION_SETTINGS, saved);
     if (onPersistDraft) onPersistDraft(defaults);
     else setLocalState(defaults);
   };
@@ -411,7 +432,8 @@ export function AutoCompactionSettingsCard({
 
       <details
         className="settings-disclosure"
-        open={Boolean(maxCapText || oaiPctText || draft.customInstructions?.trim() || hasValidationError)}
+        open={advancedOpen}
+        onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
       >
         <summary>
           <ChevronRight size={14} className="ci-chev" aria-hidden="true" />

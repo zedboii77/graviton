@@ -37,6 +37,8 @@ export interface RuntimeTabProps {
   onChangeAgyBin: (value: string) => void;
   onDiscardAgyBin: () => void;
   onSaveAgyBin: (agyBin?: string) => Promise<void>;
+  /** Re-detect the agy binary and refresh runtime status without pinning a path. */
+  onRecheck: () => Promise<void>;
   onFeedback: (fb: SettingsFeedback | null) => void;
 }
 
@@ -54,6 +56,7 @@ export function RuntimeTab({
   onChangeAgyBin,
   onDiscardAgyBin,
   onSaveAgyBin,
+  onRecheck,
   onFeedback,
 }: RuntimeTabProps) {
   const [driverBusy, setDriverBusy] = useState(false);
@@ -96,7 +99,7 @@ export function RuntimeTab({
     setRecheckBusy(true);
     onFeedback(null);
     try {
-      await onSaveAgyBin(runtime?.agyPath?.trim() || undefined);
+      await onRecheck();
       onFeedback({ kind: 'ok', text: 'Antigravity CLI status refreshed.' });
     } catch (err) {
       onFeedback({

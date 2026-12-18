@@ -57,14 +57,28 @@ export function getMcpServerMap(settings: AntigravityCliSettings): Record<string
   return raw as Record<string, McpServerEntry>;
 }
 
-function splitShellArgs(raw: string): string[] {
+/**
+ * Split an argument string into tokens. Supports single quotes (literal) and
+ * double quotes with `\"` / `\\` escapes, so it round-trips with `formatShellArgs`.
+ * Empty quoted tokens (`""`) are preserved as empty-string args.
+ */
+export function splitShellArgs(raw: string): string[] {
   const tokens: string[] = [];
   let current = '';
+  let inToken = false;
   let quote: '"' | "'" | null = null;
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i];
-    if (quote) {
-      if (ch === quote) {
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && (raw[i + 1] === '"' || raw[i + 1] === '\\')) {
+        current += raw[i + 1];
+        i += 1;
+      } else if (ch === '"') {
         quote = null;
       } else {
         current += ch;
@@ -73,28 +87,34 @@ function splitShellArgs(raw: string): string[] {
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
+      inToken = true;
       continue;
     }
     if (/\s/.test(ch)) {
-      if (current) {
+      if (inToken) {
         tokens.push(current);
         current = '';
+        inToken = false;
       }
       continue;
     }
     current += ch;
+    inToken = true;
   }
-  if (current) {
+  if (inToken) {
     tokens.push(current);
   }
   return tokens;
 }
 
-function formatShellArgs(args: unknown): string {
+/** Format args so that `splitShellArgs(formatShellArgs(args))` returns the same strings. */
+export function formatShellArgs(args: unknown): string {
   if (!Array.isArray(args)) return '';
   return args
     .filter((a): a is string => typeof a === 'string')
-    .map((a) => (/\s/.test(a) ? JSON.stringify(a) : a))
+    .map((a) =>
+      /^[^\s"'\\]+$/.test(a) ? a : `"${a.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`,
+    )
     .join(' ');
 }
 
@@ -106,7 +126,13 @@ function formatKeyValueLines(obj: unknown, sep: '=' | ': '): string {
     .join('\n');
 }
 
-function parseKeyValueLines(raw: string, mode: 'env' | 'headers'): Record<string, string> | undefined {
+interface ParsedKeyValues {
+  values?: Record<string, string>;
+  /** First non-empty line that is not a valid KEY=VALUE / Header: value pair. */
+  badLine?: string;
+}
+
+function parseKeyValueLines(raw: string, mode: 'env' | 'headers'): ParsedKeyValues {
   const out: Record<string, string> = {};
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -115,19 +141,91 @@ function parseKeyValueLines(raw: string, mode: 'env' | 'headers'): Record<string
     const colIdx = mode === 'headers' ? trimmed.indexOf(':') : -1;
     const splitIdx =
       colIdx > 0 && (eqIdx < 0 || colIdx < eqIdx) ? colIdx : eqIdx;
-    if (splitIdx <= 0) continue;
-    const key = trimmed.slice(0, splitIdx).trim();
-    const val = trimmed.slice(splitIdx + 1).trim();
-    if (key) out[key] = val;
+    const key = splitIdx > 0 ? trimmed.slice(0, splitIdx).trim() : '';
+    if (!key) return { badLine: trimmed };
+    out[key] = trimmed.slice(splitIdx + 1).trim();
   }
-  return Object.keys(out).length > 0 ? out : undefined;
+  return Object.keys(out).length > 0 ? { values: out } : {};
+}
+
+function describeBadLine(mode: 'env' | 'headers', line: string): string {
+  const shown = line.length > 40 ? `${line.slice(0, 40)}…` : line;
+  return mode === 'headers'
+    ? `"${shown}" is not a valid header. Use "Header: value" (one per line).`
+    : `"${shown}" is not a valid env var. Use KEY=VALUE (one per line).`;
+}
+
+const MCP_URL_KEYS = ['url', 'httpUrl', 'serverUrl'] as const;
+type McpUrlKey = (typeof MCP_URL_KEYS)[number];
+
+function getEntryUrlKey(entry: McpServerEntry): McpUrlKey | undefined {
+  return MCP_URL_KEYS.find((k) => typeof entry[k] === 'string' && Boolean(entry[k]));
 }
 
 function getEntryUrl(entry: McpServerEntry): string | undefined {
-  if (typeof entry.url === 'string' && entry.url) return entry.url;
-  if (typeof entry.httpUrl === 'string' && entry.httpUrl) return entry.httpUrl;
-  if (typeof entry.serverUrl === 'string' && entry.serverUrl) return entry.serverUrl;
-  return undefined;
+  const key = getEntryUrlKey(entry);
+  return key ? (entry[key] as string) : undefined;
+}
+
+/** Snapshot of an MCP entry when inline editing began, used to leave untouched fields as-is. */
+export interface McpEditOriginal {
+  transport: 'stdio' | 'http';
+  urlKey?: McpUrlKey;
+  argsText: string;
+  extraText: string;
+}
+
+/**
+ * Transient Agent & Tools form state (add rows + inline MCP editor). Held by the
+ * modal so it survives tab switches and counts toward the unsaved-changes guard.
+ */
+export interface CliToolsUiState {
+  newAllowRule: string;
+  newDenyRule: string;
+  newMcpName: string;
+  newMcpTransport: 'stdio' | 'http';
+  newMcpCommandOrUrl: string;
+  newMcpArgs: string;
+  newMcpExtra: string;
+  newMcpError: string | null;
+  editingMcpName: string | null;
+  editTransport: 'stdio' | 'http';
+  editTarget: string;
+  editArgs: string;
+  editExtra: string;
+  editError: string | null;
+  editOriginal: McpEditOriginal | null;
+}
+
+export const EMPTY_CLI_TOOLS_UI_STATE: CliToolsUiState = {
+  newAllowRule: '',
+  newDenyRule: '',
+  newMcpName: '',
+  newMcpTransport: 'stdio',
+  newMcpCommandOrUrl: '',
+  newMcpArgs: '',
+  newMcpExtra: '',
+  newMcpError: null,
+  editingMcpName: null,
+  editTransport: 'stdio',
+  editTarget: '',
+  editArgs: '',
+  editExtra: '',
+  editError: null,
+  editOriginal: null,
+};
+
+/** True when the user has typed into an add row or has an MCP edit open but not applied. */
+export function isCliToolsUiPending(ui: CliToolsUiState): boolean {
+  return Boolean(
+    ui.editingMcpName !== null ||
+      ui.newAllowRule.trim() ||
+      ui.newDenyRule.trim() ||
+      ui.newMcpName.trim() ||
+      ui.newMcpCommandOrUrl.trim() ||
+      ui.newMcpArgs.trim() ||
+      ui.newMcpExtra.trim(),
+  );
 }
 
 export interface CliToolsTabProps {
@@ -142,6 +240,8 @@ export interface CliToolsTabProps {
   jsonError: string | null;
   onChangeJsonError: (next: string | null) => void;
   cliDirty: boolean;
+  uiState: CliToolsUiState;
+  onChangeUiState: React.Dispatch<React.SetStateAction<CliToolsUiState>>;
   onSaveCliSettings: (settings: AntigravityCliSettings) => Promise<void>;
   onFeedback: (fb: SettingsFeedback | null) => void;
 }
@@ -158,30 +258,50 @@ export function CliToolsTab({
   jsonError,
   onChangeJsonError,
   cliDirty,
+  uiState,
+  onChangeUiState,
   onSaveCliSettings,
   onFeedback,
 }: CliToolsTabProps) {
-  const [newAllowRule, setNewAllowRule] = useState('');
-  const [newDenyRule, setNewDenyRule] = useState('');
-  const [newMcpName, setNewMcpName] = useState('');
-  const [newMcpTransport, setNewMcpTransport] = useState<'stdio' | 'http'>('stdio');
-  const [newMcpCommandOrUrl, setNewMcpCommandOrUrl] = useState('');
-  const [newMcpArgs, setNewMcpArgs] = useState('');
-  const [newMcpExtra, setNewMcpExtra] = useState('');
-  const [newMcpError, setNewMcpError] = useState<string | null>(null);
-
-  // Inline MCP edit state
-  const [editingMcpName, setEditingMcpName] = useState<string | null>(null);
-  const [editTransport, setEditTransport] = useState<'stdio' | 'http'>('stdio');
-  const [editTarget, setEditTarget] = useState('');
-  const [editArgs, setEditArgs] = useState('');
-  const [editExtra, setEditExtra] = useState('');
-  const [editError, setEditError] = useState<string | null>(null);
+  const patchUi = (patch: Partial<CliToolsUiState>) =>
+    onChangeUiState((prev) => ({ ...prev, ...patch }));
+  const {
+    newAllowRule,
+    newDenyRule,
+    newMcpName,
+    newMcpTransport,
+    newMcpCommandOrUrl,
+    newMcpArgs,
+    newMcpExtra,
+    newMcpError,
+    editingMcpName,
+    editTransport,
+    editTarget,
+    editArgs,
+    editExtra,
+    editError,
+    editOriginal,
+  } = uiState;
+  const setNewAllowRule = (v: string) => patchUi({ newAllowRule: v });
+  const setNewDenyRule = (v: string) => patchUi({ newDenyRule: v });
+  const setNewMcpArgs = (v: string) => patchUi({ newMcpArgs: v });
+  const setNewMcpExtra = (v: string) => patchUi({ newMcpExtra: v, newMcpError: null });
+  const setEditArgs = (v: string) => patchUi({ editArgs: v });
+  const setEditExtra = (v: string) => patchUi({ editExtra: v, editError: null });
+  const cancelEditMcp = () =>
+    patchUi({ editingMcpName: null, editError: null, editOriginal: null });
 
   const [cliBusy, setCliBusy] = useState(false);
 
+  const pendingEditMessage = (name: string) =>
+    `Apply or cancel your edit to MCP server "${name}" first.`;
+
   const toggleRawMode = () => {
     if (!rawJsonMode) {
+      if (editingMcpName !== null) {
+        onFeedback({ kind: 'err', text: pendingEditMessage(editingMcpName) });
+        return;
+      }
       onChangeRawJsonText(JSON.stringify(draftSettings, null, 2));
       onChangeJsonError(null);
       onChangeRawJsonMode(true);
@@ -248,14 +368,20 @@ export function CliToolsTab({
     const target = newMcpCommandOrUrl.trim();
     if (!name || !target) return;
     const currentMap = getMcpServerMap(draftSettings);
-    if (Object.prototype.hasOwnProperty.call(currentMap, name)) {
-      setNewMcpError(`An MCP server named "${name}" already exists. Edit it below or pick a unique name.`);
+    const lowered = name.toLowerCase();
+    const clash = Object.keys(currentMap).find((k) => k.toLowerCase() === lowered);
+    if (clash !== undefined) {
+      patchUi({
+        newMcpError: `An MCP server named "${clash}" already exists. Edit it below or pick a unique name.`,
+      });
       return;
     }
-    const extraParsed = parseKeyValueLines(
-      newMcpExtra,
-      newMcpTransport === 'http' ? 'headers' : 'env',
-    );
+    const extraMode = newMcpTransport === 'http' ? 'headers' : 'env';
+    const { values: extraParsed, badLine } = parseKeyValueLines(newMcpExtra, extraMode);
+    if (badLine !== undefined) {
+      patchUi({ newMcpError: describeBadLine(extraMode, badLine) });
+      return;
+    }
     const nextEntry: McpServerEntry =
       newMcpTransport === 'http'
         ? { url: target, ...(extraParsed ? { headers: extraParsed } : {}) }
@@ -268,70 +394,114 @@ export function CliToolsTab({
       ...prev,
       mcpServers: { ...getMcpServerMap(prev), [name]: nextEntry },
     }));
-    setNewMcpName('');
-    setNewMcpCommandOrUrl('');
-    setNewMcpArgs('');
-    setNewMcpExtra('');
-    setNewMcpError(null);
+    patchUi({
+      newMcpName: '',
+      newMcpCommandOrUrl: '',
+      newMcpArgs: '',
+      newMcpExtra: '',
+      newMcpError: null,
+    });
   };
 
   const startEditMcp = (name: string, entry: McpServerEntry) => {
+    const urlKey = getEntryUrlKey(entry);
     const url = getEntryUrl(entry);
     const transport: 'stdio' | 'http' = url ? 'http' : 'stdio';
-    setEditingMcpName(name);
-    setEditTransport(transport);
-    setEditTarget(url ?? (typeof entry.command === 'string' ? entry.command : ''));
-    setEditArgs(formatShellArgs(entry.args));
-    setEditExtra(
+    const argsText = formatShellArgs(entry.args);
+    const extraText =
       transport === 'http'
         ? formatKeyValueLines(entry.headers, ': ')
-        : formatKeyValueLines(entry.env, '='),
-    );
-    setEditError(null);
+        : formatKeyValueLines(entry.env, '=');
+    patchUi({
+      editingMcpName: name,
+      editTransport: transport,
+      editTarget: url ?? (typeof entry.command === 'string' ? entry.command : ''),
+      editArgs: argsText,
+      editExtra: extraText,
+      editError: null,
+      editOriginal: { transport, urlKey, argsText, extraText },
+    });
+  };
+
+  const changeEditTransport = (next: 'stdio' | 'http') => {
+    // Env vars and headers are not interchangeable; restore the original text only
+    // when switching back to the transport the entry started with.
+    patchUi({
+      editTransport: next,
+      editExtra: editOriginal && editOriginal.transport === next ? editOriginal.extraText : '',
+      editError: null,
+    });
   };
 
   const saveEditMcp = (name: string) => {
     const target = editTarget.trim();
     if (!target) {
-      setEditError(editTransport === 'http' ? 'Server URL is required.' : 'Command is required.');
+      patchUi({
+        editError: editTransport === 'http' ? 'Server URL is required.' : 'Command is required.',
+      });
       return;
     }
+    const orig = editOriginal;
+    const sameTransport = orig?.transport === editTransport;
+    // Fields the user did not touch are left exactly as stored (preserves non-string
+    // values, exotic quoting, and the original URL key such as httpUrl/serverUrl).
+    const extraUnchanged = sameTransport && orig?.extraText === editExtra;
+    const argsUnchanged = sameTransport && orig?.argsText === editArgs;
+    const extraMode = editTransport === 'http' ? 'headers' : 'env';
+    const parsedExtra = extraUnchanged ? {} : parseKeyValueLines(editExtra, extraMode);
+    if (parsedExtra.badLine !== undefined) {
+      patchUi({ editError: describeBadLine(extraMode, parsedExtra.badLine) });
+      return;
+    }
+    const extraParsed = parsedExtra.values;
     onChangeDraftSettings((prev) => {
       const nextMap = { ...getMcpServerMap(prev) };
-      const existing = { ...(nextMap[name] ?? {}) };
-      const extraParsed = parseKeyValueLines(
-        editExtra,
-        editTransport === 'http' ? 'headers' : 'env',
-      );
+      const current = nextMap[name];
+      if (!current) return prev;
+      const existing: McpServerEntry = { ...current };
       if (editTransport === 'http') {
+        const urlKey: McpUrlKey = (sameTransport && orig?.urlKey) || 'url';
         delete existing.command;
         delete existing.args;
         delete existing.env;
-        delete existing.httpUrl;
-        delete existing.serverUrl;
-        existing.url = target;
-        if (extraParsed) existing.headers = extraParsed;
-        else delete existing.headers;
+        for (const k of MCP_URL_KEYS) {
+          if (k !== urlKey) delete existing[k];
+        }
+        existing[urlKey] = target;
+        if (!extraUnchanged) {
+          if (extraParsed) existing.headers = extraParsed;
+          else delete existing.headers;
+        }
       } else {
-        delete existing.url;
-        delete existing.httpUrl;
-        delete existing.serverUrl;
+        for (const k of MCP_URL_KEYS) delete existing[k];
         delete existing.headers;
         existing.command = target;
-        existing.args = splitShellArgs(editArgs);
-        if (extraParsed) existing.env = extraParsed;
-        else delete existing.env;
+        if (!argsUnchanged) existing.args = splitShellArgs(editArgs);
+        if (!extraUnchanged) {
+          if (extraParsed) existing.env = extraParsed;
+          else delete existing.env;
+        }
       }
       nextMap[name] = existing;
       return { ...prev, mcpServers: nextMap };
     });
-    setEditingMcpName(null);
-    setEditError(null);
+    cancelEditMcp();
   };
 
   const handleSaveCliSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     onFeedback(null);
+    if (!rawJsonMode && editingMcpName !== null) {
+      onFeedback({ kind: 'err', text: pendingEditMessage(editingMcpName) });
+      return;
+    }
+    if (!rawJsonMode && isCliToolsUiPending(uiState)) {
+      onFeedback({
+        kind: 'err',
+        text: 'You have text in an Add field that was not added yet. Click Add (or clear it) before saving.',
+      });
+      return;
+    }
     let payload: AntigravityCliSettings = draftSettings;
     if (rawJsonMode) {
       try {
@@ -358,7 +528,7 @@ export function CliToolsTab({
       await onSaveCliSettings(payload);
       onChangeDraftSettings(payload);
       onChangeRawJsonText(JSON.stringify(payload, null, 2));
-      setEditingMcpName(null);
+      cancelEditMcp();
       onFeedback({ kind: 'ok', text: 'Agent & tool settings saved.' });
     } catch (err) {
       onFeedback({
@@ -431,6 +601,18 @@ export function CliToolsTab({
   };
 
   const mcpEntries = Object.entries(getMcpServerMap(draftSettings));
+
+  // Enter inside MCP inputs must not submit the outer settings form.
+  const submitAddOnEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    if (newMcpName.trim() && newMcpCommandOrUrl.trim()) handleAddMcp();
+  };
+  const applyEditOnEnter = (e: React.KeyboardEvent<HTMLInputElement>, name: string) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    saveEditMcp(name);
+  };
 
   return (
     <form className="settings-section" onSubmit={(e) => void handleSaveCliSettings(e)}>
@@ -610,19 +792,20 @@ export function CliToolsTab({
                   className={`field-input${newMcpError ? ' is-invalid' : ''}`}
                   placeholder="Name (e.g. github)"
                   value={newMcpName}
-                  onChange={(e) => {
-                    setNewMcpName(e.target.value);
-                    if (newMcpError) setNewMcpError(null);
-                  }}
+                  onChange={(e) => patchUi({ newMcpName: e.target.value, newMcpError: null })}
+                  onKeyDown={submitAddOnEnter}
                   aria-label="MCP server name"
                 />
                 <select
                   className="field-select cli-mcp-transport"
                   value={newMcpTransport}
-                  onChange={(e) => {
-                    setNewMcpTransport(e.target.value as 'stdio' | 'http');
-                    setNewMcpExtra('');
-                  }}
+                  onChange={(e) =>
+                    patchUi({
+                      newMcpTransport: e.target.value as 'stdio' | 'http',
+                      newMcpExtra: '',
+                      newMcpError: null,
+                    })
+                  }
                   aria-label="MCP transport"
                 >
                   <option value="stdio">stdio</option>
@@ -637,7 +820,8 @@ export function CliToolsTab({
                       : 'Command (e.g. npx)'
                   }
                   value={newMcpCommandOrUrl}
-                  onChange={(e) => setNewMcpCommandOrUrl(e.target.value)}
+                  onChange={(e) => patchUi({ newMcpCommandOrUrl: e.target.value })}
+                  onKeyDown={submitAddOnEnter}
                   aria-label={newMcpTransport === 'http' ? 'MCP server URL' : 'MCP command'}
                 />
                 {newMcpTransport === 'stdio' && (
@@ -647,6 +831,7 @@ export function CliToolsTab({
                     placeholder="Arguments (e.g. -y @modelcontextprotocol/server-github)"
                     value={newMcpArgs}
                     onChange={(e) => setNewMcpArgs(e.target.value)}
+                    onKeyDown={submitAddOnEnter}
                     aria-label="MCP arguments"
                   />
                 )}
@@ -769,7 +954,7 @@ export function CliToolsTab({
                             aria-expanded={isEditing}
                             title="Edit server"
                             onClick={() =>
-                              isEditing ? setEditingMcpName(null) : startEditMcp(name, entry)
+                              isEditing ? cancelEditMcp() : startEditMcp(name, entry)
                             }
                           >
                             <Pencil size={14} strokeWidth={1.75} />
@@ -780,7 +965,7 @@ export function CliToolsTab({
                             ariaLabel={`Remove MCP server ${name}`}
                             title="Remove"
                             onConfirm={() => {
-                              if (isEditing) setEditingMcpName(null);
+                              if (isEditing) cancelEditMcp();
                               onChangeDraftSettings((prev) => {
                                 const nextMap = { ...getMcpServerMap(prev) };
                                 delete nextMap[name];
@@ -801,7 +986,7 @@ export function CliToolsTab({
                               aria-label={`Transport for ${name}`}
                               value={editTransport}
                               onChange={(e) =>
-                                setEditTransport(e.target.value as 'stdio' | 'http')
+                                changeEditTransport(e.target.value as 'stdio' | 'http')
                               }
                             >
                               <option value="stdio">stdio</option>
@@ -817,10 +1002,10 @@ export function CliToolsTab({
                               }
                               aria-label={`Target for ${name}`}
                               value={editTarget}
-                              onChange={(e) => {
-                                setEditTarget(e.target.value);
-                                if (editError) setEditError(null);
-                              }}
+                              onChange={(e) =>
+                                patchUi({ editTarget: e.target.value, editError: null })
+                              }
+                              onKeyDown={(e) => applyEditOnEnter(e, name)}
                             />
                           </div>
                           {editTransport === 'stdio' && (
@@ -831,6 +1016,7 @@ export function CliToolsTab({
                               aria-label={`Arguments for ${name}`}
                               value={editArgs}
                               onChange={(e) => setEditArgs(e.target.value)}
+                              onKeyDown={(e) => applyEditOnEnter(e, name)}
                             />
                           )}
                           <textarea
@@ -859,7 +1045,7 @@ export function CliToolsTab({
                             <button
                               type="button"
                               className="btn btn-ghost xs"
-                              onClick={() => setEditingMcpName(null)}
+                              onClick={cancelEditMcp}
                             >
                               Cancel
                             </button>
@@ -894,7 +1080,7 @@ export function CliToolsTab({
           onChangeDraftSettings(cliSettings);
           onChangeRawJsonText(JSON.stringify(cliSettings, null, 2));
           onChangeJsonError(null);
-          setEditingMcpName(null);
+          onChangeUiState(EMPTY_CLI_TOOLS_UI_STATE);
         }}
       />
     </form>

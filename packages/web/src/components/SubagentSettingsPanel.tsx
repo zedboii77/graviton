@@ -78,14 +78,20 @@ const DEFAULT_CONFIG: SubagentBridgeConfig = {
   autoCleanup: true,
 };
 
+export interface SubagentDraftState {
+  draft: SubagentBridgeConfig;
+  /** Server config this draft was built from; lets a remounted tab tell real edits from stale data. */
+  base: SubagentBridgeConfig;
+}
+
 export interface SubagentSettingsPanelProps {
   runtime: RuntimeStatus | null;
   onRuntimeChange?: (runtime: RuntimeStatus) => void;
   onOpenProviders: () => void;
   onOpenAccount?: () => void;
   onFeedback: (feedback: { kind: 'ok' | 'err'; text: string } | null) => void;
-  persistedDraft?: SubagentBridgeConfig | null;
-  onPersistDraft?: (next: SubagentBridgeConfig | null) => void;
+  persistedDraft?: SubagentDraftState | null;
+  onPersistDraft?: (next: SubagentDraftState | null) => void;
   onDirtyChange?: (dirty: boolean) => void;
 }
 
@@ -108,22 +114,30 @@ export function SubagentSettingsPanel({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [localDraft, setLocalDraft] = useState<SubagentBridgeConfig>(
-    () => persistedDraft ?? runtime?.subagentBridge ?? DEFAULT_CONFIG,
+    () => persistedDraft?.draft ?? runtime?.subagentBridge ?? DEFAULT_CONFIG,
   );
-  const draft = persistedDraft ?? localDraft;
+  const draft = persistedDraft?.draft ?? localDraft;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  // Baseline the current draft was derived from (survives tab switches via persistedDraft).
+  const baseRef = useRef<SubagentBridgeConfig>(
+    persistedDraft?.base ?? runtime?.subagentBridge ?? DEFAULT_CONFIG,
+  );
   const setDraft = useCallback(
     (updater: (prev: SubagentBridgeConfig) => SubagentBridgeConfig) => {
       if (onPersistDraft) {
-        onPersistDraft(updater(draft));
+        onPersistDraft({ draft: updater(draftRef.current), base: baseRef.current });
       } else {
         setLocalDraft(updater);
       }
     },
-    [draft, onPersistDraft],
+    [onPersistDraft],
   );
+  /** Replace the draft with server data and make that data the new baseline. */
   const setDraftValue = useCallback(
     (next: SubagentBridgeConfig) => {
-      if (onPersistDraft) onPersistDraft(next);
+      baseRef.current = next;
+      if (onPersistDraft) onPersistDraft({ draft: next, base: next });
       else setLocalDraft(next);
     },
     [onPersistDraft],
@@ -166,8 +180,6 @@ export function SubagentSettingsPanel({
   );
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
-  const persistedDraftRef = useRef(persistedDraft);
-  persistedDraftRef.current = persistedDraft;
 
   useEffect(() => {
     onDirtyChange?.(dirty);
@@ -179,7 +191,9 @@ export function SubagentSettingsPanel({
       const res = await api.getSubagentConfig();
       setStatus(res);
       setSavedSnapshot(res.config);
-      if (!dirtyRef.current && !persistedDraftRef.current) {
+      // Adopt fresh server data unless the user has edited the draft since its baseline.
+      const edited = JSON.stringify(draftRef.current) !== JSON.stringify(baseRef.current);
+      if (!edited) {
         setDraftValue(res.config);
       }
     } catch (err) {
