@@ -2703,6 +2703,12 @@ export function App() {
     if (prevId && prevId !== activeSessionId) {
       discardEmptySession(prevId);
     }
+    if (activeSessionId) {
+      const wsId =
+        sessionsRef.current[activeSessionId]?.workspaceId ??
+        sessionSummariesRef.current.find((s) => s.id === activeSessionId)?.workspaceId;
+      if (wsId) setActiveWorkspaceId(wsId);
+    }
   }, [activeSessionId, discardEmptySession]);
 
   const prevActivePageRef = useRef<ActivePage>(activePage);
@@ -2716,6 +2722,7 @@ export function App() {
 
   const handleSelectSession = useCallback(
     async (id: string) => {
+      newSessionReqSeqRef.current += 1;
       const cached = sessionsRef.current[id];
       const summary = sessionSummariesRef.current.find((s) => s.id === id);
 
@@ -2764,8 +2771,10 @@ export function App() {
     }
   }, [loadSessionForView]);
 
+  const newSessionReqSeqRef = useRef(0);
   const handleNewSession = useCallback(
     async (workspaceIdOverride?: string) => {
+      const reqSeq = ++newSessionReqSeqRef.current;
       const curSession = activeSessionIdRef.current
         ? sessionsRef.current[activeSessionIdRef.current]
         : undefined;
@@ -2773,6 +2782,10 @@ export function App() {
         workspaces.find((w) => w.id === workspaceIdOverride) ??
         activeWorkspaceRef.current ??
         workspaces[0];
+
+      if (ws?.id) {
+        setActiveWorkspaceId(ws.id);
+      }
 
       // Reuse the current untouched empty session if it is already in the target workspace
       if (
@@ -2796,9 +2809,14 @@ export function App() {
         effort: curSession?.effort,
         mode: curSession?.mode,
       });
+      if (newSessionReqSeqRef.current !== reqSeq) {
+        void api.deleteSession(created.id).catch(() => {});
+        return;
+      }
       lastServerUpdatedAtRef.current[created.id] = created.updatedAt;
       setSessionsById((prev) => ({ ...prev, [created.id]: created }));
       syncSummaryFromSession(created);
+      if (created.workspaceId) setActiveWorkspaceId(created.workspaceId);
       setActiveSessionId(created.id);
       openSessionTab(created.id);
       setActivePage('chat');
@@ -2817,6 +2835,12 @@ export function App() {
         : activeSessionIdRef.current;
       if (closingActive) {
         setActiveSessionId(nextActiveId);
+        if (nextActiveId) {
+          const nextWsId =
+            sessionsRef.current[nextActiveId]?.workspaceId ??
+            sessionSummariesRef.current.find((s) => s.id === nextActiveId)?.workspaceId;
+          if (nextWsId) setActiveWorkspaceId(nextWsId);
+        }
         if (nextActiveId && !sessionsRef.current[nextActiveId]) {
           void loadSessionForView(nextActiveId);
         } else if (!nextActiveId) {
@@ -2847,6 +2871,7 @@ export function App() {
     lastServerUpdatedAtRef.current[created.id] = created.updatedAt;
     setSessionsById((prev) => ({ ...prev, [created.id]: created }));
     syncSummaryFromSession(created);
+    if (created.workspaceId) setActiveWorkspaceId(created.workspaceId);
     setActiveSessionId(created.id);
     safeSessionStorageSet(ACTIVE_SESSION_STORAGE_KEY, created.id);
     openSessionTab(created.id);
