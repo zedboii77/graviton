@@ -1098,19 +1098,8 @@
 .oc-permission-dock .btn-ghost { border-color: color-mix(in srgb, var(--foreground) 22%, transparent); }
 .oc-permission-dock .btn-ghost.is-reject { order: -1; border-color: transparent; }
 
-/* Working status: a quiet line above the message box */
+/* Working status: compact Graviton Horizon tray docked into the composer */
 :root[data-theme] .aw-wrap { padding: 0 24px; }
-:root[data-theme] .aw-bar {
-  margin: 0;
-  padding: 4px 8px;
-  border: 0;
-  border-radius: 0;
-  background: none;
-  box-shadow: none;
-}
-.aw-ribbon { display: none; }
-.aw-bar .aw-model,
-.aw-bar .aw-phrase-text { font-size: 14px; }
 
 /* ---------- Side panel ---------- */
 

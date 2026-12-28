@@ -1,208 +1,222 @@
 /* =========================================================
-   Agent Working State Bar (docked directly above Composer)
+   Agent Working Bar — Compact Graviton Horizon Tray
+   Docked cleanly behind the top edge of the Composer card.
    ========================================================= */
 
 .aw-wrap {
+  position: relative;
+  z-index: 0;
   flex-shrink: 0;
   padding: 0 20px;
+  margin-bottom: -18px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 1fr;
+  animation: aw-wrap-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition:
+    grid-template-rows 210ms cubic-bezier(0.32, 0, 0.67, 0),
+    opacity 190ms ease,
+    margin-bottom 210ms cubic-bezier(0.32, 0, 0.67, 0);
+}
+
+.aw-wrap > .chat-input-column {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.aw-wrap.is-exiting {
+  grid-template-rows: 0fr;
+  margin-bottom: 0;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .aw-bar {
   --aw-tone: var(--accent);
-  --aw-tone-hi: var(--accent-active, var(--accent-hover, var(--accent)));
+  --aw-tone-alt: var(--attention);
   position: relative;
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-height: 40px;
-  margin-bottom: 4px;
-  padding: 6px 10px 6px 9px;
-  border-radius: var(--radius-md);
+  gap: 7px;
+  margin: 0 18px;
+  padding: 9px 10px 18px 9px;
+  border-radius: 13px 13px 0 0;
+  border: 1px solid color-mix(in srgb, var(--aw-tone) 22%, var(--border-default));
+  border-bottom: 0;
   background:
     radial-gradient(
-      140px 56px at 18px 50%,
-      color-mix(in srgb, var(--aw-tone) 15%, transparent),
-      transparent 72%
+      110px 38px at 16px 56%,
+      color-mix(in srgb, var(--aw-tone) 13%, transparent),
+      transparent 74%
     ),
-    color-mix(in srgb, var(--aw-tone) 4.5%, color-mix(in srgb, var(--foreground) 3.5%, var(--bg-canvas)));
-  border: 1px solid color-mix(in srgb, var(--aw-tone) 24%, var(--border-subtle));
+    color-mix(in srgb, var(--aw-tone) 3.5%, var(--bg-subtle));
   box-shadow:
-    inset 0 1px 0 0 color-mix(in srgb, var(--foreground) 5%, transparent),
-    0 2px 10px -4px rgba(0, 0, 0, 0.28);
+    inset 0 1px 0 0 color-mix(in srgb, var(--foreground) 4%, transparent);
   overflow: hidden;
-  animation: aw-bar-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
   transition:
-    border-color 240ms ease,
-    background 240ms ease;
+    border-color 280ms ease,
+    background 280ms ease,
+    transform 210ms cubic-bezier(0.32, 0, 0.67, 0);
 }
 
-/* Waiting for user approval uses the theme's warning token */
+.aw-bar[data-state='exiting'] {
+  transform: translateY(5px);
+}
+
+/* Phase-adaptive semantic accent tokens */
+.aw-bar[data-phase='exploring'] {
+  --aw-tone: var(--info);
+}
+
+.aw-bar[data-phase='editing'] {
+  --aw-tone: var(--ok);
+}
+
+.aw-bar[data-phase='command'] {
+  --aw-tone: var(--attention);
+}
+
+.aw-bar[data-phase='compacting'] {
+  --aw-tone: var(--warn);
+}
+
 .aw-bar[data-phase='waiting_permission'] {
   --aw-tone: var(--warn);
-  --aw-tone-hi: var(--warn);
-  border-color: color-mix(in srgb, var(--warn) 38%, var(--border-subtle));
 }
 
 :root[data-theme='light'] .aw-bar {
   background:
     radial-gradient(
-      140px 56px at 18px 50%,
-      color-mix(in srgb, var(--aw-tone) 13%, transparent),
-      transparent 72%
+      110px 38px at 16px 56%,
+      color-mix(in srgb, var(--aw-tone) 10%, transparent),
+      transparent 74%
     ),
-    color-mix(in srgb, var(--aw-tone) 4%, var(--bg-surface));
-  border-color: color-mix(in srgb, var(--aw-tone) 28%, var(--border-subtle));
-  box-shadow:
-    inset 0 1px 0 0 rgba(255, 255, 255, 0.72),
-    0 2px 8px -3px rgba(0, 0, 0, 0.06);
-}
-
-:root[data-theme='light'] .aw-bar[data-phase='waiting_permission'] {
-  border-color: color-mix(in srgb, var(--warn) 44%, var(--border-subtle));
-}
-
-/* Razor-thin animated gravity wave ribbon along the top edge */
-.aw-ribbon {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 1.5px;
-  pointer-events: none;
-  overflow: hidden;
-  opacity: 0.92;
-}
-
-.aw-ribbon::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  width: 44%;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    color-mix(in srgb, var(--aw-tone) 65%, transparent) 30%,
-    var(--aw-tone) 52%,
-    color-mix(in srgb, var(--foreground) 45%, var(--aw-tone-hi)) 64%,
-    color-mix(in srgb, var(--aw-tone) 55%, transparent) 80%,
-    transparent 100%
-  );
-  will-change: transform;
-  animation: aw-ribbon-sweep 2.6s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
-}
-
-.aw-bar[data-phase='command'] .aw-ribbon::before,
-.aw-bar[data-phase='editing'] .aw-ribbon::before {
-  animation-duration: 1.85s;
-}
-
-.aw-bar[data-phase='writing'] .aw-ribbon::before {
-  animation-duration: 2.1s;
-}
-
-.aw-bar[data-phase='compacting'] .aw-ribbon::before {
-  animation: aw-ribbon-breathe 2.2s ease-in-out infinite;
-  width: 100%;
-  background: linear-gradient(
-    90deg,
-    transparent 4%,
-    color-mix(in srgb, var(--aw-tone) 80%, transparent) 50%,
-    transparent 96%
-  );
-}
-
-.aw-bar[data-phase='waiting_permission'] .aw-ribbon::before {
-  width: 100%;
-  animation: aw-ribbon-breathe 2.8s ease-in-out infinite;
-  background: linear-gradient(
-    90deg,
-    transparent 6%,
-    color-mix(in srgb, var(--warn) 78%, transparent) 50%,
-    transparent 94%
-  );
+    color-mix(in srgb, var(--aw-tone) 3.5%, var(--bg-subtle));
+  border-color: color-mix(in srgb, var(--aw-tone) 24%, var(--border-default));
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.65);
 }
 
 /* =========================================================
-   Orbital Graviton Core Emblem
+   Live Bending Gravity-Well Horizon Seam
+   ========================================================= */
+
+.aw-horizon {
+  position: absolute;
+  top: 0;
+  left: 8px;
+  right: 8px;
+  height: 8px;
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 8%, #000 92%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 8%, #000 92%, transparent);
+}
+
+.aw-horizon-svg {
+  display: block;
+  width: 100%;
+  height: 8px;
+  overflow: visible;
+}
+
+.aw-horizon-ticks {
+  stroke: var(--foreground);
+  stroke-opacity: 0.16;
+  stroke-width: 1;
+}
+
+.aw-horizon-curve {
+  stroke: var(--aw-tone);
+  stroke-opacity: 0.62;
+  stroke-width: 1.25;
+  stroke-linecap: round;
+  transition: stroke 280ms ease;
+}
+
+.aw-horizon-halo.is-primary {
+  fill: var(--aw-tone);
+  transition: fill 280ms ease;
+}
+
+.aw-horizon-halo.is-secondary {
+  fill: var(--aw-tone-alt);
+}
+
+.aw-horizon-orb.is-primary {
+  fill: color-mix(in srgb, var(--foreground) 38%, var(--aw-tone));
+  transition: fill 280ms ease;
+}
+
+.aw-horizon-orb.is-secondary {
+  fill: color-mix(in srgb, var(--foreground) 32%, var(--aw-tone-alt));
+}
+
+:root[data-theme='light'] .aw-horizon-curve {
+  stroke-opacity: 0.56;
+}
+
+:root[data-theme='light'] .aw-horizon-orb.is-primary {
+  fill: var(--aw-tone);
+}
+
+:root[data-theme='light'] .aw-horizon-orb.is-secondary {
+  fill: var(--aw-tone-alt);
+}
+
+/* =========================================================
+   Compact Single-Ring Orbital Core Emblem (18px)
    ========================================================= */
 
 .aw-orb {
   position: relative;
-  width: 28px;
-  height: 28px;
+  width: 18px;
+  height: 18px;
   flex-shrink: 0;
   display: grid;
   place-items: center;
   color: var(--aw-tone);
+  transition: color 280ms ease;
 }
 
 :root[data-theme='light'] .aw-orb {
-  color: color-mix(in srgb, var(--aw-tone) 78%, var(--foreground));
+  color: color-mix(in srgb, var(--aw-tone) 84%, var(--foreground));
 }
 
-.aw-orb-halo {
+.aw-orb-svg,
+.aw-orb-ring {
   position: absolute;
-  inset: -3px;
-  border-radius: 50%;
-  background: radial-gradient(
-    circle,
-    color-mix(in srgb, var(--aw-tone) 34%, transparent) 0%,
-    color-mix(in srgb, var(--aw-tone) 10%, transparent) 48%,
-    transparent 74%
-  );
-  pointer-events: none;
-  animation: aw-halo-breathe 3s ease-in-out infinite;
-}
-
-.aw-orb-svg {
-  position: relative;
+  inset: 0;
   z-index: 1;
-  width: 28px;
-  height: 28px;
+  width: 18px;
+  height: 18px;
   display: block;
   overflow: visible;
+}
+
+.aw-orb-ring {
   transform-origin: center;
-}
-
-.aw-orbit-spin {
-  transform-origin: 0px 0px;
   will-change: transform;
+  animation: aw-spin-cw 2.6s linear infinite;
 }
 
-.aw-orbit-primary {
-  animation: aw-spin-cw 2.9s linear infinite;
+.aw-orbit-sat-alt {
+  fill: var(--aw-tone-alt);
 }
 
-.aw-orbit-secondary {
-  animation: aw-spin-ccw 4.6s linear infinite;
+.aw-bar[data-phase='exploring'] .aw-orb-ring {
+  animation-duration: 2.1s;
 }
 
-.aw-bar[data-phase='command'] .aw-orbit-primary,
-.aw-bar[data-phase='editing'] .aw-orbit-primary {
-  animation-duration: 1.95s;
+.aw-bar[data-phase='command'] .aw-orb-ring,
+.aw-bar[data-phase='editing'] .aw-orb-ring {
+  animation-duration: 1.65s;
 }
 
-.aw-bar[data-phase='command'] .aw-orbit-secondary,
-.aw-bar[data-phase='editing'] .aw-orbit-secondary {
-  animation-duration: 3.1s;
+.aw-bar[data-phase='subagent'] .aw-orb-ring {
+  animation-duration: 2s;
 }
 
-.aw-bar[data-phase='subagent'] .aw-orbit-primary {
-  animation-duration: 2.3s;
-}
-
-.aw-bar[data-phase='subagent'] .aw-orbit-secondary {
-  animation-duration: 3.4s;
-}
-
-.aw-bar[data-phase='compacting'] .aw-orb-svg {
-  animation: aw-compact-pulse 1.9s ease-in-out infinite;
-}
-
-.aw-bar[data-phase='waiting_permission'] .aw-orbit-primary,
-.aw-bar[data-phase='waiting_permission'] .aw-orbit-secondary {
-  animation-duration: 11s;
-  opacity: 0.65;
+.aw-bar[data-phase='compacting'] .aw-orb {
+  animation: aw-compact-pulse 1.8s ease-in-out infinite;
 }
 
 .aw-orb-core {
@@ -211,51 +225,45 @@
   z-index: 2;
   display: grid;
   place-items: center;
-  animation: aw-core-float 2.6s ease-in-out infinite;
-}
-
-.aw-bar[data-phase='waiting_permission'] .aw-orb-core {
-  animation: aw-core-calm 2.8s ease-in-out infinite;
 }
 
 .aw-bar .aw-orb-core .model-icon {
   --mi-color: var(--aw-tone);
   color: var(--aw-tone);
   vertical-align: 0;
-  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--aw-tone) 45%, transparent));
+  transition: color 280ms ease;
 }
 
 :root[data-theme='light'] .aw-bar .aw-orb-core .model-icon {
-  --mi-color: color-mix(in srgb, var(--aw-tone) 82%, var(--foreground));
+  --mi-color: color-mix(in srgb, var(--aw-tone) 86%, var(--foreground));
   color: var(--mi-color);
-  filter: none;
 }
 
 /* =========================================================
-   Model Name + Rotating Hilarious Status Copy
+   Compact Model Name + Dual-Layer Slot-Roll Status Copy
    ========================================================= */
 
 .aw-copy-btn {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
-  align-items: baseline;
-  gap: 5px;
-  padding: 2px 4px;
-  margin: -2px -4px;
+  align-items: center;
+  gap: 4.5px;
+  padding: 1px 4px;
+  margin: -1px -4px;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   background: transparent;
   text-align: left;
-  font-size: 13px;
-  line-height: 1.38;
+  font-size: 11.5px;
+  line-height: 1.3;
   cursor: pointer;
   overflow: hidden;
   transition: background var(--transition-fast);
 }
 
 .aw-copy-btn:hover {
-  background: color-mix(in srgb, var(--foreground) 4%, transparent);
+  background: color-mix(in srgb, var(--foreground) 4.5%, transparent);
 }
 
 .aw-copy-btn.static {
@@ -268,23 +276,40 @@
 
 .aw-model {
   flex: 0 1 auto;
-  max-width: 42%;
+  max-width: 38%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--text-primary);
   letter-spacing: -0.005em;
 }
 
-.aw-phrase-track {
+.aw-phrase-slot {
+  position: relative;
   flex: 1 1 auto;
   min-width: 0;
-  display: inline-flex;
-  align-items: baseline;
-  gap: 1px;
+  display: grid;
+  align-items: center;
   overflow: hidden;
-  animation: aw-phrase-enter 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.aw-phrase-layer {
+  grid-area: 1 / 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+}
+
+.aw-phrase-layer.is-incoming {
+  animation: aw-slot-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.aw-phrase-layer.is-outgoing {
+  pointer-events: none;
+  animation: aw-slot-out 220ms cubic-bezier(0.32, 0, 0.67, 0) both;
 }
 
 .aw-phrase-text {
@@ -292,18 +317,19 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: 11.5px;
   color: var(--text-secondary);
 }
 
-/* Subtle luminous sheen across active phrase while keeping full legibility */
+/* Subtle luminous sheen across active status copy */
 @supports ((-webkit-background-clip: text) or (background-clip: text)) {
   .aw-bar:not([data-phase='waiting_permission']) .aw-phrase-text {
     background-image: linear-gradient(
       105deg,
       var(--text-secondary) 0%,
-      var(--text-secondary) 36%,
-      color-mix(in srgb, var(--text-primary) 92%, var(--aw-tone)) 50%,
-      var(--text-secondary) 64%,
+      var(--text-secondary) 38%,
+      color-mix(in srgb, var(--text-primary) 88%, var(--aw-tone)) 50%,
+      var(--text-secondary) 62%,
       var(--text-secondary) 100%
     );
     background-size: 240% 100%;
@@ -311,111 +337,75 @@
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
-    animation: aw-text-sheen 3.8s ease-in-out infinite;
+    animation: aw-text-sheen 3.6s ease-in-out infinite;
   }
 }
 
-/* Animated cascading ellipsis dots */
-.aw-dots {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  margin-left: 2px;
-  flex-shrink: 0;
-  transform: translateY(-1px);
-}
-
-.aw-dot {
-  width: 2.5px;
-  height: 2.5px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--aw-tone) 75%, var(--text-secondary));
-  animation: aw-dot-wave 1.35s ease-in-out infinite;
-}
-
-.aw-dot:nth-child(2) {
-  animation-delay: 180ms;
-}
-
-.aw-dot:nth-child(3) {
-  animation-delay: 360ms;
-}
-
 /* =========================================================
-   Right Cluster: Phase Badge + Live Elapsed Timer
+   Right Cluster: Compact Phase Pill + Elapsed Timer
    ========================================================= */
 
 .aw-meta {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
 .aw-phase-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 7px;
+  gap: 3.5px;
+  height: 17px;
+  padding: 0 6px;
   border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--foreground) 6%, transparent);
+  background: color-mix(in srgb, var(--aw-tone) 10%, color-mix(in srgb, var(--foreground) 4%, transparent));
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
+  transition: background 280ms ease, color 280ms ease;
 }
 
 .aw-phase-pill svg {
   flex-shrink: 0;
   color: var(--aw-tone);
-}
-
-.aw-phase-pill[data-phase='waiting_permission'] {
-  background: color-mix(in srgb, var(--warn) 16%, transparent);
-  color: var(--warn);
-}
-
-.aw-phase-pill[data-phase='waiting_permission'] svg {
-  color: var(--warn);
+  transition: color 280ms ease;
 }
 
 .aw-timer {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 8px;
+  gap: 3.5px;
+  height: 17px;
+  padding: 0 6px;
   border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--aw-tone) 10%, color-mix(in srgb, var(--foreground) 5%, transparent));
+  background: color-mix(in srgb, var(--aw-tone) 8%, color-mix(in srgb, var(--foreground) 4%, transparent));
   border: 1px solid color-mix(in srgb, var(--aw-tone) 18%, transparent);
   color: var(--text-primary);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 10px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   line-height: 1;
   white-space: nowrap;
+  transition: background 280ms ease, border-color 280ms ease;
 }
 
 :root[data-theme='light'] .aw-timer {
-  background: color-mix(in srgb, var(--aw-tone) 10%, var(--bg-canvas));
-  border-color: color-mix(in srgb, var(--aw-tone) 24%, transparent);
+  background: color-mix(in srgb, var(--aw-tone) 8%, var(--bg-canvas));
+  border-color: color-mix(in srgb, var(--aw-tone) 22%, transparent);
 }
 
 .aw-timer-dot {
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 4px;
   border-radius: 50%;
   background: var(--aw-tone);
   flex-shrink: 0;
   animation: aw-live-dot 1.6s ease-in-out infinite;
-}
-
-.aw-bar[data-phase='waiting_permission'] .aw-timer-dot {
-  background: var(--warn);
-  animation-duration: 2.4s;
+  transition: background 280ms ease;
 }
 
 /* =========================================================
@@ -423,103 +413,55 @@
    ========================================================= */
 
 :root[data-density='compact'] .aw-bar {
-  min-height: 35px;
-  padding: 4px 9px 4px 8px;
-  margin-bottom: 5px;
+  padding: 8px 9px 17px 8px;
+  gap: 6px;
 }
 
-:root[data-density='compact'] .aw-bar .aw-orb,
-:root[data-density='compact'] .aw-bar .aw-orb-svg {
-  width: 24px;
-  height: 24px;
+:root[data-density='compact'] .aw-orb,
+:root[data-density='compact'] .aw-orb-svg,
+:root[data-density='compact'] .aw-orb-ring {
+  width: 16px;
+  height: 16px;
+}
+
+:root[data-density='compact'] .aw-copy-btn,
+:root[data-density='compact'] .aw-model,
+:root[data-density='compact'] .aw-phrase-text {
+  font-size: 11px;
+}
+
+:root[data-density='compact'] .aw-phase-pill,
+:root[data-density='compact'] .aw-timer {
+  height: 16px;
+  font-size: 9.5px;
 }
 
 @media (max-width: 860px) {
   .aw-wrap {
     padding: 0 max(10px, env(safe-area-inset-right)) 0 max(10px, env(safe-area-inset-left));
+    margin-bottom: -19px;
   }
   .aw-bar {
-    min-height: 30px;
+    margin: 0 18px;
+    padding: 9px 9px 19px 8px;
     gap: 6px;
-    padding: 4px 7px;
-    margin-bottom: 4px;
-    border-radius: var(--radius-sm);
+    border-radius: 12px 12px 0 0;
   }
-  .aw-bar .aw-orb,
-  .aw-bar .aw-orb-svg {
-    width: 20px;
-    height: 20px;
-  }
-  .aw-bar .aw-orb-core .model-icon {
-    transform: scale(0.8);
-  }
-  .aw-copy-btn {
-    font-size: 11px;
-    line-height: 1.3;
-    gap: 4px;
-  }
-  .aw-dot {
-    width: 2px;
-    height: 2px;
-  }
-  .aw-phase-pill {
-    height: 18px;
-    padding: 0 5px;
-    font-size: 9.5px;
-    gap: 3px;
-  }
-  .aw-timer {
-    height: 18px;
-    padding: 0 5.5px;
-    font-size: 10px;
-    gap: 3.5px;
-  }
-  .aw-timer-dot {
-    width: 4px;
-    height: 4px;
-  }
-}
-
-@media (max-width: 600px) {
-  .aw-bar {
-    min-height: 27px;
-    gap: 5px;
-    padding: 3px 6px;
-    margin-bottom: 4px;
-  }
-  .aw-bar .aw-orb,
-  .aw-bar .aw-orb-svg {
-    width: 18px;
-    height: 18px;
-  }
-  .aw-bar .aw-orb-core .model-icon {
-    transform: scale(0.74);
-  }
-  .aw-copy-btn {
-    font-size: 10px;
-    line-height: 1.25;
-    gap: 3px;
-  }
-  .aw-dots {
-    gap: 1.5px;
-    margin-left: 1.5px;
-  }
-  .aw-dot {
-    width: 1.8px;
-    height: 1.8px;
-  }
-  .aw-phase-pill {
-    display: none;
-  }
-  .aw-bar[data-phase='waiting_permission'] .aw-phase-pill {
-    display: inline-flex;
+  .aw-orb,
+  .aw-orb-svg,
+  .aw-orb-ring {
+    width: 16px;
     height: 16px;
-    padding: 0 4.5px;
-    font-size: 9px;
   }
-  .aw-model {
-    max-width: 34%;
+  .aw-bar .aw-orb-core .model-icon {
+    transform: scale(0.9);
   }
+  .aw-copy-btn,
+  .aw-model,
+  .aw-phrase-text {
+    font-size: 10.5px;
+  }
+  .aw-phase-pill,
   .aw-timer {
     height: 16px;
     padding: 0 5px;
@@ -532,36 +474,32 @@
   }
 }
 
+@media (max-width: 540px) {
+  .aw-bar {
+    margin: 0 18px;
+    padding: 9px 8px 19px 8px;
+    gap: 5px;
+  }
+  .aw-phase-pill {
+    display: none;
+  }
+  .aw-model {
+    max-width: 34%;
+  }
+}
+
 /* =========================================================
    Keyframes
    ========================================================= */
 
-@keyframes aw-bar-enter {
+@keyframes aw-wrap-enter {
   from {
     opacity: 0;
-    transform: translateY(5px) scale(0.992);
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-@keyframes aw-ribbon-sweep {
-  0% {
-    transform: translateX(-110%);
-  }
-  100% {
-    transform: translateX(240%);
-  }
-}
-
-@keyframes aw-ribbon-breathe {
-  0%, 100% {
-    opacity: 0.3;
-  }
-  50% {
-    opacity: 0.95;
+    transform: translateY(0);
   }
 }
 
@@ -574,63 +512,34 @@
   }
 }
 
-@keyframes aw-spin-ccw {
-  from {
-    transform: rotate(360deg);
-  }
-  to {
-    transform: rotate(0deg);
-  }
-}
-
-@keyframes aw-halo-breathe {
-  0%, 100% {
-    opacity: 0.52;
-    transform: scale(0.9);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1.1);
-  }
-}
-
-@keyframes aw-core-float {
-  0%, 100% {
-    transform: translateY(0.5px) scale(0.96);
-  }
-  50% {
-    transform: translateY(-1px) scale(1.06);
-  }
-}
-
-@keyframes aw-core-calm {
-  0%, 100% {
-    transform: scale(0.97);
-    opacity: 0.85;
-  }
-  50% {
-    transform: scale(1.03);
-    opacity: 1;
-  }
-}
-
 @keyframes aw-compact-pulse {
   0%, 100% {
     transform: scale(1);
   }
   50% {
-    transform: scale(0.86);
+    transform: scale(0.84);
   }
 }
 
-@keyframes aw-phrase-enter {
+@keyframes aw-slot-in {
   from {
     opacity: 0;
-    transform: translateY(5px);
+    transform: translateY(85%);
   }
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+@keyframes aw-slot-out {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-85%);
   }
 }
 
@@ -643,57 +552,13 @@
   }
 }
 
-@keyframes aw-dot-wave {
-  0%, 80%, 100% {
-    opacity: 0.25;
-    transform: translateY(0);
-  }
-  40% {
-    opacity: 1;
-    transform: translateY(-1.5px);
-  }
-}
-
 @keyframes aw-live-dot {
   0%, 100% {
-    opacity: 0.45;
+    opacity: 0.42;
     transform: scale(0.85);
   }
   50% {
     opacity: 1;
     transform: scale(1.15);
-  }
-}
-
-/* Full reduced-motion respect: clean static emblem + solid legible text */
-@media (prefers-reduced-motion: reduce) {
-  .aw-bar,
-  .aw-ribbon::before,
-  .aw-orb-halo,
-  .aw-orbit-primary,
-  .aw-orbit-secondary,
-  .aw-orb-core,
-  .aw-orb-svg,
-  .aw-phrase-track,
-  .aw-phrase-text,
-  .aw-dot,
-  .aw-timer-dot {
-    animation: none !important;
-  }
-
-  .aw-bar:not([data-phase='waiting_permission']) .aw-phrase-text {
-    background-image: none;
-    color: var(--text-secondary);
-    -webkit-background-clip: initial;
-    background-clip: initial;
-  }
-
-  .aw-ribbon::before {
-    width: 100%;
-    opacity: 0.45;
-  }
-
-  .aw-dot {
-    opacity: 0.7;
   }
 }
