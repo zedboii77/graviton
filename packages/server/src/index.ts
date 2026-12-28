@@ -69,6 +69,7 @@ import {
   getOpenAiModelContextWindow,
   isOpenAiProviderEnabled,
   mergeFetchedOpenAiModels,
+  isSameServer,
   normalizeOpenAiBaseUrl,
   normalizeOpenAiModelCatalog,
   sanitizeOpenAiModelCatalog,
@@ -1928,26 +1929,69 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             }
           }
 
+          // Check everything first: a rejected save must not leave half of itself applied.
+          let nextBaseUrl = openaiBaseUrl;
+          if (typeof body.baseUrl === 'string') {
+            try {
+              nextBaseUrl = body.baseUrl.trim() ? normalizeOpenAiBaseUrl(body.baseUrl) : '';
+            } catch (err) {
+              sendJson(res, 400, {
+                error: err instanceof Error ? err.message : 'Invalid Base URL.',
+              });
+              return;
+            }
+          }
+          if (
+            typeof body.maxTokens === 'number' &&
+            body.maxTokens !== 0 &&
+            (!Number.isInteger(body.maxTokens) || body.maxTokens < 1 || body.maxTokens > 10_000_000)
+          ) {
+            sendJson(res, 400, { error: 'maxTokens must be a positive integer.' });
+            return;
+          }
+          const webSearchPatch =
+            body.webSearch && typeof body.webSearch === 'object' && !Array.isArray(body.webSearch)
+              ? body.webSearch
+              : undefined;
+          let nextWebSearchProvider = openaiWebSearchProvider;
+          let nextWebSearchBaseUrl = openaiWebSearchBaseUrl;
+          if (webSearchPatch?.provider !== undefined) {
+            const rawProv =
+              typeof webSearchPatch.provider === 'string' ? webSearchPatch.provider.trim().toLowerCase() : '';
+            if (!VALID_WEB_SEARCH_PROVIDERS.has(rawProv as OpenAiWebSearchProvider)) {
+              sendJson(res, 400, { error: `Unknown web search provider '${String(webSearchPatch.provider)}'` });
+              return;
+            }
+            nextWebSearchProvider = rawProv as OpenAiWebSearchProvider;
+          }
+          if (typeof webSearchPatch?.baseUrl === 'string') {
+            try {
+              nextWebSearchBaseUrl = webSearchPatch.baseUrl.trim()
+                ? normalizeWebSearchBaseUrl(webSearchPatch.baseUrl)
+                : '';
+            } catch (err) {
+              sendJson(res, 400, {
+                error: err instanceof Error ? err.message : 'Invalid Web search Base URL.',
+              });
+              return;
+            }
+          }
+
           if (typeof body.enabled === 'boolean') {
             openaiEnabled = body.enabled;
           }
           if (typeof body.name === 'string') {
             openaiName = body.name.trim().slice(0, 64);
           }
-          if (typeof body.baseUrl === 'string') {
-            const trimmed = body.baseUrl.trim();
-            if (!trimmed) {
-              openaiBaseUrl = '';
-            } else {
-              try {
-                openaiBaseUrl = normalizeOpenAiBaseUrl(trimmed);
-              } catch (err) {
-                sendJson(res, 400, {
-                  error: err instanceof Error ? err.message : 'Invalid Base URL.',
-                });
-                return;
-              }
+          let apiKeyChanged = false;
+          if (nextBaseUrl !== openaiBaseUrl) {
+            // A key and headers belong to the server they were entered for. Never hand them to another one.
+            if (nextBaseUrl && !isSameServer(nextBaseUrl, openaiBaseUrl)) {
+              apiKeyChanged = Boolean(openaiApiKey);
+              openaiApiKey = '';
+              openaiExtraHeaders = undefined;
             }
+            openaiBaseUrl = nextBaseUrl;
           }
 
           if (typeof body.model === 'string') {
@@ -1988,7 +2032,6 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           if (typeof body.fastModel === 'string') {
             openaiFastModel = body.fastModel.trim().slice(0, 200);
           }
-          let apiKeyChanged = false;
           if (typeof body.apiKey === 'string') {
             openaiApiKey = body.apiKey.trim();
             apiKeyChanged = true;
@@ -1999,10 +2042,6 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           if (body.maxTokens === null || body.maxTokens === 0) {
             openaiMaxTokens = undefined;
           } else if (typeof body.maxTokens === 'number') {
-            if (!Number.isInteger(body.maxTokens) || body.maxTokens < 1 || body.maxTokens > 10_000_000) {
-              sendJson(res, 400, { error: 'maxTokens must be a positive integer.' });
-              return;
-            }
             openaiMaxTokens = body.maxTokens;
           }
           if (typeof body.sendReasoningEffort === 'boolean') {
@@ -2011,34 +2050,21 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           if (hasSystemPromptUpdate) {
             openaiSystemPrompt = nextSystemPrompt;
           }
-          if (body.webSearch && typeof body.webSearch === 'object' && !Array.isArray(body.webSearch)) {
-            if (body.webSearch.provider !== undefined) {
-              const rawProv = typeof body.webSearch.provider === 'string'
-                ? body.webSearch.provider.trim().toLowerCase()
-                : '';
-              if (!VALID_WEB_SEARCH_PROVIDERS.has(rawProv as OpenAiWebSearchProvider)) {
-                sendJson(res, 400, { error: `Unknown web search provider '${String(body.webSearch.provider)}'` });
-                return;
-              }
-              openaiWebSearchProvider = rawProv as OpenAiWebSearchProvider;
+          if (webSearchPatch) {
+            const movedElsewhere =
+              nextWebSearchProvider !== openaiWebSearchProvider ||
+              (nextWebSearchProvider === 'searxng' &&
+                Boolean(openaiWebSearchBaseUrl) &&
+                !isSameServer(nextWebSearchBaseUrl, openaiWebSearchBaseUrl));
+            // Same rule for search keys: a Tavily key is no business of Brave's.
+            if (movedElsewhere && openaiWebSearchApiKey) {
+              openaiWebSearchApiKey = '';
+              apiKeyChanged = true;
             }
-            if (typeof body.webSearch.baseUrl === 'string') {
-              const trimmed = body.webSearch.baseUrl.trim();
-              if (!trimmed) {
-                openaiWebSearchBaseUrl = '';
-              } else {
-                try {
-                  openaiWebSearchBaseUrl = normalizeWebSearchBaseUrl(trimmed);
-                } catch (err) {
-                  sendJson(res, 400, {
-                    error: err instanceof Error ? err.message : 'Invalid Web search Base URL.',
-                  });
-                  return;
-                }
-              }
-            }
-            if (typeof body.webSearch.apiKey === 'string') {
-              openaiWebSearchApiKey = body.webSearch.apiKey.trim();
+            openaiWebSearchProvider = nextWebSearchProvider;
+            openaiWebSearchBaseUrl = nextWebSearchBaseUrl;
+            if (typeof webSearchPatch.apiKey === 'string') {
+              openaiWebSearchApiKey = webSearchPatch.apiKey.trim();
               apiKeyChanged = true;
             }
           }
@@ -2077,14 +2103,20 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             typeof body.baseUrl === 'string' && body.baseUrl.trim()
               ? body.baseUrl.trim()
               : openaiBaseUrl;
+          // The saved key only goes to the server it was saved for, not to whatever address is being tried.
+          const savedServer = isSameServer(targetBase, openaiBaseUrl);
           const targetKey =
             typeof body.apiKey === 'string' && body.apiKey.trim()
               ? body.apiKey.trim()
-              : openaiApiKey;
+              : savedServer
+                ? openaiApiKey
+                : '';
           const targetHeaders =
             body.extraHeaders !== undefined
               ? sanitizeExtraHeaders(body.extraHeaders)
-              : openaiExtraHeaders;
+              : savedServer
+                ? openaiExtraHeaders
+                : undefined;
           try {
             const catalog = await fetchOpenAiModelCatalog({
               baseUrl: targetBase,

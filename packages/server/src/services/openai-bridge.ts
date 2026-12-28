@@ -590,6 +590,15 @@ export function toPublicOpenAiConfig(cfg: OpenAiProviderConfig): OpenAiProviderP
 }
 
 /** Validates and normalizes an OpenAI-compatible base URL (e.g. `https://api.openai.com/v1`). */
+/** True when both addresses point at the same machine, so a key saved for one may be used for the other. */
+export function isSameServer(a: string, b: string): boolean {
+  try {
+    return new URL(a.trim()).hostname === new URL(b.trim()).hostname;
+  } catch {
+    return false;
+  }
+}
+
 export function normalizeOpenAiBaseUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
@@ -614,7 +623,7 @@ export function normalizeOpenAiBaseUrl(raw: string): string {
 
 export function validateOpenAiProviderConfig(cfg?: OpenAiProviderConfig): string | null {
   if (!cfg || !cfg.baseUrl.trim()) {
-    return 'Enter an OpenAI-compatible Base URL in Settings → Connection.';
+    return 'Enter an OpenAI-compatible Base URL in Settings → Custom provider.';
   }
   try {
     normalizeOpenAiBaseUrl(cfg.baseUrl);
@@ -623,7 +632,7 @@ export function validateOpenAiProviderConfig(cfg?: OpenAiProviderConfig): string
   }
   const catalog = normalizeOpenAiModelCatalog(cfg);
   if (!cfg.model.trim() && cfg.models.length === 0 && catalog.length === 0) {
-    return 'Enter at least one model ID in Settings → Connection.';
+    return 'Enter at least one model ID in Settings → Custom provider.';
   }
   return null;
 }

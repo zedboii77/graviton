@@ -100,13 +100,13 @@ export function agyAuthConfigIssue(auth: AgyAuthConfig): string | null {
     case 'oauth-business':
       return auth.gcpProject && auth.gcpLocation
         ? null
-        : 'Gemini Enterprise needs a GCP project and location in Settings → Connection.';
+        : 'Gemini Enterprise needs a GCP project and location in Settings → Account.';
     case 'gemini-api-key':
-      return auth.apiKey ? null : 'Enter a Gemini API key in Settings → Connection.';
+      return auth.apiKey ? null : 'Enter a Gemini API key in Settings → Account.';
     case 'agent-platform':
       return auth.apiKey || (auth.gcpProject && auth.gcpLocation)
         ? null
-        : 'Agent Platform needs an API key, or a GCP project and location, in Settings → Connection.';
+        : 'Agent Platform needs an API key, or a GCP project and location, in Settings → Account.';
     case 'openai-compatible':
       return validateOpenAiProviderConfig(auth.openai);
   }

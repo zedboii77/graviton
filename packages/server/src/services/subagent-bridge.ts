@@ -1706,7 +1706,7 @@ export class SubagentBridgeService {
     const config = this.options.getConfig();
     const oai = this.options.getOpenAiConfig();
     const customIssue = !isOpenAiProviderEnabled(oai)
-      ? 'Enable and configure a Custom Provider in Settings → Custom Provider.'
+      ? 'Enable and configure a Custom Provider in Settings → Custom provider.'
       : validateOpenAiProviderConfig(oai) ?? undefined;
     const customProviderReady = !customIssue;
     const primary = this.getPrimaryModelsInfo();
@@ -1972,10 +1972,10 @@ export class SubagentBridgeService {
     const cfg = this.options.getConfig();
     const oai = this.options.getOpenAiConfig();
     if (!cfg.enabled) {
-      throw new SubagentBridgeError(400, 'Custom Subagent Bridge is disabled in Settings → Subagents.');
+      throw new SubagentBridgeError(400, 'Custom Subagent Bridge is disabled in Settings → Swarm agents.');
     }
     const customIssue = !isOpenAiProviderEnabled(oai)
-      ? 'Custom Provider is not enabled in Settings → Custom Provider.'
+      ? 'Custom Provider is not enabled in Settings → Custom provider.'
       : validateOpenAiProviderConfig(oai);
     const customReady = !customIssue;
     const primary = this.getPrimaryModelsInfo();
@@ -2070,7 +2070,7 @@ export class SubagentBridgeService {
     if (!defaultModel) {
       throw new SubagentBridgeError(
         400,
-        'No default worker model configured in Settings → Subagents.',
+        'No default worker model configured in Settings → Swarm agents.',
       );
     }
     const modelProvider = this.resolveModelProviderForConfig(
@@ -4003,7 +4003,9 @@ export class SubagentBridgeService {
         `Worker '${worker.name}' has no saved brief; supply one to respawn it.`,
       );
     }
-    const preset = opts?.preset ?? (worker.presetId === 'default' ? undefined : worker.presetId);
+    // "default" is an explicit choice: it moves the worker off the preset it had before.
+    const wantedPreset = opts?.preset ?? worker.presetId;
+    const preset = wantedPreset === 'default' ? undefined : wantedPreset;
     const workspace = opts?.workspace ?? worker.workspaceMode;
 
     // Kill the idle worker slot first (preserving its worktree & branch unless explicitly asked)

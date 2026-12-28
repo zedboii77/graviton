@@ -109,9 +109,9 @@ export interface AcpRpcError extends Error {
   observedContextWindow?: number;
 }
 
-const SIGN_IN_HINT = 'Open Settings → Connection and choose "Sign in with Google".';
+const SIGN_IN_HINT = 'Open Settings → Account and choose "Sign in with Google".';
 const ENTERPRISE_SIGN_IN_HINT =
-  'Gemini Enterprise sign-in runs from a terminal on this server: see "Setup commands" in Settings → Connection.';
+  'Gemini Enterprise sign-in runs from a terminal on this server: see Settings → System and updates.';
 
 interface PendingRpc {
   resolve: (value: unknown) => void;
@@ -725,7 +725,7 @@ export function formatAcpRpcError(
   ) {
     return makeRpcError(
       code,
-      `Insufficient prepaid / organization AI credits (${message}). Add credits or enable overage billing in your Google Cloud / Antigravity account, or switch profiles in Settings → Connection.`,
+      `Insufficient prepaid / organization AI credits (${message}). Add credits or enable overage billing in your Google Cloud / Antigravity account, or switch profiles in Settings → Account.`,
     );
   }
   if (
@@ -739,16 +739,16 @@ export function formatAcpRpcError(
     return makeRpcError(
       code,
       authMethod === 'oauth-personal'
-        ? `5-hour rolling quota limit reached (${message}). Wait for the rolling window to reset, enable AI credit overages in Settings → Agent & tools, or switch profiles in Settings → Connection.`
-        : `5-hour rolling quota limit reached (${message}). Wait for the rolling window to reset or check billing in Settings → Connection.`,
+        ? `5-hour rolling quota limit reached (${message}). Wait for the rolling window to reset, enable AI credit overages in Settings → Permissions and tools, or switch profiles in Settings → Account.`
+        : `5-hour rolling quota limit reached (${message}). Wait for the rolling window to reset or check billing in Settings → Account.`,
     );
   }
   if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('QUOTA_EXCEEDED')) {
     return makeRpcError(
       code,
       authMethod === 'oauth-personal'
-        ? `Account quota reached (${message}). Enable AI credit overages in Settings → Agent & tools, switch to another signed-in profile in Settings → Connection, or use a Gemini API key / Pay As You Go.`
-        : `Quota or rate limit reached (${message}). Wait for the window to reset or check billing in Settings → Connection.`,
+        ? `Account quota reached (${message}). Enable AI credit overages in Settings → Permissions and tools, switch to another signed-in profile in Settings → Account, or use a Gemini API key / Pay As You Go.`
+        : `Quota or rate limit reached (${message}). Wait for the window to reset or check billing in Settings → Account.`,
     );
   }
   if (
@@ -761,8 +761,8 @@ export function formatAcpRpcError(
     return makeRpcError(
       code,
       usesBrowser
-        ? `Account access or billing error (403 Forbidden: ${message}). Verify your Antigravity account standing, organization policy, or billing status, or re-sign in via Settings → Connection.`
-        : `Access or billing error (403 Forbidden: ${message}). Check API key permissions, IAM roles, and Google Cloud billing status in Settings → Connection.`,
+        ? `Account access or billing error (403 Forbidden: ${message}). Verify your Antigravity account standing, organization policy, or billing status, or re-sign in via Settings → Account.`
+        : `Access or billing error (403 Forbidden: ${message}). Check API key permissions, IAM roles, and Google Cloud billing status in Settings → Account.`,
     );
   }
   if (code === -32000) {
@@ -770,7 +770,7 @@ export function formatAcpRpcError(
       code,
       usesBrowser
         ? `Antigravity is not signed in. ${hint}`
-        : 'Antigravity rejected the configured credentials. Check the API key or Google Cloud settings in Settings → Connection.',
+        : 'Antigravity rejected the configured credentials. Check the API key or Google Cloud settings in Settings → Account.',
     );
   }
   if (code === -32002) {

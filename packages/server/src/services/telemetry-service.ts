@@ -16,7 +16,7 @@ import { SERVER_VERSION } from '../version.js';
 /**
  * Default Graviton telemetry collector URL (Cloudflare Worker + D1).
  * Can always be overridden with the `GRAVITON_TELEMETRY_URL` environment variable,
- * or disabled via `GRAVITON_TELEMETRY=0`, `DO_NOT_TRACK=1`, or Settings → Runtime.
+ * or disabled via `GRAVITON_TELEMETRY=0`, `DO_NOT_TRACK=1`, or Settings → System and updates.
  */
 export const DEFAULT_TELEMETRY_ENDPOINT = 'https://telemetry.gravitonsite.web.id/v1/ping';
 

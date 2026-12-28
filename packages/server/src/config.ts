@@ -613,8 +613,8 @@ export async function probeAgyRuntime(
   } else if (authRequired) {
     authHint =
       auth.authMethod === 'oauth-business'
-        ? 'Sign in to Gemini Enterprise from a terminal on this server (Settings → Connection → Setup commands).'
-        : 'Sign in with your Google account in Settings → Connection to load your available models.';
+        ? 'Sign in to Gemini Enterprise from a terminal on this server (see Settings → System and updates).'
+        : 'Sign in with your Google account in Settings → Account to load your available models.';
   }
 
   const taggedModels =

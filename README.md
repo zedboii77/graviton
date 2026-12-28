@@ -54,7 +54,7 @@ Inspect reasoning, file reads, shell commands, and syntax-highlighted unified di
 <img src="docs/screenshots/tools-and-diffs.png" alt="Expanded Tool Calls, Diffs, and Markdown Tables" width="100%" />
 
 ### Multi-Provider Sign-In & Isolated Account Profiles
-Switch between Google Account (remote browserless login), Gemini Enterprise, Gemini API Key, Vertex AI, or any OpenAI-compatible endpoint from **Settings → Connection**.
+Switch between Google Account (remote browserless login), Gemini Enterprise, Gemini API Key, Vertex AI, or any OpenAI-compatible endpoint from **Settings → Account**.
 
 <img src="docs/screenshots/settings-connection.png" alt="Settings Connection and Multi-Provider Configuration" width="100%" />
 
@@ -90,7 +90,7 @@ npm run build
 node ./bin/graviton.mjs --port 3456 --dir /path/to/your/project
 ```
 
-Open `http://127.0.0.1:3456` in your browser and sign in under **Settings → Connection**.
+Open `http://127.0.0.1:3456` in your browser and sign in under **Settings → Account**.
 
 ### Remote Server Example
 
@@ -114,7 +114,7 @@ npm run dev
 
 ## Providers & Sign-In
 
-Configure your provider in **Settings → Connection**:
+Configure your provider in **Settings → Custom provider**:
 
 | Provider | How It Connects | Credential Storage |
 | --- | --- | --- |
@@ -130,7 +130,7 @@ Configure your provider in **Settings → Connection**:
 - **Unmodified binary & prompts:** Graviton spawns `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp` with honest `clientInfo` (`graviton`). User prompts are never rewritten; attachments and images are sent as standard ACP content blocks, and visual reports (`openui-lang`) use `agy`'s own `_meta.antigravity.systemPrompt.append` capability when advertised.
 - **Isolated profiles:** Runs with `GEMINI_HOME` pointed at `<data-dir>/agy-profile` (default `~/.graviton/agy-profile`), separate from your terminal or IDE session. Global skills and rules from `~/.gemini` (`config/skills`, `antigravity-cli/skills`, `AGENTS.md`, `GEMINI.md`) are symlinked automatically on a best-effort basis.
 - **Scrubbed subprocess environment:** Ambient `GEMINI_API_KEY`, `GOOGLE_API_KEY`, GCP variables, `GEMINI_HOME`, and `BROWSER` are stripped before spawning `agy`, then only the selected provider's variables are injected.
-- **Manual profile switching:** Named secondary Google profiles (`~/.graviton/agy-profiles/<id>`) never share or copy tokens, never auto-rotate on quota errors, and are never polled in the background. For automatic overage fallback on a single account, toggle **Use AI credits for quota overages** (`useG1Credits`) in **Settings → Agent & tools**.
+- **Manual profile switching:** Named secondary Google profiles (`~/.graviton/agy-profiles/<id>`) never share or copy tokens, never auto-rotate on quota errors, and are never polled in the background. For automatic overage fallback on a single account, toggle **Keep going on AI credits** (`useG1Credits`) in **Settings → Permissions and tools**.
 
 </details>
 
@@ -150,7 +150,7 @@ All options can be passed via CLI flags or environment variables:
 | `--ui-password <secret>` | `GRAVITON_PASSWORD` | *(none)* | Optional password gate for remote WebUI access |
 | `--ui-password-file <path>` | `GRAVITON_PASSWORD_FILE` | *(none)* | Read the WebUI password from a file instead of env/CLI |
 | *(env only)* | `GRAVITON_TRUST_PROXY` | `false` | Set `1` behind a reverse proxy to trust `X-Forwarded-*` headers |
-| *(env only)* | `GRAVITON_TELEMETRY` / `DO_NOT_TRACK` | enabled (`1`) | Set `GRAVITON_TELEMETRY=0` or `DO_NOT_TRACK=1` (or toggle off in **Settings → Runtime**) to disable anonymous daily version/OS heartbeats |
+| *(env only)* | `GRAVITON_TELEMETRY` / `DO_NOT_TRACK` | enabled (`1`) | Set `GRAVITON_TELEMETRY=0` or `DO_NOT_TRACK=1` (or toggle off in **Settings → System and updates**) to disable anonymous daily version/OS heartbeats |
 | *(env only)* | `GRAVITON_TELEMETRY_URL` | *(unset)* | Optional collector endpoint override (`POST /v1/ping`) |
 
 ---

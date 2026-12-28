@@ -498,7 +498,7 @@ describe('friendly sign-in errors', () => {
       formatAcpRpcError(-32603, 'No browser is available here to sign in').message,
       /Sign in with Google.*link to open on any device/,
     );
-    assert.match(formatAcpRpcError(-32603, 'No browser is available here').message, /Settings → Connection/);
+    assert.match(formatAcpRpcError(-32603, 'No browser is available here').message, /Settings → Account/);
     assert.match(formatAcpRpcError(-1, 'boom SUBSCRIPTION_REQUIRED').message, /SUBSCRIPTION_REQUIRED.*Sign in with Google/);
     assert.doesNotMatch(formatAcpRpcError(-32000, 'x', 'gemini-api-key').message, /Sign in with Google/);
     assert.match(formatAcpRpcError(-32000, 'x', 'oauth-business').message, /terminal/);
