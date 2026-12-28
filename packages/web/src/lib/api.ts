@@ -70,6 +70,16 @@ export function notifyUnauthorized(): void {
   }
 }
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
@@ -94,7 +104,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status);
   }
   return (await res.json()) as T;
 }
@@ -622,10 +632,11 @@ export const api = {
     request<{ workspaceId: string; content: string; updatedAt: number | null }>(
       `/api/notes?workspaceId=${encodeURIComponent(workspaceId)}`,
     ),
-  saveNote: (workspaceId: string, content: string) =>
+  /** `baseUpdatedAt` is the version the edit started from; leave it out to overwrite. */
+  saveNote: (workspaceId: string, content: string, baseUpdatedAt?: number | null) =>
     request<{ workspaceId: string; content: string; updatedAt: number }>('/api/notes', {
       method: 'PUT',
-      body: JSON.stringify({ workspaceId, content }),
+      body: JSON.stringify({ workspaceId, content, baseUpdatedAt }),
     }),
 
   // SSH Hosts (VM Credential Manager)
@@ -910,10 +921,11 @@ export class HarnessSocket {
     };
   }
 
-  send(event: ClientEvent): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(event));
-    }
+  /** False when there is no connection to send on. */
+  send(event: ClientEvent): boolean {
+    if (this.ws?.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(JSON.stringify(event));
+    return true;
   }
 
   dispose(): void {

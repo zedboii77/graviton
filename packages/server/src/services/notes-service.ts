@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 export interface WorkspaceNote {
   workspaceId: string;
@@ -11,6 +12,14 @@ export interface SavedWorkspaceNote {
   workspaceId: string;
   content: string;
   updatedAt: number;
+}
+
+/** The note was saved from somewhere else since the caller last read it. */
+export class NoteConflictError extends Error {
+  readonly statusCode = 409;
+  constructor() {
+    super('These notes were changed somewhere else.');
+  }
 }
 
 export class NotesService {
@@ -57,10 +66,30 @@ export class NotesService {
     }
   }
 
-  async saveNote(workspaceId: string, content: string): Promise<SavedWorkspaceNote> {
+  /**
+   * Pass `baseUpdatedAt` (null for a note that did not exist yet) to refuse the save when someone
+   * else wrote in the meantime. Leave it out to overwrite.
+   */
+  async saveNote(
+    workspaceId: string,
+    content: string,
+    baseUpdatedAt?: number | null,
+  ): Promise<SavedWorkspaceNote> {
     await fs.mkdir(this.notesDir, { recursive: true });
     const filePath = this.resolveNotePath(workspaceId);
-    await fs.writeFile(filePath, content, 'utf8');
+    if (baseUpdatedAt !== undefined) {
+      const current = await this.getNote(workspaceId);
+      if (current.updatedAt !== baseUpdatedAt && current.content !== content) throw new NoteConflictError();
+    }
+    // Write beside the note and swap, so a crash never leaves half a file.
+    const tmp = `${filePath}.${randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(tmp, content, 'utf8');
+      await fs.rename(tmp, filePath);
+    } catch (err) {
+      await fs.rm(tmp, { force: true }).catch(() => undefined);
+      throw err;
+    }
     const stat = await fs.stat(filePath);
     return {
       workspaceId,

@@ -93,7 +93,7 @@ import { UpdateService } from './services/update-service.js';
 import { WorkspaceService } from './services/workspace-service.js';
 import { TerminalService } from './services/terminal-service.js';
 import { SessionManager, toCompactSession } from './services/session-manager.js';
-import { NotesService } from './services/notes-service.js';
+import { NoteConflictError, NotesService } from './services/notes-service.js';
 import { discoverMcpServers, discoverSkills } from './services/extensions-service.js';
 import { FileService } from './services/file-service.js';
 import { handleFileRoutes } from './file-routes.js';
@@ -2475,12 +2475,16 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         }
 
         if (pathname === '/api/notes' && method === 'PUT') {
-          const body = await readJsonBody<{ workspaceId: string; content: string }>(req);
+          const body = await readJsonBody<{
+            workspaceId: string;
+            content: string;
+            baseUpdatedAt?: number | null;
+          }>(req);
           if (!body.workspaceId || typeof body.content !== 'string') {
             sendJson(res, 400, { error: 'workspaceId and content are required' });
             return;
           }
-          sendJson(res, 200, await notesService.saveNote(body.workspaceId, body.content));
+          sendJson(res, 200, await notesService.saveNote(body.workspaceId, body.content, body.baseUpdatedAt));
           return;
         }
 
@@ -3457,7 +3461,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         res.end('Graviton API server is running. Build packages/web or run Vite dev server.');
       }
     } catch (err) {
-      if (err instanceof HttpError) {
+      if (err instanceof HttpError || err instanceof NoteConflictError) {
         await sendJson(res, err.statusCode, { error: err.message });
         return;
       }
@@ -3643,7 +3647,12 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   }, 30_000);
   wsHeartbeatTimer.unref?.();
 
+  let nextSocketId = 1;
+
   wss.on('connection', (ws) => {
+    // Every window numbers its shells from 1, so keep each window's shells apart.
+    const socketId = nextSocketId++;
+    const terminalKey = (terminalId: string) => `${socketId}:${terminalId}`;
     sockets.add(ws);
     socketAlive.set(ws, true);
     const ownedTerminals = new Set<string>();
@@ -3758,9 +3767,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           return;
         }
         if (msg.type === 'terminal:exec') {
-          ownedTerminals.add(msg.terminalId);
+          const key = terminalKey(msg.terminalId);
+          ownedTerminals.add(key);
           terminalService.exec(
-            msg.terminalId,
+            key,
             msg.cwd || config.defaultCwd,
             msg.command,
             (stream, data) => {
@@ -3775,6 +3785,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
                       type: 'terminal:exit',
                       terminalId: msg.terminalId,
                       code,
+                      cwd: terminalService.getCwd(key),
                     } satisfies ServerEvent),
                   );
                 } catch {
@@ -3785,7 +3796,9 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
           );
         } else if (msg.type === 'terminal:kill') {
           flushTermBatch(msg.terminalId);
-          terminalService.kill(msg.terminalId);
+          const key = terminalKey(msg.terminalId);
+          if (msg.close) terminalService.closeTerminal(key);
+          else terminalService.kill(key);
         }
       } catch {
         // Ignore malformed client messages

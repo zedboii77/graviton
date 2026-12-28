@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
 const CWD_SENTINEL_PREFIX = '\n__GC_CWD__';
@@ -15,6 +17,38 @@ function mightEndWithSentinelPrefix(text: string): boolean {
   return CWD_SENTINEL_PREFIX.startsWith(tail);
 }
 
+/**
+ * Windows has no process groups, and Git Bash detaches what it starts from the Windows process
+ * tree. Its own `ps` still knows which processes belong together, so end each of those with
+ * everything below it, then the shell.
+ */
+const END_BASH_GROUP = `ps | awk -v shell="$1" '
+  { sub(/^[A-Z]/, ""); group[NR] = $3; id[NR] = $4; if ($4 == shell) target = $3 }
+  END { for (i in id) if (target && group[i] == target) print id[i] }
+' | while read -r id; do taskkill //pid "$id" //T //F; done`;
+
+function killWindowsTree(proc: ChildProcess): void {
+  const endShell = () => {
+    if (proc.exitCode !== null) return;
+    spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on(
+      'error',
+      () => proc.kill(),
+    );
+  };
+  const bash = findWindowsBash();
+  if (!bash) {
+    endShell();
+    return;
+  }
+  spawn(bash, ['-lc', END_BASH_GROUP, 'bash', String(proc.pid)], {
+    stdio: 'ignore',
+    windowsHide: true,
+    env: { ...process.env, MSYSTEM: 'MINGW64' },
+  })
+    .on('error', endShell)
+    .on('close', endShell);
+}
+
 function signalProcessTree(proc: ChildProcess, signal: NodeJS.Signals): void {
   if (proc.exitCode !== null || proc.signalCode !== null) return;
   if (process.platform !== 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
@@ -25,11 +59,60 @@ function signalProcessTree(proc: ChildProcess, signal: NodeJS.Signals): void {
       // Fall back to direct child signaling if process group already gone or not detached
     }
   }
+  if (process.platform === 'win32' && proc.pid) {
+    killWindowsTree(proc);
+    return;
+  }
   try {
     proc.kill(signal);
   } catch {
     // Process already exited
   }
+}
+
+/** Git Bash when installed, so commands read the same as on Linux and macOS. */
+function findWindowsBash(): string | undefined {
+  const { ProgramFiles, LOCALAPPDATA } = process.env;
+  // Not Git\bin\bash.exe: that is a launcher, so its process id is not the shell's.
+  return [
+    ProgramFiles,
+    process.env['ProgramFiles(x86)'],
+    LOCALAPPDATA && path.join(LOCALAPPDATA, 'Programs'),
+  ]
+    .filter((base): base is string => Boolean(base))
+    .map((base) => path.join(base, 'Git', 'usr', 'bin', 'bash.exe'))
+    .find((file) => existsSync(file));
+}
+
+/**
+ * The shell and arguments that run `command`, then print the folder it ended in so the next
+ * command can continue from there.
+ */
+export function shellInvocation(command: string): { file: string; args: string[] } {
+  const bashScript = (pwd: string) =>
+    `trap '__gc_rc=$?; printf "\\n__GC_CWD__%s\\n" "${pwd}"; exit $__gc_rc' EXIT\n${command}`;
+  if (process.platform !== 'win32') return { file: '/bin/bash', args: ['-lc', bashScript('$PWD')] };
+
+  const bash = findWindowsBash();
+  // `pwd -W` gives C:/… rather than the /c/… form other programs cannot open.
+  if (bash) return { file: bash, args: ['-lc', bashScript('$(pwd -W)')] };
+  return {
+    file: 'powershell.exe',
+    args: [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      `[Console]::OutputEncoding = [Text.Encoding]::UTF8; $LASTEXITCODE = 0
+try {
+${command}
+if (-not $? -and $LASTEXITCODE -eq 0) { $LASTEXITCODE = 1 }
+} finally {
+[Console]::Out.Write("\`n__GC_CWD__" + (Get-Location).ProviderPath + "\`n")
+}
+exit $LASTEXITCODE`,
+    ],
+  };
 }
 
 export class TerminalService {
@@ -58,8 +141,14 @@ export class TerminalService {
   ): void {
     this.kill(terminalId);
 
-    const effectiveCwd = this.cwdByTerminal.get(terminalId) ?? cwd;
-    const wrappedCommand = `trap '__gc_rc=$?; printf "\\n__GC_CWD__%s\\n" "$PWD"; exit $__gc_rc' EXIT\n${command}`;
+    const tracked = this.cwdByTerminal.get(terminalId);
+    const effectiveCwd = tracked && existsSync(tracked) ? tracked : cwd;
+    if (!existsSync(effectiveCwd)) {
+      onOutput('system', `The folder ${effectiveCwd} does not exist.\n`);
+      onExit(1);
+      return;
+    }
+    const shell = shellInvocation(command);
 
     const scrubbedEnv: NodeJS.ProcessEnv = {};
     for (const [key, value] of Object.entries(process.env)) {
@@ -68,7 +157,7 @@ export class TerminalService {
       scrubbedEnv[key] = value;
     }
 
-    const child = spawn('/bin/bash', ['-lc', wrappedCommand], {
+    const child = spawn(shell.file, shell.args, {
       cwd: effectiveCwd,
       detached: process.platform !== 'win32',
       env: {
@@ -76,7 +165,11 @@ export class TerminalService {
         FORCE_COLOR: '1',
         CLICOLOR_FORCE: '1',
         TERM: 'xterm-256color',
+        // Keeps Git Bash in `cwd` instead of moving to the home folder.
+        CHERE_INVOKING: '1',
+        ...(process.platform === 'win32' ? { MSYSTEM: 'MINGW64' } : {}),
       },
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -179,6 +272,7 @@ export class TerminalService {
     this.processes.delete(terminalId);
     try {
       signalProcessTree(existing, 'SIGINT');
+      if (process.platform === 'win32') return true;
       const termTimer = setTimeout(() => {
         signalProcessTree(existing, 'SIGTERM');
       }, 600);

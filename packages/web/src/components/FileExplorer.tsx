@@ -450,7 +450,7 @@ export const FileExplorer = memo(function FileExplorer({
             {e.name}
             {showFolder && parentPath(e.path) && <small>{parentPath(e.path)}</small>}
           </span>
-          {unsaved && <span className="fm-tag">Unsaved</span>}
+          {unsaved && <span className="panel-tag">Unsaved</span>}
           {diff && (
             <span className="fm-diff" title="Changed in this session">
               {diff.add > 0 && <span className="is-add">+{diff.add}</span>}
@@ -549,11 +549,11 @@ export const FileExplorer = memo(function FileExplorer({
           </section>
         )}
         {searching ? (
-          <p className="fm-hint" role="status">
+          <p className="panel-hint" role="status">
             Searching the project…
           </p>
         ) : found?.failed ? (
-          <p className="fm-hint">The project could not be searched. Only this folder is shown.</p>
+          <p className="panel-hint">The project could not be searched. Only this folder is shown.</p>
         ) : (
           rows.length + elsewhere.length === 0 && (
             <div className="fm-state">
@@ -648,7 +648,7 @@ export const FileExplorer = memo(function FileExplorer({
         </button>
         <button
           type="button"
-          className="btn btn-ghost fm-new"
+          className="btn btn-ghost panel-new"
           aria-haspopup="menu"
           onClick={(e) => setMenu({ entry: null, anchor: anchorOf(e.currentTarget) })}
         >
@@ -668,7 +668,7 @@ export const FileExplorer = memo(function FileExplorer({
         />
       </div>
 
-      <div className="fm-search">
+      <div className="panel-search">
         <Search size={15} strokeWidth={1.6} aria-hidden="true" />
         <input
           type="text"
@@ -745,7 +745,7 @@ export const FileExplorer = memo(function FileExplorer({
       />
 
       {entries && (
-        <footer className="fm-footer">
+        <footer className="panel-foot">
           <span>
             {[
               folderCount > 0 && plural(folderCount, 'folder'),
@@ -754,7 +754,7 @@ export const FileExplorer = memo(function FileExplorer({
               .filter(Boolean)
               .join(', ') || 'Empty'}
           </span>
-          {error && <span className="fm-footer-error">Not refreshed: {error}</span>}
+          {error && <span className="panel-foot-error">Not refreshed: {error}</span>}
           {hiddenCount > 0 && (
             <button type="button" onClick={() => updateView({ showHidden: !view.showHidden })}>
               {view.showHidden ? 'Hide' : 'Show'} {hiddenCount} hidden

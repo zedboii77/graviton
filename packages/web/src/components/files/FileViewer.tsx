@@ -444,7 +444,7 @@ export const FileViewer = memo(function FileViewer({
       </header>
 
       {hasPreview && !editing && (
-        <div className="fm-mode" role="group" aria-label="View">
+        <div className="panel-switch" role="group" aria-label="View">
           <button type="button" aria-pressed={!showSource} onClick={() => setShowSource(false)}>
             Preview
           </button>
@@ -454,7 +454,7 @@ export const FileViewer = memo(function FileViewer({
         </div>
       )}
       {changedOnDisk && (
-        <div className="fm-banner" role="status">
+        <div className="panel-banner" role="status">
           <span>This file changed on disk after you started editing.</span>
           <button type="button" className="btn btn-ghost" onClick={() => setDialog('conflict')}>
             Review

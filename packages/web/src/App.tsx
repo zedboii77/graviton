@@ -76,6 +76,7 @@ import {
 } from './lib/theme';
 import { resolveProjectPath } from './lib/files-api';
 import { collectChanges } from './lib/session-changes';
+import { terminal } from './lib/terminal-store';
 import {
   DEFAULT_UI_PREFS,
   applyUiPreferencesToDom,
@@ -102,7 +103,6 @@ import { Logo } from './components/Logo';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import type { SettingsTab } from './components/SettingsModal';
 import { lazyWithRetry } from './lib/lazy-retry';
-import type { TerminalShellEntry } from './components/TerminalPanel';
 
 const FileExplorer = lazyWithRetry(() =>
   import('./components/FileExplorer').then((m) => ({ default: m.FileExplorer })),
@@ -444,31 +444,6 @@ const EMPTY_ATTACHMENTS: string[] = [];
 const EMPTY_IMAGES: ImageAttachment[] = [];
 const EMPTY_QUOTES: QuoteContext[] = [];
 const MAX_CACHED_BROWSER_SESSIONS = 6;
-const MAX_TERMINAL_LINES = 400;
-const MAX_TERMINAL_CHARS = 256_000;
-
-function trimTerminalLines(
-  lines: Array<{ id: string; stream: 'stdout' | 'stderr' | 'system'; data: string }>,
-): Array<{ id: string; stream: 'stdout' | 'stderr' | 'system'; data: string }> {
-  const trimmedByCount =
-    lines.length > MAX_TERMINAL_LINES ? lines.slice(lines.length - MAX_TERMINAL_LINES) : lines;
-  let totalChars = 0;
-  let startIdx = trimmedByCount.length;
-  while (startIdx > 0) {
-    const len = trimmedByCount[startIdx - 1]!.data.length;
-    if (totalChars + len > MAX_TERMINAL_CHARS && startIdx < trimmedByCount.length) {
-      break;
-    }
-    totalChars += len;
-    startIdx -= 1;
-  }
-  const result = startIdx > 0 ? trimmedByCount.slice(startIdx) : trimmedByCount;
-  if (result.length === 1 && result[0]!.data.length > MAX_TERMINAL_CHARS) {
-    return [{ ...result[0]!, data: result[0]!.data.slice(-MAX_TERMINAL_CHARS) }];
-  }
-  return result;
-}
-
 const ACTIVE_SESSION_STORAGE_KEY = 'graviton-active-session-id';
 
 function safeSessionStorageGet(key: string): string | null {
@@ -626,18 +601,9 @@ export function App() {
   const [targetFile, setTargetFile] = useState<{ path: string; line?: number; external?: boolean; nonce: number } | null>(null);
 
   // Multi-shell terminal state
-  const [shells, setShells] = useState<TerminalShellEntry[]>([
-    { id: 'shell-1', name: 'Shell 1', lines: [], running: false },
-  ]);
-  const [activeShellId, setActiveShellId] = useState<string>('shell-1');
-  const nextShellNumRef = useRef(2);
   const socketRef = useRef<HarnessSocket | null>(null);
 
   // Per-workspace Notes scratchpad
-  const [noteContent, setNoteContent] = useState('');
-  const [noteUpdatedAt, setNoteUpdatedAt] = useState<number | null>(null);
-  const [noteSaving, setNoteSaving] = useState(false);
-  const noteSaveTimerRef = useRef<number | null>(null);
   const [resumeSyncNonce, setResumeSyncNonce] = useState(0);
 
   // Non-blocking toast notifications
@@ -860,7 +826,6 @@ export function App() {
   );
   const activeSession = activeSessionId ? sessionsById[activeSessionId] ?? null : null;
   const activeCwd = activeSession?.cwd ?? activeWorkspace?.path ?? '';
-  const activeShell = shells.find((s) => s.id === activeShellId) ?? shells[0];
 
   // Swarm Board derived state for the active session (rail badge + panel)
   const activeSwarmSnapshot = activeSessionId ? swarmBySession[activeSessionId] ?? null : null;
@@ -908,10 +873,6 @@ export function App() {
   activeWorkspaceRef.current = activeWorkspace;
   const activeCwdRef = useRef(activeCwd);
   activeCwdRef.current = activeCwd;
-  const shellsRef = useRef(shells);
-  shellsRef.current = shells;
-  const activeShellRef = useRef(activeShell);
-  activeShellRef.current = activeShell;
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
   const imagesRef = useRef(images);
@@ -924,12 +885,6 @@ export function App() {
   imagesByKeyRef.current = imagesByKey;
   const quotesByKeyRef = useRef(quotesByKey);
   quotesByKeyRef.current = quotesByKey;
-  const noteContentRef = useRef(noteContent);
-  noteContentRef.current = noteContent;
-  const noteUpdatedAtRef = useRef(noteUpdatedAt);
-  noteUpdatedAtRef.current = noteUpdatedAt;
-  const noteSavingRef = useRef(noteSaving);
-  noteSavingRef.current = noteSaving;
   const authStateRef = useRef(authState);
   authStateRef.current = authState;
   const activePageRef = useRef(activePage);
@@ -955,10 +910,6 @@ export function App() {
   const deltaBufferRef = useRef<Map<string, BufferedTurnDelta>>(new Map());
   const deltaRafRef = useRef<number | null>(null);
   const deltaFallbackTimerRef = useRef<number | null>(null);
-  const terminalBufferRef = useRef<
-    Map<string, Array<{ stream: 'stdout' | 'stderr' | 'system'; data: string }>>
-  >(new Map());
-  const terminalRafRef = useRef<number | null>(null);
   const sessionLruRef = useRef<string[]>([]);
   const rightPanelRef = useRef<HTMLElement | null>(null);
   const workspaceColumnRef = useRef<HTMLDivElement>(null);
@@ -970,8 +921,6 @@ export function App() {
   runtimeRef.current = runtime;
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
-  const activeShellIdRef = useRef(activeShell?.id ?? 'shell-1');
-  activeShellIdRef.current = activeShell?.id ?? 'shell-1';
 
   const pruneLoadedToolDetailsForSession = useCallback((sessionId: string) => {
     const prefix = `${sessionId}:`;
@@ -1491,16 +1440,6 @@ export function App() {
     });
   }, []);
 
-  // Cancel any pending debounced note save if the active workspace changes
-  useEffect(() => {
-    return () => {
-      if (noteSaveTimerRef.current) {
-        window.clearTimeout(noteSaveTimerRef.current);
-        noteSaveTimerRef.current = null;
-      }
-    };
-  }, [activeWorkspaceId]);
-
   // Load saved SSH VM hosts on auth & resume so Composer `@` mentions and the SSH rail badge stay fresh
   useEffect(() => {
     if (!authState.authed) {
@@ -1524,28 +1463,6 @@ export function App() {
       cancelled = true;
     };
   }, [authState.authed, resumeSyncNonce]);
-
-  // Load workspace notes whenever activeWorkspaceId changes or the Notes panel is opened
-  const notesPanelOpen = rightSurface === 'notes';
-  useEffect(() => {
-    if (!activeWorkspaceId || !authState.authed || !notesPanelOpen) return;
-    let cancelled = false;
-    void api
-      .getNote(activeWorkspaceId)
-      .then((res) => {
-        if (cancelled) return;
-        setNoteContent(res.content);
-        setNoteUpdatedAt(res.updatedAt);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setNoteContent('');
-        setNoteUpdatedAt(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeWorkspaceId, authState.authed, notesPanelOpen]);
 
   // Swarm Board hydration: keep the rail badge accurate in the background, and load
   // eagerly whenever the Swarm surface is open for the active session.
@@ -1579,37 +1496,6 @@ export function App() {
       void refreshSwarm(sessionId, { silent: true });
     }
   }, [activeSessionId, swarmSurfaceOpen, refreshSwarm]);
-
-  const saveNoteNow = useCallback(
-    async (contentOverride?: string) => {
-      if (!activeWorkspaceId) return;
-      if (noteSaveTimerRef.current) {
-        window.clearTimeout(noteSaveTimerRef.current);
-        noteSaveTimerRef.current = null;
-      }
-      setNoteSaving(true);
-      try {
-        const res = await api.saveNote(activeWorkspaceId, contentOverride ?? noteContentRef.current);
-        setNoteUpdatedAt(res.updatedAt);
-      } catch (err) {
-        pushToast(err instanceof Error ? err.message : 'Failed to save notes', 'error');
-      } finally {
-        setNoteSaving(false);
-      }
-    },
-    [activeWorkspaceId, pushToast],
-  );
-
-  const handleNoteChange = useCallback(
-    (next: string) => {
-      setNoteContent(next);
-      if (noteSaveTimerRef.current) window.clearTimeout(noteSaveTimerRef.current);
-      noteSaveTimerRef.current = window.setTimeout(() => {
-        void saveNoteNow(next);
-      }, 650);
-    },
-    [saveNoteNow],
-  );
 
   const flushDeltaBuffer = useCallback(() => {
     if (deltaRafRef.current !== null) {
@@ -2322,127 +2208,30 @@ export function App() {
           });
           break;
         }
-        case 'terminal:output': {
-          const queue = terminalBufferRef.current;
-          let chunks = queue.get(evt.terminalId);
-          if (!chunks) {
-            chunks = [];
-            queue.set(evt.terminalId, chunks);
-          }
-          const lastChunk = chunks[chunks.length - 1];
-          if (lastChunk && lastChunk.stream === evt.stream) {
-            const combined = lastChunk.data + evt.data;
-            lastChunk.data =
-              combined.length > MAX_TERMINAL_CHARS
-                ? combined.slice(-MAX_TERMINAL_CHARS)
-                : combined;
-          } else {
-            chunks.push({
-              stream: evt.stream,
-              data:
-                evt.data.length > MAX_TERMINAL_CHARS
-                  ? evt.data.slice(-MAX_TERMINAL_CHARS)
-                  : evt.data,
-            });
-            if (chunks.length > MAX_TERMINAL_LINES) {
-              chunks.splice(0, chunks.length - MAX_TERMINAL_LINES);
-            }
-          }
-          if (terminalRafRef.current === null) {
-            terminalRafRef.current = window.requestAnimationFrame(() => {
-              terminalRafRef.current = null;
-              const pending = terminalBufferRef.current;
-              if (pending.size === 0) return;
-              const drained = Array.from(pending.entries());
-              pending.clear();
-              setShells((prev) =>
-                prev.map((sh) => {
-                  const match = drained.find(([id]) => id === sh.id);
-                  if (!match) return sh;
-                  const incoming = match[1];
-                  const nextLines = sh.lines.slice();
-                  for (const chunk of incoming) {
-                    nextLines.push({
-                      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-                      stream: chunk.stream,
-                      data: chunk.data,
-                    });
-                  }
-                  return {
-                    ...sh,
-                    lines: trimTerminalLines(nextLines),
-                  };
-                }),
-              );
-            });
-          }
+        case 'terminal:output':
+        case 'terminal:exit':
+          terminal.receive(evt);
           break;
-        }
-        case 'terminal:exit': {
-          const pendingForTerm = terminalBufferRef.current.get(evt.terminalId);
-          if (pendingForTerm) terminalBufferRef.current.delete(evt.terminalId);
-          setShells((prev) =>
-            prev.map((sh) =>
-              sh.id === evt.terminalId
-                ? {
-                    ...sh,
-                    running: false,
-                    lines: trimTerminalLines([
-                      ...sh.lines,
-                      ...(pendingForTerm ?? []).map((c) => ({
-                        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-                        stream: c.stream,
-                        data: c.data,
-                      })),
-                      {
-                        id: `${Date.now()}-exit`,
-                        stream: 'system' as const,
-                        data: `[process exited with code ${evt.code ?? 0}]\n`,
-                      },
-                    ]),
-                  }
-                : sh,
-            ),
-          );
-          break;
-        }
       }
     };
 
     const socket = new HarnessSocket(
       handleEvent,
-      setWsConnected,
+      (connected) => {
+        setWsConnected(connected);
+        if (!connected) terminal.connectionLost();
+      },
       () => {
         setPasswordInput('');
         setAuthError('Session expired. Please sign in again.');
         setAuthState({ checked: true, required: true, authed: false, loadError: '' });
       },
       () => {
-        // Any interactive shell stream was tied to the dropped socket; clear stuck spinners.
-        setShells((prev) =>
-          prev.some((sh) => sh.running)
-            ? prev.map((sh) =>
-                sh.running
-                  ? {
-                      ...sh,
-                      running: false,
-                      lines: [
-                        ...sh.lines,
-                        {
-                          id: `${Date.now()}-reconnect`,
-                          stream: 'system',
-                          data: '[connection restored — previous shell stream ended]\n',
-                        },
-                      ],
-                    }
-                  : sh,
-              )
-            : prev,
-        );
         void syncAppStateRef.current({ force: true });
       },
     );
     socketRef.current = socket;
+    terminal.connect((event) => socket.send(event));
     socket.connect();
     return () => {
       if (deltaRafRef.current !== null) {
@@ -2453,12 +2242,7 @@ export function App() {
         window.clearTimeout(deltaFallbackTimerRef.current);
         deltaFallbackTimerRef.current = null;
       }
-      if (terminalRafRef.current !== null) {
-        window.cancelAnimationFrame(terminalRafRef.current);
-        terminalRafRef.current = null;
-      }
       deltaBufferRef.current.clear();
-      terminalBufferRef.current.clear();
       socket.dispose();
     };
   }, [
@@ -2730,28 +2514,6 @@ export function App() {
           void refreshExtensions(activeCwdRef.current);
         }
 
-        if (
-          rightSurfaceRef.current === 'notes' &&
-          activeWorkspaceRef.current?.id &&
-          noteSaveTimerRef.current === null &&
-          !noteSavingRef.current
-        ) {
-          const wsId = activeWorkspaceRef.current.id;
-          void api
-            .getNote(wsId)
-            .then((res) => {
-              if (
-                activeWorkspaceRef.current?.id === wsId &&
-                noteSaveTimerRef.current === null &&
-                !noteSavingRef.current &&
-                res.updatedAt !== noteUpdatedAtRef.current
-              ) {
-                setNoteContent(res.content);
-                setNoteUpdatedAt(res.updatedAt);
-              }
-            })
-            .catch(() => {});
-        }
 
         if (settingsOpenRef.current) {
           void api.getCliSettings().then(setCliSettings).catch(() => {});
@@ -3479,44 +3241,16 @@ export function App() {
     setTargetFile({ ...target, line: parsed.line, nonce: Date.now() });
   }, []);
 
-  const handleRunShellCommand = useCallback((cmd: string) => {
-    const shellId = activeShellRef.current?.id ?? 'shell-1';
-    setActivePage('chat');
-    setRightSurface('terminal');
-    setShells((prev) =>
-      prev.map((sh) =>
-        sh.id === shellId
-          ? {
-              ...sh,
-              running: true,
-              lines: [...sh.lines, { id: `${Date.now()}-cmd`, stream: 'system', data: `$ ${cmd}\n` }],
-            }
-          : sh,
-      ),
-    );
-    socketRef.current?.send({
-      type: 'terminal:exec',
-      terminalId: shellId,
-      cwd: activeCwdRef.current,
-      command: cmd,
-    });
-  }, []);
-
-  const handleAddShell = useCallback(() => {
-    const num = nextShellNumRef.current++;
-    const id = `shell-${num}`;
-    setShells((prev) => [...prev, { id, name: `Shell ${num}`, lines: [], running: false }]);
-    setActiveShellId(id);
-  }, []);
-
-  const handleCloseShell = useCallback((id: string) => {
-    const current = shellsRef.current;
-    if (current.length <= 1) return;
-    socketRef.current?.send({ type: 'terminal:kill', terminalId: id });
-    const next = current.filter((s) => s.id !== id);
-    setShells(next);
-    setActiveShellId((cur) => (cur === id && next[0] ? next[0].id : cur));
-  }, []);
+  const handleRunShellCommand = useCallback(
+    (cmd: string) => {
+      setActivePage('chat');
+      setRightSurface('terminal');
+      if (!terminal.run(activeCwdRef.current, cmd)) {
+        pushToast('Not connected, so the command was not run', 'error');
+      }
+    },
+    [pushToast],
+  );
 
   useEffect(() => {
     return () => {
@@ -3826,27 +3560,6 @@ export function App() {
     });
   }, []);
 
-  const handleKillTerminalCommand = useCallback(() => {
-    const shellId = activeShellIdRef.current;
-    socketRef.current?.send({
-      type: 'terminal:kill',
-      terminalId: shellId,
-    });
-    setShells((prev) =>
-      prev.map((sh) => (sh.id === shellId ? { ...sh, running: false } : sh)),
-    );
-  }, []);
-
-  const handleClearTerminal = useCallback(() => {
-    const shellId = activeShellIdRef.current;
-    setShells((prev) =>
-      prev.map((sh) => (sh.id === shellId ? { ...sh, lines: [] } : sh)),
-    );
-  }, []);
-
-  const handleSaveNoteNowClick = useCallback(() => {
-    void saveNoteNow();
-  }, [saveNoteNow]);
 
   const toggleSurface = useCallback(
     (surface: ContextSurfaceId) => {
@@ -4378,19 +4091,27 @@ export function App() {
     [handleAddQuote, pushToast],
   );
 
-  const handleAttachNoteToPrompt = useCallback(
-    (text: string) => {
+  const handleAddTextToMessage = useCallback(
+    (source: string, text: string, kind: 'note' | 'file') => {
       handleAddQuote({
-        id: `note-${Date.now()}`,
-        source: `${activeWorkspaceNameRef.current} Notes`,
+        id: `${kind}-${Date.now()}`,
+        source,
         text,
-        kind: 'note',
-        mimeType: 'text/markdown',
+        kind,
+        mimeType: kind === 'note' ? 'text/markdown' : 'text/plain',
       });
       setRightExpanded(false);
-      pushToast('Attached workspace notes to prompt', 'info');
+      if (isMobile) setRightSurface(null);
     },
-    [handleAddQuote, pushToast],
+    [handleAddQuote, isMobile],
+  );
+  const handleAddNotes = useCallback(
+    (text: string) => handleAddTextToMessage(`${activeWorkspaceNameRef.current} notes`, text, 'note'),
+    [handleAddTextToMessage],
+  );
+  const handleAddTerminalOutput = useCallback(
+    (title: string, text: string) => handleAddTextToMessage(`Terminal: ${title}`, text, 'file'),
+    [handleAddTextToMessage],
   );
 
   const handleMentionSshHost = useCallback(
@@ -4899,17 +4620,11 @@ export function App() {
                     {rightSurface === 'terminal' && (
                       <Suspense fallback={null}>
                         <TerminalPanel
+                          key={activeCwd}
                           cwd={activeCwd}
-                          terminalOutput={activeShell?.lines ?? []}
-                          running={activeShell?.running ?? false}
-                          shells={shells}
-                          activeShellId={activeShell?.id ?? 'shell-1'}
-                          onSelectShell={setActiveShellId}
-                          onAddShell={handleAddShell}
-                          onCloseShell={handleCloseShell}
-                          onRunCommand={handleRunShellCommand}
-                          onKillCommand={handleKillTerminalCommand}
-                          onClearTerminal={handleClearTerminal}
+                          connected={wsConnected}
+                          onAddToMessage={handleAddTerminalOutput}
+                          onNotify={pushToast}
                         />
                       </Suspense>
                     )}
@@ -4917,13 +4632,10 @@ export function App() {
                     {rightSurface === 'notes' && (
                       <Suspense fallback={null}>
                         <NotesPanel
+                          workspaceId={activeWorkspaceId}
                           workspaceName={activeWorkspaceName}
-                          content={noteContent}
-                          updatedAt={noteUpdatedAt}
-                          saving={noteSaving}
-                          onChangeContent={handleNoteChange}
-                          onSaveNow={handleSaveNoteNowClick}
-                          onAttachNoteToPrompt={handleAttachNoteToPrompt}
+                          syncNonce={resumeSyncNonce}
+                          onAddToMessage={handleAddNotes}
                         />
                       </Suspense>
                     )}

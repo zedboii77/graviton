@@ -23,7 +23,7 @@ function Modal({
   return createPortal(
     <dialog
       ref={ref}
-      className="fm-dialog"
+      className="panel-dialog"
       role={alert ? 'alertdialog' : undefined}
       aria-label={title}
       onCancel={(e) => {
@@ -34,8 +34,8 @@ function Modal({
       onKeyDown={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.target === e.currentTarget && onCancel()}
     >
-      <div className="fm-dialog-inner">
-        <h3 className="fm-dialog-title">{title}</h3>
+      <div className="panel-dialog-inner">
+        <h3 className="panel-dialog-title">{title}</h3>
         {children}
       </div>
     </dialog>,
@@ -65,8 +65,8 @@ export function ConfirmDialog({
 }) {
   return (
     <Modal title={title} alert onCancel={onCancel}>
-      {message && <div className="fm-dialog-body">{message}</div>}
-      <div className="fm-dialog-actions">
+      {message && <div className="panel-dialog-body">{message}</div>}
+      <div className="panel-dialog-actions">
         {/* Destructive questions start on the safe answer */}
         <button type="button" className="btn btn-ghost" autoFocus={danger} onClick={onCancel}>
           {cancelLabel}
@@ -146,11 +146,11 @@ export function PromptDialog({
   return (
     <Modal title={title} onCancel={onCancel}>
       <form onSubmit={(e) => void submit(e)}>
-        <label className="fm-dialog-body">
-          <span className="fm-dialog-label">{label}</span>
+        <label className="panel-dialog-body">
+          <span className="panel-dialog-label">{label}</span>
           <input
             ref={inputRef}
-            className="field-input fm-dialog-input"
+            className="field-input panel-dialog-input"
             value={value}
             placeholder={placeholder}
             list={suggestions?.length ? listId : undefined}
@@ -173,13 +173,13 @@ export function PromptDialog({
           </datalist>
         )}
         {error ? (
-          <p className="fm-dialog-error" role="alert">
+          <p className="panel-dialog-error" role="alert">
             {error}
           </p>
         ) : (
-          hint && <p className="fm-dialog-hint">{hint}</p>
+          hint && <p className="panel-dialog-hint">{hint}</p>
         )}
-        <div className="fm-dialog-actions">
+        <div className="panel-dialog-actions">
           <button type="button" className="btn btn-ghost" onClick={onCancel}>
             Cancel
           </button>
