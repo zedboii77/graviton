@@ -381,17 +381,17 @@ export function AppearanceTab({
 
         <label className="settings-row">
           <div className="settings-row-text">
-            <div className="settings-row-label">Right utility rail</div>
+            <div className="settings-row-label">Side panel icons</div>
             <div className="settings-row-help">
-              Show the vertical icon rail for Context, Files, Terminal, and Notes.
+              Keep Changes, Files, Terminal and the other icons on the right edge when the panel is closed.
             </div>
           </div>
           <div className="settings-row-control">
             <input
               type="checkbox"
               className="gc-switch"
-              checked={uiPrefs.showSideRail}
-              onChange={(e) => onChangeUiPrefs({ showSideRail: e.target.checked })}
+              checked={uiPrefs.showPanelIcons}
+              onChange={(e) => onChangeUiPrefs({ showPanelIcons: e.target.checked })}
             />
           </div>
         </label>
@@ -399,13 +399,13 @@ export function AppearanceTab({
 
       <SettingsGroup
         title="Sidebar"
-        desc="Control extra metadata and shortcuts inside the left sidebar."
+        desc="Choose what the left sidebar shows."
       >
         <label className="settings-row">
           <div className="settings-row-text">
             <div className="settings-row-label">Plan quota &amp; account switcher</div>
             <div className="settings-row-help">
-              Show the Antigravity usage meter above the sidebar footer.
+              Show how much quota is left on the account card.
             </div>
           </div>
           <div className="settings-row-control">
@@ -422,7 +422,7 @@ export function AppearanceTab({
           <div className="settings-row-text">
             <div className="settings-row-label">System resource monitor</div>
             <div className="settings-row-help">
-              Show live host CPU, RAM, and storage usage in the sidebar.
+              Show live CPU, memory and disk use on the account card.
             </div>
           </div>
           <div className="settings-row-control">
@@ -441,7 +441,7 @@ export function AppearanceTab({
           <div className="settings-row-text">
             <div className="settings-row-label">Session timestamps</div>
             <div className="settings-row-help">
-              Show relative last-active times (e.g. 5m ago) on each session row.
+              Show when each session was last active (e.g. 5m).
             </div>
           </div>
           <div className="settings-row-control">

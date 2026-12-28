@@ -513,7 +513,8 @@ export const AgentWorkingBar = memo(function AgentWorkingBar({
     [session, models, pendingSecrets.length],
   );
 
-  if (!session || !snapshot) return null;
+  // The approval, question or secret card already says the agent is waiting.
+  if (!session || !snapshot || snapshot.phase === 'waiting_permission') return null;
 
   return (
     <div className="aw-wrap">

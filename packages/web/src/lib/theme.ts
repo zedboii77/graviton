@@ -1,4 +1,9 @@
-import { THEME_PRESETS, type ThemePalette } from '@graviton/shared';
+import {
+  DEFAULT_DARK_THEME_ID,
+  DEFAULT_LIGHT_THEME_ID,
+  THEME_PRESETS,
+  type ThemePalette,
+} from '@graviton/shared';
 
 const CHART_SERIES_DARK = ['#60a5fa', '#2dd4bf', '#a78bfa', '#f472b6', '#a3e635'];
 const CHART_SERIES_LIGHT = ['#2563eb', '#0d9488', '#7c3aed', '#db2777', '#65a30d'];
@@ -249,6 +254,10 @@ export function resolveDerivedThemeColor(theme: ThemePalette, key: ThemeColorPat
   }
 
   switch (topKey) {
+    case 'attention':
+      return theme.warning;
+    case 'attentionInk':
+      return deriveAccentTokens(theme.attention ?? theme.warning, theme.variant).primaryInk;
     case 'textMuted':
       return mixCssColors(theme.mutedForeground, theme.bgCanvas, isDark ? 0.82 : 0.88);
     case 'mdBody':
@@ -317,7 +326,7 @@ function sanitizePalette(raw: unknown, fallbackBase?: ThemePalette): ThemePalett
       : fallbackBase?.variant ?? 'dark';
   const base =
     fallbackBase ??
-    THEME_PRESETS.find((p) => p.variant === variant) ??
+    THEME_PRESETS.find((p) => p.id === `openchamber-${variant}`) ??
     THEME_PRESETS[0];
 
   const pickStr = (field: string, fallback: string): string => {
@@ -399,7 +408,11 @@ function sanitizePalette(raw: unknown, fallbackBase?: ThemePalette): ThemePalett
     | 'chatDivider'
     | 'diffAddedText'
     | 'diffRemovedText'
+    | 'attention'
+    | 'attentionInk'
   > = [
+    'attention',
+    'attentionInk',
     'userBubbleText',
     'textMuted',
     'mdBody',
@@ -468,6 +481,25 @@ export function saveThemeStore(store: ThemeStoreState): void {
   } catch {
     // Ignore storage quota / privacy mode errors
   }
+}
+
+/** Theme used until the user picks one: Orbit, following the system's light or dark setting. */
+export function getDefaultThemeId(): string {
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches
+    ? DEFAULT_DARK_THEME_ID
+    : DEFAULT_LIGHT_THEME_ID;
+}
+
+const THEME_PAIRS: Array<[light: string, dark: string]> = [
+  ['orbit-light', 'orbit-dark'],
+  ['openchamber-light', 'openchamber-dark'],
+  ['flexoki-light', 'flexoki-dark'],
+];
+
+/** The theme to switch to when flipping between light and dark. */
+export function getOppositeThemeId(theme: ThemePalette): string {
+  const pair = THEME_PAIRS.find((ids) => ids.includes(theme.id)) ?? THEME_PAIRS[0];
+  return theme.variant === 'dark' ? pair[0] : pair[1];
 }
 
 export function getBuiltinPreset(id: string): ThemePalette | undefined {
@@ -610,6 +642,9 @@ export function applyThemePalette(
     '--accent-active': theme.primaryActive,
     '--accent-ink': theme.primaryInk,
     '--accent-soft': `color-mix(in srgb, ${theme.primary} 15%, transparent)`,
+
+    '--attention': resolveDerivedThemeColor(theme, 'attention'),
+    '--attention-ink': resolveDerivedThemeColor(theme, 'attentionInk'),
 
     '--ok': theme.success,
     '--ok-soft': `color-mix(in srgb, ${theme.success} 15%, transparent)`,

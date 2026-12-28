@@ -6,6 +6,7 @@ import './styles/openui.css';
 import './styles/panels.css';
 import './styles/mobile-views.css';
 import './styles/swarm-board.css';
+import './styles/orbit.css';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { reconcileChunkReloadGuardOnBoot } from './lib/lazy-retry';

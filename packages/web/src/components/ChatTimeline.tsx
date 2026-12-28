@@ -67,13 +67,11 @@ export interface ChatTimelineProps {
   sessionLoadError?: string;
   onRetryLoadSession?: () => void;
   models?: ModelDescriptor[];
-  workspaceName: string;
   onForkFromTurn: (turnId: string) => void;
   onRewindToTurn: (turnId: string) => void;
   onSubmitUiAnswer: (summary: string, data: Record<string, unknown>) => void;
   onRunShellCommand: (cmd: string) => void;
   onOpenFile: (path: string, line?: number) => void;
-  onPickStarter?: (prompt: string) => void;
   onLoadToolDetails?: (sessionId: string, turnId: string, toolId: string) => Promise<ToolCallDetails | null>;
   onOpenInSwarmBoard?: (workerId: string) => void;
   onCancelCompaction?: () => void;
@@ -114,29 +112,6 @@ const TurnErrorBoundary = React.memo(function TurnErrorBoundary({
     </ErrorBoundary>
   );
 });
-
-const STARTERS = [
-  {
-    title: 'Explain this codebase',
-    hint: 'Architecture, entry points and how to run it',
-    prompt: 'Explain this codebase: the architecture, key entry points, and how to run the tests.',
-  },
-  {
-    title: 'Find and fix a bug',
-    hint: 'Trace a failing behaviour to its root cause',
-    prompt: 'Help me find and fix a bug. Reproduce the problem, trace the root cause, and make a minimal fix. The problem: ',
-  },
-  {
-    title: 'Write tests for…',
-    hint: 'Cover a file or feature with tests',
-    prompt: 'Write tests for ',
-  },
-  {
-    title: 'Plan a new feature',
-    hint: 'A step-by-step plan before any code changes',
-    prompt: '/plan Outline a step-by-step implementation plan, with the files to change, for: ',
-  },
-];
 
 interface ActivitySummary {
   changedFiles: number;
@@ -1686,13 +1661,11 @@ export const ChatTimeline = React.memo(function ChatTimeline({
   sessionLoadError,
   onRetryLoadSession,
   models,
-  workspaceName,
   onForkFromTurn,
   onRewindToTurn,
   onSubmitUiAnswer,
   onRunShellCommand,
   onOpenFile,
-  onPickStarter,
   onLoadToolDetails,
   onOpenInSwarmBoard,
   onCancelCompaction,
@@ -1985,34 +1958,8 @@ export const ChatTimeline = React.memo(function ChatTimeline({
     );
   }
 
-  if (!session || session.turns.length === 0) {
-    return (
-      <div className="timeline-wrap">
-        <div className="timeline-scroll">
-          <div className="oc-draft-hero">
-            <Logo size={56} className="oc-draft-logo" />
-            <h2 className="oc-draft-title">What are we working on?</h2>
-            <p className="oc-draft-sub">{workspaceName}</p>
-            {onPickStarter && (
-              <div className="oc-starter-grid">
-                {STARTERS.map((st) => (
-                  <button
-                    key={st.title}
-                    type="button"
-                    className="oc-starter-card"
-                    onClick={() => onPickStarter(st.prompt)}
-                  >
-                    <span className="oc-starter-title">{st.title}</span>
-                    <span className="oc-starter-hint">{st.hint}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-    );
-  }
+  // Empty sessions are drawn by HomeHero.
+  if (!session || session.turns.length === 0) return null;
 
   return (
     <div className="timeline-wrap">

@@ -31,7 +31,7 @@ A sleek, cloud-first web interface for **Google Antigravity CLI (`agy`)**, built
 
 ## Features
 
-- **Clean Studio Workspace & Mobile PWA** — Collapsible session sidebar, multi-session tab strip, live context-window usage ring, touch-friendly mobile layout, and 6 curated themes across Dark and Light modes (OpenChamber & Flexoki presets).
+- **Clean Studio Workspace & Mobile PWA** — Collapsible session sidebar, multi-session tab strip, live context-window usage ring, touch-friendly mobile layout, and 8 curated themes across Dark and Light modes (Orbit, OpenChamber & Flexoki presets).
 - **Rich Markdown & Clickable File Chips** — `file://` references render with file-type icons and jump directly to the referenced `#L` line in the docked Files viewer. Includes Vitesse syntax highlighting, GFM tables, task checklists, GitHub callout alerts, and one-click copy on prompts and responses.
 - **Tool Activity, Diffs & Permissions** — Color-coded tool rows (*Thinking*, *Read*, *Edit*, *Bash*, *Search*, *Subagents*) with expandable unified diffs (`+add / -del`), interactive permission approval prompts on desktop and mobile, and mid-turn **Queue / Steer** with image paste & drag-and-drop.
 - **Docked Workspace Tools** — Resizable right-hand drawer with a File Tree & inline editor (`⌘S`), persistent-CWD multi-shell ANSI Terminal, per-workspace Markdown Notes, Context controls, and Skills/MCP inspector.
@@ -161,7 +161,7 @@ Graviton is structured as a 3-package TypeScript monorepo:
 
 | Workspace | Package | Responsibilities |
 | --- | --- | --- |
-| `packages/shared` | `@graviton/shared` | ACP v1 JSON-RPC types, domain models, 6 theme presets, `openui-lang` grammar, model catalog, and slash command metadata |
+| `packages/shared` | `@graviton/shared` | ACP v1 JSON-RPC types, domain models, 8 theme presets, `openui-lang` grammar, model catalog, and slash command metadata |
 | `packages/server` | `@graviton/server` | HTTP + WebSocket harness server, `agy acp` process & profile manager, remote Google sign-in, localhost OpenAI bridge, permission queues, workspace file API, multi-shell ANSI terminal, and notes store |
 | `packages/web` | `@graviton/web` | React + Vite + Vanilla CSS studio interface, Markdown & file-chip renderer, 22-component `openui-lang` visual report engine, inline code editor, terminal drawer, and command palette |
 

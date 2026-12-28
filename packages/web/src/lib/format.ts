@@ -30,6 +30,11 @@ export function formatDuration(seconds?: number): string {
   return `${mins}m ${secs}s`;
 }
 
+/** Compact age for tight rows: "now", "5m", "3h", "2d". */
+export function formatShortAge(ts: number): string {
+  return formatRelativeTime(ts).replace('just now', 'now').replace(/ ago$/, '');
+}
+
 export function formatRelativeTime(ts: number): string {
   if (!Number.isFinite(ts) || ts <= 0) {
     return '—';

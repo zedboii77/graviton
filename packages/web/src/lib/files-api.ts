@@ -73,6 +73,8 @@ const post = <T,>(route: string, body: unknown): Promise<T> =>
 export const fsApi = {
   list: (cwd: string, path: string) =>
     call<{ path: string; entries: FsEntry[] }>(`/api/files/list?${qs({ cwd, path })}`),
+  /** File paths anywhere in the project whose path contains `q`. Skips ignored folders. */
+  search: (cwd: string, q: string) => call<string[]>(`/api/files/search?${qs({ cwd, q })}`),
   open: (cwd: string, path: string) =>
     call<FsOpenResult>(`/api/files/open?${qs({ cwd, path })}`),
   preview: (path: string) =>
@@ -119,6 +121,44 @@ export function parentPath(p: string): string {
 export function baseName(p: string): string {
   const i = p.lastIndexOf('/');
   return i < 0 ? p : p.slice(i + 1);
+}
+
+/** Last folder name of an absolute project path, on any platform. */
+export function projectName(cwd: string): string {
+  return cwd.split(/[\\/]/).filter(Boolean).pop() ?? 'Project';
+}
+
+/**
+ * Work out what a path mentioned in chat, a diff or a Markdown file points to. Returns a path
+ * relative to the project when it is inside it, otherwise an absolute (external) path.
+ */
+export function resolveProjectPath(
+  target: string,
+  cwd: string,
+  from: { dir: string; external?: boolean } = { dir: '' },
+): { path: string; external: boolean } | null {
+  const windows = /^([A-Za-z]:|\\\\)/.test(cwd);
+  const clean = (p: string) => (windows ? p.replace(/\\/g, '/') : p);
+  const root = clean(cwd).replace(/\/+$/, '');
+  const raw = clean(target.trim());
+  if (!raw) return null;
+
+  const isRooted = /^([A-Za-z]:)?\/|^~\//.test(raw);
+  const full = isRooted ? raw : `${from.external ? clean(from.dir) : [root, from.dir].filter(Boolean).join('/')}/${raw}`;
+  const prefix = /^([A-Za-z]:\/|~\/|\/{1,2})/.exec(full)?.[0] ?? '';
+  const parts: string[] = [];
+  for (const part of full.slice(prefix.length).split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') parts.pop();
+    else parts.push(part);
+  }
+  const absolute = prefix + parts.join('/');
+  const same = (a: string, b: string) => (windows ? a.toLowerCase() === b.toLowerCase() : a === b);
+  if (root && same(absolute, root)) return null;
+  if (root && same(absolute.slice(0, root.length + 1), `${root}/`)) {
+    return { path: absolute.slice(root.length + 1), external: false };
+  }
+  return { path: absolute, external: true };
 }
 
 export function formatBytes(n: number): string {

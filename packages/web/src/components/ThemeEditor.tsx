@@ -119,6 +119,23 @@ const TOKEN_SPECS: TokenSpec[] = [
     contrastAgainst: 'primary',
   },
   {
+    key: 'attention',
+    label: 'Needs you',
+    cssVar: '--attention',
+    help: 'Waiting sessions, approvals, and the send button.',
+    category: 'accent',
+    optionalDerived: true,
+  },
+  {
+    key: 'attentionInk',
+    label: 'Needs you text',
+    cssVar: '--attention-ink',
+    help: 'Icon and text color on top of the "Needs you" color.',
+    category: 'accent',
+    optionalDerived: true,
+    contrastAgainst: 'attention',
+  },
+  {
     key: 'link',
     label: 'Link text',
     cssVar: '--md-link',

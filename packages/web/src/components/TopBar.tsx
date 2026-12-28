@@ -2,6 +2,7 @@ import { memo, useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Check,
+  Folder,
   Loader2,
   Menu,
   PanelRight,
@@ -25,6 +26,9 @@ import { formatTokens } from '../lib/format';
 
 export interface TopBarProps {
   activePage: ActivePage;
+  /** True while the home screen (an empty session) is showing. */
+  isHome?: boolean;
+  workspaceName?: string;
   onBackToChat: () => void;
   openTabIds: string[];
   sessions: SessionSummary[];
@@ -42,6 +46,7 @@ export interface TopBarProps {
   runtime?: RuntimeStatus | null;
   rightPanelOpen: boolean;
   onToggleRightPanel: () => void;
+  onOpenContext: () => void;
   onOpenSidebar: () => void;
   onOpenCommandPalette: () => void;
 }
@@ -73,6 +78,8 @@ function ContextRing({ pct, thresholdPct = 80 }: { pct: number; thresholdPct?: n
 
 export const TopBar = memo(function TopBar({
   activePage,
+  isHome = false,
+  workspaceName,
   onBackToChat,
   openTabIds,
   sessions,
@@ -90,6 +97,7 @@ export const TopBar = memo(function TopBar({
   runtime,
   rightPanelOpen,
   onToggleRightPanel,
+  onOpenContext,
   onOpenSidebar,
   onOpenCommandPalette,
 }: TopBarProps) {
@@ -238,7 +246,7 @@ export const TopBar = memo(function TopBar({
               <span>Chat</span>
             </button>
           </div>
-        ) : showSessionTabs ? (
+        ) : isHome && !showSessionTabs ? null : showSessionTabs ? (
           <div className="oc-tabs-strip" role="tablist" aria-label="Open sessions">
             {openTabs.map((tab) => {
               const isActive = tab.id === activeId;
@@ -370,25 +378,22 @@ export const TopBar = memo(function TopBar({
             ) : (
               <span className="topbar-session-title">New session</span>
             )}
-            <button
-              type="button"
-              className="icon-btn xs oc-tabs-add"
-              title="New session"
-              aria-label="New session"
-              onClick={onNewSession}
-            >
-              <Plus size={16} strokeWidth={1.75} />
-            </button>
+            {workspaceName && (
+              <span className="topbar-workspace hide-sm">
+                <Folder size={14} strokeWidth={1.75} aria-hidden="true" />
+                {workspaceName}
+              </span>
+            )}
           </div>
         )}
       </div>
 
       <div className="topbar-right">
-        {activeSession && showContextUsage && (
+        {activeSession && !isHome && showContextUsage && (
           <button
             type="button"
             className={`context-ring-pill${ctxCompacting ? ' is-compacting' : ''}`}
-            onClick={onToggleRightPanel}
+            onClick={onOpenContext}
             title={
               ctxCompacting
                 ? `Compacting conversation context (${formatTokens(usedTokens)} / ${formatTokens(ctxWindow)})…`
@@ -408,7 +413,10 @@ export const TopBar = memo(function TopBar({
             ) : (
               <>
                 <ContextRing pct={ctxPct} thresholdPct={compactBudget.effectiveThresholdPercent} />
-                <span>{ctxPct < 10 ? ctxPct.toFixed(1) : Math.round(ctxPct)}%</span>
+                <span>
+                  {ctxPct < 10 ? ctxPct.toFixed(1) : Math.round(ctxPct)}%
+                  <span className="hide-sm"> context</span>
+                </span>
               </>
             )}
           </button>
@@ -416,7 +424,7 @@ export const TopBar = memo(function TopBar({
 
         <button
           type="button"
-          className="icon-btn"
+          className="icon-btn topbar-search"
           title="Search and commands (Ctrl/Cmd K)"
           aria-label="Open command palette"
           onClick={onOpenCommandPalette}
@@ -426,7 +434,7 @@ export const TopBar = memo(function TopBar({
 
         <button
           type="button"
-          className={`icon-btn ${rightPanelOpen ? 'active' : ''}`}
+          className={`icon-btn topbar-panel-toggle ${rightPanelOpen ? 'active' : ''}`}
           title={rightPanelOpen ? 'Hide side panel' : 'Show side panel'}
           aria-label="Toggle side panel"
           aria-pressed={rightPanelOpen}
@@ -456,6 +464,9 @@ export const TopBar = memo(function TopBar({
   return (
     sessionSame &&
     prev.activePage === next.activePage &&
+    prev.isHome === next.isHome &&
+    prev.workspaceName === next.workspaceName &&
+    prev.onOpenContext === next.onOpenContext &&
     prev.openTabIds === next.openTabIds &&
     prev.sessions === next.sessions &&
     prev.renameTriggerNonce === next.renameTriggerNonce &&

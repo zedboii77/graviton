@@ -1,12 +1,46 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 
-interface BaseProps {
+/** Native modal: the browser keeps focus inside, handles Escape and returns focus on close. */
+function Modal({
+  title,
+  alert,
+  onCancel,
+  children,
+}: {
   title: string;
-  confirmLabel?: string;
-  cancelLabel?: string;
-  danger?: boolean;
-  /** Optional third button (e.g. "Discard"). */
+  alert?: boolean;
   onCancel: () => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  // A layout effect closes it while it is still in the page, which is what returns focus.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el && !el.open) el.showModal();
+    return () => el?.close();
+  }, []);
+  return createPortal(
+    <dialog
+      ref={ref}
+      className="fm-dialog"
+      role={alert ? 'alertdialog' : undefined}
+      aria-label={title}
+      onCancel={(e) => {
+        e.preventDefault();
+        onCancel();
+      }}
+      // Keep app-wide shortcuts from acting on keys meant for the dialog.
+      onKeyDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.target === e.currentTarget && onCancel()}
+    >
+      <div className="fm-dialog-inner">
+        <h3 className="fm-dialog-title">{title}</h3>
+        {children}
+      </div>
+    </dialog>,
+    document.body,
+  );
 }
 
 export function ConfirmDialog({
@@ -18,45 +52,40 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
   extra,
-}: BaseProps & {
-  message?: React.ReactNode;
+}: {
+  title: string;
+  message?: ReactNode;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
   onConfirm: () => void;
+  onCancel: () => void;
+  /** Optional third button, e.g. "Reload". */
   extra?: { label: string; onClick: () => void };
 }) {
-  const ref = useRef<HTMLButtonElement | null>(null);
-  useEffect(() => {
-    ref.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCancel();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onCancel]);
   return (
-    <div className="fm-dialog-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
-      <div className="fm-dialog" role="alertdialog" aria-modal="true" aria-label={title}>
-        <h3 className="fm-dialog-title">{title}</h3>
-        {message && <div className="fm-dialog-body">{message}</div>}
-        <div className="fm-dialog-actions">
-          <button type="button" className="btn btn-ghost" onClick={onCancel}>
-            {cancelLabel}
+    <Modal title={title} alert onCancel={onCancel}>
+      {message && <div className="fm-dialog-body">{message}</div>}
+      <div className="fm-dialog-actions">
+        {/* Destructive questions start on the safe answer */}
+        <button type="button" className="btn btn-ghost" autoFocus={danger} onClick={onCancel}>
+          {cancelLabel}
+        </button>
+        {extra && (
+          <button type="button" className="btn btn-ghost" onClick={extra.onClick}>
+            {extra.label}
           </button>
-          {extra && (
-            <button type="button" className="btn btn-ghost" onClick={extra.onClick}>
-              {extra.label}
-            </button>
-          )}
-          <button
-            type="button"
-            ref={ref}
-            className={`btn ${danger ? 'btn-danger' : 'btn-primary'}`}
-            onClick={onConfirm}
-          >
-            {confirmLabel}
-          </button>
-        </div>
+        )}
+        <button
+          type="button"
+          autoFocus={!danger}
+          className={`btn ${danger ? 'btn-danger' : 'btn-primary'}`}
+          onClick={onConfirm}
+        >
+          {confirmLabel}
+        </button>
       </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -69,6 +98,7 @@ export function PromptDialog({
   confirmLabel = 'OK',
   hint,
   selectBaseName,
+  suggestions,
   onSubmit,
   onCancel,
 }: {
@@ -79,6 +109,7 @@ export function PromptDialog({
   confirmLabel?: string;
   hint?: string;
   selectBaseName?: boolean;
+  suggestions?: string[];
   onSubmit: (value: string) => Promise<void> | void;
   onCancel: () => void;
 }) {
@@ -86,6 +117,7 @@ export function PromptDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const listId = useId();
 
   useEffect(() => {
     const el = inputRef.current;
@@ -96,8 +128,8 @@ export function PromptDialog({
     else el.select();
   }, [initial, selectBaseName]);
 
-  const submit = async (e?: React.FormEvent) => {
-    e?.preventDefault();
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
     const v = value.trim();
     if (!v || busy) return;
     setBusy(true);
@@ -107,13 +139,13 @@ export function PromptDialog({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setBusy(false);
+      inputRef.current?.focus();
     }
   };
 
   return (
-    <div className="fm-dialog-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
-      <form className="fm-dialog" role="dialog" aria-modal="true" aria-label={title} onSubmit={submit}>
-        <h3 className="fm-dialog-title">{title}</h3>
+    <Modal title={title} onCancel={onCancel}>
+      <form onSubmit={(e) => void submit(e)}>
         <label className="fm-dialog-body">
           <span className="fm-dialog-label">{label}</span>
           <input
@@ -121,24 +153,41 @@ export function PromptDialog({
             className="field-input fm-dialog-input"
             value={value}
             placeholder={placeholder}
-            onChange={(e) => setValue(e.target.value)}
-            onKeyDown={(e) => e.key === 'Escape' && onCancel()}
+            list={suggestions?.length ? listId : undefined}
+            aria-invalid={error !== null}
+            onChange={(e) => {
+              setValue(e.target.value);
+              setError(null);
+            }}
             autoCapitalize="off"
             autoCorrect="off"
+            autoComplete="off"
             spellCheck={false}
           />
         </label>
-        {hint && <p className="fm-dialog-hint">{hint}</p>}
-        {error && <p className="fm-dialog-error" role="alert">{error}</p>}
+        {suggestions && suggestions.length > 0 && (
+          <datalist id={listId}>
+            {suggestions.map((s) => (
+              <option key={s} value={s} />
+            ))}
+          </datalist>
+        )}
+        {error ? (
+          <p className="fm-dialog-error" role="alert">
+            {error}
+          </p>
+        ) : (
+          hint && <p className="fm-dialog-hint">{hint}</p>
+        )}
         <div className="fm-dialog-actions">
-          <button type="button" className="btn btn-ghost" onClick={onCancel} disabled={busy}>
+          <button type="button" className="btn btn-ghost" onClick={onCancel}>
             Cancel
           </button>
           <button type="submit" className="btn btn-primary" disabled={busy || !value.trim()}>
-            {busy ? 'Working...' : confirmLabel}
+            {busy ? 'Working…' : confirmLabel}
           </button>
         </div>
       </form>
-    </div>
+    </Modal>
   );
 }

@@ -4,7 +4,7 @@ export type UiDensity = 'comfortable' | 'compact';
 export interface UiPreferences {
   showSessionTabs: boolean;
   showContextUsage: boolean;
-  showSideRail: boolean;
+  showPanelIcons: boolean;
   showSidebarQuota: boolean;
   showSidebarResources: boolean;
   showSidebarThemeButton: boolean;
@@ -17,11 +17,11 @@ export interface UiPreferences {
 }
 
 export const DEFAULT_UI_PREFS: UiPreferences = {
-  showSessionTabs: true,
+  showSessionTabs: false,
   showContextUsage: true,
-  showSideRail: true,
+  showPanelIcons: true,
   showSidebarQuota: true,
-  showSidebarResources: true,
+  showSidebarResources: false,
   showSidebarThemeButton: true,
   showSidebarTimestamps: true,
   autoExpandActivity: false,
@@ -47,10 +47,10 @@ export function loadUiPreferences(): UiPreferences {
         typeof parsed.showContextUsage === 'boolean'
           ? parsed.showContextUsage
           : DEFAULT_UI_PREFS.showContextUsage,
-      showSideRail:
-        typeof parsed.showSideRail === 'boolean'
-          ? parsed.showSideRail
-          : DEFAULT_UI_PREFS.showSideRail,
+      showPanelIcons:
+        typeof parsed.showPanelIcons === 'boolean'
+          ? parsed.showPanelIcons
+          : DEFAULT_UI_PREFS.showPanelIcons,
       showSidebarQuota:
         typeof parsed.showSidebarQuota === 'boolean'
           ? parsed.showSidebarQuota

@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  ArrowDown,
   ArrowUp,
   AtSign,
+  Copy,
+  CornerLeftUp,
   Download,
-  Eye,
-  EyeOff,
   File as FileIcon,
   FileCode2,
   FileImage,
@@ -12,14 +13,15 @@ import {
   FileText,
   Folder,
   FolderInput,
+  FolderOpen,
   FolderPlus,
-  MoreVertical,
+  MoreHorizontal,
   Pencil,
+  Plus,
   RefreshCw,
   Search,
   Trash2,
   Upload,
-  UploadCloud,
   X,
 } from 'lucide-react';
 import {
@@ -27,528 +29,710 @@ import {
   formatAgo,
   formatBytes,
   fsApi,
+  FsError,
   joinPath,
   parentPath,
+  projectName,
+  resolveProjectPath,
   type FsEntry,
 } from '../lib/files-api';
-import { ActionSheet, type SheetAction, type SheetAnchor } from './files/ActionSheet';
+import {
+  getDraft,
+  getListing,
+  getPlace,
+  knownFolders,
+  moveDrafts,
+  setListing,
+  setPlace,
+  type ViewedFile,
+} from '../lib/explorer-memory';
+import { formatShortAge } from '../lib/format';
 import { ConfirmDialog, PromptDialog } from './files/ConfirmDialog';
 import { FileViewer } from './files/FileViewer';
 import { UploadQueue } from './files/UploadQueue';
 import { useUploads } from './files/useUploads';
+import { Menu, MenuItem, moveFocus, type MenuAnchor } from './sidebar/Menu';
 import '../styles/file-manager.css';
 
 export interface FileExplorerProps {
-  /** Project folder (absolute path); every file path is relative to it. */
+  /** Project folder (absolute path). Render with `key={cwd}`: state belongs to one project. */
   cwd: string;
-  /** Open a file (optionally at a line), e.g. from a chat link. Set external=true for files outside cwd. */
+  /** Open a file, e.g. from a chat link. `external` marks files outside the project. */
   targetFile?: { path: string; line?: number; external?: boolean; nonce: number } | null;
+  /** Files this session edited, as JSON: [path, added, removed][]. */
+  changes?: string;
+  /** Changes whenever the agent finishes a step, so the list can catch up with the disk. */
+  activity?: string;
   onMentionFile?: (relPath: string) => void;
   onQuoteSelection?: (quote: { filePath: string; lineRange?: string; text: string }) => void;
-  /** Called after files change on disk (create/rename/delete/upload/save). */
-  onChanged?: () => void;
-  /** Incremented on foreground/resume to silently refresh the directory listing. */
+  /** Incremented when the page returns to the foreground. */
   syncNonce?: number;
 }
 
 type DialogState =
-  | { kind: 'newFile' }
-  | { kind: 'newFolder' }
-  | { kind: 'rename'; entry: FsEntry }
-  | { kind: 'move'; entry: FsEntry }
-  | { kind: 'delete'; entry: FsEntry }
-  | { kind: 'discardOpen'; path: string; line?: number; external?: boolean }
+  | { kind: 'newFile' | 'newFolder' }
+  | { kind: 'rename' | 'move' | 'delete'; entry: FsEntry }
   | null;
 
+type SortKey = 'name' | 'size' | 'mtimeMs';
+interface ViewPrefs {
+  sort: SortKey;
+  descending: boolean;
+  showHidden: boolean;
+}
+
+const VIEW_KEY = 'graviton-files-view';
+const MAX_ROWS = 400;
+const COLUMNS: Array<{ key: SortKey; label: string }> = [
+  { key: 'name', label: 'Name' },
+  { key: 'size', label: 'Size' },
+  { key: 'mtimeMs', label: 'Modified' },
+];
+
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico', 'svg']);
-const CODE_EXT = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'py', 'rs', 'go', 'java', 'c', 'cpp', 'h', 'css', 'html', 'json', 'yml', 'yaml', 'toml', 'sh', 'sql', 'rb', 'php', 'swift', 'kt']);
+const TEXT_EXT = new Set(['md', 'mdx', 'txt', 'log', 'csv']);
+const CODE_EXT = new Set(
+  'ts tsx js jsx mjs cjs py rs go java c cc cpp h hpp cs css scss html vue svelte json yml yaml toml sh ps1 bat sql rb php swift kt lua'.split(
+    ' ',
+  ),
+);
 
-const FileGlyph = React.memo(function FileGlyph({ entry }: { entry: FsEntry }) {
-  if (entry.type === 'directory') return <Folder size={18} className="fm-ico fm-ico-dir" aria-hidden />;
+/** The last chat link that was opened, so returning to this panel does not open it again. */
+let handledTarget = 0;
+
+function readView(): ViewPrefs {
+  try {
+    const v = JSON.parse(window.localStorage.getItem(VIEW_KEY) ?? '{}') as Partial<ViewPrefs>;
+    return {
+      sort: COLUMNS.some((c) => c.key === v.sort) ? v.sort! : 'name',
+      descending: v.descending === true,
+      showHidden: v.showHidden !== false,
+    };
+  } catch {
+    return { sort: 'name', descending: false, showHidden: true };
+  }
+}
+
+function Glyph({ entry }: { entry: FsEntry }) {
   const ext = entry.name.includes('.') ? entry.name.split('.').pop()!.toLowerCase() : '';
-  if (IMAGE_EXT.has(ext)) return <FileImage size={18} className="fm-ico fm-ico-img" aria-hidden />;
-  if (CODE_EXT.has(ext)) return <FileCode2 size={18} className="fm-ico fm-ico-code" aria-hidden />;
-  if (['md', 'txt', 'log', 'csv'].includes(ext)) return <FileText size={18} className="fm-ico" aria-hidden />;
-  return <FileIcon size={18} className="fm-ico" aria-hidden />;
-});
+  const Icon =
+    entry.type === 'directory'
+      ? Folder
+      : IMAGE_EXT.has(ext)
+        ? FileImage
+        : CODE_EXT.has(ext)
+          ? FileCode2
+          : TEXT_EXT.has(ext)
+            ? FileText
+            : FileIcon;
+  return <Icon size={16} strokeWidth={1.6} className="fm-glyph" aria-hidden="true" />;
+}
 
-export const FileExplorer = React.memo(function FileExplorer({
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const anchorOf = (el: Element): MenuAnchor => {
+  const r = el.getBoundingClientRect();
+  return { x: r.right, top: r.top, bottom: r.bottom, align: 'end' };
+};
+
+export const FileExplorer = memo(function FileExplorer({
   cwd,
   targetFile = null,
+  changes = '[]',
+  activity = '',
   onMentionFile,
   onQuoteSelection,
-  onChanged,
   syncNonce = 0,
 }: FileExplorerProps) {
-  const [dir, setDir] = useState('');
-  const [entries, setEntries] = useState<FsEntry[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [dir, setDir] = useState(() => getPlace(cwd).dir);
+  const [viewing, setViewing] = useState<ViewedFile | null>(() => getPlace(cwd).viewing);
+  const [entries, setEntries] = useState<FsEntry[] | null>(() => getListing(cwd, dir));
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [filter, setFilter] = useState('');
-  const [showHidden, setShowHidden] = useState(true);
-  const [viewing, setViewing] = useState<{ path: string; line?: number; external?: boolean; key: number } | null>(null);
+  const [query, setQuery] = useState('');
+  const [found, setFound] = useState<{ query: string; paths: string[]; failed?: boolean } | null>(null);
+  const [view, setView] = useState(readView);
+  const [showAll, setShowAll] = useState(false);
   const [dialog, setDialog] = useState<DialogState>(null);
-  const [sheet, setSheet] = useState<{ entry: FsEntry; anchor?: SheetAnchor } | null>(null);
+  const [menu, setMenu] = useState<{ entry: FsEntry | null; anchor: MenuAnchor } | null>(null);
   const [notice, setNotice] = useState<{ text: string; kind: 'ok' | 'err' } | null>(null);
   const [dragging, setDragging] = useState(false);
 
-  const dirtyRef = useRef(false);
-  const reqId = useRef(0);
-  const fileInput = useRef<HTMLInputElement | null>(null);
-  const crumbsRef = useRef<HTMLDivElement | null>(null);
+  const requestId = useRef(0);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const crumbsRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const dragDepth = useRef(0);
-  const noticeTimer = useRef<number | null>(null);
-  const changedRef = useRef(onChanged);
-  changedRef.current = onChanged;
+  /** Row to focus once the next list is drawn; '' means the first one. */
+  const focusNext = useRef<string | null>(null);
 
-  const notify = useCallback((text: string, kind: 'ok' | 'err' = 'ok') => {
-    setNotice({ text, kind });
-    if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
-    noticeTimer.current = window.setTimeout(() => {
-      noticeTimer.current = null;
-      setNotice(null);
-    }, kind === 'err' ? 6000 : 2500);
-  }, []);
-
+  const notify = useCallback((text: string, kind: 'ok' | 'err' = 'ok') => setNotice({ text, kind }), []);
   useEffect(() => {
-    return () => {
-      if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
-    };
-  }, []);
+    if (!notice) return;
+    const id = window.setTimeout(() => setNotice(null), notice.kind === 'err' ? 6000 : 2500);
+    return () => window.clearTimeout(id);
+  }, [notice]);
 
-  const load = useCallback(
-    async (path: string, quiet = false) => {
-      const id = ++reqId.current;
-      if (!quiet) {
-        setLoading(true);
-        setError(null);
-      }
-      try {
-        const r = await fsApi.list(cwd, path);
-        if (id !== reqId.current) return;
-        setError(null);
-        setEntries(r.entries);
-      } catch (err) {
-        if (id !== reqId.current) return;
-        if (!quiet) {
-          setError(err instanceof Error ? err.message : 'Failed to load folder');
-          setEntries([]);
-        }
-      } finally {
-        if (id === reqId.current) setLoading(false);
-      }
+  useEffect(() => setPlace(cwd, dir, viewing), [cwd, dir, viewing]);
+
+  // ----- loading -----
+  const goTo = useCallback(
+    (path: string, focus = '') => {
+      focusNext.current = focus;
+      setQuery('');
+      setShowAll(false);
+      setError(null);
+      setEntries(getListing(cwd, path));
+      setDir(path);
     },
     [cwd],
   );
 
-  const dirRef = useRef(dir);
-  dirRef.current = dir;
-  const lastSyncNonceRef = useRef(syncNonce);
+  const load = useCallback(
+    async (background = false) => {
+      const id = ++requestId.current;
+      if (!background) setLoading(true);
+      try {
+        const next = (await fsApi.list(cwd, dir)).entries;
+        if (id !== requestId.current) return;
+        setListing(cwd, dir, next);
+        setEntries(next);
+        setError(null);
+      } catch (err) {
+        if (id !== requestId.current) return;
+        if (err instanceof FsError && err.status === 404 && dir) {
+          notify(`${baseName(dir)} is no longer there`, 'err');
+          goTo(parentPath(dir));
+        } else if (!background) {
+          setError(err instanceof Error ? err.message : 'This folder could not be opened.');
+        }
+      } finally {
+        if (id === requestId.current) setLoading(false);
+      }
+    },
+    [cwd, dir, goTo, notify],
+  );
+
   useEffect(() => {
-    if (syncNonce === lastSyncNonceRef.current) return;
-    lastSyncNonceRef.current = syncNonce;
-    if (cwd) {
-      void load(dirRef.current, true);
+    void load();
+  }, [load]);
+
+  // Catch up quietly after the agent finishes a step or the page returns to the foreground.
+  const lastSync = useRef(`${syncNonce}|${activity}`);
+  useEffect(() => {
+    const key = `${syncNonce}|${activity}`;
+    if (key === lastSync.current) return;
+    lastSync.current = key;
+    const id = window.setTimeout(() => void load(true), 400);
+    return () => window.clearTimeout(id);
+  }, [syncNonce, activity, load]);
+
+  const uploads = useUploads(cwd, () => void load(true));
+
+  const openFile = useCallback(
+    (path: string, line?: number, external = false) => {
+      setViewing({ path, line, external, key: Date.now() });
+      if (!external) goTo(parentPath(path), path);
+    },
+    [goTo],
+  );
+  useEffect(() => {
+    if (!targetFile?.path || targetFile.nonce === handledTarget) return;
+    handledTarget = targetFile.nonce;
+    openFile(targetFile.path, targetFile.line, Boolean(targetFile.external));
+  }, [targetFile, openFile]);
+
+  // ----- project-wide search -----
+  const needle = query.trim();
+  useEffect(() => {
+    if (needle.length < 2) {
+      setFound(null);
+      return;
     }
-  }, [syncNonce, cwd, load]);
+    let stale = false;
+    const id = window.setTimeout(() => {
+      fsApi.search(cwd, needle).then(
+        (paths) => !stale && setFound({ query: needle, paths }),
+        () => !stale && setFound({ query: needle, paths: [], failed: true }),
+      );
+    }, 180);
+    return () => {
+      stale = true;
+      window.clearTimeout(id);
+    };
+  }, [cwd, needle, activity]);
 
-  // Reset when the project changes.
-  useEffect(() => {
-    setDir('');
-    setViewing(null);
-    setFilter('');
-  }, [cwd]);
+  // ----- what to show -----
+  const changed = useMemo(() => {
+    const files = new Map<string, { add: number; del: number }>();
+    const folders = new Set<string>();
+    for (const [path, add, del] of JSON.parse(changes) as Array<[string, number, number]>) {
+      const target = resolveProjectPath(path, cwd);
+      if (!target || target.external) continue;
+      files.set(target.path, { add, del });
+      for (let p = parentPath(target.path); p; p = parentPath(p)) folders.add(p);
+    }
+    return { files, folders };
+  }, [changes, cwd]);
 
-  useEffect(() => {
-    void load(dir);
-  }, [dir, load]);
+  const { rows, hiddenCount } = useMemo(() => {
+    const all = entries ?? [];
+    const q = needle.toLowerCase();
+    const kept = all.filter(
+      (e) => (view.showHidden || !e.hidden) && (!q || e.name.toLowerCase().includes(q)),
+    );
+    const { sort, descending } = view;
+    if (sort !== 'name' || descending) {
+      // The server already sorts by name, folders first.
+      const order = new Map(kept.map((e, i) => [e, i]));
+      kept.sort((a, b) => {
+        if (a.type !== b.type) return a.type === 'directory' ? -1 : 1;
+        const byName = order.get(a)! - order.get(b)!;
+        const by = sort === 'name' ? byName : a[sort] - b[sort] || byName;
+        return descending ? -by : by;
+      });
+    }
+    return { rows: kept, hiddenCount: all.filter((e) => e.hidden).length };
+  }, [entries, needle, view]);
+
+  const elsewhere = useMemo<FsEntry[]>(() => {
+    if (!needle || !found) return [];
+    const here = new Set(rows.map((e) => e.path));
+    return found.paths
+      .filter((p) => !here.has(p))
+      .map((path) => ({ name: baseName(path), path, type: 'file', size: 0, mtimeMs: 0, hidden: false }));
+  }, [needle, found, rows]);
+
+  const folderCount = entries?.filter((e) => e.type === 'directory').length ?? 0;
+  const shownRows = showAll ? rows : rows.slice(0, MAX_ROWS);
+  const searching = needle.length >= 2 && found?.query !== needle;
+  const root = projectName(cwd);
+  const crumbs = dir ? dir.split('/').map((name, i, all) => ({ name, path: all.slice(0, i + 1).join('/') })) : [];
 
   useEffect(() => {
     const el = crumbsRef.current;
     if (el) el.scrollLeft = el.scrollWidth;
-  }, [dir, cwd]);
+  }, [dir, viewing]);
 
-  const refresh = useCallback(() => {
-    void load(dir, true);
-  }, [dir, load]);
-
-  const changed = useCallback(() => {
-    changedRef.current?.();
-  }, []);
-
-  const uploads = useUploads(cwd, () => {
-    refresh();
-    changed();
-  });
-
-  const openFile = useCallback((path: string, line?: number, external = false) => {
-    setViewing({ path, line, external, key: Date.now() });
-    if (!external) setDir(parentPath(path));
-  }, []);
-
-  // Open a file requested from elsewhere (chat links).
-  const lastNonce = useRef<number | null>(null);
+  // After the user moves around, keep the keyboard on a sensible row.
   useEffect(() => {
-    if (!targetFile?.path || lastNonce.current === targetFile.nonce) return;
-    lastNonce.current = targetFile.nonce;
-    if (dirtyRef.current) {
-      setDialog({
-        kind: 'discardOpen',
-        path: targetFile.path,
-        line: targetFile.line,
-        external: targetFile.external,
-      });
-    } else {
-      openFile(targetFile.path, targetFile.line, Boolean(targetFile.external));
+    if (focusNext.current === null || viewing || dialog || !entries) return;
+    const buttons = [...(listRef.current?.querySelectorAll<HTMLElement>('.fm-row-main') ?? [])];
+    (buttons.find((b) => b.dataset.path === focusNext.current) ?? buttons[0])?.focus();
+    focusNext.current = null;
+  }, [entries, viewing, dialog]);
+
+  const updateView = (next: Partial<ViewPrefs>) => {
+    const merged = { ...view, ...next };
+    setView(merged);
+    try {
+      window.localStorage.setItem(VIEW_KEY, JSON.stringify(merged));
+    } catch {
+      // The choice still applies until the page closes.
     }
-  }, [targetFile, openFile]);
-
-  const visible = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    return entries.filter((e) => (showHidden || !e.hidden) && (!q || e.name.toLowerCase().includes(q)));
-  }, [entries, filter, showHidden]);
-
-  const crumbs = useMemo(() => {
-    const parts = dir ? dir.split('/') : [];
-    return parts.map((name, i) => ({ name, path: parts.slice(0, i + 1).join('/') }));
-  }, [dir]);
-
-  const rootName = baseName(cwd.replace(/\/+$/, '')) || 'Project';
-  const folders = entries.filter((e) => e.type === 'directory').length;
+  };
 
   // ----- actions -----
-  const runOp = async (label: string, fn: () => Promise<unknown>): Promise<void> => {
-    await fn();
-    notify(label, 'ok');
-    refresh();
-    changed();
-  };
+  const openEntry = (e: FsEntry) => (e.type === 'directory' ? goTo(e.path) : openFile(e.path));
 
   const submitDialog = async (value: string): Promise<void> => {
     if (!dialog) return;
-    if (dialog.kind === 'newFile' || dialog.kind === 'newFolder') {
-      const clean = value.replace(/^\/+/, '').replace(/\/+$/, '');
-      const target = joinPath(dir, clean);
+    if (!('entry' in dialog)) {
       const isFile = dialog.kind === 'newFile';
-      await fsApi.create(cwd, target, isFile ? 'file' : 'directory');
-      setDialog(null);
-      notify(isFile ? 'File created' : 'Folder created', 'ok');
-      refresh();
-      changed();
-      if (isFile) openFile(target);
-    } else if (dialog.kind === 'rename') {
-      if (value.includes('/')) throw new Error('A name cannot contain "/". Use Move to change folders.');
-      if (value === dialog.entry.name) {
-        setDialog(null);
-        return;
+      const created = await fsApi.create(
+        cwd,
+        joinPath(dir, value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')),
+        isFile ? 'file' : 'directory',
+      );
+      focusNext.current = created.path;
+      await load(true);
+      if (isFile) openFile(created.path);
+      notify(isFile ? 'File created' : 'Folder created');
+    } else {
+      const { entry, kind } = dialog;
+      if (kind === 'rename' && /[\\/]/.test(value)) {
+        throw new Error('A name cannot contain a slash. Use Move to change its folder.');
       }
-      await runOp('Renamed', () => fsApi.rename(cwd, dialog.entry.path, joinPath(parentPath(dialog.entry.path), value)));
-      setDialog(null);
-    } else if (dialog.kind === 'move') {
-      const destDir = value.replace(/^\/+|\/+$/g, '').replace(/^\.$/, '');
-      const to = joinPath(destDir, dialog.entry.name);
-      if (to === dialog.entry.path) {
-        setDialog(null);
-        return;
+      const to =
+        kind === 'rename'
+          ? joinPath(parentPath(entry.path), value)
+          : joinPath(value.replace(/\\/g, '/').replace(/^[/.]+(?=\/|$)|^\/+|\/+$/g, ''), entry.name);
+      if (to !== entry.path) {
+        const moved = await fsApi.rename(cwd, entry.path, to);
+        moveDrafts(cwd, entry.path, moved.path);
+        notify(kind === 'rename' ? 'Renamed' : `Moved to ${parentPath(moved.path) || root}`);
+        focusNext.current = moved.path;
+        await load(true);
       }
-      await runOp(`Moved to /${destDir}`, () => fsApi.rename(cwd, dialog.entry.path, to));
-      setDialog(null);
     }
+    // Close last, so focus lands on the new row rather than the old list.
+    setDialog(null);
   };
 
-  const confirmDelete = async (): Promise<void> => {
-    if (dialog?.kind !== 'delete') return;
-    const entry = dialog.entry;
+  const cancelDialog = () => {
+    if (dialog && 'entry' in dialog) focusNext.current = dialog.entry.path;
     setDialog(null);
+  };
+
+  const confirmDelete = async (entry: FsEntry): Promise<void> => {
+    setDialog(null);
+    const index = rows.findIndex((e) => e.path === entry.path);
     try {
-      await runOp(`Deleted ${entry.name}`, () => fsApi.remove(cwd, entry.path));
+      await fsApi.remove(cwd, entry.path);
+      moveDrafts(cwd, entry.path, null);
+      focusNext.current = (rows[index + 1] ?? rows[index - 1])?.path ?? '';
+      notify(`Deleted ${entry.name}`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Delete failed', 'err');
     }
+    void load(true);
   };
 
-  const sheetActions = (e: FsEntry): SheetAction[] => [
-    ...(e.type === 'file'
-      ? [{ key: 'open', label: 'Open', icon: <FileIcon size={16} />, onSelect: () => openFile(e.path) }]
-      : [{ key: 'open', label: 'Open folder', icon: <Folder size={16} />, onSelect: () => setDir(e.path) }]),
-    { key: 'rename', label: 'Rename', icon: <Pencil size={16} />, onSelect: () => setDialog({ kind: 'rename', entry: e }) },
-    { key: 'move', label: 'Move to...', icon: <FolderInput size={16} />, onSelect: () => setDialog({ kind: 'move', entry: e }) },
-    {
-      key: 'dl',
-      label: e.type === 'directory' ? 'Download as .zip' : 'Download',
-      icon: <Download size={16} />,
-      href: fsApi.downloadUrl(cwd, e.path),
-      download: true,
-    },
-    ...(onMentionFile
-      ? [{ key: 'mention', label: 'Mention in prompt', icon: <AtSign size={16} />, onSelect: () => onMentionFile(e.path) }]
-      : []),
-    { key: 'delete', label: 'Delete', icon: <Trash2 size={16} />, danger: true, onSelect: () => setDialog({ kind: 'delete', entry: e }) },
-  ];
+  const copyPath = (path: string) =>
+    navigator.clipboard.writeText(path).then(
+      () => notify('Path copied'),
+      () => notify('Copy failed', 'err'),
+    );
 
-  // Long-press (touch) opens the action sheet. Right-click opens at the cursor.
+  // Long press opens the row menu on touch screens.
   const press = useRef<{ timer: number; x: number; y: number; fired: boolean } | null>(null);
-  const clearPress = () => {
-    if (press.current) window.clearTimeout(press.current.timer);
-  };
-  const rowHandlers = (e: FsEntry) => ({
-    onPointerDown: (ev: React.PointerEvent) => {
-      if (ev.pointerType === 'mouse') return;
-      clearPress();
-      const state = {
-        x: ev.clientX,
-        y: ev.clientY,
-        fired: false,
-        timer: window.setTimeout(() => {
-          state.fired = true;
-          if (navigator.vibrate) navigator.vibrate(12);
-          setSheet({ entry: e });
-        }, 480),
-      };
-      press.current = state;
-    },
-    onPointerMove: (ev: React.PointerEvent) => {
-      const p = press.current;
-      if (p && Math.hypot(ev.clientX - p.x, ev.clientY - p.y) > 8) window.clearTimeout(p.timer);
-    },
-    onPointerUp: clearPress,
-    onPointerCancel: clearPress,
-    onPointerLeave: clearPress,
-    onClick: (ev: React.MouseEvent) => {
-      if (press.current?.fired) {
-        press.current.fired = false;
-        ev.preventDefault();
-        return;
-      }
-      if (e.type === 'directory') {
-        setFilter('');
-        setDir(e.path);
-      } else openFile(e.path);
-    },
-  });
+  const endPress = () => press.current && window.clearTimeout(press.current.timer);
 
-  // ----- drag & drop (desktop) -----
-  const onDragEnter = (e: React.DragEvent) => {
-    if (!e.dataTransfer.types.includes('Files')) return;
-    e.preventDefault();
-    dragDepth.current += 1;
-    setDragging(true);
+  const renderRow = (e: FsEntry, showFolder = false) => {
+    const diff = changed.files.get(e.path);
+    const unsaved = e.type === 'file' && getDraft(cwd, e.path) !== undefined;
+    return (
+      <li
+        key={e.path}
+        className={`fm-row ${e.type === 'directory' ? 'is-dir' : ''} ${e.hidden ? 'is-hidden' : ''} ${menu?.entry?.path === e.path ? 'is-menu-open' : ''}`}
+        onContextMenu={(ev) => {
+          ev.preventDefault();
+          setMenu({ entry: e, anchor: { x: ev.clientX, top: ev.clientY, bottom: ev.clientY, align: 'start' } });
+        }}
+      >
+        <button
+          type="button"
+          className="fm-row-main"
+          data-path={e.path}
+          title={`${e.path}${e.mtimeMs ? `\nModified ${formatAgo(e.mtimeMs)}` : ''}`}
+          onClick={() => {
+            if (press.current?.fired) press.current.fired = false;
+            else openEntry(e);
+          }}
+          onKeyDown={(ev) => {
+            if (showFolder) return;
+            if (ev.key === 'F2') setDialog({ kind: 'rename', entry: e });
+            else if (ev.key === 'Delete') setDialog({ kind: 'delete', entry: e });
+            else return;
+            ev.preventDefault();
+          }}
+          onPointerDown={(ev) => {
+            if (ev.pointerType === 'mouse') return;
+            endPress();
+            const anchor = anchorOf(ev.currentTarget);
+            const state = { x: ev.clientX, y: ev.clientY, fired: false, timer: 0 };
+            state.timer = window.setTimeout(() => {
+              state.fired = true;
+              navigator.vibrate?.(12);
+              setMenu({ entry: e, anchor });
+            }, 480);
+            press.current = state;
+          }}
+          onPointerMove={(ev) => {
+            const p = press.current;
+            if (p && Math.hypot(ev.clientX - p.x, ev.clientY - p.y) > 8) endPress();
+          }}
+          onPointerUp={endPress}
+          onPointerCancel={endPress}
+          onPointerLeave={endPress}
+        >
+          <Glyph entry={e} />
+          <span className="fm-name">
+            {e.name}
+            {showFolder && parentPath(e.path) && <small>{parentPath(e.path)}</small>}
+          </span>
+          {unsaved && <span className="fm-tag">Unsaved</span>}
+          {diff && (
+            <span className="fm-diff" title="Changed in this session">
+              {diff.add > 0 && <span className="is-add">+{diff.add}</span>}
+              {diff.del > 0 && <span className="is-del">−{diff.del}</span>}
+            </span>
+          )}
+          {e.type === 'directory' && changed.folders.has(e.path) && (
+            <span className="fm-changed-dot" role="img" aria-label="Contains changes" title="Contains files changed in this session" />
+          )}
+          {!showFolder && (
+            <>
+              <span className="fm-size">{e.type === 'file' ? formatBytes(e.size) : ''}</span>
+              <span className="fm-time">{formatShortAge(e.mtimeMs)}</span>
+            </>
+          )}
+        </button>
+        <button
+          type="button"
+          className="fm-row-more"
+          aria-label={`Actions for ${e.name}`}
+          aria-haspopup="menu"
+          onClick={(ev) => setMenu({ entry: e, anchor: anchorOf(ev.currentTarget) })}
+        >
+          <MoreHorizontal size={16} />
+        </button>
+      </li>
+    );
   };
-  const onDragLeave = () => {
-    dragDepth.current = Math.max(0, dragDepth.current - 1);
-    if (dragDepth.current === 0) setDragging(false);
+
+  const choose = (action: () => void) => () => {
+    setMenu(null);
+    action();
   };
-  const onDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    dragDepth.current = 0;
-    setDragging(false);
-    const files: File[] = [];
-    const items = Array.from(e.dataTransfer.items ?? []);
-    if (items.length > 0) {
-      for (const it of items) {
-        const entry = (it as DataTransferItem & { webkitGetAsEntry?: () => { isFile: boolean } | null }).webkitGetAsEntry?.();
-        if (entry && !entry.isFile) {
-          notify('Folders cannot be dropped. Drop files, or zip the folder first.', 'err');
-          continue;
-        }
-        const f = it.getAsFile();
-        if (f) files.push(f);
-      }
-    } else files.push(...Array.from(e.dataTransfer.files));
-    if (files.length) uploads.addFiles(files, dir);
-  };
+  const toast = notice && (
+    <div className={`fm-notice is-${notice.kind}`} role="status">
+      {notice.text}
+    </div>
+  );
 
   if (viewing) {
     return (
       <div className="fm">
         <FileViewer
-          key={`${viewing.external ? 'ext:' : ''}${viewing.path}:${viewing.key}`}
+          key={`${viewing.path}:${viewing.key}`}
           cwd={cwd}
           path={viewing.path}
           line={viewing.line}
           external={viewing.external}
-          dirtyRef={dirtyRef}
-          onBack={() => setViewing(null)}
-          onChanged={() => {
-            refresh();
-            changed();
+          activity={`${syncNonce}|${activity}`}
+          onBack={() => {
+            focusNext.current = viewing.path;
+            setViewing(null);
+            void load(true);
           }}
           onNotify={notify}
           onMention={onMentionFile}
           onQuote={onQuoteSelection}
           onOpenFile={openFile}
         />
-        {notice && <div className={`fm-notice fm-notice-${notice.kind}`} role="status">{notice.text}</div>}
-        {dialog?.kind === 'discardOpen' && (
-          <ConfirmDialog
-            title="Discard unsaved changes?"
-            message={<p>Opening {baseName(dialog.path)} will discard your unsaved edits.</p>}
-            confirmLabel="Discard and open"
-            cancelLabel="Keep editing"
-            danger
-            onConfirm={() => {
-              const d = dialog;
-              setDialog(null);
-              dirtyRef.current = false;
-              openFile(d.path, d.line, Boolean(d.external));
-            }}
-            onCancel={() => setDialog(null)}
-          />
-        )}
+        {toast}
       </div>
+    );
+  }
+
+  let body: ReactNode;
+  if (error && !entries) {
+    body = (
+      <div className="fm-state">
+        <p>{error}</p>
+        <button type="button" className="btn btn-ghost" onClick={() => void load()}>
+          Try again
+        </button>
+      </div>
+    );
+  } else if (!entries) {
+    body = (
+      <div className="fm-skeleton" role="status" aria-label="Opening folder">
+        {[62, 44, 70, 52, 38, 58].map((w) => (
+          <span key={w} style={{ width: `${w}%` }} />
+        ))}
+      </div>
+    );
+  } else if (needle) {
+    body = (
+      <>
+        {rows.length > 0 && (
+          <section aria-label="In this folder">
+            <h3 className="fm-group">In {dir ? baseName(dir) : root}</h3>
+            <ul className="fm-list">{shownRows.map((e) => renderRow(e))}</ul>
+          </section>
+        )}
+        {elsewhere.length > 0 && (
+          <section aria-label="Elsewhere in this project">
+            <h3 className="fm-group">{rows.length > 0 ? 'Elsewhere in this project' : 'In this project'}</h3>
+            <ul className="fm-list">{elsewhere.map((e) => renderRow(e, true))}</ul>
+          </section>
+        )}
+        {searching ? (
+          <p className="fm-hint" role="status">
+            Searching the project…
+          </p>
+        ) : found?.failed ? (
+          <p className="fm-hint">The project could not be searched. Only this folder is shown.</p>
+        ) : (
+          rows.length + elsewhere.length === 0 && (
+            <div className="fm-state">
+              <p>No files match “{needle}”.</p>
+              <small>Ignored folders such as node_modules are only searched when you open them.</small>
+            </div>
+          )
+        )}
+      </>
+    );
+  } else if (rows.length === 0) {
+    body = (
+      <div className="fm-state">
+        <p>{entries.length === 0 ? 'This folder is empty.' : 'Everything here is hidden.'}</p>
+        {entries.length === 0 && <small>Drop files here, or use New.</small>}
+      </div>
+    );
+  } else {
+    body = (
+      <>
+        <ul className="fm-list">{shownRows.map((e) => renderRow(e))}</ul>
+        {rows.length > shownRows.length && (
+          <button type="button" className="fm-show-all" onClick={() => setShowAll(true)}>
+            Show {rows.length - shownRows.length} more
+          </button>
+        )}
+      </>
     );
   }
 
   return (
     <div
-      className={`fm${dragging ? ' fm-dragging' : ''}`}
-      onDragEnter={onDragEnter}
+      className="fm"
+      onDragEnter={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        dragDepth.current += 1;
+        setDragging(true);
+      }}
       onDragOver={(e) => e.dataTransfer.types.includes('Files') && e.preventDefault()}
-      onDragLeave={onDragLeave}
-      onDrop={onDrop}
+      onDragLeave={() => {
+        dragDepth.current = Math.max(0, dragDepth.current - 1);
+        if (dragDepth.current === 0) setDragging(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        dragDepth.current = 0;
+        setDragging(false);
+        const files = [...e.dataTransfer.items].flatMap((item) => {
+          if (item.webkitGetAsEntry?.()?.isDirectory) {
+            notify('Folders cannot be dropped. Zip the folder first.', 'err');
+            return [];
+          }
+          const file = item.getAsFile();
+          return file ? [file] : [];
+        });
+        if (files.length > 0) uploads.addFiles(files, dir);
+      }}
     >
-      <div className="fm-top">
-        <nav className="fm-crumbs-row" aria-label="Path">
-          <button
-            type="button"
-            className="icon-btn fm-up"
-            onClick={() => setDir(parentPath(dir))}
-            disabled={!dir}
-            aria-label="Up one folder"
-          >
-            <ArrowUp size={18} />
+      <div className="fm-path-bar">
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={() => goTo(parentPath(dir), dir)}
+          disabled={!dir}
+          title="Up one folder (Backspace)"
+          aria-label="Up one folder"
+        >
+          <CornerLeftUp size={16} strokeWidth={1.6} />
+        </button>
+        <nav className="fm-crumbs" ref={crumbsRef} aria-label="Folder">
+          <button type="button" title={cwd} onClick={() => goTo('')} aria-current={dir ? undefined : 'page'}>
+            {root}
           </button>
-          <div className="fm-crumbs" ref={crumbsRef}>
-            <button type="button" className="fm-crumb" onClick={() => setDir('')} aria-current={dir === '' ? 'page' : undefined}>
-              {rootName}
-            </button>
-            {crumbs.map((c) => (
-              <React.Fragment key={c.path}>
-                <span className="fm-crumb-sep" aria-hidden>/</span>
-                <button type="button" className="fm-crumb" onClick={() => setDir(c.path)} aria-current={c.path === dir ? 'page' : undefined}>
-                  {c.name}
-                </button>
-              </React.Fragment>
-            ))}
-          </div>
+          {crumbs.map((c) => (
+            <span key={c.path}>
+              <span aria-hidden="true">/</span>
+              <button type="button" onClick={() => goTo(c.path)} aria-current={c.path === dir ? 'page' : undefined}>
+                {c.name}
+              </button>
+            </span>
+          ))}
         </nav>
-
-        <div className="fm-search">
-          <Search size={16} className="fm-search-ico" aria-hidden />
-          <input
-            type="search"
-            className="field-input fm-search-input"
-            placeholder="Filter this folder"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            aria-label="Filter files in this folder"
-            autoCapitalize="off"
-            autoCorrect="off"
-          />
-          {filter && (
-            <button type="button" className="icon-btn fm-search-clear" onClick={() => setFilter('')} aria-label="Clear filter">
-              <X size={16} />
-            </button>
-          )}
-        </div>
-
-        <div className="fm-toolbar" role="toolbar" aria-label="File actions">
-          <button type="button" className="btn btn-ghost fm-tool" onClick={() => setDialog({ kind: 'newFile' })} aria-label="New file" title="New file">
-            <FilePlus size={16} />
-            <span>File</span>
-          </button>
-          <button type="button" className="btn btn-ghost fm-tool" onClick={() => setDialog({ kind: 'newFolder' })} aria-label="New folder" title="New folder">
-            <FolderPlus size={16} />
-            <span>Folder</span>
-          </button>
-          <button type="button" className="btn btn-ghost fm-tool" onClick={() => fileInput.current?.click()} aria-label="Upload files" title="Upload files">
-            <Upload size={16} />
-            <span>Upload</span>
-          </button>
-          <button
-            type="button"
-            className={`icon-btn fm-tool-icon${showHidden ? ' active' : ''}`}
-            onClick={() => setShowHidden((v) => !v)}
-            aria-pressed={showHidden}
-            aria-label={showHidden ? 'Hide hidden files' : 'Show hidden files'}
-            title={showHidden ? 'Hide hidden files' : 'Show hidden files'}
-          >
-            {showHidden ? <Eye size={16} /> : <EyeOff size={16} />}
-          </button>
-          <button type="button" className="icon-btn fm-tool-icon" onClick={refresh} aria-label="Refresh" title="Refresh">
-            <RefreshCw size={16} className={loading ? 'fm-spin' : ''} />
-          </button>
-          <input
-            ref={fileInput}
-            type="file"
-            multiple
-            hidden
-            onChange={(e) => {
-              const list = Array.from(e.target.files ?? []);
-              e.target.value = '';
-              if (list.length) uploads.addFiles(list, dir);
-            }}
-          />
-        </div>
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={() => void load()}
+          title="Refresh"
+          aria-label="Refresh"
+        >
+          <RefreshCw size={15} strokeWidth={1.6} className={loading ? 'spin' : ''} />
+        </button>
+        <button
+          type="button"
+          className="btn btn-ghost fm-new"
+          aria-haspopup="menu"
+          onClick={(e) => setMenu({ entry: null, anchor: anchorOf(e.currentTarget) })}
+        >
+          <Plus size={15} />
+          New
+        </button>
+        <input
+          ref={fileInput}
+          type="file"
+          multiple
+          hidden
+          onChange={(e) => {
+            const files = [...(e.target.files ?? [])];
+            e.target.value = '';
+            if (files.length > 0) uploads.addFiles(files, dir);
+          }}
+        />
       </div>
 
-      <div className="fm-list-wrap">
-        {error ? (
-          <div className="fm-state fm-state-err">
-            <p>{error}</p>
-            <button type="button" className="btn btn-ghost" onClick={refresh}>Retry</button>
-          </div>
-        ) : loading && entries.length === 0 ? (
-          <div className="fm-state">Loading...</div>
-        ) : visible.length === 0 ? (
-          <div className="fm-state">
-            <Folder size={24} aria-hidden />
-            <p>{entries.length === 0 ? 'This folder is empty.' : 'Nothing matches.'}</p>
-            {entries.length === 0 && (
-              <p className="fm-state-sub">Create a file or folder, or upload from your device.</p>
-            )}
-          </div>
-        ) : (
-          <ul className="fm-list">
-            {visible.map((e) => (
-              <li
-                key={e.path}
-                className={`fm-row${e.hidden ? ' fm-hidden' : ''}`}
-                onContextMenu={(ev) => {
-                  ev.preventDefault();
-                  setSheet({ entry: e, anchor: { x: ev.clientX, y: ev.clientY } });
-                }}
-              >
-                <button type="button" className="fm-row-main" {...rowHandlers(e)}>
-                  <FileGlyph entry={e} />
-                  <span className="fm-row-text">
-                    <span className="fm-row-name">{e.name}</span>
-                    <span className="fm-row-sub">
-                      {e.type === 'directory' ? 'Folder' : formatBytes(e.size)} - {formatAgo(e.mtimeMs)}
-                    </span>
-                  </span>
-                </button>
+      <div className="fm-search">
+        <Search size={15} strokeWidth={1.6} aria-hidden="true" />
+        <input
+          type="text"
+          role="searchbox"
+          placeholder={`Find a file in ${root}`}
+          aria-label={`Find a file in ${root}`}
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && query) {
+              e.stopPropagation();
+              setQuery('');
+            } else if (e.key === 'ArrowDown' || e.key === 'Enter') {
+              const first = listRef.current?.querySelector<HTMLElement>('.fm-row-main');
+              if (!first) return;
+              e.preventDefault();
+              if (e.key === 'Enter' && needle) first.click();
+              else first.focus();
+            }
+          }}
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+        />
+        {query && (
+          <button type="button" onClick={() => setQuery('')} aria-label="Clear search">
+            <X size={15} />
+          </button>
+        )}
+      </div>
+
+      <div
+        ref={listRef}
+        className="fm-scroll"
+        onKeyDown={(e) => {
+          if (e.key === 'Backspace' && dir) {
+            e.preventDefault();
+            goTo(parentPath(dir), dir);
+          } else moveFocus(e, '.fm-row-main');
+        }}
+      >
+        {entries && !needle && rows.length > 0 && (
+          <div className="fm-columns" role="group" aria-label="Sort by">
+            {COLUMNS.map(({ key, label }) => {
+              const active = view.sort === key;
+              const Arrow = view.descending ? ArrowDown : ArrowUp;
+              return (
                 <button
+                  key={key}
                   type="button"
-                  className="icon-btn fm-row-more"
-                  onClick={(ev) => {
-                    const r = ev.currentTarget.getBoundingClientRect();
-                    setSheet({ entry: e, anchor: { x: r.right, y: r.bottom + 4, alignRight: true } });
-                  }}
-                  aria-label={`Actions for ${e.name}`}
-                  aria-haspopup="menu"
+                  className={`is-${key}`}
+                  aria-pressed={active}
+                  aria-label={`${label}${active ? (view.descending ? ', descending' : ', ascending') : ''}`}
+                  // Newest and largest first is what people look for
+                  onClick={() => updateView({ sort: key, descending: active ? !view.descending : key !== 'name' })}
                 >
-                  <MoreVertical size={18} />
+                  {label}
+                  {active && <Arrow size={12} aria-hidden="true" />}
                 </button>
-              </li>
-            ))}
-          </ul>
-        )}
-        {!error && entries.length > 0 && (
-          <div className="fm-footer">
-            {folders} folder{folders === 1 ? '' : 's'}, {entries.length - folders} file{entries.length - folders === 1 ? '' : 's'}
+              );
+            })}
           </div>
         )}
+        {body}
       </div>
 
       <UploadQueue
@@ -560,79 +744,130 @@ export const FileExplorer = React.memo(function FileExplorer({
         onClear={uploads.clearFinished}
       />
 
+      {entries && (
+        <footer className="fm-footer">
+          <span>
+            {[
+              folderCount > 0 && plural(folderCount, 'folder'),
+              entries.length > folderCount && plural(entries.length - folderCount, 'file'),
+            ]
+              .filter(Boolean)
+              .join(', ') || 'Empty'}
+          </span>
+          {error && <span className="fm-footer-error">Not refreshed: {error}</span>}
+          {hiddenCount > 0 && (
+            <button type="button" onClick={() => updateView({ showHidden: !view.showHidden })}>
+              {view.showHidden ? 'Hide' : 'Show'} {hiddenCount} hidden
+            </button>
+          )}
+        </footer>
+      )}
+
       {dragging && (
-        <div className="fm-drop" aria-hidden>
-          <UploadCloud size={36} />
-          <div>Drop files to upload to /{dir}</div>
+        <div className="fm-drop" aria-hidden="true">
+          <Upload size={26} strokeWidth={1.6} />
+          Drop to upload to {dir ? baseName(dir) : root}
         </div>
       )}
+      {toast}
 
-      {notice && (
-        <div
-          className={`fm-notice fm-notice-${notice.kind}${uploads.items.length ? ' fm-notice-lifted' : ''}`}
-          role="status"
-        >
-          {notice.text}
-        </div>
+      {menu && !menu.entry && (
+        <Menu anchor={menu.anchor} title="New" onClose={() => setMenu(null)}>
+          <MenuItem icon={<FilePlus size={16} />} onSelect={choose(() => setDialog({ kind: 'newFile' }))}>
+            New file
+          </MenuItem>
+          <MenuItem icon={<FolderPlus size={16} />} onSelect={choose(() => setDialog({ kind: 'newFolder' }))}>
+            New folder
+          </MenuItem>
+          <MenuItem icon={<Upload size={16} />} onSelect={choose(() => fileInput.current?.click())}>
+            Upload files
+          </MenuItem>
+        </Menu>
       )}
-
-      {sheet && (
-        <ActionSheet
-          title={sheet.entry.name}
-          subtitle={`/${sheet.entry.path}`}
-          actions={sheetActions(sheet.entry)}
-          anchor={sheet.anchor}
-          onClose={() => setSheet(null)}
-        />
-      )}
+      {menu?.entry &&
+        ((entry) => (
+          <Menu anchor={menu.anchor} title={entry.name} onClose={() => setMenu(null)}>
+            <MenuItem
+              icon={entry.type === 'directory' ? <FolderOpen size={16} /> : <FileIcon size={16} />}
+              onSelect={choose(() => openEntry(entry))}
+            >
+              Open
+            </MenuItem>
+            {onMentionFile && (
+              <MenuItem icon={<AtSign size={16} />} onSelect={choose(() => onMentionFile(entry.path))}>
+                Add to message
+              </MenuItem>
+            )}
+            <MenuItem icon={<Copy size={16} />} onSelect={choose(() => void copyPath(entry.path))}>
+              Copy path
+            </MenuItem>
+            <MenuItem
+              icon={<Download size={16} />}
+              href={fsApi.downloadUrl(cwd, entry.path)}
+              onSelect={() => setMenu(null)}
+            >
+              {entry.type === 'directory' ? 'Download as .zip' : 'Download'}
+            </MenuItem>
+            <MenuItem icon={<Pencil size={16} />} onSelect={choose(() => setDialog({ kind: 'rename', entry }))}>
+              Rename
+            </MenuItem>
+            <MenuItem icon={<FolderInput size={16} />} onSelect={choose(() => setDialog({ kind: 'move', entry }))}>
+              Move
+            </MenuItem>
+            <MenuItem danger icon={<Trash2 size={16} />} onSelect={choose(() => setDialog({ kind: 'delete', entry }))}>
+              Delete
+            </MenuItem>
+          </Menu>
+        ))(menu.entry)}
 
       {(dialog?.kind === 'newFile' || dialog?.kind === 'newFolder') && (
         <PromptDialog
           title={dialog.kind === 'newFile' ? 'New file' : 'New folder'}
-          label={`Name (in /${dir})`}
+          label={`Name, inside ${dir || root}`}
           placeholder={dialog.kind === 'newFile' ? 'notes.md' : 'my-folder'}
-          hint={dialog.kind === 'newFile' ? 'Tip: use a/b/c.txt to create folders on the way.' : undefined}
+          hint="Use a/b/name to create the folders on the way."
           confirmLabel="Create"
           onSubmit={submitDialog}
-          onCancel={() => setDialog(null)}
+          onCancel={cancelDialog}
         />
       )}
       {dialog?.kind === 'rename' && (
         <PromptDialog
-          title="Rename"
+          title={`Rename ${dialog.entry.type === 'directory' ? 'folder' : 'file'}`}
           label="New name"
           initial={dialog.entry.name}
           selectBaseName={dialog.entry.type === 'file'}
           confirmLabel="Rename"
           onSubmit={submitDialog}
-          onCancel={() => setDialog(null)}
+          onCancel={cancelDialog}
         />
       )}
       {dialog?.kind === 'move' && (
         <PromptDialog
           title={`Move ${dialog.entry.name}`}
-          label="Destination folder"
+          label="To folder"
           initial={`/${parentPath(dialog.entry.path)}`}
-          hint="Folder path inside the project. Use / for the project root. Missing folders are created."
+          hint={`/ is ${root}. Folders that do not exist are created.`}
+          suggestions={['/', ...knownFolders(cwd).map((f) => `/${f}`)]}
           confirmLabel="Move"
           onSubmit={submitDialog}
-          onCancel={() => setDialog(null)}
+          onCancel={cancelDialog}
         />
       )}
       {dialog?.kind === 'delete' && (
         <ConfirmDialog
-          title={`Delete ${dialog.entry.type === 'directory' ? 'folder' : 'file'}?`}
+          title={`Delete this ${dialog.entry.type === 'directory' ? 'folder' : 'file'}?`}
           message={
             <p>
-              <strong className="fm-break">{dialog.entry.name}</strong>
-              {dialog.entry.type === 'directory' ? ' and everything inside it' : ''} will be permanently deleted.
+              <strong>{dialog.entry.name}</strong>
+              {dialog.entry.type === 'directory' ? ' and everything inside it' : ''} will be deleted from disk.
               This cannot be undone.
             </p>
           }
           confirmLabel="Delete"
           danger
-          onConfirm={() => void confirmDelete()}
-          onCancel={() => setDialog(null)}
+          onConfirm={() => void confirmDelete(dialog.entry)}
+          onCancel={cancelDialog}
         />
       )}
     </div>

@@ -45,14 +45,8 @@ import {
   type WorkspaceStats,
 } from '@graviton/shared';
 import {
-  FileCode2,
   Maximize2,
   Minimize2,
-  Network,
-  NotebookPen,
-  PieChart,
-  Server,
-  Terminal,
   X,
 } from 'lucide-react';
 import { api, HarnessSocket, subscribeUnauthorized } from './lib/api';
@@ -74,11 +68,14 @@ import {
   applyThemePalette,
   createCustomTheme,
   getAllThemes,
+  getDefaultThemeId,
   isBuiltinPreset,
   loadThemeStore,
   saveThemeStore,
   type ThemeStoreState,
 } from './lib/theme';
+import { resolveProjectPath } from './lib/files-api';
+import { collectChanges } from './lib/session-changes';
 import {
   DEFAULT_UI_PREFS,
   applyUiPreferencesToDom,
@@ -88,7 +85,14 @@ import {
 } from './lib/ui-prefs';
 import { Sidebar, type ActivePage } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
-import { ContextPanelRail, type ContextSurfaceId } from './components/ContextPanelRail';
+import { ChangesPanel } from './components/ChangesPanel';
+import { HomeHero, HomeStarters } from './components/HomeHero';
+import {
+  PanelStrip,
+  SURFACE_IDS,
+  SURFACE_LABELS,
+  type ContextSurfaceId,
+} from './components/PanelStrip';
 import { ChatTimeline } from './components/ChatTimeline';
 import { Composer, type ExternalDraftPayload } from './components/Composer';
 import { ContextInspector } from './components/ContextInspector';
@@ -243,27 +247,12 @@ function useIsMobile(): boolean {
   return isMobile;
 }
 
-const SURFACE_TABS: Array<{ id: ContextSurfaceId; icon: typeof PieChart }> = [
-  { id: 'context', icon: PieChart },
-  { id: 'swarm', icon: Network },
-  { id: 'files', icon: FileCode2 },
-  { id: 'terminal', icon: Terminal },
-  { id: 'notes', icon: NotebookPen },
-  { id: 'ssh', icon: Server },
-];
-
-const SURFACE_LABELS: Record<ContextSurfaceId, string> = {
-  context: 'Context',
-  swarm: 'Swarm',
-  files: 'Files',
-  terminal: 'Terminal',
-  notes: 'Notes',
-  ssh: 'SSH VMs',
-};
-
 const PANEL_OPEN_KEY = 'graviton-panel-open';
 const PANEL_SURFACE_KEY = 'graviton-panel-surface';
-const SURFACE_IDS: ContextSurfaceId[] = ['context', 'swarm', 'files', 'terminal', 'notes', 'ssh'];
+const SIDEBAR_COLLAPSED_KEY = 'graviton-sidebar-collapsed';
+const PANEL_MIN_WIDTH = 300;
+const PANEL_MAX_WIDTH = 840;
+const PANEL_DEFAULT_WIDTH = 440;
 
 function readStored(key: string): string | null {
   try {
@@ -283,7 +272,7 @@ function writeStored(key: string, value: string) {
 
 function readLastSurface(): ContextSurfaceId {
   const saved = readStored(PANEL_SURFACE_KEY);
-  return SURFACE_IDS.includes(saved as ContextSurfaceId) ? (saved as ContextSurfaceId) : 'context';
+  return SURFACE_IDS.includes(saved as ContextSurfaceId) ? (saved as ContextSurfaceId) : 'changes';
 }
 
 function parseFileTarget(raw: string, explicitLine?: number): { path: string; line?: number } {
@@ -524,7 +513,7 @@ function safeLocalStorageSet(key: string, value: string): void {
 
 export function App() {
   const [themeId, setThemeId] = useState<string>(() => {
-    return safeLocalStorageGet('graviton-theme-id') || 'openchamber-dark';
+    return safeLocalStorageGet('graviton-theme-id') || getDefaultThemeId();
   });
   const [themeStore, setThemeStore] = useState<ThemeStoreState>(loadThemeStore);
   const allThemes = useMemo(() => getAllThemes(themeStore), [themeStore]);
@@ -534,7 +523,9 @@ export function App() {
   });
   const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
     const saved = Number(safeLocalStorageGet('graviton-right-width'));
-    return Number.isFinite(saved) && saved >= 320 && saved <= 860 ? saved : 440;
+    return Number.isFinite(saved) && saved >= PANEL_MIN_WIDTH && saved <= PANEL_MAX_WIDTH
+      ? saved
+      : PANEL_DEFAULT_WIDTH;
   });
   const [uiPrefs, setUiPrefs] = useState<UiPreferences>(loadUiPreferences);
   const [renameTriggerNonce, setRenameTriggerNonce] = useState(0);
@@ -590,6 +581,9 @@ export function App() {
   );
   const [rightExpanded, setRightExpanded] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => readStored(SIDEBAR_COLLAPSED_KEY) === '1',
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined);
   const [updatesStatus, setUpdatesStatus] = useState<UpdatesStatus | null>(null);
@@ -721,7 +715,7 @@ export function App() {
       ...prev,
       customThemes: prev.customThemes.filter((t) => t.id !== targetId),
     }));
-    setThemeId((curr) => (curr === targetId ? 'openchamber-dark' : curr));
+    setThemeId((curr) => (curr === targetId ? getDefaultThemeId() : curr));
   }, []);
 
   const handleImportTheme = useCallback((imported: ThemePalette) => {
@@ -767,6 +761,11 @@ export function App() {
     if (!isMobile) writeStored(PANEL_OPEN_KEY, rightSurface ? '1' : '0');
   }, [rightSurface, isMobile]);
 
+  useEffect(() => {
+    writeStored(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed ? '1' : '0');
+  }, [sidebarCollapsed]);
+  const handleToggleSidebarCollapsed = useCallback(() => setSidebarCollapsed((c) => !c), []);
+
   // Global shortcuts: ⌘K (palette), ⌘B (sidebar), ⌘\ (right panel), ? (shortcuts)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -783,7 +782,9 @@ export function App() {
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
-        setSidebarOpen((prev) => !prev);
+        // Phones open the drawer; wider screens switch between the full sidebar and the rail.
+        if (isMobile) setSidebarOpen((prev) => !prev);
+        else setSidebarCollapsed((prev) => !prev);
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
@@ -798,7 +799,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [lastSurface]);
+  }, [lastSurface, isMobile]);
 
   // Mobile: the sidebar drawer and the context sheet are mutually exclusive.
   useEffect(() => {
@@ -960,6 +961,7 @@ export function App() {
   const terminalRafRef = useRef<number | null>(null);
   const sessionLruRef = useRef<string[]>([]);
   const rightPanelRef = useRef<HTMLElement | null>(null);
+  const workspaceColumnRef = useRef<HTMLDivElement>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const activeWorkspaceNameRef = useRef('');
   const switchingProfileRef = useRef(switchingProfile);
@@ -1401,10 +1403,13 @@ export function App() {
 
     const activeOnes = summaries.filter((s) => !s.archived);
     const savedActiveId = safeSessionStorageGet(ACTIVE_SESSION_STORAGE_KEY);
+    // A reload returns to the session that was open; otherwise start on the home screen,
+    // reusing an unused session if one is around.
     const initialSummary =
       (savedActiveId ? activeOnes.find((s) => s.id === savedActiveId) : undefined) ??
-      activeOnes[0];
-    const initialCwd = initialSummary?.cwd || firstWs?.path;
+      activeOnes.find((s) => s.numTurns === 0 && s.status === 'idle');
+    const homeWs = wsList.find((w) => w.id === activeOnes[0]?.workspaceId) ?? firstWs;
+    const initialCwd = initialSummary?.cwd || homeWs?.path;
 
     // Kick off secondary surfaces immediately without waiting for the initial session payload.
     void refreshStats();
@@ -1427,15 +1432,17 @@ export function App() {
         setOpenTabIds((prev) => (prev.length > 0 ? prev : initialTabs));
         void loadSessionForView(initialSummary.id);
       }
-    } else if (firstWs && !activeSessionIdRef.current) {
-      const created = await api.createSession({ workspaceId: firstWs.id, cwd: firstWs.path });
+    } else if (homeWs && !activeSessionIdRef.current) {
+      const created = await api.createSession({ workspaceId: homeWs.id, cwd: homeWs.path });
       lastServerUpdatedAtRef.current[created.id] = created.updatedAt;
       setSessionsById((prev) => ({ ...prev, [created.id]: created }));
       syncSummaryFromSession(created);
       if (!activeSessionIdRef.current) {
         setActiveSessionId(created.id);
         safeSessionStorageSet(ACTIVE_SESSION_STORAGE_KEY, created.id);
-        setOpenTabIds((prev) => (prev.length > 0 ? prev : [created.id]));
+        setActiveWorkspaceId(homeWs.id);
+        const initialTabs = [created.id, ...activeOnes.slice(0, 3).map((s) => s.id)];
+        setOpenTabIds((prev) => (prev.length > 0 ? prev : initialTabs));
       }
     }
     bootstrappedRef.current = true;
@@ -3465,37 +3472,11 @@ export function App() {
   const handleOpenFileTarget = useCallback((rawPath: string, explicitLine?: number) => {
     const parsed = parseFileTarget(rawPath, explicitLine);
     if (!parsed.path) return;
-    let relPath = parsed.path;
-    let external = false;
-    const cwd = (activeCwdRef.current || '').replace(/\/+$/, '');
-
-    if (relPath.startsWith('~/')) {
-      external = true;
-    } else if (relPath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(relPath)) {
-      if (cwd && (relPath === cwd || relPath.startsWith(`${cwd}/`))) {
-        relPath = relPath.slice(cwd.length + 1);
-      } else {
-        external = true;
-      }
-    } else if (relPath.startsWith('../') && cwd) {
-      const parts = cwd.split('/').filter(Boolean);
-      for (const seg of relPath.split('/')) {
-        if (!seg || seg === '.') continue;
-        if (seg === '..') parts.pop();
-        else parts.push(seg);
-      }
-      const resolved = `/${parts.join('/')}`;
-      if (resolved === cwd || resolved.startsWith(`${cwd}/`)) {
-        relPath = resolved.slice(cwd.length + 1);
-      } else {
-        relPath = resolved;
-        external = true;
-      }
-    }
-    if (!relPath) return;
+    const target = resolveProjectPath(parsed.path, activeCwdRef.current || '');
+    if (!target) return;
     setActivePage('chat');
     setRightSurface('files');
-    setTargetFile({ path: relPath, line: parsed.line, external, nonce: Date.now() });
+    setTargetFile({ ...target, line: parsed.line, nonce: Date.now() });
   }, []);
 
   const handleRunShellCommand = useCallback((cmd: string) => {
@@ -3549,13 +3530,18 @@ export function App() {
       e.preventDefault();
       resizeCleanupRef.current?.();
       const startX = e.clientX;
-      const startWidth = rightPanelWidth;
+      // Start from the drawn width: narrow windows cap the saved one.
+      const startWidth = rightPanelRef.current?.offsetWidth ?? rightPanelWidth;
       let latestWidth = startWidth;
       const onMove = (ev: MouseEvent) => {
         const delta = startX - ev.clientX;
-        latestWidth = Math.max(320, Math.min(840, startWidth + delta));
+        latestWidth = Math.max(
+          PANEL_MIN_WIDTH,
+          Math.min(PANEL_MAX_WIDTH, window.innerWidth * 0.42, startWidth + delta),
+        );
         // Mutate CSS custom property directly on DOM node to avoid 60fps React re-renders & localStorage writes during drag
-        rightPanelRef.current?.style.setProperty('--panel-w', `${latestWidth}px`);
+        // (set on the column so the top bar beside the panel moves with it).
+        workspaceColumnRef.current?.style.setProperty('--panel-w', `${latestWidth}px`);
       };
       const finish = () => {
         window.removeEventListener('mousemove', onMove);
@@ -3784,21 +3770,12 @@ export function App() {
     [runtime?.availableModels],
   );
 
-  // Live context-window occupancy for the rail badge (updates mid-turn from `session:usage`).
-  const railContext = useMemo(() => {
-    if (!activeSession) return { pct: 0, live: false };
+  // Context gauge in the panel icons (updates mid-turn from `session:usage`).
+  const contextUsedPct = useMemo(() => {
+    if (!activeSession) return 0;
     const modelMeta = findModelDescriptor(models, activeSession.model);
-    const ctx = estimateSessionContextUsage(
-      activeSession,
-      modelMeta?.contextWindow ?? 1_000_000,
-    );
-    return {
-      pct: ctx.size > 0 ? Math.min(100, (ctx.used / ctx.size) * 100) : 0,
-      live:
-        activeSession.status === 'running' ||
-        activeSession.status === 'compacting' ||
-        activeSession.status === 'waiting_permission',
-    };
+    const ctx = estimateSessionContextUsage(activeSession, modelMeta?.contextWindow ?? 1_000_000);
+    return ctx.size > 0 ? Math.min(100, (ctx.used / ctx.size) * 100) : 0;
   }, [activeSession, models]);
   const archivedSessions = useMemo(
     () => sessionSummaries.filter((s) => s.archived),
@@ -3874,14 +3851,14 @@ export function App() {
   const toggleSurface = useCallback(
     (surface: ContextSurfaceId) => {
       setActivePage('chat');
-      if (rightSurface === surface) {
+      if (activePage === 'chat' && rightSurface === surface) {
         setRightSurface(null);
         setRightExpanded(false);
       } else {
         setRightSurface(surface);
       }
     },
-    [rightSurface],
+    [activePage, rightSurface],
   );
 
   const handleCloseSidebar = useCallback(() => setSidebarOpen(false), []);
@@ -3890,21 +3867,6 @@ export function App() {
     setActivePage(p);
   }, []);
   const handleBackToChat = useCallback(() => setActivePage('chat'), []);
-  const handleSelectWorkspace = useCallback(
-    (id: string) => {
-      setActiveWorkspaceId(id);
-      const match = sessionSummariesRef.current.find((s) => s.workspaceId === id && !s.archived);
-      if (match) {
-        void handleSelectSession(match.id);
-      } else if (
-        activeSessionIdRef.current &&
-        isDiscardableEmptySession(activeSessionIdRef.current)
-      ) {
-        setActiveSessionId(null);
-      }
-    },
-    [handleSelectSession, isDiscardableEmptySession],
-  );
   const handleRenameSession = useCallback(
     (id: string, title: string) => {
       const clean = title.replace(/\s+/g, ' ').trim().slice(0, 120);
@@ -4459,6 +4421,59 @@ export function App() {
     [isMobile],
   );
 
+  const handleOpenContext = useCallback(() => {
+    setActivePage('chat');
+    setRightSurface('context');
+  }, []);
+  const handleOpenHomeSession = useCallback(
+    (id: string) => void handleSelectSession(id),
+    [handleSelectSession],
+  );
+  const handleChooseHomeWorkspace = useCallback(
+    (id: string) => void handleNewSession(id),
+    [handleNewSession],
+  );
+  const handleLoadHomeSession = useCallback(
+    (id: string, signal: AbortSignal) => api.getSession(id, { signal }),
+    [],
+  );
+
+  // Home is the empty state: no session selected, or one that has not been used yet.
+  const isHome =
+    activePage === 'chat' && (activeSession ? activeSession.turns.length === 0 : !activeSessionId);
+  // Plain strings, so the file list only re-renders when an edit lands, not on every token.
+  const fileChanges = useMemo(
+    () =>
+      rightSurface === 'files'
+        ? JSON.stringify(collectChanges(activeSession).map((f) => [f.path, f.add, f.del]))
+        : '[]',
+    [rightSurface, activeSession],
+  );
+  const fileActivity = useMemo(() => {
+    if (rightSurface !== 'files' || !activeSession) return '';
+    const finished = activeSession.turns.reduce(
+      (n, t) => n + t.toolCalls.filter((c) => c.status !== 'running').length,
+      0,
+    );
+    return `${activeSession.id}:${finished}:${activeSession.status === 'idle'}`;
+  }, [rightSurface, activeSession]);
+  // A docked panel runs the full height of the surface, beside the top bar.
+  const panelBesideTopBar =
+    activePage === 'chat' && rightSurface !== null && !rightExpanded;
+  // Phones have no room for icons beside the chat, so there they live inside the open panel.
+  const stripPinned = !isMobile && uiPrefs.showPanelIcons;
+  const stripVisible = stripPinned || (!isMobile && activePage === 'chat' && rightSurface !== null);
+  const panelStrip = (onSelect: (surface: ContextSurfaceId) => void) => (
+    <PanelStrip
+      activeSurface={activePage === 'chat' ? rightSurface : null}
+      onSelect={onSelect}
+      activeSwarmCount={activeSwarmCount}
+      hasSwarmActivity={hasSwarmActivity}
+      contextUsedPct={contextUsedPct}
+      sshHostCount={sshHosts.length}
+    />
+  );
+
   if (!authState.checked) {
     return (
       <main className="auth-screen">
@@ -4531,11 +4546,13 @@ export function App() {
       <Sidebar
         open={sidebarOpen}
         onClose={handleCloseSidebar}
+        collapsed={sidebarCollapsed && !isMobile}
+        onToggleCollapsed={handleToggleSidebarCollapsed}
         activePage={activePage}
+        homeActive={isHome}
         onSelectPage={handleSelectPage}
         workspaces={workspaces}
         activeWorkspaceId={activeWorkspaceId}
-        onSelectWorkspace={handleSelectWorkspace}
         sessions={sessionSummaries}
         activeSessionId={activeSessionId}
         onSelectSession={handleSelectSession}
@@ -4547,6 +4564,7 @@ export function App() {
         onDeleteSession={handleDeleteSession}
         onAddProject={handleOpenFolderPicker}
         onOpenSettings={handleOpenSettings}
+        onOpenShortcuts={handleOpenShortcuts}
         onOpenCommandPalette={handleOpenCommandPalette}
         runtime={runtime}
         quota={quota}
@@ -4566,12 +4584,17 @@ export function App() {
         showThemeButton={uiPrefs.showSidebarThemeButton}
         showTimestamps={uiPrefs.showSidebarTimestamps}
         onLogout={authState.required ? handleLogoutClick : undefined}
-        syncNonce={resumeSyncNonce}
       />
 
-      <div className="workspace-column">
+      <div
+        className={`workspace-column ${panelBesideTopBar ? 'has-side-panel' : ''} ${stripVisible ? 'has-strip' : ''} ${stripPinned ? 'is-strip-pinned' : ''}`}
+        ref={workspaceColumnRef}
+        style={{ '--panel-w': `${rightPanelWidth}px` } as React.CSSProperties}
+      >
         <TopBar
           activePage={activePage}
+          isHome={isHome}
+          workspaceName={activeWorkspaceName}
           onBackToChat={handleBackToChat}
           openTabIds={openTabIds}
           sessions={sessionSummaries}
@@ -4589,6 +4612,7 @@ export function App() {
           runtime={runtime}
           rightPanelOpen={rightSurface !== null}
           onToggleRightPanel={handleToggleRightPanel}
+          onOpenContext={handleOpenContext}
           onOpenSidebar={openSidebar}
           onOpenCommandPalette={handleOpenCommandPalette}
         />
@@ -4596,45 +4620,55 @@ export function App() {
         <div className="workspace-body">
           <div className="workspace-split">
             {/* Main Chat or Full-Area Surface Page */}
-            <main className={`main-stage ${rightSurface && rightExpanded && activePage === 'chat' ? 'hidden-by-expand' : ''}`}>
+            <main className={`main-stage ${isHome ? 'is-home' : ''} ${rightSurface && rightExpanded && activePage === 'chat' ? 'hidden-by-expand' : ''}`}>
               {activePage === 'chat' && (
                 <>
                   <ErrorBoundary variant="panel" title="Chat timeline" resetKeys={[activeSessionId]}>
-                    <ChatTimeline
-                      session={activeSession}
-                      sessionLoading={Boolean(
-                        activeSessionId &&
+                    {isHome ? (
+                      <HomeHero
+                        sessions={sessionSummaries}
+                        workspaces={workspaces}
+                        activeWorkspaceId={activeWorkspaceId}
+                        onChooseWorkspace={handleChooseHomeWorkspace}
+                        onOpenSession={handleOpenHomeSession}
+                        onLoadSession={handleLoadHomeSession}
+                        onResolvePermission={api.resolvePermission}
+                      />
+                    ) : (
+                      <ChatTimeline
+                        session={activeSession}
+                        sessionLoading={Boolean(
+                          activeSessionId &&
+                            !activeSession &&
+                            sessionLoadError?.sessionId !== activeSessionId,
+                        )}
+                        loadingSessionTitle={
+                          activeSessionId && !activeSession
+                            ? sessionSummaries.find((s) => s.id === activeSessionId)?.title
+                            : undefined
+                        }
+                        sessionLoadError={
+                          activeSessionId &&
                           !activeSession &&
-                          sessionLoadError?.sessionId !== activeSessionId,
-                      )}
-                      loadingSessionTitle={
-                        activeSessionId && !activeSession
-                          ? sessionSummaries.find((s) => s.id === activeSessionId)?.title
-                          : undefined
-                      }
-                      sessionLoadError={
-                        activeSessionId &&
-                        !activeSession &&
-                        sessionLoadError?.sessionId === activeSessionId
-                          ? sessionLoadError.message
-                          : undefined
-                      }
-                      onRetryLoadSession={handleRetryLoadSession}
-                      models={models}
-                      workspaceName={activeWorkspaceName}
-                      onForkFromTurn={handleForkFromTurn}
-                      onRewindToTurn={handleRewindToTurn}
-                      onSubmitUiAnswer={handleSubmitUiAnswer}
-                      onRunShellCommand={handleRunShellCommand}
-                      onOpenFile={handleOpenFileTarget}
-                      onPickStarter={handlePickStarter}
-                      onLoadToolDetails={handleLoadToolDetails}
-                      onOpenInSwarmBoard={handleOpenSwarmBoard}
-                      onCancelCompaction={handleCancelTurn}
-                      onSendQuickPrompt={handleSendQuickPrompt}
-                      autoExpandActivity={uiPrefs.autoExpandActivity}
-                      autoExpandReasoning={uiPrefs.autoExpandReasoning}
-                    />
+                          sessionLoadError?.sessionId === activeSessionId
+                            ? sessionLoadError.message
+                            : undefined
+                        }
+                        onRetryLoadSession={handleRetryLoadSession}
+                        models={models}
+                        onForkFromTurn={handleForkFromTurn}
+                        onRewindToTurn={handleRewindToTurn}
+                        onSubmitUiAnswer={handleSubmitUiAnswer}
+                        onRunShellCommand={handleRunShellCommand}
+                        onOpenFile={handleOpenFileTarget}
+                        onLoadToolDetails={handleLoadToolDetails}
+                        onOpenInSwarmBoard={handleOpenSwarmBoard}
+                        onCancelCompaction={handleCancelTurn}
+                        onSendQuickPrompt={handleSendQuickPrompt}
+                        autoExpandActivity={uiPrefs.autoExpandActivity}
+                        autoExpandReasoning={uiPrefs.autoExpandReasoning}
+                      />
+                    )}
                   </ErrorBoundary>
 
                   <RuntimeNotice runtime={runtime} onOpenSettings={handleOpenRuntimeSettings} />
@@ -4680,6 +4714,8 @@ export function App() {
                     onChatWidthChange={setChatWidth}
                     onUpdateSessionConfig={handleUpdateConfigFromComposer}
                   />
+
+                  {isHome && <HomeStarters onPick={handlePickStarter} />}
                 </>
               )}
 
@@ -4741,11 +4777,6 @@ export function App() {
               <section
                 ref={rightPanelRef}
                 className={`oc-context-panel surface-${rightSurface} ${rightExpanded ? 'expanded' : ''}`}
-                style={
-                  rightExpanded || isMobile
-                    ? undefined
-                    : ({ '--panel-w': `${rightPanelWidth}px` } as React.CSSProperties)
-                }
                 aria-label={SURFACE_LABELS[rightSurface]}
               >
                 {!rightExpanded && (
@@ -4754,41 +4785,26 @@ export function App() {
                     role="separator"
                     aria-orientation="vertical"
                     aria-label="Resize panel"
+                    aria-valuenow={rightPanelWidth}
+                    aria-valuemin={PANEL_MIN_WIDTH}
+                    aria-valuemax={PANEL_MAX_WIDTH}
+                    tabIndex={0}
                     onMouseDown={handleStartResize}
+                    onDoubleClick={() => setRightPanelWidth(PANEL_DEFAULT_WIDTH)}
+                    onKeyDown={(e) => {
+                      const step = e.key === 'ArrowLeft' ? 16 : e.key === 'ArrowRight' ? -16 : 0;
+                      if (!step) return;
+                      e.preventDefault();
+                      const from = rightPanelRef.current?.offsetWidth ?? rightPanelWidth;
+                      setRightPanelWidth(
+                        Math.max(PANEL_MIN_WIDTH, Math.min(PANEL_MAX_WIDTH, from + step)),
+                      );
+                    }}
                   />
                 )}
 
                 <div className="oc-context-panel-head">
                   <span className="oc-context-panel-title">{SURFACE_LABELS[rightSurface]}</span>
-                  <div className="oc-sheet-tabs" role="tablist" aria-label="Panel sections">
-                    {SURFACE_TABS.map(({ id, icon: Icon }) => {
-                      const showSwarmBadge = id === 'swarm' && activeSwarmCount > 0;
-                      const showSwarmDot = id === 'swarm' && !showSwarmBadge && hasSwarmActivity;
-                      return (
-                        <button
-                          key={id}
-                          type="button"
-                          role="tab"
-                          aria-selected={rightSurface === id}
-                          aria-label={
-                            showSwarmBadge
-                              ? `${SURFACE_LABELS[id]} (${activeSwarmCount} active)`
-                              : SURFACE_LABELS[id]
-                          }
-                          className={`icon-btn ${rightSurface === id ? 'active' : ''}`}
-                          onClick={() => setRightSurface(id)}
-                        >
-                          <Icon size={16} />
-                          {showSwarmBadge && (
-                            <span className="oc-rail-badge active" aria-hidden="true">
-                              {activeSwarmCount > 9 ? '9+' : activeSwarmCount}
-                            </span>
-                          )}
-                          {showSwarmDot && <span className="oc-rail-dot" aria-hidden="true" />}
-                        </button>
-                      );
-                    })}
-                  </div>
                   <div className="oc-context-panel-actions">
                     <button
                       type="button"
@@ -4813,14 +4829,25 @@ export function App() {
                   </div>
                 </div>
 
+                {isMobile && panelStrip(setRightSurface)}
+
                 <div className="oc-context-panel-body">
                   <ErrorBoundary
                     variant="panel"
                     title={SURFACE_LABELS[rightSurface]}
                     resetKeys={[rightSurface, activeCwd]}
                   >
+                    {rightSurface === 'changes' && (
+                      <ChangesPanel
+                        session={activeSession}
+                        onLoadToolDetails={handleLoadToolDetails}
+                        onOpenFile={handleOpenFileTarget}
+                      />
+                    )}
+
                     {rightSurface === 'context' && (
                       <ContextInspector
+                        key={activeSession?.id}
                         session={activeSession}
                         runtime={runtime}
                         models={models}
@@ -4828,7 +4855,6 @@ export function App() {
                         onCompactNow={handleCompactNowClick}
                         onChangeAutoCompaction={handleChangeAutoCompaction}
                         onResetCompactionBreaker={handleResetCompactionBreakerClick}
-                        onOpenSettings={handleOpenSettings}
                         onOpenSwarmBoard={handleOpenSwarmBoard}
                       />
                     )}
@@ -4858,7 +4884,10 @@ export function App() {
                     {rightSurface === 'files' && (
                       <Suspense fallback={null}>
                         <FileExplorer
+                          key={activeCwd}
                           cwd={activeCwd}
+                          changes={fileChanges}
+                          activity={fileActivity}
                           targetFile={targetFile}
                           syncNonce={resumeSyncNonce}
                           onMentionFile={handleMentionFileFromExplorer}
@@ -4916,22 +4945,9 @@ export function App() {
               </section>
             )}
           </div>
-
-          {/* Slim rail: the quiet way to open the side panel */}
-          {uiPrefs.showSideRail && (
-            <ContextPanelRail
-              activeSurface={activePage === 'chat' ? rightSurface : null}
-              onToggleSurface={toggleSurface}
-              onOpenSettings={handleOpenSettings}
-              onOpenShortcuts={handleOpenShortcuts}
-              activeSwarmCount={activeSwarmCount}
-              hasSwarmActivity={hasSwarmActivity}
-              contextUsedPct={railContext.pct}
-              contextLive={railContext.live}
-              sshHostCount={sshHosts.length}
-            />
-          )}
         </div>
+
+        {stripVisible && panelStrip(toggleSurface)}
       </div>
 
       {/* Command Palette (⌘K) */}

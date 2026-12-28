@@ -1,507 +1,523 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowLeft,
   AtSign,
   Copy,
   Download,
   ExternalLink,
-  File as FileIcon,
-  MoreVertical,
+  MoreHorizontal,
   Pencil,
   Quote,
-  Save,
+  WrapText,
 } from 'lucide-react';
-import { highlightCodeLines } from '../../lib/syntax';
+import { getDraft, setDraft as storeDraft } from '../../lib/explorer-memory';
+import {
+  FsError,
+  formatAgo,
+  formatBytes,
+  fsApi,
+  parentPath,
+  resolveProjectPath,
+  type FsOpenResult,
+} from '../../lib/files-api';
 import { MarkdownView } from '../../lib/markdown';
-import { FsError, fsApi, formatAgo, formatBytes, parentPath, type FsOpenResult } from '../../lib/files-api';
-import { ActionSheet, type SheetAction, type SheetAnchor } from './ActionSheet';
+import { highlightCodeLines } from '../../lib/syntax';
+import { Menu, MenuItem, type MenuAnchor } from '../sidebar/Menu';
 import { ConfirmDialog } from './ConfirmDialog';
 
 const HIGHLIGHT_LIMIT = 200 * 1024;
-const MARKDOWN_EXTS = new Set(['md', 'markdown', 'mdx']);
+const WRAP_KEY = 'graviton-files-wrap';
 
 export interface FileViewerProps {
   cwd: string;
   path: string;
   line?: number;
-  /** Read-only preview of a file outside the active workspace. */
+  /** Read-only preview of a file outside the project. */
   external?: boolean;
-  dirtyRef: React.MutableRefObject<boolean>;
+  /** Changes when the file may have been edited by the agent. */
+  activity: string;
   onBack: () => void;
-  onChanged: () => void;
   onNotify: (message: string, kind?: 'ok' | 'err') => void;
   onMention?: (relPath: string) => void;
   onQuote?: (q: { filePath: string; lineRange?: string; text: string }) => void;
-  onOpenFile?: (path: string, line?: number, external?: boolean) => void;
+  onOpenFile: (path: string, line?: number, external?: boolean) => void;
 }
 
-function ext(p: string): string | undefined {
-  const base = p.split('/').pop() ?? '';
-  const dot = base.lastIndexOf('.');
-  return dot > 0 ? base.slice(dot + 1).toLowerCase() : undefined;
+/** A loaded file. `content` always uses \n; `crlf` remembers what to write back. */
+interface OpenFile extends FsOpenResult {
+  crlf: boolean;
 }
 
-function resolveLinkedTarget(
-  currentFilePath: string,
-  target: string,
-  cwd: string,
-  external: boolean,
-): { path: string; external: boolean } | null {
-  const cleanCwd = cwd.replace(/\/+$/, '');
-  const raw = target.trim();
-  if (!raw) return null;
-
-  if (raw.startsWith('~/')) {
-    return { path: raw, external: true };
-  }
-
-  if (raw.startsWith('/')) {
-    if (cleanCwd && (raw === cleanCwd || raw.startsWith(`${cleanCwd}/`))) {
-      return { path: raw.slice(cleanCwd.length + 1), external: false };
-    }
-    return { path: raw, external: true };
-  }
-
-  if (external) {
-    const baseParts = parentPath(currentFilePath).split('/').filter(Boolean);
-    for (const part of raw.split('/')) {
-      if (!part || part === '.') continue;
-      if (part === '..') baseParts.pop();
-      else baseParts.push(part);
-    }
-    const abs = `/${baseParts.join('/')}`;
-    if (cleanCwd && (abs === cleanCwd || abs.startsWith(`${cleanCwd}/`))) {
-      return { path: abs.slice(cleanCwd.length + 1), external: false };
-    }
-    return { path: abs, external: true };
-  }
-
-  const baseParts = parentPath(currentFilePath).split('/').filter(Boolean);
-  const resolved = [...baseParts];
-  let escaped = 0;
-  for (const part of raw.split('/')) {
-    if (!part || part === '.') continue;
-    if (part === '..') {
-      if (resolved.length > 0) resolved.pop();
-      else escaped += 1;
-    } else {
-      resolved.push(part);
-    }
-  }
-  if (escaped > 0 && cleanCwd) {
-    const cwdParts = cleanCwd.split('/').filter(Boolean);
-    for (let k = 0; k < escaped; k += 1) cwdParts.pop();
-    return { path: `/${[...cwdParts, ...resolved].join('/')}`, external: true };
-  }
-  return resolved.length > 0 ? { path: resolved.join('/'), external: false } : null;
+function normalise(file: FsOpenResult): OpenFile {
+  const crlf = (file.content.match(/\r\n/g)?.length ?? 0) * 2 > (file.content.match(/\n/g)?.length ?? 0);
+  return { ...file, crlf, content: file.content.replace(/\r\n/g, '\n') };
 }
 
-export const FileViewer = React.memo(function FileViewer({
+function extensionOf(path: string): string {
+  const name = path.split('/').pop() ?? '';
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
+export const FileViewer = memo(function FileViewer({
   cwd,
   path,
   line,
   external = false,
-  dirtyRef,
+  activity,
   onBack,
-  onChanged,
   onNotify,
   onMention,
   onQuote,
   onOpenFile,
 }: FileViewerProps) {
-  const [file, setFile] = useState<FsOpenResult | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [file, setFile] = useState<OpenFile | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState('');
+  const [draft, setDraftText] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [menu, setMenu] = useState<SheetAnchor | null>(null);
+  const [changedOnDisk, setChangedOnDisk] = useState(false);
+  const [mediaFailed, setMediaFailed] = useState(false);
+  // A link to a line means the source, not the rendered page.
+  const [showSource, setShowSource] = useState(Boolean(line));
+  const [wrap, setWrap] = useState(() => {
+    try {
+      return window.localStorage.getItem(WRAP_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [menu, setMenu] = useState<MenuAnchor | null>(null);
   const [dialog, setDialog] = useState<'conflict' | 'discard' | null>(null);
-  const [conflictMsg, setConflictMsg] = useState('');
-  const bodyRef = useRef<HTMLDivElement | null>(null);
-  const taRef = useRef<HTMLTextAreaElement | null>(null);
-  const rowRefs = useRef<Record<number, HTMLTableRowElement | null>>({});
-  const selRef = useRef<{ text: string; lineRange?: string } | null>(null);
-  const pendingExit = useRef<'back' | 'done'>('back');
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const editorRef = useRef<HTMLTextAreaElement>(null);
+  const selection = useRef<{ text: string; lineRange?: string } | null>(null);
 
+  const editing = draft !== null;
   const dirty = editing && file !== null && draft !== file.content;
-  useEffect(() => {
-    dirtyRef.current = dirty;
-    return () => {
-      dirtyRef.current = false;
-    };
-  }, [dirty, dirtyRef]);
 
-  useEffect(() => {
-    if (!dirty) return;
-    const h = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-      e.returnValue = '';
-    };
-    window.addEventListener('beforeunload', h);
-    return () => window.removeEventListener('beforeunload', h);
-  }, [dirty]);
+  const read = useCallback(
+    async () => normalise(await (external ? fsApi.preview(path) : fsApi.open(cwd, path))),
+    [cwd, path, external],
+  );
 
   const load = useCallback(async () => {
-    setLoading(true);
     setError(null);
+    setFile(null);
     try {
-      const f = external ? await fsApi.preview(path) : await fsApi.open(cwd, path);
-      setFile(f);
-      setDraft(f.content);
-      const big = f.content.length > HIGHLIGHT_LIMIT;
-      const fExt = ext(f.path);
-      const md = !f.binary && !f.tooLarge && Boolean(fExt && MARKDOWN_EXTS.has(fExt));
-      setEditing(!external && big && !f.binary && !f.tooLarge && !md);
-      return f;
+      const next = await read();
+      const saved = external ? undefined : getDraft(cwd, next.path);
+      // Unsaved edits keep the version they started from, so saving can spot a conflict.
+      setFile(saved ? { ...next, etag: saved.etag } : next);
+      setDraftText(saved?.text ?? null);
+      setChangedOnDisk(Boolean(saved && saved.etag !== next.etag));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to open file');
-      return null;
-    } finally {
-      setLoading(false);
+      setError(err instanceof Error ? err.message : 'This file could not be opened.');
     }
-  }, [cwd, path, external]);
-
+  }, [read, cwd, external]);
   useEffect(() => {
     void load();
   }, [load]);
 
-  const isImage = Boolean(file?.mime.startsWith('image/')) && file?.mime !== 'image/svg+xml';
-  const isMedia = Boolean(file && /^(audio|video)\//.test(file.mime));
-  const isPdf = file?.mime === 'application/pdf';
-  const textual = Boolean(file && !file.binary && !file.tooLarge);
-  const fileExt = ext(file?.path ?? path);
-  const isMarkdown = Boolean(textual && fileExt && MARKDOWN_EXTS.has(fileExt));
-  const filePathForUrl = file?.path ?? path;
-  const inlineUrl =
-    (external ? fsApi.previewRawUrl(filePathForUrl, true) : fsApi.downloadUrl(cwd, filePathForUrl, true)) +
-    (file ? `&v=${Math.round(file.mtimeMs)}` : '');
-  const downloadUrl = external ? fsApi.previewRawUrl(filePathForUrl, false) : fsApi.downloadUrl(cwd, filePathForUrl);
-
+  // Follow edits the agent makes while the file is open.
+  const latest = useRef({ file, dirty });
+  latest.current = { file, dirty };
+  const lastActivity = useRef(activity);
   useEffect(() => {
-    rowRefs.current = {};
-  }, [file?.path]);
-
-  // Scroll to the target line in view mode.
-  useEffect(() => {
-    if (!line || loading || editing) return;
-    rowRefs.current[line]?.scrollIntoView({ block: 'center' });
-  }, [line, loading, editing, file?.path]);
-
-  // Track text selection made inside the viewer so "Quote" works after the menu opens.
-  useEffect(() => {
-    const onSel = () => {
-      const sel = window.getSelection();
-      const body = bodyRef.current;
-      if (!sel || sel.isCollapsed || !body || !sel.anchorNode || !body.contains(sel.anchorNode)) return;
-      const text = sel.toString();
-      if (!text.trim()) return;
-      const lineOf = (n: Node | null): number | null => {
-        for (let c: Node | null = n; c && c !== body; c = c.parentNode) {
-          if (c instanceof HTMLElement && c.dataset.lineNumber) return Number(c.dataset.lineNumber);
+    if (activity === lastActivity.current) return;
+    lastActivity.current = activity;
+    const id = window.setTimeout(async () => {
+      try {
+        const next = await read();
+        const now = latest.current;
+        if (!now.file || next.etag === now.file.etag) return;
+        if (now.dirty) setChangedOnDisk(true);
+        else {
+          setFile(next);
+          setDraftText((text) => (text === null ? null : next.content));
         }
-        return null;
-      };
-      const a = lineOf(sel.anchorNode);
-      const b = lineOf(sel.focusNode);
-      const lo = a !== null && b !== null ? Math.min(a, b) : (a ?? b);
-      const hi = a !== null && b !== null ? Math.max(a, b) : (a ?? b);
-      selRef.current = { text, lineRange: lo === null || hi === null ? undefined : lo === hi ? `${lo}` : `${lo}-${hi}` };
-    };
-    document.addEventListener('selectionchange', onSel);
-    return () => document.removeEventListener('selectionchange', onSel);
-  }, []);
-
-  const startEdit = () => {
-    if (!file) return;
-    setDraft(file.content);
-    setEditing(true);
-    window.setTimeout(() => {
-      const ta = taRef.current;
-      if (!ta) return;
-      ta.focus({ preventScroll: true });
-      if (line && line > 1) {
-        const lines = file.content.split('\n');
-        const offset = lines.slice(0, line - 1).reduce((n, l) => n + l.length + 1, 0);
-        ta.setSelectionRange(offset, offset);
-        const lh = parseFloat(getComputedStyle(ta).lineHeight) || 20;
-        ta.scrollTop = Math.max(0, (line - 1) * lh - ta.clientHeight / 2);
+      } catch {
+        // Deleted or unreadable: keep showing what we have.
       }
-    }, 0);
+    }, 400);
+    return () => window.clearTimeout(id);
+  }, [activity, read]);
+
+  const edit = (text: string | null) => {
+    setDraftText(text);
+    if (!file) return;
+    storeDraft(cwd, file.path, text !== null && text !== file.content ? { text, etag: file.etag } : null);
   };
 
   const save = useCallback(
     async (overwrite = false) => {
-      if (!file || saving) return;
+      if (!file || draft === null || saving) return;
       setSaving(true);
       try {
-        const r = await fsApi.save(cwd, file.path, draft, file.etag, overwrite);
-        setFile({ ...file, content: draft, size: r.size, mtimeMs: r.mtimeMs, etag: r.etag });
+        const content = file.crlf ? draft.replace(/\n/g, '\r\n') : draft;
+        const saved = await fsApi.save(cwd, file.path, content, file.etag, overwrite);
+        setFile({ ...file, ...saved, content: draft });
+        setChangedOnDisk(false);
         setDialog(null);
-        onNotify('Saved', 'ok');
-        onChanged();
+        // Typing may have continued while the save was in flight.
+        const now = editorRef.current?.value ?? draft;
+        storeDraft(cwd, file.path, now !== draft ? { text: now, etag: saved.etag } : null);
+        onNotify('Saved');
       } catch (err) {
-        if (err instanceof FsError && err.status === 409 && err.code === 'conflict') {
-          setConflictMsg(err.message);
-          setDialog('conflict');
-        } else {
-          onNotify(err instanceof Error ? err.message : 'Save failed', 'err');
-        }
+        if (err instanceof FsError && err.code === 'conflict') setDialog('conflict');
+        else onNotify(err instanceof Error ? err.message : 'Save failed', 'err');
       } finally {
         setSaving(false);
       }
     },
-    [file, saving, cwd, draft, onNotify, onChanged],
+    [file, draft, saving, cwd, onNotify],
   );
 
+  const extension = extensionOf(file?.path ?? path);
+  const textual = Boolean(file && !file.binary && !file.tooLarge);
+  const isMarkdown = textual && ['md', 'markdown', 'mdx'].includes(extension);
+  const isSvg = textual && extension === 'svg';
+  const hasPreview = isMarkdown || isSvg;
+  const previewing = hasPreview && !showSource && !editing;
+  const isLarge = textual && file!.content.length > HIGHLIGHT_LIMIT;
+  const mediaKind = isSvg ? 'image' : textual ? '' : (file?.mime.split('/')[0] ?? '');
+
+  const urlPath = file?.path ?? path;
+  const inlineUrl =
+    (external ? fsApi.previewRawUrl(urlPath, true) : fsApi.downloadUrl(cwd, urlPath, true)) +
+    (file ? `&v=${Math.round(file.mtimeMs)}` : '');
+  const downloadUrl = external ? fsApi.previewRawUrl(urlPath) : fsApi.downloadUrl(cwd, urlPath);
+
   useEffect(() => {
-    if (!editing) return;
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        void save();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [editing, save]);
-
-  const requestExit = (kind: 'back' | 'done') => {
-    if (dirty) {
-      pendingExit.current = kind;
-      setDialog('discard');
-      return;
-    }
-    doExit(kind);
-  };
-  const doExit = (kind: 'back' | 'done') => {
-    setDialog(null);
-    if (kind === 'back') onBack();
+    const body = bodyRef.current;
+    if (!line || !body || editing || previewing) return;
+    const row = body.querySelector<HTMLElement>(`[data-line-number="${line}"]`);
+    if (row) row.scrollIntoView({ block: 'center' });
     else {
-      setEditing(false);
-      if (file) setDraft(file.content);
+      const pre = body.querySelector('pre');
+      if (pre) body.scrollTop = (line - 1) * parseFloat(getComputedStyle(pre).lineHeight) - body.clientHeight / 2;
     }
+    // Only when the file first appears, not on every background refresh.
+  }, [line, file === null, editing, previewing]);
+
+  // Remember text selected in the file, so Quote still works once the menu has focus.
+  useEffect(() => {
+    const onSelect = () => {
+      const sel = window.getSelection();
+      const body = bodyRef.current;
+      if (!sel || !body || !sel.anchorNode || !body.contains(sel.anchorNode)) return;
+      const text = sel.toString();
+      if (!text.trim()) {
+        selection.current = null;
+        return;
+      }
+      const lineOf = (node: Node | null) =>
+        Number(
+          (node instanceof Element ? node : node?.parentElement)?.closest<HTMLElement>('[data-line-number]')
+            ?.dataset.lineNumber ?? 0,
+        );
+      const ends = [lineOf(sel.anchorNode), lineOf(sel.focusNode)].filter(Boolean).sort((a, b) => a - b);
+      const [from, to = from] = ends;
+      selection.current = { text, lineRange: from ? (from === to ? `${from}` : `${from}-${to}`) : undefined };
+    };
+    document.addEventListener('selectionchange', onSelect);
+    return () => document.removeEventListener('selectionchange', onSelect);
+  }, []);
+
+  const startEditing = () => {
+    if (!file) return;
+    setDraftText(file.content);
+    window.setTimeout(() => {
+      const el = editorRef.current;
+      if (!el) return;
+      const at = line ? file.content.split('\n').slice(0, line - 1).join('\n').length + (line > 1 ? 1 : 0) : 0;
+      el.focus({ preventScroll: true });
+      el.setSelectionRange(at, at);
+      if (line) el.scrollTop = (line - 1) * parseFloat(getComputedStyle(el).lineHeight) - el.clientHeight / 2;
+    });
   };
 
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(editing ? draft : (file?.content ?? ''));
-      onNotify('Copied to clipboard', 'ok');
-    } catch {
-      onNotify('Copy failed', 'err');
-    }
-  };
+  const copy = () =>
+    navigator.clipboard.writeText(draft ?? file?.content ?? '').then(
+      () => onNotify('Copied'),
+      () => onNotify('Copy failed', 'err'),
+    );
 
   const quote = () => {
     if (!file || !onQuote) return;
-    if (selRef.current) {
-      onQuote({ filePath: file.path, ...selRef.current });
+    if (selection.current) {
+      onQuote({ filePath: file.path, ...selection.current });
       return;
     }
-    const lines = file.content.replace(/\r\n/g, '\n').split('\n');
-    if (line && lines[line - 1] !== undefined) {
-      const s = Math.max(1, line - 2);
-      const e = Math.min(lines.length, line + 2);
-      onQuote({ filePath: file.path, lineRange: s === e ? `${s}` : `${s}-${e}`, text: lines.slice(s - 1, e).join('\n') });
-      return;
-    }
-    const end = Math.min(lines.length, 30);
-    onQuote({ filePath: file.path, lineRange: end > 1 ? `1-${end}` : '1', text: lines.slice(0, end).join('\n') });
+    const lines = file.content.split('\n');
+    const from = line ? Math.max(1, line - 2) : 1;
+    const to = Math.min(lines.length, line ? line + 2 : 30);
+    onQuote({ filePath: file.path, lineRange: `${from}-${to}`, text: lines.slice(from - 1, to).join('\n') });
   };
 
-  const highlighted = useMemo(
-    () =>
-      file && textual && !editing && !isMarkdown && file.content.length <= HIGHLIGHT_LIMIT
-        ? highlightCodeLines(file.content, ext(file.path), { cache: false })
-        : [],
-    [file, textual, editing, isMarkdown],
+  const toggleWrap = () => {
+    setWrap(!wrap);
+    try {
+      window.localStorage.setItem(WRAP_KEY, wrap ? '0' : '1');
+    } catch {
+      // Applies until the page closes.
+    }
+  };
+
+  const code = useMemo(
+    () => (textual && !editing && !previewing && !isLarge ? highlightCodeLines(file!.content, extension, { cache: false }) : []),
+    [file, textual, editing, previewing, isLarge, extension],
   );
 
-  const handleOpenLinkedFile = useCallback(
+  const resolveLink = useCallback(
+    (target: string) => resolveProjectPath(target, cwd, { dir: parentPath(file?.path ?? path), external }),
+    [cwd, file?.path, path, external],
+  );
+  const openLink = useCallback(
     (target: string, targetLine?: number) => {
-      if (!onOpenFile) return;
-      const resolved = resolveLinkedTarget(file?.path ?? path, target, cwd, external);
-      if (resolved) onOpenFile(resolved.path, targetLine, resolved.external);
+      const to = resolveLink(target);
+      if (to) onOpenFile(to.path, targetLine, to.external);
     },
-    [onOpenFile, file?.path, path, cwd, external],
+    [resolveLink, onOpenFile],
   );
-
-  const resolveMarkdownImage = useCallback(
-    (src: string): string | null => {
-      const resolved = resolveLinkedTarget(file?.path ?? path, src, cwd, external);
-      if (!resolved) return null;
-      return resolved.external
-        ? fsApi.previewRawUrl(resolved.path, true)
-        : fsApi.downloadUrl(cwd, resolved.path, true);
+  const imageUrl = useCallback(
+    (src: string) => {
+      const to = resolveLink(src);
+      if (!to) return null;
+      return to.external ? fsApi.previewRawUrl(to.path, true) : fsApi.downloadUrl(cwd, to.path, true);
     },
-    [file?.path, path, cwd, external],
+    [resolveLink, cwd],
   );
 
   const name = file?.name ?? path.split('/').pop() ?? path;
-  const actions: SheetAction[] = [
-    { key: 'dl', label: 'Download', icon: <Download size={16} />, href: downloadUrl, download: true },
-    ...(isPdf ? [{ key: 'open', label: 'Open in new tab', icon: <ExternalLink size={16} />, href: inlineUrl }] : []),
-    ...(textual ? [{ key: 'copy', label: 'Copy contents', icon: <Copy size={16} />, onSelect: () => void copy() }] : []),
-    ...(onMention ? [{ key: 'mention', label: 'Mention in prompt', icon: <AtSign size={16} />, onSelect: () => onMention(path) }] : []),
-    ...(onQuote && textual ? [{ key: 'quote', label: 'Quote in prompt', icon: <Quote size={16} />, onSelect: quote }] : []),
-  ];
+  const choose = (action: () => void) => () => {
+    setMenu(null);
+    action();
+  };
+
+  const downloadState = (title: string, detail: string) => (
+    <div className="fm-state">
+      <p>{title}</p>
+      <small>{detail}</small>
+      <a className="btn btn-ghost" href={downloadUrl} download="">
+        <Download size={15} />
+        Download {file && formatBytes(file.size)}
+      </a>
+    </div>
+  );
+
+  let body: ReactNode;
+  if (error) {
+    body = (
+      <div className="fm-state">
+        <p>{error}</p>
+        <button type="button" className="btn btn-ghost" onClick={() => void load()}>
+          Try again
+        </button>
+      </div>
+    );
+  } else if (!file) {
+    body = (
+      <div className="fm-skeleton" role="status" aria-label="Opening file">
+        {[48, 72, 60, 34, 66].map((w) => (
+          <span key={w} style={{ width: `${w}%` }} />
+        ))}
+      </div>
+    );
+  } else if (editing) {
+    body = (
+      <textarea
+        ref={editorRef}
+        className="fm-editor"
+        value={draft}
+        onChange={(e) => edit(e.target.value)}
+        spellCheck={false}
+        autoCapitalize="off"
+        autoCorrect="off"
+        wrap={wrap || isMarkdown ? 'soft' : 'off'}
+        aria-label={`Editing ${name}`}
+      />
+    );
+  } else if (file.tooLarge) {
+    body = downloadState('This file is too large to open here', 'Files up to 2 MB can be viewed and edited.');
+  } else if (mediaFailed) {
+    body = downloadState('This file could not be shown', 'Your browser may not support its format.');
+  } else if (mediaKind === 'image' && (!isSvg || previewing)) {
+    body = (
+      <div className="fm-media">
+        <img src={inlineUrl} alt={file.name} onError={() => setMediaFailed(true)} />
+      </div>
+    );
+  } else if (mediaKind === 'video' || mediaKind === 'audio') {
+    const Player = mediaKind;
+    body = (
+      <div className="fm-media">
+        <Player src={inlineUrl} controls onError={() => setMediaFailed(true)} />
+      </div>
+    );
+  } else if (!textual) {
+    body = downloadState('No preview for this kind of file', 'It is not text.');
+  } else if (!file.content.trim()) {
+    body = (
+      <div className="fm-state">
+        <p>This file is empty.</p>
+      </div>
+    );
+  } else if (previewing) {
+    body = (
+      <div className="fm-markdown">
+        <MarkdownView content={file.content} interactive={false} onOpenFile={openLink} resolveImageSrc={imageUrl} />
+      </div>
+    );
+  } else if (isLarge) {
+    body = <pre className="fm-plain">{file.content}</pre>;
+  } else {
+    body = (
+      <table className="code-viewer-table fm-code">
+        <tbody>
+          {code.map((node, i) => (
+            <tr key={i} data-line-number={i + 1} className={`code-viewer-row${line === i + 1 ? ' highlighted' : ''}`}>
+              <td className="code-viewer-ln">{i + 1}</td>
+              <td className="code-viewer-line">
+                <pre>{node}</pre>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    );
+  }
 
   return (
     <div className="fm-viewer">
       <header className="fm-viewer-head">
-        <button type="button" className="icon-btn fm-back" onClick={() => requestExit('back')} aria-label="Back to files">
-          <ArrowLeft size={18} />
+        <button type="button" className="icon-btn" onClick={onBack} title="Back to files" aria-label="Back to files">
+          <ArrowLeft size={17} strokeWidth={1.6} />
         </button>
         <div className="fm-viewer-title">
-          <span className="fm-viewer-name" title={file?.path ?? path}>{name}</span>
-          {external && (
-            <span className="fm-ext-badge" title="Read-only preview of a file outside this workspace">
-              External
-            </span>
-          )}
-          {dirty && <span className="fm-dirty" role="img" aria-label="Unsaved changes" title="Unsaved changes" />}
+          <strong title={file?.path ?? path}>{name}</strong>
+          <span>
+            {external && 'Outside the project, read-only'}
+            {!external && (parentPath(file?.path ?? path) || 'Project root')}
+            {file && ` · ${formatBytes(file.size)} · ${formatAgo(file.mtimeMs)}`}
+          </span>
         </div>
-        {textual && !editing && !external && (
-          <button type="button" className="btn btn-ghost fm-hbtn" onClick={startEdit}>
-            <Pencil size={16} />
-            <span>Edit</span>
-          </button>
-        )}
-        {editing && (
+        {editing ? (
           <>
-            <button type="button" className="btn btn-ghost fm-hbtn" onClick={() => requestExit('done')}>
-              Done
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => (dirty ? setDialog('discard') : edit(null))}
+            >
+              {dirty ? 'Cancel' : 'Done'}
             </button>
             <button
               type="button"
-              className="btn btn-primary fm-hbtn"
+              className="btn btn-primary"
               onClick={() => void save()}
               disabled={saving || !dirty}
-              title="Save (Ctrl/Cmd+S)"
+              title="Save (Ctrl+S)"
             >
-              <Save size={16} />
-              <span>{saving ? 'Saving' : 'Save'}</span>
+              {saving ? 'Saving…' : 'Save'}
             </button>
           </>
+        ) : (
+          textual &&
+          !external && (
+            <button type="button" className="btn btn-ghost" onClick={startEditing}>
+              <Pencil size={14} strokeWidth={1.8} />
+              Edit
+            </button>
+          )
         )}
         <button
           type="button"
-          className="icon-btn fm-more"
-          onClick={(ev) => {
-            const r = ev.currentTarget.getBoundingClientRect();
-            setMenu({ x: r.right, y: r.bottom + 4, alignRight: true });
-          }}
+          className="icon-btn"
           aria-label="File actions"
           aria-haspopup="menu"
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            setMenu({ x: r.right, top: r.top, bottom: r.bottom, align: 'end' });
+          }}
         >
-          <MoreVertical size={18} />
+          <MoreHorizontal size={17} />
         </button>
       </header>
-      {file && (
-        <div className="fm-viewer-meta">
-          <span className="fm-path" title={file.path}>{file.path}</span>
-          <span>{formatBytes(file.size)}</span>
-          <span>{formatAgo(file.mtimeMs)}</span>
+
+      {hasPreview && !editing && (
+        <div className="fm-mode" role="group" aria-label="View">
+          <button type="button" aria-pressed={!showSource} onClick={() => setShowSource(false)}>
+            Preview
+          </button>
+          <button type="button" aria-pressed={showSource} onClick={() => setShowSource(true)}>
+            Source
+          </button>
+        </div>
+      )}
+      {changedOnDisk && (
+        <div className="fm-banner" role="status">
+          <span>This file changed on disk after you started editing.</span>
+          <button type="button" className="btn btn-ghost" onClick={() => setDialog('conflict')}>
+            Review
+          </button>
         </div>
       )}
 
-      <div className="fm-viewer-body" ref={bodyRef}>
-        {loading ? (
-          <div className="fm-state">Opening...</div>
-        ) : error ? (
-          <div className="fm-state fm-state-err">
-            <p>{error}</p>
-            <button type="button" className="btn btn-ghost" onClick={() => void load()}>Retry</button>
-          </div>
-        ) : file && isImage ? (
-          <div className="fm-preview">
-            <img src={inlineUrl} alt={file.name} className="fm-image" />
-          </div>
-        ) : file && isMedia && file.mime.startsWith('video/') ? (
-          <div className="fm-preview">
-            <video src={inlineUrl} controls playsInline className="fm-image" />
-          </div>
-        ) : file && isMedia ? (
-          <div className="fm-preview">
-            <audio src={inlineUrl} controls className="fm-audio" />
-          </div>
-        ) : file && (file.binary || file.tooLarge) ? (
-          <div className="fm-state fm-nopreview">
-            <FileIcon size={36} aria-hidden />
-            <h3>{file.tooLarge ? 'File is too large to edit here' : 'Binary file'}</h3>
-            <p>
-              {file.tooLarge
-                ? `${formatBytes(file.size)} is over the 2 MB editing limit.`
-                : 'No text preview available.'}{' '}
-              Download it to your device instead.
-            </p>
-            <a className="btn btn-primary fm-dl-btn" href={downloadUrl} download>
-              <Download size={16} />
-              <span>Download ({formatBytes(file.size)})</span>
-            </a>
-          </div>
-        ) : editing ? (
-          <textarea
-            ref={taRef}
-            className={`fm-editor${isMarkdown ? ' fm-editor-wrap' : ''}`}
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            wrap={isMarkdown ? 'soft' : 'off'}
-            aria-label={`Editing ${name}`}
-          />
-        ) : file && isMarkdown ? (
-          <div className="fm-markdown">
-            {file.content.trim() === '' ? (
-              <div className="fm-empty-file">
-                {external ? 'This file is empty.' : 'This file is empty. Tap Edit to add content.'}
-              </div>
-            ) : (
-              <MarkdownView
-                content={file.content}
-                interactive={false}
-                onOpenFile={onOpenFile ? handleOpenLinkedFile : undefined}
-                resolveImageSrc={resolveMarkdownImage}
-              />
-            )}
-          </div>
-        ) : file ? (
-          <table className="code-viewer-table fm-code">
-            <tbody>
-              {highlighted.map((node, idx) => (
-                <tr
-                  key={idx}
-                  ref={(el) => {
-                    rowRefs.current[idx + 1] = el;
-                  }}
-                  data-line-number={idx + 1}
-                  className={`code-viewer-row${line === idx + 1 ? ' highlighted' : ''}`}
-                >
-                  <td className="code-viewer-ln">{idx + 1}</td>
-                  <td className="code-viewer-line">
-                    <pre>{node}</pre>
-                  </td>
-                </tr>
-              ))}
-              {file.content === '' && (
-                <tr><td className="fm-empty-file">This file is empty. Tap Edit to add content.</td></tr>
-              )}
-            </tbody>
-          </table>
-        ) : null}
+      <div
+        className={`fm-viewer-body ${wrap ? 'is-wrapped' : ''}`}
+        ref={bodyRef}
+        onKeyDown={(e) => {
+          if (editing && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+            e.preventDefault();
+            void save();
+          }
+        }}
+      >
+        {body}
       </div>
 
-      {menu && <ActionSheet title={name} subtitle={path} actions={actions} anchor={menu} onClose={() => setMenu(null)} />}
+      {menu && (
+        <Menu anchor={menu} title={name} onClose={() => setMenu(null)}>
+          {onMention && !external && (
+            <MenuItem icon={<AtSign size={16} />} onSelect={choose(() => onMention(file?.path ?? path))}>
+              Add to message
+            </MenuItem>
+          )}
+          {onQuote && textual && (
+            <MenuItem icon={<Quote size={16} />} onSelect={choose(quote)}>
+              {selection.current ? 'Quote selection' : 'Quote in message'}
+            </MenuItem>
+          )}
+          {textual && (
+            <MenuItem icon={<Copy size={16} />} onSelect={choose(() => void copy())}>
+              Copy contents
+            </MenuItem>
+          )}
+          {textual && !previewing && (
+            <MenuItem icon={<WrapText size={16} />} checked={wrap} onSelect={choose(toggleWrap)}>
+              Wrap lines
+            </MenuItem>
+          )}
+          {file?.mime === 'application/pdf' && (
+            <MenuItem
+              icon={<ExternalLink size={16} />}
+              onSelect={choose(() => void window.open(inlineUrl, '_blank', 'noopener'))}
+            >
+              Open in new tab
+            </MenuItem>
+          )}
+          <MenuItem icon={<Download size={16} />} href={downloadUrl} onSelect={() => setMenu(null)}>
+            Download
+          </MenuItem>
+        </Menu>
+      )}
 
       {dialog === 'conflict' && (
         <ConfirmDialog
-          title="File changed on disk"
+          title="This file changed on disk"
           message={
             <p>
-              {conflictMsg || 'This file was modified after you opened it.'} Overwrite replaces it with your version.
-              Reload discards your edits and loads the version on disk.
+              {name} was changed or removed after you started editing. Overwrite it with your version, or reload
+              to drop your edits and see the version on disk.
             </p>
           }
           confirmLabel="Overwrite"
@@ -511,7 +527,8 @@ export const FileViewer = React.memo(function FileViewer({
             label: 'Reload',
             onClick: () => {
               setDialog(null);
-              void load().then(() => setEditing(true));
+              edit(null);
+              void load();
             },
           }}
           onConfirm={() => void save(true)}
@@ -520,12 +537,17 @@ export const FileViewer = React.memo(function FileViewer({
       )}
       {dialog === 'discard' && (
         <ConfirmDialog
-          title="Discard unsaved changes?"
-          message={<p>Your edits to {name} have not been saved.</p>}
+          title="Discard your edits?"
+          message={<p>Your changes to {name} have not been saved.</p>}
           confirmLabel="Discard"
           cancelLabel="Keep editing"
           danger
-          onConfirm={() => doExit(pendingExit.current)}
+          onConfirm={() => {
+            setDialog(null);
+            edit(null);
+            // Pick up the version on disk if it moved on in the meantime.
+            if (changedOnDisk) void load();
+          }}
           onCancel={() => setDialog(null)}
         />
       )}

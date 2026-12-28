@@ -19,7 +19,7 @@ function statusText(i: UploadItem): string {
     case 'uploading':
       return i.retrying ? `Connection problem, retrying (${i.retrying}/4)...` : `${formatBytes(i.sent)} of ${formatBytes(i.size)}`;
     case 'done':
-      return `Uploaded - ${formatBytes(i.size)}`;
+      return `Uploaded, ${formatBytes(i.size)}`;
     case 'error':
       return i.error ?? 'Failed';
     case 'conflict':
@@ -35,6 +35,7 @@ export function UploadQueue({ items, onCancel, onRetry, onDismiss, onResolve, on
   const [collapsed, setCollapsed] = useState(false);
   if (items.length === 0) return null;
   const activeCount = items.filter((i) => ['queued', 'uploading', 'conflict'].includes(i.status)).length;
+  const waiting = items.filter((i) => i.status === 'conflict').length;
   const finished = items.length - activeCount;
   const totalSize = items.reduce((n, i) => n + i.size, 0) || 1;
   const totalSent = items.reduce((n, i) => n + (i.status === 'done' ? i.size : i.sent), 0);
@@ -44,9 +45,13 @@ export function UploadQueue({ items, onCancel, onRetry, onDismiss, onResolve, on
       <header className="fm-uploads-head">
         <UploadCloud size={16} aria-hidden />
         <span className="fm-uploads-title">
-          {activeCount > 0 ? `Uploading ${activeCount} file${activeCount === 1 ? '' : 's'}` : 'Uploads finished'}
+          {waiting > 0 && waiting === activeCount
+            ? `${waiting} file${waiting === 1 ? ' needs' : 's need'} your choice`
+            : activeCount > 0
+              ? `Uploading ${activeCount} file${activeCount === 1 ? '' : 's'}`
+              : 'Uploads finished'}
         </span>
-        {activeCount > 0 && <span className="fm-uploads-pct">{Math.round((totalSent / totalSize) * 100)}%</span>}
+        {activeCount > waiting && <span className="fm-uploads-pct">{Math.round((totalSent / totalSize) * 100)}%</span>}
         {finished > 0 && (
           <button type="button" className="btn btn-ghost xs fm-uploads-clear" onClick={onClear}>
             Clear
@@ -97,7 +102,7 @@ export function UploadQueue({ items, onCancel, onRetry, onDismiss, onResolve, on
                   </div>
                 )}
                 {i.status === 'conflict' && (
-                  <div className="fm-upload-conflict">
+                  <div className="fm-upload-choices">
                     <button type="button" className="btn btn-danger xs" onClick={() => onResolve(i.id, 'overwrite')}>
                       Overwrite
                     </button>

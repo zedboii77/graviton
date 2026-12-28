@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ArrowUp,
   AtSign,
-  Brain,
   Check,
   ChevronDown,
   Clock,
@@ -841,9 +840,16 @@ export const Composer = memo(function Composer({
                 ? perm.title && perm.title !== 'Permission required'
                   ? perm.title
                   : 'Question from agent'
-                : perm.title && perm.title !== 'Permission required'
-                  ? perm.title
-                  : 'Permission required';
+                : perm.command
+                  ? 'Run this command?'
+                  : perm.title && perm.title !== 'Permission required'
+                    ? perm.title
+                    : 'Permission required';
+              // Skip agy's stock sentence when the heading and command already say it.
+              const description =
+                perm.command && /wants to run a command$/i.test(perm.description)
+                  ? ''
+                  : perm.description;
               return (
                 <div
                   key={perm.id}
@@ -861,7 +867,7 @@ export const Composer = memo(function Composer({
                         {perm.isUserInput ? (
                           <span className="oc-badge">Question</span>
                         ) : (
-                          <span className="oc-badge">{perm.toolName}</span>
+                          !perm.command && <span className="oc-badge">{perm.toolName}</span>
                         )}
                         {perm.autoReview && (
                           <span
@@ -875,7 +881,7 @@ export const Composer = memo(function Composer({
                           </span>
                         )}
                       </div>
-                      <div className="permission-card-desc">{perm.description}</div>
+                      {description && <div className="permission-card-desc">{description}</div>}
                       {perm.filePath && (
                         <div className="permission-filepath" title={perm.filePath}>
                           <FileTypeIcon path={perm.filePath} size={12.5} />
@@ -920,7 +926,7 @@ export const Composer = memo(function Composer({
                           key={opt.optionId}
                           type="button"
                           title={opt.warning}
-                          className={`btn ${isPrimary ? 'btn-primary' : isReject ? 'btn-danger' : 'btn-ghost'}`}
+                          className={`btn ${isPrimary ? 'btn-ink' : isReject ? 'btn-ghost is-reject' : 'btn-ghost'}`}
                           onClick={() => onResolvePermission(perm.id, opt.optionId)}
                         >
                           {opt.warning && <AlertTriangle size={12} />}
@@ -1435,7 +1441,9 @@ export const Composer = memo(function Composer({
                   ? followUpMode === 'steer'
                     ? 'Steer mid-turn (delivered at next step)…'
                     : 'Queue a follow-up…'
-                  : 'Ask anything…  @ files  / commands'
+                  : session?.turns.length
+                    ? 'Reply to continue'
+                    : 'Describe a task. Type @ for files or / for commands.'
               }
               value={draft}
               onChange={(e) => {
@@ -1446,41 +1454,6 @@ export const Composer = memo(function Composer({
               onKeyDown={handleKeyDown}
             />
 
-            {(isRunning || hasPayload) && (
-              <div className="composer-input-actions">
-                {isRunning && (
-                  <button
-                    type="button"
-                    id="stop-turn-btn"
-                    className="oc-action-disc stop"
-                    onClick={onCancel}
-                    title="Stop"
-                    aria-label="Stop current turn"
-                  >
-                    <Square size={12} fill="currentColor" />
-                  </button>
-                )}
-
-                {hasPayload && (
-                  <button
-                    type="button"
-                    id="send-prompt-btn"
-                    className="oc-action-disc"
-                    onClick={dispatchSubmit}
-                    title={
-                      isRunning
-                        ? followUpMode === 'steer'
-                          ? 'Steer now (Enter)'
-                          : 'Queue (Enter)'
-                        : 'Send (Enter)'
-                    }
-                    aria-label="Send prompt"
-                  >
-                    <ArrowUp size={16} strokeWidth={2} />
-                  </button>
-                )}
-              </div>
-            )}
           </div>
 
           <div className="composer-controls">
@@ -1513,7 +1486,8 @@ export const Composer = memo(function Composer({
                   setOptionsOpen(false);
                 }}
               >
-                <ModeIcon mode={currentMode} size={16} />
+                <ModeIcon mode={currentMode} size={15} />
+                <span className="mode-trigger-label">{currentModeMeta.label}</span>
               </button>
 
               <button
@@ -1603,8 +1577,40 @@ export const Composer = memo(function Composer({
                     setOptionsOpen(false);
                   }}
                 >
-                  <Brain size={15} strokeWidth={1.75} aria-hidden="true" />
                   <span className="effort-trigger-label">{activeEffortLabel}</span>
+                </button>
+              )}
+
+              {isRunning && (
+                <button
+                  type="button"
+                  id="stop-turn-btn"
+                  className="oc-action-disc stop"
+                  onClick={onCancel}
+                  title="Stop"
+                  aria-label="Stop current turn"
+                >
+                  <Square size={12} fill="currentColor" />
+                </button>
+              )}
+
+              {(!isRunning || hasPayload) && (
+                <button
+                  type="button"
+                  id="send-prompt-btn"
+                  className="oc-action-disc"
+                  disabled={!hasPayload}
+                  onClick={dispatchSubmit}
+                  title={
+                    isRunning
+                      ? followUpMode === 'steer'
+                        ? 'Steer now (Enter)'
+                        : 'Queue (Enter)'
+                      : 'Send (Enter)'
+                  }
+                  aria-label="Send prompt"
+                >
+                  <ArrowUp size={18} strokeWidth={2} />
                 </button>
               )}
             </div>
@@ -1622,6 +1628,7 @@ export const Composer = memo(function Composer({
       ns !== null &&
       ps.id === ns.id &&
       ps.status === ns.status &&
+      Boolean(ps.turns.length) === Boolean(ns.turns.length) &&
       ps.mode === ns.mode &&
       ps.model === ns.model &&
       ps.effort === ns.effort &&

@@ -1,5 +1,5 @@
 import { memo, useMemo } from 'react';
-import { AlertTriangle, ChevronRight, Loader2, Minimize2, Network, RotateCcw, Settings } from 'lucide-react';
+import { Loader2, Minimize2, RotateCcw, TriangleAlert } from 'lucide-react';
 import {
   DEFAULT_AUTO_COMPACTION_SETTINGS,
   computeCacheHitRate,
@@ -9,6 +9,7 @@ import {
   findModelDescriptor,
   type AntigravityAuthMethod,
   type ExecutionMode,
+  type MessageTurn,
   type ModelDescriptor,
   type RuntimeStatus,
   type Session,
@@ -25,6 +26,14 @@ const MODE_LABELS: Record<ExecutionMode, string> = {
   turbo: 'Turbo (unrestricted)',
 };
 
+const EFFORT_LABELS: Record<Session['effort'], string> = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra high',
+  max: 'Maximum',
+};
+
 const AUTH_LABELS: Record<AntigravityAuthMethod, string> = {
   'oauth-personal': 'Google account',
   'oauth-business': 'Gemini Enterprise',
@@ -38,13 +47,43 @@ export interface ContextInspectorProps {
   runtime: RuntimeStatus | null;
   models: ModelDescriptor[];
   onToggleUiGuidance: (enabled: boolean) => void;
-  onCompactNow?: () => void;
-  onChangeAutoCompaction?: (mode: SessionAutoCompactionOverride) => void;
-  onResetCompactionBreaker?: () => void;
-  onOpenSettings: () => void;
-  /** Jump to the Swarm Board side panel, optionally focused on one worker. */
-  onOpenSwarmBoard?: (workerId?: string) => void;
+  onCompactNow: () => void;
+  onChangeAutoCompaction: (mode: SessionAutoCompactionOverride) => void;
+  onResetCompactionBreaker: () => void;
+  /** Open the Swarm section, optionally focused on one worker. */
+  onOpenSwarmBoard: (workerId?: string) => void;
 }
+
+const CHARS_PER_TOKEN = 4;
+
+/** Rough tokens written by each side since the last compaction, which replaced everything before it. */
+function estimateWritten(turns: MessageTurn[]) {
+  const start = turns.map((t) => Boolean(t.compaction && t.status === 'done')).lastIndexOf(true);
+  let you = 0;
+  let replies = 0;
+  let tools = 0;
+  for (const t of turns.slice(Math.max(0, start))) {
+    if (t.role === 'user') you += t.content.length;
+    else replies += t.content.length + (t.thinking?.length ?? 0);
+    for (const c of t.toolCalls) tools += (c.output?.length ?? 0) + (c.diff?.length ?? 0);
+  }
+  return { you: you / CHARS_PER_TOKEN, replies: replies / CHARS_PER_TOKEN, tools: tools / CHARS_PER_TOKEN };
+}
+
+/** Split the tokens in use. What the visible text does not explain is instructions, tools and files. */
+function splitContext(used: number, written: ReturnType<typeof estimateWritten>) {
+  const known = written.you + written.replies + written.tools;
+  const scale = known > used ? used / known : 1;
+  return [
+    { id: 'tools', label: 'Tool results', tokens: written.tools * scale },
+    { id: 'replies', label: 'Replies and reasoning', tokens: written.replies * scale },
+    { id: 'you', label: 'Your messages', tokens: written.you * scale },
+    { id: 'system', label: 'Instructions, tools and the rest', tokens: Math.max(0, used - known) },
+  ];
+}
+
+const count = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const percent = (n: number) => (n > 0 && n < 1 ? '<1%' : `${Math.round(n)}%`);
 
 export const ContextInspector = memo(function ContextInspector({
   session,
@@ -54,253 +93,189 @@ export const ContextInspector = memo(function ContextInspector({
   onCompactNow,
   onChangeAutoCompaction,
   onResetCompactionBreaker,
-  onOpenSettings,
   onOpenSwarmBoard,
 }: ContextInspectorProps) {
-  const turnMetrics = useMemo(() => {
+  const history = useMemo(() => {
     const turns = session?.turns ?? [];
-    let completedCompactionsCount = 0;
-    let lastCompaction: (typeof turns)[number]['compaction'];
-    let hasCompletedUserTurn = false;
-    let userChars = 0;
-    let assistantChars = 0;
-    let toolChars = 0;
-    let lastAssistant: (typeof turns)[number] | undefined;
-    let liveTurn: (typeof turns)[number] | undefined;
-    const allSubagents: (typeof turns)[number]['subagents'] = [];
-
-    for (let i = 0; i < turns.length; i += 1) {
-      const t = turns[i]!;
-      if (t.compaction && t.status === 'done') {
-        completedCompactionsCount += 1;
-        lastCompaction = t.compaction;
-      }
-      if (t.role === 'user') {
-        if (t.status === 'done') hasCompletedUserTurn = true;
-        userChars += t.content.length;
-      } else if (t.role === 'assistant') {
-        assistantChars += t.content.length + (t.thinking?.length ?? 0);
-        lastAssistant = t;
-        if (t.status === 'streaming') liveTurn = t;
-      }
-      for (const tc of t.toolCalls) {
-        toolChars += (tc.output?.length ?? 0) + (tc.diff?.length ?? 0) + 120;
-      }
-      if (t.subagents.length > 0) {
-        allSubagents.push(...t.subagents);
-      }
-    }
-
+    const compactions = turns.filter((t) => t.compaction && t.status === 'done');
+    const replies = turns.filter((t) => t.role === 'assistant');
     return {
-      completedCompactionsCount,
-      lastCompaction,
-      hasCompletedUserTurn,
-      userChars,
-      assistantChars,
-      toolChars,
-      lastAssistant,
-      liveTurn,
-      allSubagents,
+      written: estimateWritten(turns),
+      compactions: compactions.length,
+      lastCompaction: compactions.at(-1)?.compaction,
+      hasExchange: turns.some((t) => t.role === 'user' && t.status === 'done'),
+      streaming: replies.filter((t) => t.status === 'streaming').at(-1),
+      lastDone: replies.filter((t) => t.status !== 'streaming').at(-1),
+      subagents: turns.flatMap((t) => t.subagents),
     };
   }, [session?.turns]);
 
   if (!session) {
     return (
-      <div className="inspector-body">
-        <div className="inspector-empty">Open a session to see its usage and details.</div>
+      <div className="ctx">
+        <p className="ctx-empty">Open a session to see its context.</p>
       </div>
     );
   }
 
-  const modelMeta = findModelDescriptor(models, session.model);
-  const {
-    used: ctxUsed,
-    size: ctxWindow,
-    estimated: ctxEstimated,
-  } = estimateSessionContextUsage(session, modelMeta?.contextWindow ?? 1_000_000);
-  // Live totals = settled cumulative usage + the in-flight turn's streamed usage.
+  const model = findModelDescriptor(models, session.model);
+  const context = estimateSessionContextUsage(session, model?.contextWindow ?? 1_000_000);
   const usage = effectiveSessionUsage(session);
   const isCompacting = session.status === 'compacting';
-  const isLive =
-    session.status === 'running' ||
-    session.status === 'compacting' ||
-    session.status === 'waiting_permission';
-  const pct = Math.min(100, (ctxUsed / ctxWindow) * 100);
-  const compactSettings = runtime?.autoCompaction ?? DEFAULT_AUTO_COMPACTION_SETTINGS;
-  const compactBudget = computeEffectiveCompactionBudget({
-    contextWindow: ctxWindow,
-    settings: compactSettings,
-    isOpenAiModel: modelMeta?.provider === 'openai-compatible',
+  const isBusy = isCompacting || session.status === 'running' || session.status === 'waiting_permission';
+  const parts = splitContext(context.used, history.written);
+  const full = Math.min(100, Math.max(0, (context.used / context.size) * 100));
+
+  const settings = runtime?.autoCompaction ?? DEFAULT_AUTO_COMPACTION_SETTINGS;
+  const { effectiveThresholdPercent: threshold } = computeEffectiveCompactionBudget({
+    contextWindow: context.size,
+    settings,
+    isOpenAiModel: model?.provider === 'openai-compatible',
     sessionThresholdPercent: session.autoCompactionThresholdPercent,
   });
-  const sessionCompactOverride: SessionAutoCompactionOverride = session.autoCompaction ?? 'inherit';
-  const autoCompactActive =
-    sessionCompactOverride === 'on' ||
-    (sessionCompactOverride === 'inherit' && compactSettings.enabled);
-  const {
-    lastCompaction,
-    hasCompletedUserTurn,
-    userChars,
-    assistantChars,
-    toolChars,
-    lastAssistant,
-    allSubagents,
-  } = turnMetrics;
-  const completedCompactions = { length: turnMetrics.completedCompactionsCount };
-  const canCompactNow = Boolean(onCompactNow) && !isLive && hasCompletedUserTurn;
-  const totalInputTokens = usage.inputTokens + usage.cacheReadTokens;
+  const override = session.autoCompaction ?? 'inherit';
+  const autoCompacts = override === 'on' || (override === 'inherit' && settings.enabled);
+
   const cacheHit = computeCacheHitRate(usage.inputTokens, usage.cacheReadTokens) * 100;
+  const { lastCompaction, streaming, lastDone, subagents } = history;
+  const freed =
+    lastCompaction?.beforeTokens && lastCompaction.afterTokens !== undefined
+      ? Math.round((1 - lastCompaction.afterTokens / lastCompaction.beforeTokens) * 100)
+      : 0;
+  const compactNote = isCompacting
+    ? 'Summarizing the conversation so far.'
+    : isBusy
+      ? 'You can compact once this turn finishes.'
+      : !history.hasExchange
+        ? 'There is nothing to compact yet.'
+        : history.compactions > 0
+          ? `Compacted ${count(history.compactions, 'time')}${freed > 0 ? `. The last one freed ${freed}%.` : '.'}`
+          : 'Compacting replaces older messages with a summary to free up space.';
 
-  const systemBase = Math.max(400, Math.round((userChars + assistantChars + toolChars) * 0.22));
-  const totalWeight = Math.max(1, userChars + assistantChars + toolChars + systemBase);
-  const segUser = Math.round((userChars / totalWeight) * 100);
-  const segAssistant = Math.round((assistantChars / totalWeight) * 100);
-  const segTools = Math.round((toolChars / totalWeight) * 100);
-  const segSystem = Math.max(0, 100 - segUser - segAssistant - segTools);
+  const doneTokens = lastDone?.usage ? lastDone.usage.outputTokens + lastDone.usage.thinkingTokens : 0;
+  const lastReply = lastDone && [
+    lastDone.durationSeconds !== undefined && `Last reply took ${formatDuration(lastDone.durationSeconds)}`,
+    doneTokens > 0 &&
+      (lastDone.durationSeconds ?? 0) > 0.1 &&
+      `${Math.round(doneTokens / lastDone.durationSeconds!)} tokens a second`,
+    lastDone.toolCalls.length > 0 && count(lastDone.toolCalls.length, 'tool call'),
+  ];
 
-  const lastTokPerSec =
-    lastAssistant?.usage && lastAssistant.durationSeconds && lastAssistant.durationSeconds > 0.1
-      ? Math.round(
-          (lastAssistant.usage.outputTokens + lastAssistant.usage.thinkingTokens) /
-            lastAssistant.durationSeconds,
-        )
-      : undefined;
-  const liveTurn = isLive ? turnMetrics.liveTurn : undefined;
-  const liveTurnTokens = liveTurn?.usage
-    ? liveTurn.usage.outputTokens + liveTurn.usage.thinkingTokens
-    : undefined;
-
-  const authMethod: AntigravityAuthMethod = runtime?.authMethod ?? 'oauth-personal';
-  const isOpenAiModel = modelMeta?.provider === 'openai-compatible';
-  const signInLabel =
-    runtime && !runtime.agyInstalled
-      ? 'Not installed'
-      : isOpenAiModel
-        ? `OpenAI-compatible (${modelMeta?.providerName || 'bridge'})`
-        : AUTH_LABELS[authMethod];
-  const lastTurnBits: string[] = [];
-  if (lastAssistant) {
-    if (lastTokPerSec !== undefined) lastTurnBits.push(`~${lastTokPerSec} tok/s`);
-    lastTurnBits.push(formatDuration(lastAssistant.durationSeconds));
-    const n = lastAssistant.toolCalls.length;
-    lastTurnBits.push(`${n} tool call${n === 1 ? '' : 's'}`);
-  }
-  const liveBits: string[] = [];
-  if (liveTurn) {
-    if (liveTurnTokens !== undefined) liveBits.push(`${formatTokens(liveTurnTokens)} tokens`);
-    const n = liveTurn.toolCalls.length;
-    liveBits.push(`${n} tool call${n === 1 ? '' : 's'}`);
-  }
+  const facts: Array<[string, string | undefined]> = [
+    ['Model', model?.label ?? session.model],
+    ['Effort', EFFORT_LABELS[session.effort]],
+    ['Mode', MODE_LABELS[session.mode] ?? session.mode],
+    ['Folder', session.cwd],
+    ['Plan', runtime?.accountTier],
+    [
+      'Sign-in',
+      model?.provider === 'openai-compatible'
+        ? `OpenAI-compatible${model.providerName ? ` (${model.providerName})` : ''}`
+        : runtime?.agyInstalled
+          ? AUTH_LABELS[runtime.authMethod ?? 'oauth-personal']
+          : undefined,
+    ],
+    ['agy', runtime ? (runtime.agyInstalled ? (runtime.agyVersion?.replace(/^agy\s+/, '') ?? 'Installed') : 'Not installed') : undefined],
+  ];
 
   return (
-    <div className="inspector-body ci">
-      <section className="ci-card" aria-label="Token usage">
-        <div className="ci-usage-top">
-          <span className="ci-usage-num">
-            {formatTokens(ctxUsed)}
-            <span className="ci-usage-limit"> / {formatTokens(ctxWindow)}</span>
-          </span>
-          <span className="ci-usage-pct">
-            {isLive && <span className="ci-live-dot" aria-hidden="true" />}
-            {pct.toFixed(pct < 10 ? 1 : 0)}% used
-          </span>
-        </div>
-        <div className="progress-track ci-track" title="Context window used">
-          <div
-            className={`progress-fill ${pct >= compactBudget.effectiveThresholdPercent ? 'warn' : ''} ${isLive ? 'live' : ''}`}
-            style={{ width: `${pct > 0 ? Math.max(1.5, pct) : 0}%` }}
-          />
-          {autoCompactActive && (
-            <span
-              className="ci-threshold-tick"
-              style={{ left: `${compactBudget.effectiveThresholdPercent}%` }}
-              title={`Auto-compact threshold: ${compactBudget.effectiveThresholdPercent}% (${formatTokens(compactBudget.thresholdTokens)})`}
-              aria-hidden="true"
-            />
+    <div className="ctx">
+      <section aria-label="Context window">
+        <p className="ctx-total">
+          <strong>{formatTokens(context.used)}</strong>
+          of {formatTokens(context.size)} tokens in context
+        </p>
+        <div
+          className="ctx-bar"
+          role="meter"
+          aria-label="Context window used"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(full)}
+        >
+          {context.used > 0 && (
+            <div className="ctx-fill" style={{ width: `${full}%` }}>
+              {/* Too short to tell colours apart below this */}
+              {full >= 8 &&
+                parts.map((p) => (
+                  <span key={p.id} className={`ctx-part is-${p.id}`} style={{ flexGrow: p.tokens }} />
+                ))}
+            </div>
           )}
+          {autoCompacts && <span className="ctx-mark" style={{ left: `${threshold}%` }} />}
         </div>
-        <div className="ci-quiet">
-          User {segUser}% · Assistant {segAssistant}% · Tools {segTools}% · System {segSystem}%
-          {ctxEstimated && isLive ? ' · estimated live' : ''}
+        <div className="ctx-scale">
+          <span className={autoCompacts && full >= threshold * 0.9 ? 'is-near' : ''}>{percent(full)} full</span>
+          <span>{autoCompacts ? `Compacts at ${threshold}%` : 'Automatic compaction is off'}</span>
         </div>
+      </section>
 
-        {(onCompactNow || onChangeAutoCompaction) && (
-          <div className="ci-compact-bar">
-            {onCompactNow && (
-              <button
-                type="button"
-                className="btn btn-ghost xs ci-compact-btn"
-                disabled={!canCompactNow}
-                onClick={onCompactNow}
-                title={
-                  isCompacting
-                    ? 'Compacting conversation…'
-                    : canCompactNow
-                      ? 'Summarize conversation into a checkpoint now'
-                      : 'Send at least one message and wait for idle to compact'
-                }
-              >
-                {isCompacting ? (
-                  <Loader2 size={12} className="spin" />
-                ) : (
-                  <Minimize2 size={12} />
-                )}
-                <span>{isCompacting ? 'Compacting…' : 'Compact now'}</span>
-              </button>
-            )}
-            {onChangeAutoCompaction && (
-              <select
-                className="field-select xs ci-compact-select"
-                aria-label="Session auto-compaction mode"
-                value={sessionCompactOverride}
-                onChange={(e) =>
-                  onChangeAutoCompaction(e.target.value as SessionAutoCompactionOverride)
-                }
-              >
-                <option value="inherit">
-                  Auto: {compactSettings.enabled ? `On (${compactBudget.effectiveThresholdPercent}%)` : 'Off'}
-                </option>
-                <option value="on">Auto: Always on ({compactBudget.effectiveThresholdPercent}%)</option>
-                <option value="off">Auto: Off for chat</option>
-              </select>
-            )}
-          </div>
-        )}
+      {context.used > 0 && (
+        <section>
+          <h3>
+            What fills it <small>Estimated from text length</small>
+          </h3>
+          <ul className="ctx-parts">
+            {parts.map((p) => (
+              <li key={p.id}>
+                <span className={`ctx-part is-${p.id}`} aria-hidden="true" />
+                <span>{p.label}</span>
+                <span>~{formatTokens(p.tokens)}</span>
+                <span>{percent((p.tokens / context.used) * 100)}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
-        {completedCompactions.length > 0 && (
-          <div className="ci-quiet ci-compact-history">
-            Compacted {completedCompactions.length}×
-            {lastCompaction?.beforeTokens &&
-            lastCompaction?.afterTokens !== undefined &&
-            lastCompaction.afterTokens < lastCompaction.beforeTokens
-              ? ` · last freed ${Math.max(1, Math.round(((lastCompaction.beforeTokens - lastCompaction.afterTokens) / lastCompaction.beforeTokens) * 100))}%`
-              : ''}
-          </div>
-        )}
-
+      <section>
+        <h3>Free up space</h3>
+        <div className="ctx-actions">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={isBusy || !history.hasExchange}
+            onClick={onCompactNow}
+          >
+            {isCompacting ? <Loader2 size={14} className="spin" /> : <Minimize2 size={14} />}
+            {isCompacting ? 'Compacting…' : 'Compact now'}
+          </button>
+          <label>
+            <select
+              className="field-select"
+              aria-label="Automatic compaction in this session"
+              value={override}
+              onChange={(e) => onChangeAutoCompaction(e.target.value as SessionAutoCompactionOverride)}
+            >
+              <option value="inherit">Automatic: default ({settings.enabled ? 'on' : 'off'})</option>
+              <option value="on">Automatic: on</option>
+              <option value="off">Automatic: off</option>
+            </select>
+          </label>
+        </div>
+        <p className="ctx-note">{compactNote}</p>
         {session.compactionPausedReason && (
-          <div className="ci-compact-breaker" role="alert">
-            <AlertTriangle size={13} className="ci-compact-breaker-ico" />
-            <div className="ci-compact-breaker-text">
-              <span>{session.compactionPausedReason}</span>
-              {onResetCompactionBreaker && (
-                <button
-                  type="button"
-                  className="btn btn-ghost xs"
-                  onClick={onResetCompactionBreaker}
-                >
-                  <RotateCcw size={11} />
-                  <span>Resume auto-compact</span>
-                </button>
-              )}
+          <div className="ctx-alert" role="alert">
+            <TriangleAlert size={15} aria-hidden="true" />
+            <div>
+              <p>{session.compactionPausedReason}</p>
+              <button type="button" className="btn btn-ghost" onClick={onResetCompactionBreaker}>
+                <RotateCcw size={13} />
+                Resume automatic compaction
+              </button>
             </div>
           </div>
         )}
+      </section>
 
-        <dl className="ci-stats">
+      <section>
+        <h3>
+          Tokens used <small>Whole session</small>
+        </h3>
+        <dl className="ctx-stats">
           <div>
             <dt>Input</dt>
-            <dd>{formatTokens(totalInputTokens)}</dd>
+            <dd>{formatTokens(usage.inputTokens + usage.cacheReadTokens)}</dd>
           </div>
           <div>
             <dt>Output</dt>
@@ -310,140 +285,75 @@ export const ContextInspector = memo(function ContextInspector({
             <dt>Reasoning</dt>
             <dd>{formatTokens(usage.thinkingTokens)}</dd>
           </div>
-          <div>
-            <dt>Cache hit</dt>
-            <dd className={cacheHit >= 50 ? 'text-ok' : ''}>{cacheHit.toFixed(0)}%</dd>
+          <div title="Share of the input that was read from cache">
+            <dt>Cached</dt>
+            <dd>{percent(cacheHit)}</dd>
           </div>
         </dl>
-
-        {liveTurn && (
-          <div className="ci-quiet ci-lastturn ci-live">
-            <span className="ci-live-dot" aria-hidden="true" />
-            Running: {liveBits.join(' · ')}
-            {session.liveUsageEstimated ? ' (estimated)' : ''}
-          </div>
-        )}
-        {lastAssistant && (
-          <div className="ci-quiet ci-lastturn">Last turn: {lastTurnBits.join(' · ')}</div>
+        {isBusy && streaming ? (
+          <p className="ctx-live" role="status">
+            <span className={`session-ball is-${session.status}`} aria-hidden="true" />
+            {session.status === 'waiting_permission' ? 'Waiting for your approval' : 'Working'}
+            {streaming.toolCalls.length > 0 && `, ${count(streaming.toolCalls.length, 'tool call')} so far`}
+          </p>
+        ) : (
+          lastReply && <p className="ctx-note">{lastReply.filter(Boolean).join(', ')}</p>
         )}
       </section>
 
-      <section className="ci-section">
-        <h3 className="ci-heading">Goals</h3>
-        <p className="ci-hint">
-          For long tasks, send <code>/goal &lt;objective&gt;</code> and agy keeps working on it natively.
-        </p>
-      </section>
-
-      {allSubagents.length > 0 && (
-        <section className="ci-section">
-          <h3 className="ci-heading">
-            Subagents <span className="ci-count">{allSubagents.length}</span>
-            {onOpenSwarmBoard && (
-              <button
-                type="button"
-                className="ci-link"
-                style={{ margin: 0, marginLeft: 'auto', padding: '2px 6px', fontSize: 11.5 }}
-                title="Open the Swarm Board"
-                onClick={() => onOpenSwarmBoard()}
-              >
-                <Network size={11} />
-                <span>Open Swarm Board</span>
-              </button>
-            )}
+      {subagents.length > 0 && (
+        <section>
+          <h3>
+            Subagents <small>{subagents.length}</small>
           </h3>
-          <ul className="ci-list">
-            {allSubagents.map((sa) => {
-              const clickable = Boolean(onOpenSwarmBoard);
-              const body = (
-                <>
-                  <div className="ci-row-title">
-                    {sa.role}
-                    {sa.model && (
-                      <span className="ci-mono-sub">
-                        {' '}
-                        <ModelIcon
-                          model={sa.model}
-                          provider={sa.modelProvider === 'google' ? 'google' : sa.providerName}
-                          size={11}
-                        />{' '}
-                        {sa.model}
-                      </span>
-                    )}
-                    {clickable && (
-                      <Network
-                        size={11}
-                        style={{ marginLeft: 4, opacity: 0.55, verticalAlign: '-1px' }}
-                        aria-hidden="true"
+          <ul className="ctx-agents">
+            {subagents.map((agent) => (
+              <li key={agent.id}>
+                <button type="button" title={`Open ${agent.role} in Swarm`} onClick={() => onOpenSwarmBoard(agent.id)}>
+                  <span
+                    className={`session-ball is-${agent.status === 'done' ? 'idle' : agent.status}`}
+                    role="img"
+                    aria-label={agent.status}
+                  />
+                  <span>{agent.role}</span>
+                  {agent.model && (
+                    <small>
+                      <ModelIcon
+                        model={agent.model}
+                        provider={agent.modelProvider === 'google' ? 'google' : agent.providerName}
+                        size={12}
                       />
-                    )}
-                  </div>
-                  {sa.summary && <div className="ci-row-help">{sa.summary}</div>}
-                </>
-              );
-              return (
-                <li key={sa.id} className="ci-list-item">
-                  <span className={`status-dot status-${sa.status === 'done' ? 'idle' : sa.status}`} />
-                  {clickable ? (
-                    <button
-                      type="button"
-                      className="ci-list-main"
-                      style={{
-                        background: 'transparent',
-                        border: 'none',
-                        padding: 0,
-                        margin: 0,
-                        font: 'inherit',
-                        color: 'inherit',
-                        textAlign: 'left',
-                        cursor: 'pointer',
-                      }}
-                      title={`Open ${sa.role} in Swarm Board`}
-                      onClick={() => onOpenSwarmBoard?.(sa.id)}
-                    >
-                      {body}
-                    </button>
-                  ) : (
-                    <div className="ci-list-main">{body}</div>
+                      {agent.model}
+                    </small>
                   )}
-                </li>
-              );
-            })}
+                  {agent.summary && <p>{agent.summary}</p>}
+                </button>
+              </li>
+            ))}
           </ul>
         </section>
       )}
 
-      <details className="ci-details">
-        <summary>
-          <ChevronRight size={14} className="ci-chev" aria-hidden="true" />
-          <span>Details</span>
-        </summary>
-        <dl className="ci-kv">
-          <div>
-            <dt>Mode</dt>
-            <dd>{MODE_LABELS[session.mode] ?? session.mode}</dd>
-          </div>
-          {runtime?.accountTier && (
-            <div>
-              <dt>Plan</dt>
-              <dd>{runtime.accountTier}</dd>
-            </div>
+      <section>
+        <h3>This session</h3>
+        <dl className="ctx-facts">
+          {facts.map(
+            ([label, value]) =>
+              value && (
+                <div key={label} style={{ display: 'contents' }}>
+                  <dt>{label}</dt>
+                  <dd>{value}</dd>
+                </div>
+              ),
           )}
-          <div>
-            <dt>agy version</dt>
-            <dd>{runtime?.agyInstalled ? (runtime.agyVersion ?? 'installed') : 'not installed'}</dd>
-          </div>
-          <div>
-            <dt>Sign-in</dt>
-            <dd>{signInLabel}</dd>
-          </div>
         </dl>
-        <label className="ci-row">
-          <span className="ci-row-text">
-            <span className="ci-row-title">Visual reports</span>
-            <span className="ci-row-help">
-              Let replies include charts and tables. Applies when agy next starts for this session.
-            </span>
+      </section>
+
+      <section>
+        <label className="ctx-switch">
+          <span>
+            Visual reports
+            <span>Let replies include charts and tables. Applies the next time agy starts for this session.</span>
           </span>
           <input
             type="checkbox"
@@ -452,12 +362,10 @@ export const ContextInspector = memo(function ContextInspector({
             onChange={(e) => onToggleUiGuidance(e.target.checked)}
           />
         </label>
-      </details>
-
-      <button type="button" className="ci-link" onClick={onOpenSettings}>
-        <Settings size={14} />
-        <span>Open settings</span>
-      </button>
+        <p className="ctx-note">
+          For long tasks, send <code>/goal</code> followed by what you want, and agy keeps working towards it.
+        </p>
+      </section>
     </div>
   );
 });
