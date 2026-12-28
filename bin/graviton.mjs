@@ -2,7 +2,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -121,5 +121,5 @@ if (!fs.existsSync(serverEntry)) {
   process.exit(1);
 }
 
-const { startServer } = await import(serverEntry);
+const { startServer } = await import(pathToFileURL(serverEntry).href);
 await startServer();
