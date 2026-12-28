@@ -4,6 +4,10 @@ import type {
   AntigravityAuthMethod,
   AntigravityCliSettings,
   AutoCompactionSettings,
+  ClaudeAccountSummary,
+  ClaudeProviderStatus,
+  ClaudeSignInMethod,
+  ClaudeSignInStatus,
   ClientEvent,
   DirectoryBrowseResult,
   ElicitationAnswerPayload,
@@ -408,6 +412,42 @@ export const api = {
     }>(`/api/agy/profiles/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+
+  // Claude, through the Claude CLI on the server
+  saveClaude: (patch: { enabled?: boolean; binaryPath?: string; customModels?: string[]; fastMode?: boolean }) =>
+    request<ClaudeProviderStatus>('/api/claude', { method: 'POST', body: JSON.stringify(patch) }),
+  getClaude: () => request<ClaudeProviderStatus>('/api/claude'),
+  installClaude: () => request<ClaudeProviderStatus>('/api/claude/install', { method: 'POST', body: '{}' }),
+  cancelClaudeInstall: () => request<ClaudeProviderStatus>('/api/claude/install/cancel', { method: 'POST', body: '{}' }),
+  refreshClaude: () => request<ClaudeProviderStatus>('/api/claude/refresh', { method: 'POST', body: '{}' }),
+  createClaudeAccount: (name: string) =>
+    request<{ account: ClaudeAccountSummary; status: ClaudeProviderStatus }>('/api/claude/accounts', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  renameClaudeAccount: (id: string, name: string) =>
+    request<ClaudeProviderStatus>(`/api/claude/accounts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  removeClaudeAccount: (id: string) =>
+    request<ClaudeProviderStatus>(`/api/claude/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  activateClaudeAccount: (id: string) =>
+    request<ClaudeProviderStatus>(`/api/claude/accounts/${encodeURIComponent(id)}/activate`, { method: 'POST', body: '{}' }),
+  signOutClaudeAccount: (id: string) =>
+    request<ClaudeProviderStatus>(`/api/claude/accounts/${encodeURIComponent(id)}/signout`, { method: 'POST', body: '{}' }),
+  /** `null` removes the variable. */
+  setClaudeEnv: (id: string, name: string, value: string | null) =>
+    request<ClaudeProviderStatus>(`/api/claude/accounts/${encodeURIComponent(id)}/env`, {
+      method: 'POST',
+      body: JSON.stringify({ name, value }),
+    }),
+  claudeSignInStatus: () => request<ClaudeSignInStatus>('/api/claude/signin/status'),
+  claudeSignInStart: (accountId: string, method: ClaudeSignInMethod) =>
+    request<ClaudeSignInStatus>('/api/claude/signin/start', { method: 'POST', body: JSON.stringify({ accountId, method }) }),
+  claudeSignInSubmit: (code: string) =>
+    request<ClaudeSignInStatus>('/api/claude/signin/submit', { method: 'POST', body: JSON.stringify({ code }) }),
+  claudeSignInCancel: () => request<ClaudeSignInStatus>('/api/claude/signin/cancel', { method: 'POST', body: '{}' }),
 
   googleSignInStatus: () => request<GoogleSignInStatus>('/api/agy/signin/status'),
   googleSignInStart: (profileId?: string) =>

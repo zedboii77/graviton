@@ -151,8 +151,8 @@ export interface ModelDescriptor {
   id: string;
   label: string;
   family: 'Gemini 4' | 'Orchestrator' | 'Gemini 3' | 'Claude' | 'OpenAI' | 'Custom';
-  /** Which backend serves this model (`'antigravity'` primary account or `'openai-compatible'` bridge). */
-  provider?: 'antigravity' | 'openai-compatible';
+  /** Which backend serves this model (primary account, OpenAI-compatible bridge, or the local Claude CLI). */
+  provider?: 'antigravity' | 'openai-compatible' | 'claude';
   /** Human-readable provider label (e.g. "OpenRouter", "cpa.zcoding.my.id"). */
   providerName?: string;
   /** Raw upstream model ID sent to an OpenAI-compatible provider when `id` is namespaced (`openai:<id>`). */
@@ -784,7 +784,7 @@ export interface MessageTurn {
 
 export type SessionStatus = 'idle' | 'running' | 'compacting' | 'waiting_permission' | 'error';
 
-export type SessionBackend = 'primary' | 'openai-compatible';
+export type SessionBackend = 'primary' | 'openai-compatible' | 'claude';
 
 export interface Session {
   id: string;
@@ -924,6 +924,8 @@ export interface RuntimeStatus {
   gcpLocation?: string;
   /** Non-secret OpenAI-compatible provider settings when using the localhost Gemini→OpenAI bridge. */
   openaiProvider?: OpenAiProviderPublicConfig;
+  /** Claude provider, driven through the Claude CLI installed on the server. */
+  claudeProvider?: ClaudeProviderStatus;
   /** Custom-provider subagent bridge (/cswarm) settings. */
   subagentBridge?: SubagentBridgeConfig;
   /** Global Graviton auto-compaction settings. */
@@ -1344,6 +1346,73 @@ export interface GoogleSignInStatus {
   error?: string;
   startedAt?: number;
   /** Milliseconds until the flow times out, when active. */
+  expiresInMs?: number;
+}
+
+export type ClaudeSignInMethod = 'claudeai' | 'console' | 'sso';
+
+/** One Claude sign-in. Each has its own `CLAUDE_CONFIG_DIR`; Claude keeps the credentials there itself. */
+export interface ClaudeAccountSummary {
+  id: string;
+  name: string;
+  /** The server user's own Claude setup (`~/.claude`), shared with Claude in the terminal. */
+  isDefault: boolean;
+  active: boolean;
+  configDir: string;
+  /** Names of the environment variables set for this account. Values never leave the server. */
+  envNames: string[];
+  createdAt: number;
+}
+
+export interface ClaudeProviderStatus {
+  enabled: boolean;
+  /** True when Claude can take a prompt: enabled, installed, recent enough and signed in. */
+  ready: boolean;
+  installed: boolean;
+  checking: boolean;
+  /** Configured command or path; empty means `claude` from PATH. */
+  binaryPath: string;
+  resolvedPath?: string;
+  version?: string;
+  minVersion: string;
+  versionOk: boolean;
+  signedIn: boolean;
+  /** What pays for the models, e.g. "Claude Team" or "API key". */
+  authLabel?: string;
+  /** Account email reported by the CLI, so the right account can be recognised. */
+  email?: string;
+  /** Why Claude cannot be used right now. */
+  issue?: string;
+  accounts: ClaudeAccountSummary[];
+  activeAccountId: string;
+  /** Extra model IDs offered besides the ones the CLI lists. */
+  customModels: string[];
+  /** Ask for fast mode on models that support it. Uses limits faster or costs more. */
+  fastMode: boolean;
+  modelCount: number;
+  /** Command that installs the CLI on the server's platform. */
+  installCommand: string;
+  /** The installation Graviton runs itself when the CLI is missing or too old. */
+  install: ClaudeInstallStatus;
+  checkedAt?: number;
+}
+
+export interface ClaudeInstallStatus {
+  phase: 'idle' | 'downloading' | 'installing' | 'success' | 'error' | 'canceled';
+  version?: string;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  error?: string;
+}
+
+/** State of `claude auth login` running on the server. */
+export interface ClaudeSignInStatus {
+  phase: GoogleSignInPhase;
+  accountId?: string;
+  method?: ClaudeSignInMethod;
+  authorizationUrl?: string;
+  error?: string;
+  startedAt?: number;
   expiresInMs?: number;
 }
 

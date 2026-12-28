@@ -12,7 +12,8 @@ export const RuntimeNotice = memo(function RuntimeNotice({
   onOpenSettings: () => void;
 }) {
   const [dismissed, setDismissed] = useState(false);
-  if (!runtime || runtime.agyInstalled || dismissed) return null;
+  // Claude works without agy, so then nothing is missing.
+  if (!runtime || runtime.agyInstalled || runtime.claudeProvider?.ready || dismissed) return null;
 
   return (
     <div className="runtime-notice-wrap">

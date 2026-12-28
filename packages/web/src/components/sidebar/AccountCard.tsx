@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Keyboard, LogOut, Moon, Settings, SlidersHorizontal, Sun } from 'lucide-react';
-import type {
-  AccountQuotaSnapshot,
-  RuntimeStatus,
-  SystemResourcesSnapshot,
+import {
+  isClaudeModelId,
+  type AccountQuotaSnapshot,
+  type ClaudeProviderStatus,
+  type RuntimeStatus,
+  type SystemResourcesSnapshot,
 } from '@graviton/shared';
 import antigravityIcon from '../../assets/antigravity.svg';
 import { formatBytePair } from '../../lib/format';
 import { Logo } from '../Logo';
+import { ModelIcon } from '../ModelIcon';
 import { activeQuotaGroup, QuotaDetails, QuotaStrip } from './Quota';
 
 export interface AccountCardProps {
@@ -50,6 +53,15 @@ function resourceRows(r: SystemResourcesSnapshot) {
         ]
       : []),
   ].map((row) => ({ ...row, pct: Math.round(row.pct) }));
+}
+
+function claudeState(claude?: ClaudeProviderStatus): { tone: string; text: string } {
+  if (claude?.ready) return { tone: 'online', text: claude.authLabel ?? 'Connected' };
+  if (claude?.checking) return { tone: 'warn', text: 'Checking…' };
+  if (!claude?.enabled) return { tone: 'warn', text: 'Turned off' };
+  if (!claude.installed) return { tone: 'warn', text: 'Claude CLI not found' };
+  if (!claude.versionOk) return { tone: 'warn', text: 'Claude CLI needs an update' };
+  return { tone: 'warn', text: claude.signedIn ? 'Not available' : 'Not signed in' };
 }
 
 export function AccountCard({
@@ -102,14 +114,26 @@ export function AccountCard({
   const personal = runtime?.authMethod === 'oauth-personal';
   // Every other sign-in method runs on Antigravity itself.
   const customProvider = runtime?.authMethod === 'openai-compatible';
-  const name = personal && profile ? profile.name : 'Account';
   const agyMissing = Boolean(runtime && !runtime.agyInstalled);
+  // The card shows whose account the open session runs on.
+  const claude = runtime?.claudeProvider;
+  const onClaude = isClaudeModelId(activeModelId) || (agyMissing && Boolean(claude?.ready));
+  const claudeAccount = claude?.accounts.find((a) => a.active);
+  const name = onClaude
+    ? claudeAccount && !claudeAccount.isDefault
+      ? claudeAccount.name
+      : 'Claude'
+    : personal && profile
+      ? profile.name
+      : 'Account';
   const status = !wsConnected
     ? { tone: 'offline', text: 'Disconnected, retrying' }
-    : agyMissing
-      ? { tone: 'warn', text: 'agy not found' }
-      : { tone: 'online', text: quota?.accountTier || 'agy connected' };
-  const group = showQuota && wsConnected && !agyMissing ? activeQuotaGroup(quota, activeModelId) : undefined;
+    : onClaude
+      ? claudeState(claude)
+      : agyMissing
+        ? { tone: 'warn', text: 'agy not found' }
+        : { tone: 'online', text: quota?.accountTier || 'agy connected' };
+  const group = showQuota && wsConnected && (!agyMissing || onClaude) ? activeQuotaGroup(quota, activeModelId, onClaude) : undefined;
   const rows = showResources && resources && wsConnected ? resourceRows(resources) : [];
 
   return (
@@ -182,7 +206,13 @@ export function AccountCard({
           onClick={() => (open ? close() : setOpen(true))}
         >
           <span className="account-avatar" aria-hidden="true">
-            {customProvider ? <Logo size={22} /> : <img src={antigravityIcon} alt="" />}
+            {onClaude ? (
+              <ModelIcon family="Claude" size={22} />
+            ) : customProvider ? (
+              <Logo size={22} />
+            ) : (
+              <img src={antigravityIcon} alt="" />
+            )}
             <span className={`conn-dot ${status.tone}`} />
           </span>
           {!compact && (

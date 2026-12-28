@@ -114,7 +114,7 @@ npm run dev
 
 ## Providers & Sign-In
 
-Configure your provider in **Settings → Custom provider**:
+Set up Google under **Settings → Account**, Claude under **Settings → Claude**, and everything else under **Settings → Custom provider**:
 
 | Provider | How It Connects | Credential Storage |
 | --- | --- | --- |
@@ -122,6 +122,7 @@ Configure your provider in **Settings → Custom provider**:
 | **Gemini Enterprise** | Uses your configured GCP project & location with server-side CLI authentication. | Managed by `agy` / `gcloud` |
 | **Gemini API Key** | Direct API key authentication passed only to the `agy acp` subprocess environment. | **Server memory only** (never written to disk) |
 | **Agent Platform (Vertex AI)** | Authenticates via API key or GCP project + location. | **Server memory only** (API key) or GCP metadata |
+| **Claude** | Runs the Claude CLI on the server (`2.1.327+`, installed for you if missing) through the Claude Agent SDK. Works with a Claude plan, Anthropic Console, SSO, an API key, Bedrock/Vertex or a gateway. Off until you turn it on. | Sign-ins are stored by the Claude CLI itself. Environment variables you add (such as an API key) go to `provider-credentials.json` (`0600`) and are never sent to the browser |
 | **OpenAI-Compatible / Custom** | Works with OpenRouter, OpenAI, DeepSeek, Ollama, LM Studio, vLLM, etc. via a localhost-only (`127.0.0.1`) Gemini↔OpenAI bridge with ephemeral port & per-process token—preserving 100% of `agy`'s native tools, diffs, subagents, skills, and MCP servers. | **Server memory only** (never exposed to `agy` or written to disk) |
 
 <details>
@@ -131,6 +132,19 @@ Configure your provider in **Settings → Custom provider**:
 - **Isolated profiles:** Runs with `GEMINI_HOME` pointed at `<data-dir>/agy-profile` (default `~/.graviton/agy-profile`), separate from your terminal or IDE session. Global skills and rules from `~/.gemini` (`config/skills`, `antigravity-cli/skills`, `AGENTS.md`, `GEMINI.md`) are symlinked automatically on a best-effort basis.
 - **Scrubbed subprocess environment:** Ambient `GEMINI_API_KEY`, `GOOGLE_API_KEY`, GCP variables, `GEMINI_HOME`, and `BROWSER` are stripped before spawning `agy`, then only the selected provider's variables are injected.
 - **Manual profile switching:** Named secondary Google profiles (`~/.graviton/agy-profiles/<id>`) never share or copy tokens, never auto-rotate on quota errors, and are never polled in the background. For automatic overage fallback on a single account, toggle **Keep going on AI credits** (`useG1Credits`) in **Settings → Permissions and tools**.
+
+</details>
+
+<details>
+<summary><strong>How Graviton runs Claude</strong></summary>
+
+- **Installing:** Turning Claude on looks for the CLI on `PATH` and in the usual install folders (native installer, npm, pnpm, Bun, Volta, nvm, Homebrew, WinGet and others). If there is none, Graviton downloads the official build from Anthropic (about 330 MB), checks its SHA-256 and runs its own `claude install`, just as Anthropic’s install script does. Nothing is downloaded at startup, or when you set the location yourself.
+- **Your CLI, your account:** Graviton starts the unmodified `claude` CLI and never reads or stores its tokens. Signing in runs `claude auth login` on the server: you sign in on Anthropic's page and paste back the one-time code, which goes straight to the CLI.
+- **Several accounts:** *This computer* is the sign-in `claude` already uses in a terminal (signing out there signs out both). Accounts you add get their own `CLAUDE_CONFIG_DIR` under `~/.graviton/claude-accounts/<id>`. Graviton never switches accounts by itself.
+- **Sessions:** Streaming, diffs, approvals, questions, plan mode, subagents, steering, background commands, images, `/compact`, skills, slash commands, forks and MCP servers work as they do in Claude, next to Graviton's own SSH, secrets and swarm tools. Switching a session between Claude and another provider carries the conversation over as a recap.
+- **Modes:** *Ask*, *Accept edits*, *Auto*, *Plan* and *Turbo* map to Claude's own permission modes. "Allow for this session" is never written to your settings files.
+- **Trust:** Claude loads a project's own `.claude` settings, hooks and `.mcp.json`, which can run commands. Only open projects you trust.
+- **Install size:** the SDK's bundled copies of the CLI (over 300 MB per platform) are replaced by an empty package through `overrides` in `package.json`.
 
 </details>
 
@@ -147,6 +161,7 @@ All options can be passed via CLI flags or environment variables:
 | `--dir <path>` | `GRAVITON_CWD` | Current working directory | Default workspace directory |
 | `--data-dir <path>` | `GRAVITON_DATA_DIR` | `~/.graviton` | Sessions, notes, and isolated `agy` profiles |
 | `--agy-bin <path>` | `GRAVITON_AGY_BIN` | `agy` | Path or command name of the `agy` binary |
+| `--claude-bin <path>` | `GRAVITON_CLAUDE_BIN` | `claude` | Path or command name of the Claude CLI (a location set in Settings wins) |
 | `--ui-password <secret>` | `GRAVITON_PASSWORD` | *(none)* | Optional password gate for remote WebUI access |
 | `--ui-password-file <path>` | `GRAVITON_PASSWORD_FILE` | *(none)* | Read the WebUI password from a file instead of env/CLI |
 | *(env only)* | `GRAVITON_TRUST_PROXY` | `false` | Set `1` behind a reverse proxy to trust `X-Forwarded-*` headers |

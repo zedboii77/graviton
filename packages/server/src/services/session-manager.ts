@@ -10,6 +10,7 @@ import {
   computeEffectiveCompactionBudget,
   emptyTokenUsage,
   estimateSessionContextUsage,
+  isClaudeModelId,
   isOpenAiModelId,
   type AutoCompactionSettings,
   type CompactionStrategy,
@@ -41,7 +42,7 @@ import {
   type ToolCallItem,
   type WorkspaceStats,
 } from '@graviton/shared';
-import type { CliDriver } from '../drivers/types.js';
+import type { CliDriver, DriverCallbacks } from '../drivers/types.js';
 import {
   buildAutoCompactionPrompt,
   buildSyntheticHandoffSummary,
@@ -1423,6 +1424,11 @@ export class SessionManager {
       const prevModel = session.model;
       session.model = patch.model;
       sessionPatch.model = session.model;
+      if (session.availableCommands?.length && this.resolveModelBackend(prevModel) !== this.resolveModelBackend(patch.model)) {
+        // Another agent has other commands; it announces them when it starts.
+        session.availableCommands = [];
+        sessionPatch.availableCommands = [];
+      }
       if (patch.model !== prevModel && session.contextUsage) {
         const nextWindow = this.options?.getModelContextWindow?.(patch.model);
         if (nextWindow && nextWindow > 0) {
@@ -2114,6 +2120,7 @@ export class SessionManager {
   }
 
   private resolveModelBackend(modelId: string | undefined): SessionBackend {
+    if (isClaudeModelId(modelId)) return 'claude';
     return this.isSessionOpenAiModel(modelId) ? 'openai-compatible' : 'primary';
   }
 
@@ -3167,6 +3174,65 @@ export class SessionManager {
     return session;
   }
 
+  /**
+   * Shows a turn the agent started by itself, such as Claude picking up the result of a command it
+   * had left running. There is no user message; `attach` streams the turn into the callbacks.
+   * Returns false when the session cannot take one now.
+   */
+  startBackgroundTurn(sessionId: string, attach: (callbacks: DriverCallbacks) => Promise<void>): boolean {
+    const session = this.hydrateSession(sessionId);
+    if (!session || (session.status !== 'idle' && session.status !== 'error')) return false;
+    const priorTurns = [...session.turns];
+    const assistantTurn: MessageTurn = {
+      id: randomUUID(),
+      role: 'assistant',
+      content: '',
+      thinking: '',
+      toolCalls: [],
+      subagents: [],
+      model: session.model,
+      effort: session.effort,
+      mode: session.mode,
+      status: 'streaming',
+      createdAt: Date.now(),
+    };
+    session.turns.push(assistantTurn);
+    session.status = 'running';
+    session.updatedAt = Date.now();
+    this.syncSessionSummary(session);
+    this.scheduleSave(session.id);
+    this.broadcast({
+      type: 'turn:added',
+      sessionId: session.id,
+      turns: [toCompactTurn(assistantTurn, session.id)],
+      status: session.status,
+      numTurns: session.numTurns,
+      updatedAt: session.updatedAt,
+    });
+    this.activeTurnBySession.set(session.id, assistantTurn.id);
+    const driver: CliDriver = {
+      ...this.getDriver(),
+      sendPrompt: (_config, _prompt, _attachments, callbacks) => attach(callbacks),
+    };
+    const turnPromise = this.executeTurn(session, assistantTurn.id, assistantTurn, '', undefined, undefined, undefined, driver, {
+      priorTurns,
+      hasPriorHistory: false,
+      targetBackend: this.resolveExistingConversationBackend(session, priorTurns) ?? this.resolveModelBackend(session.model),
+      isProviderSwitch: false,
+      handoffReason: 'session_resume_fallback',
+      incomingTokens: 0,
+    }).finally(() => {
+      if (this.activeTurnPromiseBySession.get(session.id) === turnPromise) {
+        this.activeTurnPromiseBySession.delete(session.id);
+      }
+      if (this.activeTurnBySession.get(session.id) === assistantTurn.id) {
+        this.activeTurnBySession.delete(session.id);
+      }
+    });
+    this.activeTurnPromiseBySession.set(session.id, turnPromise);
+    return true;
+  }
+
   private async executeTurn(
     session: Session,
     userTurnId: string,
@@ -3838,7 +3904,7 @@ export class SessionManager {
             if (!triggeredAutoCompact) {
               this.drainQueuedPrompts(session);
             }
-          } else if (isCurrentActiveTurn && result.status === 'error' && !isCompactCommand) {
+          } else if (isCurrentActiveTurn && result.status === 'error' && !isCompactCommand && prompt) {
             const overflow =
               result.errorKind === 'context_overflow'
                 ? {

@@ -1,0 +1,6 @@
+{
+  "name": "@graviton/claude-native-stub",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Stands in for the ~330 MB per-platform Claude binaries of @anthropic-ai/claude-agent-sdk. Graviton always runs the Claude CLI installed on the machine."
+}

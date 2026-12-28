@@ -17,6 +17,7 @@ import type { UiPreferences } from '../../lib/ui-prefs';
 
 export type SettingsTab =
   | 'account'
+  | 'claude'
   | 'providers'
   | 'cli'
   | 'compaction'
@@ -103,6 +104,7 @@ export interface SettingsModalProps {
 
 export const SETTINGS_TAB_LABELS: Record<SettingsTab, string> = {
   account: 'Account',
+  claude: 'Claude',
   providers: 'Custom provider',
   cli: 'Permissions and tools',
   compaction: 'Long sessions',

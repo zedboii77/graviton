@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Bot, Cpu, FolderOpen, Layers2, Palette, Search, Settings2, ShieldCheck, UserRound, X } from 'lucide-react';
+import { ArrowLeft, Asterisk, Bot, Cpu, FolderOpen, Layers2, Palette, Search, Settings2, ShieldCheck, UserRound, X } from 'lucide-react';
 import type {
   AntigravityCliSettings,
   OpenAiProviderPublicConfig,
@@ -26,6 +26,7 @@ import {
   type CompactionDraftState,
 } from './AutoCompactionSettingsCard';
 import { AccountTab } from './settings/AccountTab';
+import { ClaudeTab } from './settings/ClaudeTab';
 import { CliToolsTab, EMPTY_CLI_TOOLS_UI_STATE, isCliToolsUiPending, type CliToolsUiState } from './settings/CliToolsTab';
 import { WorkspacesTab } from './settings/WorkspacesTab';
 import { AppearanceTab } from './settings/AppearanceTab';
@@ -45,6 +46,7 @@ export type { SettingsTab, OpenAiProviderDraftPayload, SettingsModalProps };
 const NAV: Array<Array<[SettingsTab, typeof Bot]>> = [
   [
     ['account', UserRound],
+    ['claude', Asterisk],
     ['providers', Cpu],
   ],
   [
@@ -581,6 +583,7 @@ export function SettingsModal({
     onRuntimeChange?.(next);
   };
 
+  const claude = runtime?.claudeProvider;
   const accountNeedsAttention = Boolean(runtime?.authRequired || runtime?.authConfigIssue);
   const runtimeNeedsAttention = Boolean(
     runtime && (!runtime.agyInstalled || runtime.agyVersionWarning),
@@ -806,6 +809,7 @@ export function SettingsModal({
   const attention = (tab: SettingsTab): string | null => {
     if (dirtyTabs.includes(tab)) return 'Not saved yet';
     if (tab === 'account' && accountNeedsAttention) return 'Needs attention';
+    if (tab === 'claude' && claude?.enabled && !claude.ready && !claude.checking) return 'Needs attention';
     if (tab === 'runtime' && runtimeNeedsAttention) return 'Needs attention';
     if (tab === 'runtime' && updatesAvailableCount > 0) return 'Update available';
     return null;
@@ -984,6 +988,8 @@ export function SettingsModal({
                 onFeedback={setFeedback}
               />
             )}
+
+            {activeTab === 'claude' && claude && <ClaudeTab claude={claude} onFeedback={setFeedback} />}
 
             {activeTab === 'providers' && runtime && (
               <CustomProviderPanel

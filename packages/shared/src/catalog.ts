@@ -303,6 +303,22 @@ export function stripOpenAiModelPrefix(modelId: string): string {
     : modelId;
 }
 
+/** Namespace prefix of models served by the Claude CLI, so they never collide with agy's own Claude models. */
+export const CLAUDE_MODEL_PREFIX = 'claude:';
+
+export function isClaudeModelId(modelId?: string): boolean {
+  return Boolean(modelId && modelId.startsWith(CLAUDE_MODEL_PREFIX));
+}
+
+export function toClaudeModelId(rawId: string): string {
+  const clean = rawId.trim();
+  return !clean || clean.startsWith(CLAUDE_MODEL_PREFIX) ? clean : `${CLAUDE_MODEL_PREFIX}${clean}`;
+}
+
+export function stripClaudeModelPrefix(modelId: string): string {
+  return modelId.startsWith(CLAUDE_MODEL_PREFIX) ? modelId.slice(CLAUDE_MODEL_PREFIX.length) : modelId;
+}
+
 /** Splits a legacy or variant model ID (e.g. `gemini-4-neon-medium`) into its base ID and effort. */
 export function splitModelEffortSuffix(
   modelId: string,
@@ -324,6 +340,9 @@ export function findModelDescriptor(
   const exact = models.find((m) => m.id === modelId);
   if (exact) return exact;
 
+  // Claude IDs are exact: an unknown one must never fall back to another provider's model.
+  if (isClaudeModelId(modelId)) return undefined;
+
   if (isOpenAiModelId(modelId)) {
     const raw = stripOpenAiModelPrefix(modelId);
     return models.find(
@@ -333,7 +352,7 @@ export function findModelDescriptor(
     );
   }
 
-  const primaryModels = models.filter((m) => m.provider !== 'openai-compatible');
+  const primaryModels = models.filter((m) => m.provider !== 'openai-compatible' && m.provider !== 'claude');
   const { baseId } = splitModelEffortSuffix(modelId);
   if (baseId !== modelId) {
     const byBase = primaryModels.find((m) => m.id === baseId);

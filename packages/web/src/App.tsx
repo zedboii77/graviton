@@ -3536,6 +3536,19 @@ export function App() {
       .catch(() => {});
   }, [runtime, activeSession, reconcileSessionFromServer]);
 
+  // The quota panel lists the limits of the Claude account in use, so follow changes to it.
+  const claudeStatus = runtime?.claudeProvider;
+  const claudeAccountKey = claudeStatus && !claudeStatus.checking
+    ? `${claudeStatus.ready}:${claudeStatus.activeAccountId}:${claudeStatus.authLabel ?? ''}`
+    : null;
+  const seenClaudeAccountRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (claudeAccountKey === null) return;
+    const seen = seenClaudeAccountRef.current;
+    seenClaudeAccountRef.current = claudeAccountKey;
+    if (seen !== null && seen !== claudeAccountKey) void refreshQuota(false, { silent: true });
+  }, [claudeAccountKey, refreshQuota]);
+
   // Memoized UI callbacks & derived props
   const models = useMemo(
     () => (runtime?.availableModels?.length ? runtime.availableModels : DEFAULT_MODELS),

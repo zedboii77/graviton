@@ -27,6 +27,15 @@ const ENTRIES: SettingEntry[] = [
      Google accounts | profile switch sign out logout rename add second account`,
   ),
   ...list(
+    'claude',
+    `Use Claude | anthropic opus sonnet haiku fable provider enable
+     Claude accounts | sign in login oauth subscription pro max team console sso sign out
+     Environment variables | anthropic api key base url token gateway bedrock vertex
+     Fast mode | speed quick
+     Extra models | custom model id
+     Location of claude | binary path executable cli install download update`,
+  ),
+  ...list(
     'providers',
     `Service | openrouter openai deepseek ollama lm studio preset local
      Server address | base url endpoint host

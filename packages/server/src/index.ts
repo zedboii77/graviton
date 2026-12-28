@@ -8,11 +8,13 @@ import { gzip } from 'node:zlib';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   findModelDescriptor,
+  isClaudeModelId,
   isOpenAiModelId,
   sanitizeAutoCompactionSettings,
   type AntigravityAuthMethod,
   type AntigravityCliSettings,
   type AutoCompactionSettings,
+  type ClaudeSignInMethod,
   type ClientEvent,
   type ElicitationAnswerPayload,
   type ExecutionMode,
@@ -47,6 +49,18 @@ import {
   writeAgySettings,
   type ServerConfig,
 } from './config.js';
+import { ClaudeDriver } from './drivers/claude-driver.js';
+import { createRoutingDriver } from './drivers/routing-driver.js';
+import {
+  ClaudeProviderService,
+  loadClaudeSdk,
+  sanitizeClaudeSecrets,
+  sanitizeClaudeSettings,
+  type ClaudeAccountSecrets,
+  type PersistedClaudeSettings,
+} from './services/claude-provider.js';
+import { ClaudeProviderError } from './services/claude-signin.js';
+import { SERVER_VERSION } from './version.js';
 import { AcpCliDriver, runAcpLogout } from './drivers/acp-driver.js';
 import type { CliDriver } from './drivers/types.js';
 import {
@@ -340,6 +354,7 @@ interface PersistedRuntimeSettings {
   gcpLocation?: string;
   openaiProvider?: PersistedOpenAiSettings;
   subagentBridge?: SubagentBridgeConfig;
+  claudeProvider?: PersistedClaudeSettings;
   /** Persisted Graviton auto-compaction preferences. */
   autoCompaction?: Partial<AutoCompactionSettings>;
   /** Live ACP-observed model context windows keyed by scope (`<authMethod>:<profileId>`) then canonical model ID. */
@@ -415,6 +430,7 @@ async function loadRuntimeSettings(dataDir: string): Promise<PersistedRuntimeSet
       unknown
     >;
     const out: PersistedRuntimeSettings = {};
+    out.claudeProvider = sanitizeClaudeSettings(parsed.claudeProvider);
     if (typeof parsed.authMethod === 'string' && VALID_AUTH_METHODS.has(parsed.authMethod as AntigravityAuthMethod)) {
       out.authMethod = parsed.authMethod as AntigravityAuthMethod;
     }
@@ -513,11 +529,26 @@ async function loadRuntimeSettings(dataDir: string): Promise<PersistedRuntimeSet
   }
 }
 
+/** Scope in `observedContextWindows` for models served by the Claude CLI. */
+const CLAUDE_WINDOW_SCOPE = 'claude';
+
+function applyClaudeContextWindows(
+  models: ModelDescriptor[],
+  observed: Record<string, number> | undefined,
+): ModelDescriptor[] {
+  return models.map((m) => {
+    const size = observed?.[m.id];
+    return size ? { ...m, contextWindow: size, contextWindowSource: 'observed' as const } : m;
+  });
+}
+
 const PROVIDER_CREDENTIALS_FILENAME = 'provider-credentials.json';
 
 interface PersistedProviderCredentials {
   openaiApiKey?: string;
   webSearchApiKey?: string;
+  /** Environment variables of each Claude account. */
+  claudeEnv?: ClaudeAccountSecrets;
 }
 
 async function loadProviderCredentials(dataDir: string): Promise<PersistedProviderCredentials> {
@@ -531,6 +562,7 @@ async function loadProviderCredentials(dataDir: string): Promise<PersistedProvid
     if (typeof parsed.webSearchApiKey === 'string' && parsed.webSearchApiKey.trim()) {
       out.webSearchApiKey = parsed.webSearchApiKey.trim();
     }
+    out.claudeEnv = sanitizeClaudeSecrets(parsed.claudeEnv);
     return out;
   } catch {
     return {};
@@ -548,6 +580,9 @@ async function saveProviderCredentials(
   }
   if (creds.webSearchApiKey && creds.webSearchApiKey.trim()) {
     clean.webSearchApiKey = creds.webSearchApiKey.trim();
+  }
+  if (creds.claudeEnv && Object.keys(creds.claudeEnv).length > 0) {
+    clean.claudeEnv = creds.claudeEnv;
   }
   try {
     if (Object.keys(clean).length === 0) {
@@ -614,6 +649,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     const snapshot: PersistedProviderCredentials = {
       ...(openaiApiKey ? { openaiApiKey } : {}),
       ...(openaiWebSearchApiKey ? { webSearchApiKey: openaiWebSearchApiKey } : {}),
+      claudeEnv: claudeProvider.getSecrets(),
     };
     providerCredsPersistQueue = providerCredsPersistQueue.then(
       () => saveProviderCredentials(config.dataDir, snapshot),
@@ -621,6 +657,21 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     );
     return providerCredsPersistQueue;
   };
+  // Bound further down; Claude starts nothing before the server is ready.
+  let publishClaudeStatus: () => void = () => {};
+  let closeIdleClaudeSessions: () => Promise<void> = async () => {};
+  const claudeProvider = new ClaudeProviderService({
+    dataDir: config.dataDir,
+    userHome: config.userHome,
+    defaultBinary: config.claudeBin,
+    settings: persisted.claudeProvider,
+    secrets: persistedCreds.claudeEnv,
+    onChange: () => publishClaudeStatus(),
+    onPersist: async () => {
+      await Promise.all([persistRuntimeSettings(), persistProviderCredentials()]);
+    },
+    onSpawnConfigChanged: () => closeIdleClaudeSessions(),
+  });
   let updateSettings: UpdateSettings = {
     autoUpdateAgy: Boolean(persisted.updates?.autoUpdateAgy),
     autoUpdateGraviton: Boolean(persisted.updates?.autoUpdateGraviton),
@@ -706,7 +757,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       availableModels = buildOpenAiModelDescriptors(oaiCfg, { namespaceIds: false });
     } else {
       const primaryOnly = rt.availableModels
-        .filter((m) => m.provider !== 'openai-compatible')
+        .filter((m) => m.provider !== 'openai-compatible' && m.provider !== 'claude')
         .map((m) => (m.provider ? m : { ...m, provider: 'antigravity' as const }));
       const primaryWithObserved = applyObservedContextWindows(primaryOnly, observed);
       const coexistingOpenAi = isOpenAiProviderEnabled(oaiCfg)
@@ -714,6 +765,8 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         : [];
       availableModels = [...primaryWithObserved, ...coexistingOpenAi];
     }
+    const claudeModels = applyClaudeContextWindows(claudeProvider.getModels(), observedContextWindows[CLAUDE_WINDOW_SCOPE]);
+    availableModels = [...availableModels, ...claudeModels];
     const hasOpenAiMeta = Boolean(
       oaiCfg.baseUrl ||
         oaiCfg.model ||
@@ -727,6 +780,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       availableModels,
       ...(hasOpenAiMeta ? { openaiProvider: toPublicOpenAiConfig(oaiCfg) } : { openaiProvider: undefined }),
       subagentBridge: subagentBridgeConfig,
+      claudeProvider: claudeProvider.getStatus(),
       autoCompaction: autoCompactionSettings,
       activeProfileId: active.id,
       activeProfileName: active.name,
@@ -799,6 +853,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       ...(gcpLocation ? { gcpLocation } : {}),
       ...(Object.keys(openaiPersisted).length > 0 ? { openaiProvider: openaiPersisted } : {}),
       ...(hasSubagentConfig ? { subagentBridge: subagentBridgeConfig } : {}),
+      claudeProvider: claudeProvider.toPersisted(),
       autoCompaction: autoCompactionSettings,
       ...(hasObserved
         ? {
@@ -952,13 +1007,14 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   };
 
   const recordObservedContextWindow = (modelId: string, contextWindow: number): void => {
+    const isClaude = isClaudeModelId(modelId);
     // Never overwrite custom OpenAI-compatible model windows with agy's internal Gemini slot window.
-    if (authMethod === 'openai-compatible' || isOpenAiModelId(modelId)) return;
+    if (!isClaude && (authMethod === 'openai-compatible' || isOpenAiModelId(modelId))) return;
     if (!Number.isFinite(contextWindow) || contextWindow <= 0 || contextWindow > 100_000_000) return;
-    const key = canonicalModelContextKey(modelId);
+    const key = isClaude ? modelId : canonicalModelContextKey(modelId);
     if (!key) return;
     const normalized = Math.round(contextWindow);
-    const scope = currentContextWindowScope();
+    const scope = isClaude ? CLAUDE_WINDOW_SCOPE : currentContextWindowScope();
     const scoped = observedContextWindows[scope] ?? (observedContextWindows[scope] = {});
     const changedPersisted = scoped[key] !== normalized;
     if (!changedPersisted) return;
@@ -1026,10 +1082,36 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
 
   let sessionManagerRef: SessionManager | undefined;
   let driver!: CliDriver;
-  const getDriver = (): CliDriver => driver;
+  const claudeDriver = new ClaudeDriver({
+    getSpawnConfig: () => claudeProvider.getSpawnConfig(),
+    getModelInfo: (id) => claudeProvider.getModelInfo(id),
+    isFastMode: () => claudeProvider.fastMode,
+    getMcpServers: (sessionId, cwd) =>
+      builtinMcpHttp
+        .getSessionMcpSpecs(sessionId, cwd, {
+          includeSecrets: !isSubagentSlotId(sessionId),
+          includeSubagents: !isSubagentSlotId(sessionId) && subagentService.isAvailableForSession(sessionId),
+        })
+        // Claude has its own ripgrep search.
+        .filter((spec) => spec.name !== 'graviton-search'),
+    onSessionClosed: (sessionId) => {
+      secretService.cancelSession(sessionId);
+      builtinMcpHttp.unregisterSession(sessionId);
+    },
+    onBackgroundTurn: (sessionId, attach) => sessionManagerRef?.startBackgroundTurn(sessionId, attach) ?? false,
+    onAuthFailed: () => void claudeProvider.refresh(),
+    loadSdk: loadClaudeSdk,
+    clientApp: `graviton/${SERVER_VERSION}`,
+    isRoot: process.getuid?.() === 0,
+  });
+  closeIdleClaudeSessions = () => claudeDriver.closeIdleSessions();
+  const routingDriver = createRoutingDriver(() => driver, claudeDriver);
+  const getDriver = (): CliDriver => routingDriver;
 
   const getSubagentPrimaryModels = () => {
-    const primaryModels = runtime.availableModels.filter((m) => m.provider !== 'openai-compatible');
+    const primaryModels = runtime.availableModels.filter(
+      (m) => m.provider !== 'openai-compatible' && m.provider !== 'claude',
+    );
     const ready =
       authMethod !== 'openai-compatible' &&
       runtime.agyInstalled &&
@@ -1349,6 +1431,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   };
 
   const isOpenAiSessionModel = (modelId: string): boolean => {
+    if (isClaudeModelId(modelId)) return false;
     if (authMethod === 'openai-compatible' || isOpenAiModelId(modelId)) return true;
     if (!isOpenAiProviderEnabled(getOpenAiConfig())) return false;
     const primaryMatch = runtime.availableModels.some(
@@ -1453,11 +1536,13 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     | undefined;
 
   const syncTurboCliSettings = async (
-    session: { id: string; status: string },
+    session: { id: string; status: string; model: string },
     prevMode: ExecutionMode,
     nextMode: ExecutionMode,
   ): Promise<void> => {
     if (nextMode !== 'turbo' && prevMode !== 'turbo') return;
+    // Claude takes its mode per session; agy's settings file is none of its business.
+    if (isClaudeModelId(session.model)) return;
     try {
       const current = await readAgySettings(config, activeProfileDir());
       if (nextMode === 'turbo') {
@@ -1531,10 +1616,15 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   const terminalService = new TerminalService();
   const notesService = new NotesService(config.dataDir);
   const sessionManager = new SessionManager(config.dataDir, getDriver, broadcast, {
-    getDefaultModel: () => ({
-      model: runtime.defaultModelId ?? runtime.availableModels[0]?.id,
-      effort: runtime.defaultEffort ?? runtime.availableModels[0]?.defaultEffort,
-    }),
+    getDefaultModel: () => {
+      // Without agy, a working Claude is the better start than a model nobody can reach.
+      const claude = runtime.agyInstalled ? undefined : runtime.availableModels.find((m) => m.provider === 'claude');
+      if (claude) return { model: claude.id, effort: claude.defaultEffort };
+      return {
+        model: runtime.defaultModelId ?? runtime.availableModels[0]?.id,
+        effort: runtime.defaultEffort ?? runtime.availableModels[0]?.defaultEffort,
+      };
+    },
     getModelContextWindow: (modelId) => {
       const desc = findModelDescriptor(runtime.availableModels, modelId);
       if (desc?.contextWindow) return desc.contextWindow;
@@ -1552,7 +1642,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     getActiveSubagentSummary: (sessionId) => subagentService.getCompactWorkerSummary(sessionId),
     getWorkspaceNote: async (workspaceId) => (await notesService.getNote(workspaceId)).content,
     getSubagentGuidance: (session) => subagentService.getCoordinatorGuidance(session.id),
-    getSearchGuidance: () => getSearchToolGuidance(),
+    getSearchGuidance: (session) => (isClaudeModelId(session.model) ? undefined : getSearchToolGuidance()),
     getSshGuidance: () => sshHostService.formatHostsForSystemPrompt(),
     onModeChanged: async (session, prevMode, nextMode) => {
       await syncTurboCliSettings(session, prevMode, nextMode);
@@ -1630,6 +1720,67 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     const match = list.find((w) => w.path === cwd);
     return match?.id ?? null;
   };
+
+  /** `/api/claude*`. Answers with the resulting status, so the page never shows an old one. */
+  const handleClaudeRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    pathname: string,
+    method: string,
+    sendJson: (res: ServerResponse, status: number, payload: unknown) => Promise<void>,
+  ): Promise<void> => {
+    const route = `${method} ${pathname}`;
+    const body = method === 'GET' ? {} : await readJsonBody<Record<string, unknown>>(req);
+    const account = /^\/api\/claude\/accounts\/([^/]+)(?:\/(activate|env|signout))?$/.exec(pathname);
+    try {
+      if (route === 'POST /api/claude') {
+        await claudeProvider.update(body);
+      } else if (route === 'POST /api/claude/refresh') {
+        await claudeProvider.refresh();
+      } else if (route === 'POST /api/claude/install') {
+        claudeProvider.startInstall();
+      } else if (route === 'POST /api/claude/install/cancel') {
+        await claudeProvider.installer.cancel();
+      } else if (route === 'POST /api/claude/accounts') {
+        await sendJson(res, 201, { account: await claudeProvider.createAccount(body.name), status: claudeProvider.getStatus() });
+        return;
+      } else if (pathname.startsWith('/api/claude/signin/')) {
+        const { signIn } = claudeProvider;
+        const accountId = typeof body.accountId === 'string' ? body.accountId : claudeProvider.getStatus().activeAccountId;
+        const answer = {
+          'GET /api/claude/signin/status': () => signIn.status(),
+          'POST /api/claude/signin/start': () => signIn.start(accountId, body.method as ClaudeSignInMethod | undefined),
+          'POST /api/claude/signin/submit': () => signIn.submit(typeof body.code === 'string' ? body.code : ''),
+          'POST /api/claude/signin/cancel': () => signIn.cancel(),
+        }[route];
+        await sendJson(res, answer ? 200 : 404, answer ? await answer() : { error: 'Not found' });
+        return;
+      } else if (account) {
+        const id = decodeURIComponent(account[1]!);
+        const action = account[2];
+        if (method === 'POST' && action === 'activate') await claudeProvider.activateAccount(id);
+        else if (method === 'POST' && action === 'signout') await claudeProvider.signOut(id);
+        else if (method === 'POST' && action === 'env') await claudeProvider.setAccountEnv(id, body.name, body.value);
+        else if (method === 'PATCH' && !action) await claudeProvider.renameAccount(id, body.name);
+        else if (method === 'DELETE' && !action) await claudeProvider.removeAccount(id);
+        else throw new ClaudeProviderError('Not found', 404);
+      } else if (route !== 'GET /api/claude') {
+        throw new ClaudeProviderError('Not found', 404);
+      }
+      await sendJson(res, 200, claudeProvider.getStatus());
+    } catch (err) {
+      if (!(err instanceof ClaudeProviderError)) throw err;
+      await sendJson(res, err.statusCode, { error: err.message });
+    }
+  };
+
+  publishClaudeStatus = () => {
+    runtime = attachProfileMeta(runtime);
+    runtime.serverPort = actualPortRef.value ?? runtime.serverPort;
+    broadcast({ type: 'connected', runtime });
+  };
+  // Turned off, this only looks whether the CLI exists. It never holds up the server's start.
+  void claudeProvider.refresh();
 
   const authService = new WebUiAuthService(config.uiPassword, {
     trustProxy: config.trustProxy,
@@ -1758,7 +1909,23 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
 
         if (pathname === '/api/runtime/quota' && method === 'GET') {
           const forceRefresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
-          sendJson(res, 200, await quotaService.getQuota(forceRefresh));
+          const [agyQuota, claudeQuota] = await Promise.all([
+            quotaService.getQuota(forceRefresh),
+            claudeProvider.getQuota(forceRefresh),
+          ]);
+          sendJson(
+            res,
+            200,
+            claudeQuota
+              ? { ...agyQuota, available: true, groups: [...(agyQuota.available ? agyQuota.groups : []), claudeQuota] }
+              : agyQuota,
+          );
+          return;
+        }
+
+        // ---- Claude (through the Claude CLI on this machine) ----
+        if (pathname === '/api/claude' || pathname.startsWith('/api/claude/')) {
+          await handleClaudeRequest(req, res, pathname, method, sendJson);
           return;
         }
 
@@ -3925,6 +4092,8 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       await sshBridge.close();
       terminalService.dispose();
       await googleSignIn.dispose();
+      await claudeProvider.dispose();
+      await claudeDriver.dispose();
       await driver.dispose();
       await openaiBridge.close();
       await sessionManager.flush();
