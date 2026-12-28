@@ -1,31 +1,19 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  Bot,
-  Check,
-  Cpu,
-  FolderOpen,
-  Minimize2,
-  Palette,
-  Search,
-  ShieldCheck,
-  SlidersHorizontal,
-  Terminal,
-  X,
-} from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, Bot, Cpu, FolderOpen, Layers2, Palette, Search, Settings2, ShieldCheck, UserRound, X } from 'lucide-react';
 import type {
   AntigravityCliSettings,
   OpenAiProviderPublicConfig,
   OpenAiSystemPromptConfig,
-  SubagentBridgeConfig,
   TelemetryStatus,
   UpdatesStatus,
 } from '@graviton/shared';
 import { api } from '../lib/api';
+import { ConfirmDialog } from './files/ConfirmDialog';
 import { mergeDiscoveredCatalog } from './OpenAiModelManager';
 import {
   CustomProviderPanel,
   buildOpenAiDraftFromSaved,
+  isSameServer,
   serializeOpenAiDraftSnapshot,
   serializeSavedOpenAiSnapshot,
   type CustomProviderSubTab,
@@ -41,82 +29,34 @@ import { AccountTab } from './settings/AccountTab';
 import { CliToolsTab, EMPTY_CLI_TOOLS_UI_STATE, isCliToolsUiPending, type CliToolsUiState } from './settings/CliToolsTab';
 import { WorkspacesTab } from './settings/WorkspacesTab';
 import { AppearanceTab } from './settings/AppearanceTab';
-import { RuntimeTab } from './settings/RuntimeTab';
+import { bareVersion, RuntimeTab } from './settings/RuntimeTab';
+import { rebaseSettings } from './settings/rebase-settings';
+import { searchSettings, type SettingEntry } from './settings/settings-search';
 import {
   SETTINGS_TAB_LABELS,
   type OpenAiProviderDraftPayload,
   type SettingsFeedback,
   type SettingsModalProps,
-  type SettingsNavGroupMeta,
   type SettingsTab,
 } from './settings/types';
 
 export type { SettingsTab, OpenAiProviderDraftPayload, SettingsModalProps };
 
-const NAV_GROUPS: SettingsNavGroupMeta[] = [
-  {
-    heading: 'Providers & Auth',
-    items: [
-      {
-        id: 'account',
-        label: 'Account',
-        icon: <ShieldCheck size={15} strokeWidth={1.8} />,
-        keywords: 'google oauth sign in login logout profile fallback gemini api key vertex gcp enterprise',
-      },
-      {
-        id: 'providers',
-        label: 'Custom Provider',
-        icon: <Cpu size={15} strokeWidth={1.8} />,
-        keywords: 'openai openrouter deepseek ollama lm studio base url model catalog web search tavily brave serper exa searxng system prompt reasoning',
-      },
-    ],
-  },
-  {
-    heading: 'Agent & Workspace',
-    items: [
-      {
-        id: 'cli',
-        label: 'Agent & Tools',
-        icon: <SlidersHorizontal size={15} strokeWidth={1.8} />,
-        keywords: 'permissions tool approval turbo sandbox strict agent mode verbosity non-workspace credits allow deny rules mcp servers json',
-      },
-      {
-        id: 'compaction',
-        label: 'Auto-Compaction',
-        icon: <Minimize2 size={15} strokeWidth={1.8} />,
-        keywords: 'context window summary checkpoint threshold overflow recovery retry reserve headroom ceiling tokens instructions',
-      },
-      {
-        id: 'subagents',
-        label: 'Subagents',
-        icon: <Bot size={15} strokeWidth={1.8} />,
-        keywords: 'cswarm parallel workers presets coder researcher reviewer worktree concurrency timeout cleanup',
-      },
-      {
-        id: 'workspaces',
-        label: 'Workspaces',
-        icon: <FolderOpen size={15} strokeWidth={1.8} />,
-        keywords: 'project folder directory path browse register remove',
-      },
-    ],
-  },
-  {
-    heading: 'Preferences & System',
-    items: [
-      {
-        id: 'customization',
-        label: 'Appearance',
-        icon: <Palette size={15} strokeWidth={1.8} />,
-        keywords: 'theme dark light palette color syntax editor font size chat width density sidebar top bar tabs quota resources timestamps playful status activity reasoning',
-      },
-      {
-        id: 'runtime',
-        label: 'CLI & Runtime',
-        icon: <Terminal size={15} strokeWidth={1.8} />,
-        keywords: 'agy binary path version acp update auto-update graviton telemetry privacy stats install command login command profile directory',
-      },
-    ],
-  },
+const NAV: Array<Array<[SettingsTab, typeof Bot]>> = [
+  [
+    ['account', UserRound],
+    ['providers', Cpu],
+  ],
+  [
+    ['cli', ShieldCheck],
+    ['compaction', Layers2],
+    ['subagents', Bot],
+    ['workspaces', FolderOpen],
+  ],
+  [
+    ['customization', Palette],
+    ['runtime', Settings2],
+  ],
 ];
 
 const FOCUSABLE_SELECTOR =
@@ -168,11 +108,17 @@ export function SettingsModal({
   onResetUiPrefs,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'account');
-  const [navSearch, setNavSearch] = useState('');
+  const [query, setQuery] = useState('');
+  /** On a phone the list of pages and a page take turns. */
+  const [listShown, setListShown] = useState(true);
+  /** Setting to scroll to and point out, after choosing it in the search. */
+  const [target, setTarget] = useState<SettingEntry | null>(null);
+  const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [confirmingClose, setConfirmingClose] = useState(false);
 
   const modalRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
   const prevFocusedRef = useRef<HTMLElement | null>(null);
 
   // Shared feedback banner pinned above the scroll body so it is always visible.
@@ -219,7 +165,6 @@ export function SettingsModal({
   );
   const [signInPanelOpen, setSignInPanelOpen] = useState(false);
   const [signInFlowActive, setSignInFlowActive] = useState(false);
-  const [renamingProfileId, setRenamingProfileId] = useState<string | null>(null);
 
   // Custom OpenAI-compatible provider state
   const effectiveOpenAi = openaiProvider ?? runtime?.openaiProvider;
@@ -279,14 +224,14 @@ export function SettingsModal({
 
   const dirtyTabs = useMemo(() => {
     const list: SettingsTab[] = [];
-    if (gcpDirty) list.push('account');
+    if (gcpDirty || apiKeyDraft.trim()) list.push('account');
     if (oaiDirty) list.push('providers');
     if (cliDirty) list.push('cli');
     if (compactionDirty) list.push('compaction');
     if (subagentsDirty) list.push('subagents');
     if (agyBinDirty) list.push('runtime');
     return list;
-  }, [gcpDirty, oaiDirty, cliDirty, compactionDirty, subagentsDirty, agyBinDirty]);
+  }, [gcpDirty, apiKeyDraft, oaiDirty, cliDirty, compactionDirty, subagentsDirty, agyBinDirty]);
 
   const dirtyTabsRef = useRef(dirtyTabs);
   dirtyTabsRef.current = dirtyTabs;
@@ -296,16 +241,18 @@ export function SettingsModal({
   oaiDraftRef.current = oaiDraft;
   const oaiDirtyRef = useRef(oaiDirty);
   oaiDirtyRef.current = oaiDirty;
-  const cliDirtyRef = useRef(cliDirty);
-  cliDirtyRef.current = cliDirty;
-  const gcpDirtyRef = useRef(gcpDirty);
-  gcpDirtyRef.current = gcpDirty;
+  const rawJsonTextRef = useRef(rawJsonText);
+  rawJsonTextRef.current = rawJsonText;
+  const gcpInputsRef = useRef('');
+  gcpInputsRef.current = `${gcpProjectInput.trim()}\0${gcpLocationInput.trim()}`;
   const agyBinRef = useRef(agyBin);
   agyBinRef.current = agyBin;
 
   const wasOpenRef = useRef(false);
   const lastSyncedOaiSnapRef = useRef(savedOaiSnapshot);
   const lastSyncedCliSnapRef = useRef(savedCliSnapshot);
+  /** The saved settings the current edits started from. */
+  const cliBaseRef = useRef(cliSettings);
   const lastSyncedGcpKeyRef = useRef(`${gcpProject ?? ''}\0${gcpLocation ?? ''}`);
   const lastSyncedAgyBinRef = useRef(runtime?.agyPath ?? '');
 
@@ -324,23 +271,67 @@ export function SettingsModal({
     onClose();
   }, [onClose]);
 
-  // Clear confirm-close banner automatically if user saves or discards all dirty drafts.
+  // Removing the row that had keyboard focus would drop it out of the window.
   useEffect(() => {
-    if (dirtyTabs.length === 0 && confirmingClose) {
-      setConfirmingClose(false);
+    if (open && document.activeElement === document.body) modalRef.current?.focus({ preventScroll: true });
+  });
+
+  // Reloading or closing the browser tab would lose the edits as well.
+  const hasEdits = open && dirtyTabs.length > 0;
+  useEffect(() => {
+    if (!hasEdits) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasEdits]);
+
+  // Good news goes away by itself; problems stay until they are dealt with.
+  useEffect(() => {
+    if (feedback?.kind !== 'ok') return;
+    const id = window.setTimeout(() => setFeedback(null), 5000);
+    return () => window.clearTimeout(id);
+  }, [feedback]);
+
+  // Bring a setting chosen in the search into view once its page is there.
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    if (!target || !body) return;
+    let row: HTMLElement | null = null;
+    let timer = 0;
+    const show = () => {
+      const el = body.querySelector<HTMLElement>(`[data-setting="${CSS.escape(target.label)}"]`);
+      row = el?.closest<HTMLElement>('.settings-row, .settings-group') ?? el;
+      if (!row) return false;
+      row.scrollIntoView({ block: 'center' });
+      row.classList.add('is-found');
+      row.querySelector<HTMLElement>('input, select, textarea, button')?.focus({ preventScroll: true });
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => row?.classList.remove('is-found'), 1800);
+      return true;
+    };
+    // Some pages load their settings first, so give the row a moment to appear.
+    const waiting = new MutationObserver(() => show() && waiting.disconnect());
+    if (!show()) {
+      waiting.observe(body, { childList: true, subtree: true });
+      timer = window.setTimeout(() => waiting.disconnect(), 5000);
     }
-  }, [dirtyTabs.length, confirmingClose]);
+    return () => {
+      waiting.disconnect();
+      window.clearTimeout(timer);
+      row?.classList.remove('is-found');
+    };
+  }, [target]);
 
   // Pick initial tab on modal open and load current updates/telemetry/sign-in status
   useEffect(() => {
     if (!open) return;
-    if (initialTab) {
-      setActiveTab(initialTab);
-    } else if (runtime && !runtime.agyInstalled) {
-      setActiveTab('runtime');
-    } else {
-      setActiveTab('account');
-    }
+    // Without a wish, come back to the page that was open last.
+    if (initialTab) setActiveTab(initialTab);
+    else if (runtime && !runtime.agyInstalled) setActiveTab('runtime');
+    setListShown(!initialTab);
     setSignInPanelOpen(false);
     let alive = true;
     api
@@ -397,14 +388,17 @@ export function SettingsModal({
     setGcpLocationInput(gcpLocation ?? '');
     lastSyncedGcpKeyRef.current = `${gcpProject ?? ''}\0${gcpLocation ?? ''}`;
     setDraftSettings(cliSettings);
+    cliBaseRef.current = cliSettings;
+    setRawJsonMode(false);
     setRawJsonText(savedCliSnapshot);
     lastSyncedCliSnapRef.current = savedCliSnapshot;
     setJsonError(null);
     setCliUi(EMPTY_CLI_TOOLS_UI_STATE);
     setFeedback(null);
-    setNavSearch('');
+    setQuery('');
+    setTarget(null);
+    setApiKeyDraft('');
     setConfirmingClose(false);
-    setRenamingProfileId(null);
     setCompactionDraft(null);
     setCompactionDirty(false);
     setSubagentDraft(null);
@@ -433,8 +427,14 @@ export function SettingsModal({
       }
       return;
     }
+    // Compare with what the draft came from. Against the new version it always looks edited.
+    const mine = oaiDraftRef.current;
+    const untouched =
+      !mine.apiKey.trim() &&
+      !mine.webSearchApiKey.trim() &&
+      serializeOpenAiDraftSnapshot(mine) === lastSyncedOaiSnapRef.current;
     lastSyncedOaiSnapRef.current = savedOaiSnapshot;
-    if (!oaiDirtyRef.current) {
+    if (untouched) {
       setOaiDraft(buildOpenAiDraftFromSaved(effectiveOpenAi));
     }
   }, [open, savedOaiSnapshot, effectiveOpenAi]);
@@ -444,20 +444,29 @@ export function SettingsModal({
     if (!open) return;
     if (savedCliSnapshot === lastSyncedCliSnapRef.current) return;
     lastSyncedCliSnapRef.current = savedCliSnapshot;
-    if (!cliDirtyRef.current) {
-      setDraftSettings(cliSettings);
-      setRawJsonText(savedCliSnapshot);
-      setJsonError(null);
+    if (rawJsonMode) {
+      // Left alone while it is being typed; edits are merged when they are saved.
+      if (rawJsonTextRef.current === JSON.stringify(cliBaseRef.current, null, 2)) {
+        setDraftSettings(cliSettings);
+        setRawJsonText(savedCliSnapshot);
+        cliBaseRef.current = cliSettings;
+      }
+    } else {
+      // Something else changed the file: carry any edits over to the new version.
+      const base = cliBaseRef.current;
+      setDraftSettings((mine) => rebaseSettings(base, mine, cliSettings));
+      cliBaseRef.current = cliSettings;
     }
-  }, [open, savedCliSnapshot, cliSettings]);
+  }, [open, savedCliSnapshot, cliSettings, rawJsonMode]);
 
   // Dirty-aware background sync for GCP project/location.
   useEffect(() => {
     if (!open) return;
     const nextKey = `${gcpProject ?? ''}\0${gcpLocation ?? ''}`;
     if (nextKey === lastSyncedGcpKeyRef.current) return;
+    const untouched = `${gcpInputsRef.current}` === lastSyncedGcpKeyRef.current;
     lastSyncedGcpKeyRef.current = nextKey;
-    if (!gcpDirtyRef.current) {
+    if (untouched) {
       setGcpProjectInput(gcpProject ?? '');
       setGcpLocationInput(gcpLocation ?? '');
     }
@@ -511,16 +520,6 @@ export function SettingsModal({
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
-        if (confirmingClose) {
-          e.preventDefault();
-          setConfirmingClose(false);
-          return;
-        }
-        if (renamingProfileId) {
-          e.preventDefault();
-          setRenamingProfileId(null);
-          return;
-        }
         e.preventDefault();
         handleRequestClose();
         return;
@@ -548,21 +547,9 @@ export function SettingsModal({
 
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [open, confirmingClose, renamingProfileId, handleRequestClose]);
+  }, [open, handleRequestClose]);
 
-  const filteredNavGroups = useMemo(() => {
-    const q = navSearch.trim().toLowerCase();
-    if (!q) return NAV_GROUPS;
-    return NAV_GROUPS.map((group) => ({
-      ...group,
-      items: group.items.filter(
-        (item) =>
-          item.label.toLowerCase().includes(q) ||
-          group.heading.toLowerCase().includes(q) ||
-          item.keywords.toLowerCase().includes(q),
-      ),
-    })).filter((group) => group.items.length > 0);
-  }, [navSearch]);
+  const results = useMemo(() => searchSettings(query), [query]);
 
   if (!open) {
     return null;
@@ -570,11 +557,18 @@ export function SettingsModal({
 
   const switchTab = (next: SettingsTab) => {
     setActiveTab(next);
+    setListShown(false);
+    setTarget(null);
     setFeedback(null);
-    setConfirmingClose(false);
-    // The rename draft lives in the Account tab; drop an in-progress rename when leaving it.
-    if (next !== 'account') setRenamingProfileId(null);
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  };
+
+  const openSetting = (entry: SettingEntry) => {
+    switchTab(entry.tab);
+    if (entry.part) setOaiSubTab(entry.part);
+    // The form view holds the settings; raw JSON has nothing to point at.
+    if (entry.tab === 'cli' && rawJsonMode && !cliDirty) setRawJsonMode(false);
+    setTarget({ ...entry });
   };
 
   const handleSaveAgyBin = async (agyBinValue?: string) => {
@@ -587,11 +581,6 @@ export function SettingsModal({
     onRuntimeChange?.(next);
   };
 
-  const visibleOaiCount = oaiDraft.catalog.filter((m) => m.visible).length;
-  const oaiConfiguredAndOn = Boolean(
-    (effectiveOpenAi?.baseUrl?.trim() || oaiDraft.baseUrl.trim()) &&
-      (currentAuth === 'openai-compatible' || oaiDraft.enabled),
-  );
   const accountNeedsAttention = Boolean(runtime?.authRequired || runtime?.authConfigIssue);
   const runtimeNeedsAttention = Boolean(
     runtime && (!runtime.agyInstalled || runtime.agyVersionWarning),
@@ -668,11 +657,9 @@ export function SettingsModal({
       setFeedback({
         kind: 'ok',
         text:
-          currentAuth === 'openai-compatible'
-            ? `Custom provider saved (${visibleIds.length} visible model${visibleIds.length === 1 ? '' : 's'}).`
-            : draft.enabled
-              ? `Custom provider saved (${visibleIds.length} model${visibleIds.length === 1 ? '' : 's'} active alongside primary account).`
-              : 'Custom provider saved and hidden from the model picker.',
+          currentAuth === 'openai-compatible' || draft.enabled
+            ? `Saved. ${visibleIds.length} model${visibleIds.length === 1 ? '' : 's'} to choose from.`
+            : 'Saved. Its models stay hidden while it is turned off.',
       });
     } catch (err) {
       setFeedback({
@@ -699,8 +686,8 @@ export function SettingsModal({
       setFeedback({
         kind: 'ok',
         text: next
-          ? 'Custom provider enabled alongside primary account.'
-          : 'Custom provider hidden from the model picker.',
+          ? 'Its models are now in the model picker.'
+          : 'Its models are now hidden.',
       });
     } catch (err) {
       setOaiDraft((prev) => ({ ...prev, enabled: !next }));
@@ -720,7 +707,7 @@ export function SettingsModal({
     try {
       await onSaveOpenAiProvider({ apiKey: '' });
       setOaiDraft((prev) => ({ ...prev, apiKey: '' }));
-      setFeedback({ kind: 'ok', text: 'Provider API key cleared.' });
+      setFeedback({ kind: 'ok', text: 'Key removed.' });
     } catch (err) {
       setFeedback({
         kind: 'err',
@@ -738,7 +725,7 @@ export function SettingsModal({
     try {
       await onSaveOpenAiProvider({ webSearch: { apiKey: '' } });
       setOaiDraft((prev) => ({ ...prev, webSearchApiKey: '' }));
-      setFeedback({ kind: 'ok', text: 'Web search API key cleared.' });
+      setFeedback({ kind: 'ok', text: 'Search key removed.' });
     } catch (err) {
       setFeedback({
         kind: 'err',
@@ -763,14 +750,20 @@ export function SettingsModal({
         baseUrl: trimmedUrl,
         ...(draft.apiKey.trim() ? { apiKey: draft.apiKey.trim() } : {}),
       });
-      const previewMerged = mergeDiscoveredCatalog(oaiDraftRef.current.catalog, res.catalog);
+      // The address may have been changed while this was on its way.
+      if (oaiDraftRef.current.baseUrl.trim() !== trimmedUrl) return;
+      // Another server has other models. Only keep the ones that were added by hand.
+      const savedUrl = effectiveOpenAi?.baseUrl;
+      const moved = Boolean(savedUrl) && !isSameServer(savedUrl!, trimmedUrl);
+      const keep = (list: OpenAiDraftState['catalog']) => (moved ? list.filter((m) => m.source === 'manual') : list);
+      const previewMerged = mergeDiscoveredCatalog(keep(oaiDraftRef.current.catalog), res.catalog);
       const addedCount = previewMerged.addedCount;
       const visibleAfter = previewMerged.merged.filter((m) => m.visible).length;
       setOaiDraft((prev) => {
-        const mergedRes = mergeDiscoveredCatalog(prev.catalog, res.catalog);
+        const mergedRes = mergeDiscoveredCatalog(keep(prev.catalog), res.catalog);
         const firstVisible = mergedRes.merged.find((m) => m.visible);
-        const nextModel =
-          !prev.model.trim() && firstVisible ? firstVisible.id : prev.model;
+        const known = mergedRes.merged.some((m) => m.id === prev.model.trim());
+        const nextModel = !known && firstVisible ? firstVisible.id : prev.model;
         return {
           ...prev,
           catalog: mergedRes.merged,
@@ -778,12 +771,13 @@ export function SettingsModal({
           lastFetchedAt: res.fetchedAt,
         };
       });
+      const total = res.catalog.length;
       const summaryText =
-        res.catalog.length > 0
-          ? visibleAfter === 0
-            ? `Connected — fetched ${res.catalog.length} model${res.catalog.length === 1 ? '' : 's'}. Pick which ones to show in Models, then save.`
-            : `Fetched ${res.catalog.length} model${res.catalog.length === 1 ? '' : 's'} from /models${addedCount > 0 ? ` (${addedCount} new)` : ''}. Save provider to apply.`
-          : 'Connected, but /models returned an empty list. Add a model ID manually in Models.';
+        total === 0
+          ? 'It answers, but lists no models. Add one by its ID under Models.'
+          : visibleAfter === 0
+            ? `It works. Choose which of its ${total} models to show, then save.`
+            : `It works: ${total} model${total === 1 ? '' : 's'}${addedCount > 0 && addedCount < total ? `, ${addedCount} new` : ''}.`;
       setOaiConnTest({
         kind: 'ok',
         text: summaryText,
@@ -809,392 +803,333 @@ export function SettingsModal({
     }
   };
 
-  const renderNavMeta = (tabId: SettingsTab) => {
-    if (tabId === 'account') {
-      if (gcpDirty) {
-        return <span className="settings-nav-dot dirty" title="Unsaved changes" aria-hidden="true" />;
-      }
-      return (
-        <span
-          className={`settings-nav-dot ${accountNeedsAttention ? 'warn' : 'ok'}`}
-          title={accountNeedsAttention ? 'Action required' : 'Connected'}
-          aria-hidden="true"
-        />
-      );
-    }
-    if (tabId === 'providers') {
-      if (oaiDirty) {
-        return <span className="settings-nav-dot dirty" title="Unsaved changes" aria-hidden="true" />;
-      }
-      if (currentAuth === 'openai-compatible') {
-        return <span className="settings-nav-pill ok">Sole</span>;
-      }
-      if (oaiConfiguredAndOn && visibleOaiCount > 0) {
-        return <span className="settings-nav-pill">{visibleOaiCount}</span>;
-      }
-      return null;
-    }
-    if (tabId === 'cli' && cliDirty) {
-      return <span className="settings-nav-dot dirty" title="Unsaved changes" aria-hidden="true" />;
-    }
-    if (tabId === 'compaction') {
-      if (compactionDirty) {
-        return <span className="settings-nav-dot dirty" title="Unsaved changes" aria-hidden="true" />;
-      }
-      const cfg = runtime?.autoCompaction;
-      if (cfg) {
-        return cfg.enabled ? (
-          <span className="settings-nav-pill">{cfg.thresholdPercent}%</span>
-        ) : (
-          <span className="settings-nav-pill muted">Off</span>
-        );
-      }
-      return null;
-    }
-    if (tabId === 'subagents') {
-      if (subagentsDirty) {
-        return <span className="settings-nav-dot dirty" title="Unsaved changes" aria-hidden="true" />;
-      }
-      const sb = runtime?.subagentBridge;
-      if (sb?.enabled) {
-        return (
-          <span className="settings-nav-pill ok">
-            {sb.presets.length > 0 ? sb.presets.length : 'On'}
-          </span>
-        );
-      }
-      return null;
-    }
-    if (tabId === 'workspaces' && workspaces.length > 0) {
-      return <span className="settings-nav-pill">{workspaces.length}</span>;
-    }
-    if (tabId === 'runtime') {
-      if (agyBinDirty) {
-        return <span className="settings-nav-dot dirty" title="Unsaved changes" aria-hidden="true" />;
-      }
-      if (runtimeNeedsAttention) {
-        return <span className="settings-nav-dot warn" title="Attention needed" aria-hidden="true" />;
-      }
-      if (updatesAvailableCount > 0) {
-        return (
-          <span
-            className="settings-nav-pill info"
-            title={`${updatesAvailableCount} update${updatesAvailableCount === 1 ? '' : 's'} available`}
-          >
-            {updatesAvailableCount}
-          </span>
-        );
-      }
-    }
+  const attention = (tab: SettingsTab): string | null => {
+    if (dirtyTabs.includes(tab)) return 'Not saved yet';
+    if (tab === 'account' && accountNeedsAttention) return 'Needs attention';
+    if (tab === 'runtime' && runtimeNeedsAttention) return 'Needs attention';
+    if (tab === 'runtime' && updatesAvailableCount > 0) return 'Update available';
     return null;
   };
+
+  const versions = [
+    updates?.graviton.currentVersion && `Graviton ${bareVersion(updates.graviton.currentVersion)}`,
+    runtime?.agyVersion && `agy ${bareVersion(runtime.agyVersion)}`,
+  ].filter(Boolean);
+
+  // Appearance and projects do not depend on the server's settings.
+  const needsRuntime = activeTab !== 'customization' && activeTab !== 'workspaces';
 
   return (
     <div
       className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="settings-modal-title"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) handleRequestClose();
       }}
     >
       <div
         ref={modalRef}
-        className="modal-card settings-modal"
+        className={`modal-card settings-modal${listShown ? ' shows-list' : ''}`}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
         tabIndex={-1}
       >
-        <header className="modal-header settings-modal-header">
-          <div className="modal-title-row">
-            <h2 id="settings-modal-title">Settings</h2>
-            {(updates?.graviton.currentVersion || runtime?.agyVersion) && (
-              <span className="settings-header-meta">
-                {[
-                  updates?.graviton.currentVersion ? `v${updates.graviton.currentVersion}` : '',
-                  runtime?.agyVersion ? `agy ${runtime.agyVersion}` : '',
-                ]
-                  .filter(Boolean)
-                  .join(' · ')}
-              </span>
-            )}
-          </div>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={handleRequestClose}
-            aria-label="Close settings"
-          >
-            <X size={16} strokeWidth={1.75} />
-          </button>
-        </header>
-
-        {confirmingClose && dirtyTabs.length > 0 && (
-          <div className="settings-unsaved-bar" role="alertdialog" aria-label="Unsaved changes">
-            <div className="settings-unsaved-bar-text">
-              <AlertTriangle size={14} aria-hidden="true" />
-              <span>
-                Unsaved changes in{' '}
-                <strong>{dirtyTabs.map((t) => SETTINGS_TAB_LABELS[t]).join(', ')}</strong>.
-                Close anyway and discard them?
-              </span>
-            </div>
-            <div className="settings-unsaved-bar-actions">
+        <nav className="settings-nav" aria-label="Settings pages">
+          <h2 id="settings-modal-title">Settings</h2>
+          <div className="panel-search">
+            <Search size={15} strokeWidth={1.6} aria-hidden="true" />
+            <input
+              ref={searchRef}
+              type="text"
+              role="searchbox"
+              placeholder="Find a setting"
+              aria-label="Find a setting"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && query) {
+                  // Clears the search first; pressing it again closes Settings.
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setQuery('');
+                } else if (e.key === 'Enter' && results[0]) {
+                  e.preventDefault();
+                  openSetting(results[0]);
+                }
+              }}
+            />
+            {query && (
               <button
                 type="button"
-                className="btn btn-ghost xs"
-                onClick={() => setConfirmingClose(false)}
-              >
-                Keep editing
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger xs"
+                aria-label="Clear search"
                 onClick={() => {
-                  setConfirmingClose(false);
-                  onClose();
+                  setQuery('');
+                  searchRef.current?.focus();
                 }}
               >
-                Discard &amp; close
+                <X size={15} />
               </button>
-            </div>
-          </div>
-        )}
-
-        <div className="settings-layout">
-          <nav className="settings-nav" aria-label="Settings sections">
-            <div className="settings-nav-search">
-              <Search size={13} className="settings-nav-search-ico" aria-hidden="true" />
-              <input
-                type="text"
-                className="settings-nav-search-input"
-                placeholder="Filter settings…"
-                aria-label="Filter settings sections"
-                value={navSearch}
-                onChange={(e) => setNavSearch(e.target.value)}
-              />
-              {navSearch && (
-                <button
-                  type="button"
-                  className="settings-nav-search-clear"
-                  aria-label="Clear settings filter"
-                  onClick={() => setNavSearch('')}
-                >
-                  <X size={12} />
-                </button>
-              )}
-            </div>
-
-            {filteredNavGroups.length === 0 ? (
-              <div className="settings-nav-empty">No sections match &ldquo;{navSearch}&rdquo;</div>
-            ) : (
-              filteredNavGroups.map((group) => (
-                <div key={group.heading} className="settings-nav-group">
-                  <div className="settings-nav-heading">{group.heading}</div>
-                  {group.items.map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      className={`settings-nav-item${activeTab === tab.id ? ' active' : ''}`}
-                      aria-current={activeTab === tab.id ? 'page' : undefined}
-                      onClick={() => switchTab(tab.id)}
-                    >
-                      <span className="settings-nav-ico">{tab.icon}</span>
-                      <span className="settings-nav-label">{tab.label}</span>
-                      {renderNavMeta(tab.id)}
-                    </button>
-                  ))}
-                </div>
-              ))
             )}
-          </nav>
+          </div>
 
-          <div className="settings-content-pane">
-            {feedback && (
-              <div className="settings-feedback-slot">
-                <div
-                  role={feedback.kind === 'err' ? 'alert' : 'status'}
-                  className={`settings-feedback ${
-                    feedback.kind === 'ok' ? 'settings-feedback-ok' : 'settings-feedback-err'
-                  }`}
-                >
-                  <span className="settings-feedback-ico" aria-hidden="true">
-                    {feedback.kind === 'ok' ? <Check size={14} /> : <AlertTriangle size={14} />}
-                  </span>
-                  <span className="settings-feedback-text">{feedback.text}</span>
-                  <button
-                    type="button"
-                    className="icon-btn xs settings-feedback-close"
-                    onClick={() => setFeedback(null)}
-                    aria-label="Dismiss notification"
-                  >
-                    <X size={13} />
+          {query.trim() ? (
+            <ul className="settings-results" aria-label="Matching settings">
+              {results.map((entry) => (
+                <li key={`${entry.tab}:${entry.label}`}>
+                  <button type="button" onClick={() => openSetting(entry)}>
+                    {entry.label}
+                    <small>{SETTINGS_TAB_LABELS[entry.tab]}</small>
                   </button>
-                </div>
+                </li>
+              ))}
+              {results.length === 0 && <li className="panel-hint">No setting matches “{query.trim()}”.</li>}
+            </ul>
+          ) : (
+            NAV.map((group, i) => (
+              <ul key={i}>
+                {group.map(([id, Icon]) => {
+                  const note = attention(id);
+                  return (
+                    <li key={id}>
+                      <button type="button" aria-current={activeTab === id ? 'page' : undefined} onClick={() => switchTab(id)}>
+                        <Icon size={17} strokeWidth={1.6} aria-hidden="true" />
+                        {SETTINGS_TAB_LABELS[id]}
+                        {note && (
+                          <span
+                            className={`settings-dot${note === 'Not saved yet' ? ' is-edit' : ''}`}
+                            role="img"
+                            aria-label={note}
+                            title={note}
+                          />
+                        )}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ))
+          )}
+          {versions.length > 0 && <footer>{versions.join(', ')}</footer>}
+        </nav>
+
+        <div className="settings-page">
+          <div className="settings-top">
+            <button type="button" className="icon-btn settings-back" aria-label="All settings" onClick={() => setListShown(true)}>
+              <ArrowLeft size={18} />
+            </button>
+            {feedback && (
+              <div role={feedback.kind === 'err' ? 'alert' : 'status'} className={`settings-feedback is-${feedback.kind}`}>
+                <span>{feedback.text}</span>
+                <button type="button" aria-label="Dismiss" onClick={() => setFeedback(null)}>
+                  <X size={14} />
+                </button>
               </div>
             )}
+          </div>
+          <button type="button" className="icon-btn settings-close" onClick={handleRequestClose} aria-label="Close settings" title="Close">
+            <X size={17} strokeWidth={1.75} />
+          </button>
 
-            <div ref={bodyRef} className="modal-body settings-body">
-              {activeTab === 'account' && (
-                <AccountTab
-                  runtime={runtime}
-                  currentAuth={currentAuth}
-                  hasGeminiApiKey={hasGeminiApiKey}
-                  gcpProject={gcpProject}
-                  gcpLocation={gcpLocation}
-                  gcpProjectInput={gcpProjectInput}
-                  gcpLocationInput={gcpLocationInput}
-                  gcpDirty={gcpDirty}
-                  onChangeGcpProject={setGcpProjectInput}
-                  onChangeGcpLocation={setGcpLocationInput}
-                  onDiscardGcp={() => {
-                    setGcpProjectInput(gcpProject ?? '');
-                    setGcpLocationInput(gcpLocation ?? '');
-                  }}
-                  signInProfileId={signInProfileId}
-                  onChangeSignInProfileId={setSignInProfileId}
-                  signInPanelOpen={signInPanelOpen}
-                  onChangeSignInPanelOpen={setSignInPanelOpen}
-                  signInFlowActive={signInFlowActive}
-                  onChangeSignInFlowActive={setSignInFlowActive}
-                  renamingProfileId={renamingProfileId}
-                  onChangeRenamingProfileId={setRenamingProfileId}
-                  onSaveGeminiApiKey={onSaveGeminiApiKey}
-                  onSelectAuthMethod={onSelectAuthMethod}
-                  onSaveGcp={onSaveGcp}
-                  onSignedIn={onSignedIn}
-                  onCreateProfile={onCreateProfile}
-                  onActivateProfile={onActivateProfile}
-                  onLogoutProfile={onLogoutProfile}
-                  onRenameProfile={onRenameProfile}
-                  onDeleteProfile={onDeleteProfile}
-                  onSwitchTab={switchTab}
-                  onFeedback={setFeedback}
-                />
-              )}
+          <div ref={bodyRef} className="modal-body settings-body">
+            {needsRuntime && !runtime && (
+              <div className="panel-empty">
+                <strong>These settings are not here yet</strong>
+                <span>Graviton is still starting, or this page has lost its connection to it.</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() =>
+                    api.getRuntime().then(
+                      (rt) => onRuntimeChange?.(rt),
+                      (err) => setFeedback({ kind: 'err', text: err instanceof Error ? err.message : String(err) }),
+                    )
+                  }
+                >
+                  Try again
+                </button>
+              </div>
+            )}
+            {activeTab === 'account' && runtime && (
+              <AccountTab
+                runtime={runtime}
+                currentAuth={currentAuth}
+                hasGeminiApiKey={hasGeminiApiKey}
+                gcpProjectInput={gcpProjectInput}
+                gcpLocationInput={gcpLocationInput}
+                gcpDirty={gcpDirty}
+                onChangeGcpProject={setGcpProjectInput}
+                onChangeGcpLocation={setGcpLocationInput}
+                onDiscardGcp={() => {
+                  setGcpProjectInput(gcpProject ?? '');
+                  setGcpLocationInput(gcpLocation ?? '');
+                }}
+                apiKeyDraft={apiKeyDraft}
+                onChangeApiKeyDraft={setApiKeyDraft}
+                signInProfileId={signInProfileId}
+                onChangeSignInProfileId={setSignInProfileId}
+                signInPanelOpen={signInPanelOpen}
+                onChangeSignInPanelOpen={setSignInPanelOpen}
+                signInFlowActive={signInFlowActive}
+                onChangeSignInFlowActive={setSignInFlowActive}
+                onSaveGeminiApiKey={onSaveGeminiApiKey}
+                onSelectAuthMethod={onSelectAuthMethod}
+                onSaveGcp={onSaveGcp}
+                onSignedIn={onSignedIn}
+                onCreateProfile={onCreateProfile}
+                onActivateProfile={onActivateProfile}
+                onLogoutProfile={onLogoutProfile}
+                onRenameProfile={onRenameProfile}
+                onDeleteProfile={onDeleteProfile}
+                onSwitchTab={switchTab}
+                onFeedback={setFeedback}
+              />
+            )}
 
-              {activeTab === 'providers' && (
-                <CustomProviderPanel
-                  currentAuth={currentAuth}
-                  savedConfig={effectiveOpenAi}
-                  draft={oaiDraft}
-                  dirty={oaiDirty}
-                  busy={oaiBusy}
-                  fetching={oaiFetching}
-                  subTab={oaiSubTab}
-                  connectionTest={oaiConnTest}
-                  onChangeSubTab={(nextSub) => {
-                    setOaiSubTab(nextSub);
-                    if (bodyRef.current) bodyRef.current.scrollTop = 0;
-                  }}
-                  onChangeDraft={setOaiDraft}
-                  onToggleEnabled={handleToggleOpenAiEnabled}
-                  onSave={handleSaveOpenAi}
-                  onDiscard={() => syncOpenAiDraftFromSaved(effectiveOpenAi)}
-                  onClearApiKey={handleClearOpenAiApiKey}
-                  onClearWebSearchApiKey={handleClearOpenAiWebSearchApiKey}
-                  onFetchModels={handleFetchOpenAiModels}
-                  onOpenAccountTab={() => switchTab('account')}
-                />
-              )}
+            {activeTab === 'providers' && runtime && (
+              <CustomProviderPanel
+                currentAuth={currentAuth}
+                savedConfig={effectiveOpenAi}
+                draft={oaiDraft}
+                dirty={oaiDirty}
+                busy={oaiBusy}
+                fetching={oaiFetching}
+                subTab={oaiSubTab}
+                connectionTest={oaiConnTest}
+                onChangeSubTab={(nextSub) => {
+                  setOaiSubTab(nextSub);
+                  if (bodyRef.current) bodyRef.current.scrollTop = 0;
+                }}
+                onChangeDraft={setOaiDraft}
+                onToggleEnabled={handleToggleOpenAiEnabled}
+                onSave={handleSaveOpenAi}
+                onDiscard={() => syncOpenAiDraftFromSaved(effectiveOpenAi)}
+                onClearApiKey={handleClearOpenAiApiKey}
+                onClearWebSearchApiKey={handleClearOpenAiWebSearchApiKey}
+                onFetchModels={handleFetchOpenAiModels}
+                onOpenAccountTab={() => switchTab('account')}
+              />
+            )}
 
-              {activeTab === 'cli' && (
-                <CliToolsTab
-                  runtime={runtime}
-                  cliSettings={cliSettings}
-                  draftSettings={draftSettings}
-                  onChangeDraftSettings={setDraftSettings}
-                  rawJsonMode={rawJsonMode}
-                  onChangeRawJsonMode={setRawJsonMode}
-                  rawJsonText={rawJsonText}
-                  onChangeRawJsonText={setRawJsonText}
-                  jsonError={jsonError}
-                  onChangeJsonError={setJsonError}
-                  cliDirty={cliDirty}
-                  uiState={cliUi}
-                  onChangeUiState={setCliUi}
-                  onSaveCliSettings={onSaveCliSettings}
-                  onFeedback={setFeedback}
-                />
-              )}
+            {activeTab === 'cli' && runtime && (
+              <CliToolsTab
+                runtime={runtime}
+                cliSettings={cliSettings}
+                draftSettings={draftSettings}
+                onChangeDraftSettings={setDraftSettings}
+                rawJsonMode={rawJsonMode}
+                onChangeRawJsonMode={setRawJsonMode}
+                rawJsonText={rawJsonText}
+                onChangeRawJsonText={setRawJsonText}
+                jsonError={jsonError}
+                onChangeJsonError={setJsonError}
+                cliDirty={cliDirty}
+                uiState={cliUi}
+                onChangeUiState={setCliUi}
+                settingsBase={cliBaseRef}
+                onSaveCliSettings={onSaveCliSettings}
+                onFeedback={setFeedback}
+              />
+            )}
 
-              {activeTab === 'compaction' && (
-                <AutoCompactionSettingsCard
-                  runtime={runtime}
-                  onRuntimeChange={onRuntimeChange}
-                  onFeedback={setFeedback}
-                  persistedDraft={compactionDraft}
-                  onPersistDraft={setCompactionDraft}
-                  onDirtyChange={setCompactionDirty}
-                  standaloneTab
-                />
-              )}
+            {activeTab === 'compaction' && runtime && (
+              <AutoCompactionSettingsCard
+                runtime={runtime}
+                onRuntimeChange={onRuntimeChange}
+                onFeedback={setFeedback}
+                persistedDraft={compactionDraft}
+                onPersistDraft={setCompactionDraft}
+                onDirtyChange={setCompactionDirty}
+              />
+            )}
 
-              {activeTab === 'subagents' && (
-                <SubagentSettingsPanel
-                  runtime={runtime}
-                  onRuntimeChange={onRuntimeChange}
-                  onOpenProviders={() => switchTab('providers')}
-                  onOpenAccount={() => switchTab('account')}
-                  onFeedback={setFeedback}
-                  persistedDraft={subagentDraft}
-                  onPersistDraft={setSubagentDraft}
-                  onDirtyChange={setSubagentsDirty}
-                />
-              )}
+            {activeTab === 'subagents' && runtime && (
+              <SubagentSettingsPanel
+                runtime={runtime}
+                onRuntimeChange={onRuntimeChange}
+                onOpenProviders={() => switchTab('providers')}
+                onOpenAccount={() => switchTab('account')}
+                onFeedback={setFeedback}
+                persistedDraft={subagentDraft}
+                onPersistDraft={setSubagentDraft}
+                onDirtyChange={setSubagentsDirty}
+              />
+            )}
 
-              {activeTab === 'workspaces' && (
-                <WorkspacesTab
-                  workspaces={workspaces}
-                  onAddWorkspace={onAddWorkspace}
-                  onRemoveWorkspace={onRemoveWorkspace}
-                  onBrowseWorkspace={onBrowseWorkspace}
-                  onFeedback={setFeedback}
-                />
-              )}
+            {activeTab === 'workspaces' && (
+              <WorkspacesTab
+                workspaces={workspaces}
+                onAddWorkspace={onAddWorkspace}
+                onRemoveWorkspace={onRemoveWorkspace}
+                onBrowseWorkspace={onBrowseWorkspace}
+                onFeedback={setFeedback}
+              />
+            )}
 
-              {activeTab === 'customization' && (
-                <AppearanceTab
-                  themeId={themeId}
-                  themes={themes}
-                  themeStore={themeStore}
-                  onSelectTheme={onSelectTheme}
-                  onUpdateTheme={onUpdateTheme}
-                  onDuplicateTheme={onDuplicateTheme}
-                  onResetPreset={onResetPreset}
-                  onDeleteCustomTheme={onDeleteCustomTheme}
-                  onImportTheme={onImportTheme}
-                  chatWidth={chatWidth}
-                  onChatWidthChange={onChatWidthChange}
-                  uiPrefs={uiPrefs}
-                  onChangeUiPrefs={onChangeUiPrefs}
-                  onResetUiPrefs={onResetUiPrefs}
-                  onFeedback={setFeedback}
-                />
-              )}
+            {activeTab === 'customization' && (
+              <AppearanceTab
+                themeId={themeId}
+                themes={themes}
+                themeStore={themeStore}
+                onSelectTheme={onSelectTheme}
+                onUpdateTheme={onUpdateTheme}
+                onDuplicateTheme={onDuplicateTheme}
+                onResetPreset={onResetPreset}
+                onDeleteCustomTheme={onDeleteCustomTheme}
+                onImportTheme={onImportTheme}
+                chatWidth={chatWidth}
+                onChatWidthChange={onChatWidthChange}
+                uiPrefs={uiPrefs}
+                onChangeUiPrefs={onChangeUiPrefs}
+                onResetUiPrefs={onResetUiPrefs}
+                onFeedback={setFeedback}
+              />
+            )}
 
-              {activeTab === 'runtime' && (
-                <RuntimeTab
-                  runtime={runtime}
-                  updates={updates}
-                  onUpdatesChange={applyUpdates}
-                  telemetry={telemetry}
-                  telemetryError={telemetryError}
-                  telemetryLoading={telemetryLoading}
-                  onRetryTelemetry={loadTelemetry}
-                  onTelemetryChange={setTelemetry}
-                  agyBin={agyBin}
-                  agyBinDirty={agyBinDirty}
-                  onChangeAgyBin={setAgyBin}
-                  onDiscardAgyBin={() => setAgyBin(runtime?.agyPath ?? '')}
-                  onSaveAgyBin={handleSaveAgyBin}
-                  onRecheck={handleRecheckRuntime}
-                  onFeedback={setFeedback}
-                />
-              )}
-            </div>
+            {activeTab === 'runtime' && runtime && (
+              <RuntimeTab
+                runtime={runtime}
+                updates={updates}
+                onUpdatesChange={applyUpdates}
+                telemetry={telemetry}
+                telemetryError={telemetryError}
+                telemetryLoading={telemetryLoading}
+                onRetryTelemetry={loadTelemetry}
+                onTelemetryChange={setTelemetry}
+                agyBin={agyBin}
+                agyBinDirty={agyBinDirty}
+                onChangeAgyBin={setAgyBin}
+                onDiscardAgyBin={() => setAgyBin(runtime?.agyPath ?? '')}
+                onSaveAgyBin={handleSaveAgyBin}
+                onRecheck={handleRecheckRuntime}
+                onFeedback={setFeedback}
+              />
+            )}
           </div>
         </div>
       </div>
+
+      {confirmingClose && (
+        <ConfirmDialog
+          title="Close without saving?"
+          message={
+            <p>
+              Your changes to <strong>{dirtyTabs.map((t) => SETTINGS_TAB_LABELS[t]).join(', ')}</strong> are not saved yet.
+            </p>
+          }
+          confirmLabel="Close without saving"
+          cancelLabel="Keep editing"
+          danger
+          onCancel={() => {
+            setConfirmingClose(false);
+            // Lead to the edits if they are on another page.
+            if (dirtyTabs[0] && !dirtyTabs.includes(activeTab)) switchTab(dirtyTabs[0]);
+          }}
+          onConfirm={() => {
+            setConfirmingClose(false);
+            onClose();
+          }}
+        />
+      )}
     </div>
   );
 }

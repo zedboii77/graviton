@@ -78,15 +78,6 @@
   .modal-body { -webkit-overflow-scrolling: touch; overscroll-behavior: contain; min-height: 0; }
 
   /* Settings */
-  .settings-actions { flex-wrap: wrap; }
-  .settings-actions .btn { flex: 1 1 auto; }
-  .settings-auth-key-row,
-  .cli-rule-input-row { flex-wrap: wrap; }
-  .settings-auth-key-row .settings-secret-wrap,
-  .cli-rule-input-row .field-input { flex: 1 1 160px; min-width: 0; }
-  .cli-settings-topbar { flex-wrap: wrap; }
-  .cli-settings-path,
-  .workspace-row-path { overflow-wrap: anywhere; word-break: break-word; }
 
   /* Command palette */
   .palette-search-row { padding: 6px 10px 6px 14px; min-height: 52px; }
@@ -121,9 +112,6 @@
   .skills-source-pills .btn,
   .skills-source-pills button { min-height: 36px; }
   .pill-toggle { min-height: 40px; padding-inline: 14px; }
-  .workspace-row { flex-wrap: wrap; }
-  .workspace-row-info { flex: 1 1 180px; }
-  .workspace-row-title { flex-wrap: wrap; }
   .archive-search-wrap { min-width: 0; width: 100%; }
   .archive-row { flex-wrap: wrap; gap: 8px; }
   .archive-row-main { min-width: 0; flex: 1 1 200px; }

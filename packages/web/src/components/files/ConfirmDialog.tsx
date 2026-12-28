@@ -130,6 +130,8 @@ export function PromptDialog({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    // React passes events on to the component that opened the dialog. If that is a form, it would be sent too.
+    e.stopPropagation();
     const v = value.trim();
     if (!v || busy) return;
     setBusy(true);

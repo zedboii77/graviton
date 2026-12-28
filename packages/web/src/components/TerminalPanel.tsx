@@ -1,5 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { ArrowDown, Copy, CornerDownLeft, Eraser, MessageSquarePlus, Plus, RotateCw, Square, X } from 'lucide-react';
+import { copyText } from '../lib/clipboard';
 import { renderAnsi, stripAnsi } from '../lib/ansi';
 import { projectName, resolveProjectPath } from '../lib/files-api';
 import { formatDuration } from '../lib/format';
@@ -74,7 +75,7 @@ const Run = memo(function Run({
   const isEmpty = !run.output.some((c) => c.data.trim());
 
   const copy = () =>
-    navigator.clipboard.writeText(plainOutput(run)).then(
+    copyText(plainOutput(run)).then(
       () => onNotify('Output copied'),
       () => onNotify('Copy failed', 'error'),
     );

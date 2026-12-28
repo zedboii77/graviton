@@ -50,6 +50,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, HarnessSocket, subscribeUnauthorized } from './lib/api';
+import { dropSwarmPlace } from './lib/swarm-store';
 import { useAppResume } from './lib/page-lifecycle';
 import {
   clearComposerDraft,
@@ -576,6 +577,7 @@ export function App() {
   // Interactive Swarm Board (side panel surface)
   const [swarmBySession, setSwarmBySession] = useState<Record<string, SwarmSnapshot>>({});
   const [swarmLoading, setSwarmLoading] = useState(false);
+  const [swarmErrors, setSwarmErrors] = useState<Record<string, string>>({});
   const [selectedSwarmWorkerId, setSelectedSwarmWorkerId] = useState<string | null>(null);
 
   const [externalDraft, setExternalDraft] = useState<ExternalDraftPayload | null>(null);
@@ -1055,12 +1057,15 @@ export function App() {
     try {
       const snapshot = await api.getSessionSwarm(sessionId);
       if (!stillCurrent()) return;
+      setSwarmErrors(({ [sessionId]: _gone, ...rest }) => rest);
       const existing = swarmBySessionRef.current[sessionId];
       // Never roll the board back to an older snapshot.
       if (existing && snapshot.updatedAt > 0 && existing.updatedAt > snapshot.updatedAt) return;
       setSwarmBySession((prev) => ({ ...prev, [sessionId]: snapshot }));
-    } catch {
-      // The board stays on its last snapshot; the panel offers a manual refresh.
+    } catch (err) {
+      // The last snapshot stays on screen, with a note that it is not up to date.
+      if (!stillCurrent()) return;
+      setSwarmErrors((prev) => ({ ...prev, [sessionId]: err instanceof Error ? err.message : String(err) }));
     } finally {
       if (!opts?.silent && stillCurrent() && isActive()) setSwarmLoading(false);
     }
@@ -1925,6 +1930,7 @@ export function App() {
           delete pendingOptimisticRef.current[evt.sessionId];
           delete lastServerUpdatedAtRef.current[evt.sessionId];
           delete swarmReqSeqRef.current[evt.sessionId];
+          dropSwarmPlace(evt.sessionId);
           delete swarmFallbackAtRef.current[evt.sessionId];
           clearComposerDraft(evt.sessionId);
           clearInFlightDrafts(evt.sessionId);
@@ -2104,6 +2110,11 @@ export function App() {
         }
         case 'swarm:updated': {
           if (evt.sessionId === activeSessionIdRef.current) setSwarmLoading(false);
+          setSwarmErrors((prev) => {
+            if (!(evt.sessionId in prev)) return prev;
+            const { [evt.sessionId]: _gone, ...rest } = prev;
+            return rest;
+          });
           setSwarmBySession((prev) => {
             const cur = prev[evt.sessionId];
             // Ignore out-of-order snapshots so a slow response never rolls the board back.
@@ -2371,6 +2382,7 @@ export function App() {
               delete lastServerUpdatedAtRef.current[id];
               delete configReqSeqRef.current[id];
               delete swarmReqSeqRef.current[id];
+              dropSwarmPlace(id);
               delete swarmFallbackAtRef.current[id];
               pruneLoadedToolDetailsForSession(id);
               clearComposerDraft(id);
@@ -2648,6 +2660,7 @@ export function App() {
       delete lastServerUpdatedAtRef.current[sessionId];
       delete configReqSeqRef.current[sessionId];
       delete swarmReqSeqRef.current[sessionId];
+      dropSwarmPlace(sessionId);
       delete swarmFallbackAtRef.current[sessionId];
       pruneLoadedToolDetailsForSession(sessionId);
       sessionLruRef.current = sessionLruRef.current.filter((id) => id !== sessionId);
@@ -3546,7 +3559,11 @@ export function App() {
   }, [refreshSwarm]);
 
   const handleSwarmSnapshotUpdate = useCallback((snap: SwarmSnapshot) => {
-    setSwarmBySession((prev) => ({ ...prev, [snap.sessionId]: snap }));
+    setSwarmBySession((prev) => {
+      const cur = prev[snap.sessionId];
+      // A live update can overtake the answer to the action that caused it.
+      return cur && cur.updatedAt > snap.updatedAt ? prev : { ...prev, [snap.sessionId]: snap };
+    });
   }, []);
 
   const handleSwarmPrefillComposer = useCallback((text: string) => {
@@ -3555,11 +3572,11 @@ export function App() {
     setRightExpanded(false);
     setExternalDraft({
       text,
-      mode: 'replace',
+      // Whatever is already written becomes the task for the command.
+      mode: 'prefix',
       nonce: externalDraftNonceRef.current++,
     });
   }, []);
-
 
   const toggleSurface = useCallback(
     (surface: ContextSurfaceId) => {
@@ -3716,6 +3733,19 @@ export function App() {
     void api.getCliSettings().then(setCliSettings).catch(() => undefined);
   }, []);
   const handleCloseSettings = useCallback(() => setSettingsOpen(false), []);
+  // ⌘, opens settings, unless another dialog is waiting for an answer.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || e.key !== ',') return;
+      e.preventDefault();
+      if (settingsOpen || folderPickerOpen || pendingDeleteSession || document.querySelector('dialog[open]')) return;
+      setPaletteOpen(false);
+      setShortcutsOpen(false);
+      handleOpenSettings();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [settingsOpen, folderPickerOpen, pendingDeleteSession, handleOpenSettings]);
   const handleOpenFolderPicker = useCallback(() => setFolderPickerOpen(true), []);
   const handleCloseFolderPicker = useCallback(() => setFolderPickerOpen(false), []);
   const handleAddWorkspace = useCallback(
@@ -4586,6 +4616,7 @@ export function App() {
                           sessionId={activeSessionId}
                           snapshot={activeSwarmSnapshot}
                           loading={swarmLoading}
+                          error={(activeSessionId && swarmErrors[activeSessionId]) || null}
                           selectedWorkerId={selectedSwarmWorkerId}
                           onSelectWorker={setSelectedSwarmWorkerId}
                           onRefresh={handleSwarmRefresh}
@@ -4593,11 +4624,9 @@ export function App() {
                           onOpenFile={handleOpenFileTarget}
                           onPrefillComposer={handleSwarmPrefillComposer}
                           onOpenSubagentSettings={handleOpenSubagentSettings}
-                          isExpanded={rightExpanded}
+                          onNotify={pushToast}
                           syncNonce={resumeSyncNonce}
                           autoExpandReasoning={uiPrefs.autoExpandReasoning}
-                          models={models}
-                          playfulWorkingStatus={uiPrefs.playfulWorkingStatus}
                         />
                       </Suspense>
                     )}
@@ -4826,8 +4855,10 @@ export function App() {
                 void refreshQuota(true);
               }}
               onSaveCliSettings={async (settings) => {
-                setCliSettings(await api.saveCliSettings(settings));
+                const saved = await api.saveCliSettings(settings);
+                setCliSettings(saved);
                 void refreshExtensions(activeCwd);
+                return saved;
               }}
               onAddWorkspace={handleAddWorkspace}
               onBrowseWorkspace={handleOpenFolderPicker}
@@ -4921,23 +4952,22 @@ export function App() {
       )}
 
       {/* Non-blocking Toast Notifications */}
-      {toasts.length > 0 && (
-        <div className="toast-stack" role="status" aria-live="polite">
-          {toasts.map((t) => (
-            <div key={t.id} className={`toast-item toast-${t.kind}`}>
-              <span>{t.text}</span>
-              <button
-                type="button"
-                className="icon-btn xs"
-                aria-label="Dismiss"
-                onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
-              >
-                <X size={12} />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+      {/* Always in the page: screen readers only announce changes inside a region they already know */}
+      <div className="toast-stack" role="status" aria-live="polite">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast-item toast-${t.kind}`}>
+            <span>{t.text}</span>
+            <button
+              type="button"
+              className="icon-btn xs"
+              aria-label="Dismiss"
+              onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

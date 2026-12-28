@@ -1,9 +1,8 @@
 import { memo, useEffect, useMemo, useState } from 'react';
 import { ExternalLink } from 'lucide-react';
 import type { Session, ToolCallDetails } from '@graviton/shared';
+import { DiffLines } from './DiffLines';
 import { collectChanges, type FileEdit } from '../lib/session-changes';
-
-const MAX_LINES = 1500;
 
 export interface ChangesPanelProps {
   session: Session | null;
@@ -13,37 +12,6 @@ export interface ChangesPanelProps {
     toolId: string,
   ) => Promise<ToolCallDetails | null>;
   onOpenFile: (path: string, line?: number) => void;
-}
-
-interface DiffLine {
-  kind: 'add' | 'del' | 'hunk' | 'same';
-  number?: number;
-  text: string;
-}
-
-function parseDiff(diff: string): DiffLine[] {
-  const lines: DiffLine[] = [];
-  let oldNo = 0;
-  let newNo = 0;
-  let numbered = false;
-  for (const text of diff.replace(/\n$/, '').split('\n')) {
-    if (text.startsWith('--- ') || text.startsWith('+++ ')) continue;
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text);
-    if (hunk) {
-      oldNo = Number(hunk[1]);
-      newNo = Number(hunk[2]);
-      numbered = true;
-      lines.push({ kind: 'hunk', text });
-    } else if (text.startsWith('+')) {
-      lines.push({ kind: 'add', text, number: numbered ? newNo++ : undefined });
-    } else if (text.startsWith('-')) {
-      lines.push({ kind: 'del', text, number: numbered ? oldNo++ : undefined });
-    } else {
-      lines.push({ kind: 'same', text, number: numbered ? newNo++ : undefined });
-      oldNo++;
-    }
-  }
-  return lines;
 }
 
 function EditDiff({
@@ -58,7 +26,6 @@ function EditDiff({
   const { turnId, tool } = edit;
   const [loaded, setLoaded] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
-  const [showAll, setShowAll] = useState(false);
   const diff = tool.diff ?? loaded;
 
   useEffect(() => {
@@ -80,28 +47,12 @@ function EditDiff({
     };
   }, [sessionId, turnId, tool.id, tool.diff, tool.status, onLoadToolDetails]);
 
-  const lines = useMemo(() => (diff ? parseDiff(diff) : []), [diff]);
   if (diff === null) {
     return (
       <p className="changes-note">{failed ? 'This diff could not be loaded.' : 'Loading diff…'}</p>
     );
   }
-  const visible = showAll ? lines : lines.slice(0, MAX_LINES);
-  return (
-    <div className="changes-diff">
-      {visible.map((line, i) => (
-        <div key={i} className={`changes-line is-${line.kind}`}>
-          <span className="changes-no">{line.number ?? ''}</span>
-          <span className="changes-text">{line.text || ' '}</span>
-        </div>
-      ))}
-      {visible.length < lines.length && (
-        <button type="button" className="btn btn-ghost sm" onClick={() => setShowAll(true)}>
-          Show all {lines.length.toLocaleString()} lines
-        </button>
-      )}
-    </div>
-  );
+  return <DiffLines diff={diff} />;
 }
 
 /** Every file the agent edited in this session, with its diffs in the order they were made. */

@@ -1,18 +1,11 @@
 import { useMemo, useState } from 'react';
-import { Check, Palette, Pencil, Plus, RotateCcw } from 'lucide-react';
-import {
-  THEME_PRESETS,
-  type ChatWidth,
-  type ThemePalette,
-} from '@graviton/shared';
+import { Check, Plus } from 'lucide-react';
+import { THEME_PRESETS, type ChatWidth, type ThemePalette } from '@graviton/shared';
 import { isBuiltinPreset, isPresetModified, type ThemeStoreState } from '../../lib/theme';
-import type { FontSizeScale, UiDensity, UiPreferences } from '../../lib/ui-prefs';
+import { DEFAULT_UI_PREFS, type UiPreferences } from '../../lib/ui-prefs';
+import { ConfirmDialog } from '../files/ConfirmDialog';
 import { ThemeEditor } from '../ThemeEditor';
-import {
-  SettingsGroup,
-  SettingsPageHeader,
-  SettingsRow,
-} from './SettingsPrimitives';
+import { SettingsChoice, SettingsGroup, SettingsPageHeader, SettingsRow, SettingsToggle } from './SettingsPrimitives';
 import type { SettingsFeedback } from './types';
 
 export interface AppearanceTabProps {
@@ -33,6 +26,36 @@ export interface AppearanceTabProps {
   onFeedback: (fb: SettingsFeedback | null) => void;
 }
 
+type Flag = { [K in keyof UiPreferences]: UiPreferences[K] extends boolean ? K : never }[keyof UiPreferences];
+
+const GROUPS: Array<{ title: string; flags: Array<[Flag, string, string]> }> = [
+  {
+    title: 'Conversation',
+    flags: [
+      ['autoExpandActivity', 'Open agent activity', 'Show the tools, plan and agents of every turn without a click.'],
+      ['autoExpandReasoning', 'Open thinking', 'Show the model’s reasoning without a click.'],
+      ['playfulWorkingStatus', 'Playful status messages', 'A bit of humor while the agent works. Off shows plain labels.'],
+    ],
+  },
+  {
+    title: 'Top bar and side panel',
+    flags: [
+      ['showSessionTabs', 'Session tabs', 'Show open sessions as tabs instead of only the current title.'],
+      ['showContextUsage', 'Context ring', 'Show how full the context window is.'],
+      ['showPanelIcons', 'Side panel icons', 'Keep Changes, Files, Terminal and the rest on the right edge when the panel is closed.'],
+    ],
+  },
+  {
+    title: 'Sidebar',
+    flags: [
+      ['showSidebarQuota', 'Quota', 'How much of your plan is left.'],
+      ['showSidebarResources', 'Computer load', 'CPU, memory and disk use of the server.'],
+      ['showSidebarTimestamps', 'Session times', 'When each session was last active.'],
+      ['showSidebarThemeButton', 'Theme button', 'Switch between light and dark from the sidebar.'],
+    ],
+  },
+];
+
 export function AppearanceTab({
   themeId,
   themes: themesProp,
@@ -50,431 +73,164 @@ export function AppearanceTab({
   onResetUiPrefs,
   onFeedback,
 }: AppearanceTabProps) {
-  const [themeEditorOpen, setThemeEditorOpen] = useState(true);
-  const availableThemes = themesProp ?? THEME_PRESETS;
-  const effectiveThemeStore = themeStoreProp ?? { customThemes: [], presetOverrides: {} };
-  const activeTheme = useMemo(
-    () => availableThemes.find((t) => t.id === themeId) ?? availableThemes[0] ?? THEME_PRESETS[0],
-    [availableThemes, themeId],
-  );
-  const allThemeIds = useMemo(() => new Set(availableThemes.map((t) => t.id)), [availableThemes]);
+  const [editing, setEditing] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const themes = themesProp ?? THEME_PRESETS;
+  const themeStore = themeStoreProp ?? { customThemes: [], presetOverrides: {} };
+  const active = themes.find((t) => t.id === themeId) ?? themes[0] ?? THEME_PRESETS[0]!;
+  const allThemeIds = useMemo(() => new Set(themes.map((t) => t.id)), [themes]);
+  const changed =
+    chatWidth !== 'standard' ||
+    (Object.keys(DEFAULT_UI_PREFS) as Array<keyof UiPreferences>).some((k) => uiPrefs[k] !== DEFAULT_UI_PREFS[k]);
 
   return (
     <div className="settings-section">
-      <SettingsPageHeader
-        title="Appearance"
-        desc="Theme palette, typography, and layout preferences. Changes apply immediately."
-        action={
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => {
-              onResetUiPrefs();
-              onFeedback({ kind: 'ok', text: 'Layout and display settings restored to defaults.' });
-            }}
-          >
-            <RotateCcw size={14} />
-            <span>Reset defaults</span>
-          </button>
-        }
-      />
+      <SettingsPageHeader title="Appearance" desc="Applies right away, in this browser only." />
 
       <SettingsGroup
-        title="Color theme"
-        desc="Sets interface surfaces, text colors, accents, and code syntax colors."
+        title="Theme"
         action={
-          onDuplicateTheme ? (
-            <button
-              type="button"
-              className="btn btn-ghost"
-              onClick={() => {
-                onDuplicateTheme(activeTheme, `${activeTheme.name} Custom`);
-                setThemeEditorOpen(true);
-                onFeedback({
-                  kind: 'ok',
-                  text: `Created a custom theme based on "${activeTheme.name}".`,
-                });
-              }}
-            >
-              <Plus size={14} />
-              <span>New theme</span>
+          onUpdateTheme && (
+            <button type="button" className="btn btn-ghost" aria-expanded={editing} onClick={() => setEditing((v) => !v)}>
+              {editing ? 'Done editing' : `Edit ${active.name}`}
             </button>
-          ) : undefined
+          )
         }
       >
-        <div className="settings-theme-grid" role="radiogroup" aria-label="Color theme">
-          {availableThemes.map((t) => {
-            const active = t.id === themeId;
+        <div
+          className="settings-themes"
+          role="radiogroup"
+          aria-label="Theme"
+          data-setting="Theme"
+          // Arrow keys move through the group and choose, as in any set of radio buttons.
+          onKeyDown={(e) => {
+            const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+            if (!step) return;
+            e.preventDefault();
+            const at = themes.findIndex((t) => t.id === active.id);
+            const next = (at + step + themes.length) % themes.length;
+            onSelectTheme(themes[next]!.id);
+            e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')[next]?.focus();
+          }}
+        >
+          {themes.map((t) => {
+            const on = t.id === active.id;
             const custom = !isBuiltinPreset(t.id);
-            const modified = !custom && isPresetModified(t.id, effectiveThemeStore);
             return (
               <button
                 key={t.id}
                 type="button"
                 role="radio"
-                aria-checked={active}
-                className={`settings-theme-card${active ? ' active' : ''}`}
+                aria-checked={on}
+                tabIndex={on ? 0 : -1}
                 onClick={() => onSelectTheme(t.id)}
               >
-                <div
-                  className="settings-theme-preview"
-                  style={{ background: t.bgCanvas, borderColor: t.border }}
-                >
-                  <span
-                    className="settings-theme-preview-sidebar"
-                    style={{ background: t.bgSidebar, borderColor: t.border }}
-                  />
-                  <span className="settings-theme-preview-main">
-                    <span
-                      className="settings-theme-preview-line"
-                      style={{ background: t.foreground }}
-                    />
-                    <span
-                      className="settings-theme-preview-pill"
-                      style={{ background: t.primary }}
-                    />
-                  </span>
-                </div>
-                <div className="settings-theme-meta">
-                  <span className="settings-theme-name">{t.name}</span>
-                  <span className="settings-theme-tag">
-                    {custom && <span className="settings-theme-badge">Custom</span>}
-                    {modified && <span className="settings-theme-badge">Edited</span>}
-                    {!custom && !modified && (active ? <Check size={13} /> : t.variant)}
-                  </span>
-                </div>
+                <span className="settings-swatch" style={{ background: t.bgCanvas, borderColor: t.border }} aria-hidden="true">
+                  <i style={{ background: t.bgSidebar }} />
+                  <b style={{ background: t.foreground }} />
+                  <b style={{ background: t.mutedForeground }} />
+                  <em style={{ background: t.primary }} />
+                </span>
+                <span>
+                  {t.name}
+                  {!custom && isPresetModified(t.id, themeStore) && <small> edited</small>}
+                </span>
+                {on && <Check size={15} strokeWidth={2.2} aria-hidden="true" />}
               </button>
             );
           })}
-        </div>
-      </SettingsGroup>
-
-      {onUpdateTheme && onDuplicateTheme && onResetPreset && onDeleteCustomTheme && onImportTheme && (
-        <SettingsGroup
-          title="Theme editor"
-          desc="Customize every text color, surface, accent, border, status, diff, and syntax token live."
-          action={
+          {onDuplicateTheme && (
             <button
               type="button"
-              className="btn btn-ghost"
-              onClick={() => setThemeEditorOpen((o) => !o)}
-              aria-expanded={themeEditorOpen}
+              className="is-new"
+              onClick={() => {
+                onDuplicateTheme(active, `${active.name} copy`);
+                setEditing(true);
+              }}
             >
-              <Pencil size={13} />
-              <span>{themeEditorOpen ? 'Hide editor' : 'Edit palette'}</span>
+              <span className="settings-swatch" aria-hidden="true">
+                <Plus size={18} strokeWidth={1.6} />
+              </span>
+              <span>New from {active.name}</span>
             </button>
-          }
-        >
-          {themeEditorOpen ? (
-            <ThemeEditor
-              activeTheme={activeTheme}
-              themeStore={effectiveThemeStore}
-              allThemeIds={allThemeIds}
-              onUpdateTheme={onUpdateTheme}
-              onDuplicateTheme={onDuplicateTheme}
-              onResetPreset={onResetPreset}
-              onDeleteCustomTheme={onDeleteCustomTheme}
-              onImportTheme={onImportTheme}
-              onFeedback={onFeedback}
-            />
-          ) : (
-            <div className="settings-row">
-              <div className="settings-row-text">
-                <div className="settings-row-label">Editing &ldquo;{activeTheme.name}&rdquo;</div>
-                <div className="settings-row-help">
-                  Open the theme editor to tweak all text colors, surfaces, accents, syntax highlighting, or import/export JSON.
-                </div>
-              </div>
-              <div className="settings-row-control">
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  onClick={() => setThemeEditorOpen(true)}
-                >
-                  <Palette size={14} />
-                  <span>Customize colors</span>
-                </button>
-              </div>
-            </div>
           )}
+        </div>
+        {editing && onUpdateTheme && onDuplicateTheme && onResetPreset && onDeleteCustomTheme && onImportTheme && (
+          <ThemeEditor
+            activeTheme={active}
+            themeStore={themeStore}
+            allThemeIds={allThemeIds}
+            onUpdateTheme={onUpdateTheme}
+            onDuplicateTheme={onDuplicateTheme}
+            onResetPreset={onResetPreset}
+            onDeleteCustomTheme={onDeleteCustomTheme}
+            onImportTheme={onImportTheme}
+            onFeedback={onFeedback}
+          />
+        )}
+      </SettingsGroup>
+
+      <SettingsGroup title="Size and spacing">
+        <SettingsRow label="Text size">
+          <SettingsChoice
+            label="Text size"
+            value={uiPrefs.fontSize}
+            options={[['small', 'Small'], ['default', 'Normal'], ['large', 'Large']]}
+            onChange={(fontSize) => onChangeUiPrefs({ fontSize })}
+          />
+        </SettingsRow>
+        <SettingsRow label="Chat width" help="How wide messages get on a large screen.">
+          <SettingsChoice
+            label="Chat width"
+            value={chatWidth}
+            options={[['standard', 'Normal'], ['wider', 'Wide'], ['full', 'Full']]}
+            onChange={onChatWidthChange}
+          />
+        </SettingsRow>
+        <SettingsRow label="Spacing">
+          <SettingsChoice
+            label="Spacing"
+            value={uiPrefs.density}
+            options={[['comfortable', 'Comfortable'], ['compact', 'Compact']]}
+            onChange={(density) => onChangeUiPrefs({ density })}
+          />
+        </SettingsRow>
+      </SettingsGroup>
+
+      {GROUPS.map((g) => (
+        <SettingsGroup key={g.title} title={g.title}>
+          {g.flags.map(([key, label, help]) => (
+            <SettingsToggle
+              key={key}
+              label={label}
+              help={help}
+              checked={uiPrefs[key]}
+              onChange={(on) => onChangeUiPrefs({ [key]: on })}
+            />
+          ))}
         </SettingsGroup>
+      ))}
+
+      {changed && (
+        <div>
+          <button type="button" className="btn btn-ghost" onClick={() => setResetting(true)}>
+            Reset to defaults
+          </button>
+        </div>
       )}
-
-      <SettingsGroup
-        title="Reading & density"
-        desc="Tune typography scale, conversation column width, and vertical rhythm."
-      >
-        <SettingsRow
-          label="Text size"
-          help="Scales interface and conversation typography."
-        >
-          <div className="settings-segmented" role="group" aria-label="Text size">
-            {(
-              [
-                ['small', 'Small'],
-                ['default', 'Default'],
-                ['large', 'Large'],
-              ] as Array<[FontSizeScale, string]>
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                className={uiPrefs.fontSize === val ? 'active' : ''}
-                aria-pressed={uiPrefs.fontSize === val}
-                onClick={() => onChangeUiPrefs({ fontSize: val })}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </SettingsRow>
-
-        <SettingsRow
-          label="Chat width"
-          help="Maximum width of messages and composer on wide screens."
-        >
-          <div className="settings-segmented" role="group" aria-label="Chat width">
-            {(
-              [
-                ['standard', 'Standard'],
-                ['wider', 'Wider'],
-                ['full', 'Full'],
-              ] as Array<[ChatWidth, string]>
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                className={chatWidth === val ? 'active' : ''}
-                aria-pressed={chatWidth === val}
-                onClick={() => onChatWidthChange(val)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </SettingsRow>
-
-        <SettingsRow
-          label="Interface density"
-          help="Compact trims spacing in the sidebar, top bar, and timeline."
-        >
-          <div className="settings-segmented" role="group" aria-label="Interface density">
-            {(
-              [
-                ['comfortable', 'Comfortable'],
-                ['compact', 'Compact'],
-              ] as Array<[UiDensity, string]>
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                className={uiPrefs.density === val ? 'active' : ''}
-                aria-pressed={uiPrefs.density === val}
-                onClick={() => onChangeUiPrefs({ density: val })}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </SettingsRow>
-      </SettingsGroup>
-
-      <SettingsGroup
-        title="Conversation timeline"
-        desc="Control whether agent activity folds and reasoning blocks expand automatically."
-      >
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Auto-expand agent activity</div>
-            <div className="settings-row-help">
-              Automatically open each turn&rsquo;s agent activity fold (tools, subagents, plan, and thinking) instead of keeping it collapsed.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={uiPrefs.autoExpandActivity}
-              onChange={(e) =>
-                onChangeUiPrefs({ autoExpandActivity: e.target.checked })
-              }
-            />
-          </div>
-        </label>
-
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Auto-expand reasoning blocks</div>
-            <div className="settings-row-help">
-              Automatically expand thinking and reasoning blocks inside activity folds, reasoning-only turns, and worker inspectors.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={uiPrefs.autoExpandReasoning}
-              onChange={(e) =>
-                onChangeUiPrefs({ autoExpandReasoning: e.target.checked })
-              }
-            />
-          </div>
-        </label>
-
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Playful working status</div>
-            <div className="settings-row-help">
-              Show rotating humorous status messages above the composer while agents are working. Turn off for concise factual labels.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={uiPrefs.playfulWorkingStatus}
-              onChange={(e) =>
-                onChangeUiPrefs({ playfulWorkingStatus: e.target.checked })
-              }
-            />
-          </div>
-        </label>
-      </SettingsGroup>
-
-      <SettingsGroup
-        title="Top bar & panels"
-        desc="Choose which chrome controls remain visible while chatting."
-      >
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Session tabs</div>
-            <div className="settings-row-help">
-              Show open sessions as tabs in the top bar instead of only the active title.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={uiPrefs.showSessionTabs}
-              onChange={(e) => onChangeUiPrefs({ showSessionTabs: e.target.checked })}
-            />
-          </div>
-        </label>
-
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Context usage ring</div>
-            <div className="settings-row-help">
-              Display live context window fill percentage in the top bar.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={uiPrefs.showContextUsage}
-              onChange={(e) => onChangeUiPrefs({ showContextUsage: e.target.checked })}
-            />
-          </div>
-        </label>
-
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Side panel icons</div>
-            <div className="settings-row-help">
-              Keep Changes, Files, Terminal and the other icons on the right edge when the panel is closed.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={uiPrefs.showPanelIcons}
-              onChange={(e) => onChangeUiPrefs({ showPanelIcons: e.target.checked })}
-            />
-          </div>
-        </label>
-      </SettingsGroup>
-
-      <SettingsGroup
-        title="Sidebar"
-        desc="Choose what the left sidebar shows."
-      >
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Plan quota &amp; account switcher</div>
-            <div className="settings-row-help">
-              Show how much quota is left on the account card.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={uiPrefs.showSidebarQuota}
-              onChange={(e) => onChangeUiPrefs({ showSidebarQuota: e.target.checked })}
-            />
-          </div>
-        </label>
-
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">System resource monitor</div>
-            <div className="settings-row-help">
-              Show live CPU, memory and disk use on the account card.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={uiPrefs.showSidebarResources}
-              onChange={(e) =>
-                onChangeUiPrefs({ showSidebarResources: e.target.checked })
-              }
-            />
-          </div>
-        </label>
-
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Session timestamps</div>
-            <div className="settings-row-help">
-              Show when each session was last active (e.g. 5m).
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={uiPrefs.showSidebarTimestamps}
-              onChange={(e) =>
-                onChangeUiPrefs({ showSidebarTimestamps: e.target.checked })
-              }
-            />
-          </div>
-        </label>
-
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Sidebar theme shortcut</div>
-            <div className="settings-row-help">
-              Show the quick palette picker button in the sidebar footer.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={uiPrefs.showSidebarThemeButton}
-              onChange={(e) =>
-                onChangeUiPrefs({ showSidebarThemeButton: e.target.checked })
-              }
-            />
-          </div>
-        </label>
-      </SettingsGroup>
+      {resetting && (
+        <ConfirmDialog
+          title="Reset appearance?"
+          message={<p>Sizes and everything you turned on or off go back to how they came. Your themes stay as they are.</p>}
+          confirmLabel="Reset"
+          onCancel={() => setResetting(false)}
+          onConfirm={() => {
+            setResetting(false);
+            onResetUiPrefs();
+            onFeedback({ kind: 'ok', text: 'Appearance is back to its defaults.' });
+          }}
+        />
+      )}
     </div>
   );
 }

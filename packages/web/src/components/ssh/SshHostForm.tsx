@@ -1,8 +1,9 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Eye, EyeOff, Upload } from 'lucide-react';
 import type { SshAuthType, SshHost, SshHostInput, SshStrictHostKeyChecking } from '@graviton/shared';
 import { api } from '../../lib/api';
 import { ConfirmDialog } from '../files/ConfirmDialog';
+import { Field } from '../PanelField';
 
 interface FormState {
   name: string;
@@ -55,35 +56,6 @@ function initialForm(h: SshHost | null): FormState {
 /** A half-filled form, kept in memory only, for when another panel section is opened. */
 let unfinished: { hostId: string | null; form: FormState } | null = null;
 export const unfinishedHostId = (): string | null | undefined => unfinished?.hostId;
-
-function Field({
-  label,
-  optional,
-  hint,
-  action,
-  children,
-}: {
-  label: string;
-  optional?: boolean;
-  hint?: ReactNode;
-  action?: ReactNode;
-  children: (id: string) => ReactNode;
-}) {
-  const id = useId();
-  return (
-    <div className="ssh-field">
-      <div className="ssh-label">
-        <label htmlFor={id}>
-          {label}
-          {optional && <small> optional</small>}
-        </label>
-        {action}
-      </div>
-      {children(id)}
-      {hint && <p>{hint}</p>}
-    </div>
-  );
-}
 
 function SecretInput({
   id,
@@ -264,14 +236,14 @@ export function SshHostForm({
         requestLeave();
       }}
     >
-      <header className="ssh-head">
+      <header className="pform-head">
         <button type="button" className="icon-btn" title="Back" aria-label="Back to hosts" onClick={requestLeave}>
           <ArrowLeft size={17} strokeWidth={1.6} />
         </button>
         <strong>{host ? `Edit ${host.name}` : 'Add a host'}</strong>
       </header>
 
-      <div className="ssh-body">
+      <div className="pform-body">
         <Field
           label="Name"
           hint={
@@ -417,7 +389,7 @@ export function SshHostForm({
         </details>
       </div>
 
-      <footer className="ssh-foot">
+      <footer className="pform-foot">
         {error && (
           <p ref={errorRef} role="alert">
             {error}

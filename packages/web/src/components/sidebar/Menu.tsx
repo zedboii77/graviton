@@ -59,18 +59,23 @@ export function Menu({
     el.style.setProperty('--my', `${Math.max(8, Math.min(top, window.innerHeight - h - 8))}px`);
   }, [anchor]);
 
-  useEffect(() => {
+  // Layout effects, so focus is back on the opener before a dialog chosen here takes over.
+  // The dialog then returns it to the same place.
+  useLayoutEffect(() => {
+    const el = ref.current;
     const opener = document.activeElement as HTMLElement | null;
-    ref.current?.querySelector<HTMLElement>('[role^="menuitem"]')?.focus({ preventScroll: true });
+    el?.querySelector<HTMLElement>('[role^="menuitem"]')?.focus({ preventScroll: true });
+    return () => {
+      const active = document.activeElement;
+      // Leave it alone if the chosen action already moved it.
+      if (!active || active === document.body || el?.contains(active)) opener?.focus({ preventScroll: true });
+    };
+  }, []);
+
+  useEffect(() => {
     const close = () => closeRef.current();
     window.addEventListener('resize', close);
-    return () => {
-      window.removeEventListener('resize', close);
-      // Give focus back unless the chosen action already moved it (rename, dialogs).
-      if (!document.activeElement || document.activeElement === document.body) {
-        opener?.focus({ preventScroll: true });
-      }
-    };
+    return () => window.removeEventListener('resize', close);
   }, []);
 
   return createPortal(

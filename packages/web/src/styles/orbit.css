@@ -1359,6 +1359,13 @@
   .ctx-actions select { font-size: 16px; }
 }
 
+/* Notices stay over the chat, clear of the panel's own buttons */
+@media (min-width: 861px) {
+  .app-shell:has(.oc-context-panel:not(.expanded)) .toast-stack { left: auto; right: calc(42vw + 72px); translate: none; max-width: 340px; }
+}
+
+.app-shell:has(.oc-context-panel.expanded) .toast-stack { top: 10px; }
+
 /* ---------- Terminal ---------- */
 
 /* Shared by panel sections that have nothing to show yet */
@@ -1683,19 +1690,19 @@ textarea.notes-page::placeholder { color: var(--text-muted); }
 .ssh-empty-actions { justify-content: center; }
 .ssh-actions .btn { height: 32px; min-height: 32px; padding: 0 13px; font-size: 13px; }
 
-.ssh-head { flex: none; display: flex; align-items: center; gap: 6px; padding: 8px 12px 8px 8px; }
-.ssh-head strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
+.pform-head { flex: none; display: flex; align-items: center; gap: 6px; padding: 8px 12px 8px 8px; }
+.pform-head strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
 
-.ssh-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 16px; padding: 6px 16px 20px; overflow-y: auto; }
-.ssh-body > * { flex: none; }
-.ssh-label { display: flex; align-items: center; justify-content: space-between; min-height: 22px; margin-bottom: 4px; font-size: 13px; font-weight: 500; }
-.ssh-label small { font-size: 12.5px; font-weight: 400; color: var(--text-muted); }
-.ssh-label .btn.btn-ghost { height: 26px; min-height: 26px; padding: 0 9px; gap: 5px; font-size: 12.5px; }
-.ssh-field .field-input,
-.ssh-field .field-select { width: 100%; min-height: 36px; font-size: 14px; }
-.ssh-field textarea { padding: 8px 10px; line-height: 1.5; resize: vertical; }
-.ssh-field textarea.ssh-key { font-family: var(--font-mono); font-size: 12px; }
-.ssh-field p,
+.pform-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 16px; padding: 6px 16px 20px; overflow-y: auto; }
+.pform-body > * { flex: none; }
+.pform-label { display: flex; align-items: center; justify-content: space-between; min-height: 22px; margin-bottom: 4px; font-size: 13px; font-weight: 500; }
+.pform-label small { font-size: 12.5px; font-weight: 400; color: var(--text-muted); }
+.pform-label .btn.btn-ghost { height: 26px; min-height: 26px; padding: 0 9px; gap: 5px; font-size: 12.5px; }
+.pform-field .field-input,
+.pform-field .field-select { width: 100%; min-height: 36px; font-size: 14px; }
+.pform-field textarea { padding: 8px 10px; line-height: 1.5; resize: vertical; }
+.pform-field textarea.ssh-key { font-family: var(--font-mono); font-size: 12px; }
+.pform-field p,
 .ssh-privacy { margin: 5px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--text-muted); overflow-wrap: anywhere; }
 .ssh-privacy { margin: 0; }
 .ssh-address { display: grid; grid-template-columns: 1fr 84px; gap: 10px; }
@@ -1711,11 +1718,11 @@ textarea.notes-page::placeholder { color: var(--text-muted); }
 .ssh-more > summary::before { content: ''; display: inline-block; width: 6px; height: 6px; margin: 0 9px 2px 2px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; rotate: -45deg; }
 .ssh-more[open] > summary::before { rotate: 45deg; }
 .ssh-more > summary:hover { color: var(--text-primary); }
-.ssh-more .ssh-field { margin-top: 14px; }
+.ssh-more .pform-field { margin-top: 14px; }
 
-.ssh-foot { flex: none; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 11px 16px; border-top: 1px solid var(--border-default); }
-.ssh-foot p { flex: 1 0 100%; margin: 0; font-size: 13px; line-height: 1.45; color: var(--danger); overflow-wrap: anywhere; }
-.ssh-foot .btn { height: 34px; padding: 0 15px; }
+.pform-foot { flex: none; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 11px 16px; border-top: 1px solid var(--border-default); }
+.pform-foot p { flex: 1 0 100%; margin: 0; font-size: 13px; line-height: 1.45; color: var(--danger); overflow-wrap: anywhere; }
+.pform-foot .btn { height: 34px; padding: 0 15px; }
 
 .ssh-pick { display: flex; align-items: center; gap: 11px; font-size: 13.5px; cursor: pointer; }
 .ssh-pick > span { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-wrap: anywhere; }
@@ -1743,11 +1750,11 @@ textarea.notes-page::placeholder { color: var(--text-muted); }
   .notes-page { font-size: 16px; }
   .notes-bar .btn { height: 40px; }
   .ssh-row { height: 48px; font-size: 15px; }
-  .ssh-field .field-input,
-  .ssh-field .field-select { min-height: 44px; font-size: 16px; }
+  .pform-field .field-input,
+  .pform-field .field-select { min-height: 44px; font-size: 16px; }
   .ssh-secret .icon-btn { top: 4px; width: 36px; height: 36px; }
   .ssh-actions .btn,
-  .ssh-foot .btn { height: 42px; }
+  .pform-foot .btn { height: 42px; }
   .ssh-check { min-height: 36px; }
   .ssh-pick { min-height: 44px; }
 }

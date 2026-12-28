@@ -1,11 +1,8 @@
-import React, { useState } from 'react';
-import { Folder, FolderOpen, FolderPlus, Trash2 } from 'lucide-react';
+import { useState } from 'react';
+import { FolderOpen } from 'lucide-react';
 import type { WorkspaceProject } from '@graviton/shared';
-import {
-  InlineConfirmButton,
-  SettingsGroup,
-  SettingsPageHeader,
-} from './SettingsPrimitives';
+import { ConfirmDialog } from '../files/ConfirmDialog';
+import { SettingsGroup, SettingsPageHeader } from './SettingsPrimitives';
 import type { SettingsFeedback } from './types';
 
 export interface WorkspacesTabProps {
@@ -16,145 +13,120 @@ export interface WorkspacesTabProps {
   onFeedback: (fb: SettingsFeedback | null) => void;
 }
 
-export function WorkspacesTab({
-  workspaces,
-  onAddWorkspace,
-  onRemoveWorkspace,
-  onBrowseWorkspace,
-  onFeedback,
-}: WorkspacesTabProps) {
-  const [newWsPath, setNewWsPath] = useState('');
-  const [newWsName, setNewWsName] = useState('');
-  const [wsBusy, setWsBusy] = useState(false);
+export function WorkspacesTab({ workspaces, onAddWorkspace, onRemoveWorkspace, onBrowseWorkspace, onFeedback }: WorkspacesTabProps) {
+  const [path, setPath] = useState('');
+  const [name, setName] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [removing, setRemoving] = useState<WorkspaceProject | null>(null);
 
-  const handleAddWorkspace = async (e: React.FormEvent) => {
+  const add = async (e: React.FormEvent) => {
     e.preventDefault();
-    const p = newWsPath.trim();
-    if (!p) return;
-    setWsBusy(true);
-    onFeedback(null);
+    if (!path.trim() || busy) return;
+    setBusy(true);
+    setError(null);
     try {
-      await onAddWorkspace(p, newWsName.trim() || undefined);
-      setNewWsPath('');
-      setNewWsName('');
-      onFeedback({ kind: 'ok', text: 'Workspace registered.' });
+      await onAddWorkspace(path.trim(), name.trim() || undefined);
+      setPath('');
+      setName('');
     } catch (err) {
-      onFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to add workspace',
-      });
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setWsBusy(false);
+      setBusy(false);
     }
   };
 
-  const handleRemoveWorkspace = async (id: string, name: string) => {
-    setWsBusy(true);
+  const remove = async (project: WorkspaceProject) => {
+    setRemoving(null);
+    setBusy(true);
     onFeedback(null);
     try {
-      await onRemoveWorkspace(id);
-      onFeedback({ kind: 'ok', text: `Removed workspace "${name}".` });
+      await onRemoveWorkspace(project.id);
+      onFeedback({ kind: 'ok', text: `${project.name} removed from Graviton.` });
     } catch (err) {
-      onFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to remove workspace',
-      });
+      onFeedback({ kind: 'err', text: err instanceof Error ? err.message : String(err) });
     } finally {
-      setWsBusy(false);
+      setBusy(false);
     }
   };
 
   return (
     <div className="settings-section">
       <SettingsPageHeader
-        title="Workspaces"
-        desc="Project directories registered for sessions, files, and terminal access."
+        title="Projects"
+        desc="Folders on this server that sessions can work in."
         action={
-          onBrowseWorkspace ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={onBrowseWorkspace}
-            >
-              <FolderOpen size={14} />
-              <span>Browse folders…</span>
+          onBrowseWorkspace && (
+            <button type="button" className="btn btn-primary" onClick={onBrowseWorkspace}>
+              <FolderOpen size={15} />
+              Choose a folder
             </button>
-          ) : undefined
+          )
         }
       />
 
-      <SettingsGroup
-        title="Add by path"
-        desc="Enter an absolute folder path on this server directly."
-      >
-        <form className="workspace-add-form" onSubmit={(e) => void handleAddWorkspace(e)}>
-          <div className="workspace-add-grid">
-            <input
-              type="text"
-              className="field-input"
-              placeholder="/path/to/project"
-              aria-label="Project folder path"
-              value={newWsPath}
-              onChange={(e) => setNewWsPath(e.target.value)}
-              required
-            />
-            <input
-              type="text"
-              className="field-input"
-              placeholder="Label (optional)"
-              aria-label="Display name"
-              value={newWsName}
-              onChange={(e) => setNewWsName(e.target.value)}
-            />
-            <button
-              type="submit"
-              className="btn btn-ghost"
-              disabled={wsBusy || !newWsPath.trim()}
-            >
-              <FolderPlus size={14} />
-              <span>Add</span>
-            </button>
-          </div>
-        </form>
+      <SettingsGroup>
+        <ul className="settings-list" aria-label="Projects" data-setting="Projects">
+          {workspaces.map((ws) => (
+            <li key={ws.id}>
+              <div>
+                <strong>{ws.name}</strong>
+                <span className="settings-path">{ws.path}</span>
+              </div>
+              <button type="button" className="btn btn-ghost" aria-label={`Remove ${ws.name}`} disabled={busy} onClick={() => setRemoving(ws)}>
+                Remove
+              </button>
+            </li>
+          ))}
+          {workspaces.length === 0 && <li className="is-empty">No projects yet.</li>}
+        </ul>
       </SettingsGroup>
 
-      <SettingsGroup
-        title="Registered workspaces"
-        action={<span className="badge">{workspaces.length}</span>}
-      >
-        {workspaces.length === 0 ? (
-          <div className="settings-empty">
-            <FolderPlus size={16} strokeWidth={1.75} />
-            <span>No workspaces registered yet.</span>
-          </div>
-        ) : (
-          <ul className="workspace-list">
-            {workspaces.map((ws) => (
-              <li key={ws.id} className="workspace-row">
-                <span className="workspace-row-ico" aria-hidden="true">
-                  <Folder size={15} strokeWidth={1.75} />
-                </span>
-                <div className="workspace-row-info">
-                  <div className="workspace-row-title">
-                    <strong>{ws.name}</strong>
-                  </div>
-                  <code className="workspace-row-path">{ws.path}</code>
-                </div>
-                <InlineConfirmButton
-                  confirmLabel="Remove"
-                  className="icon-btn danger"
-                  disabled={wsBusy}
-                  ariaLabel={`Remove workspace ${ws.name}`}
-                  title={`Remove ${ws.name}`}
-                  onConfirm={() => handleRemoveWorkspace(ws.id, ws.name)}
-                >
-                  <Trash2 size={14} />
-                </InlineConfirmButton>
-              </li>
-            ))}
-          </ul>
+      <SettingsGroup title="Add by typing the path">
+        <form className="settings-inline" onSubmit={(e) => void add(e)}>
+          <input
+            type="text"
+            className={`field-input${error ? ' is-invalid' : ''}`}
+            placeholder="Folder on the server"
+            aria-label="Folder on the server"
+            aria-invalid={error !== null}
+            value={path}
+            autoCapitalize="none"
+            spellCheck={false}
+            onChange={(e) => {
+              setPath(e.target.value);
+              setError(null);
+            }}
+          />
+          <input
+            type="text"
+            className="field-input settings-short"
+            placeholder="Name (optional)"
+            aria-label="Name (optional)"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+          <button type="submit" className="btn btn-ghost" disabled={busy || !path.trim()}>
+            Add
+          </button>
+        </form>
+        {error && (
+          <p className="settings-row-error" role="alert">
+            {error}
+          </p>
         )}
       </SettingsGroup>
+
+      {removing && (
+        <ConfirmDialog
+          title={`Remove ${removing.name}?`}
+          message={<p>Graviton forgets the project. The folder and everything in it stay where they are.</p>}
+          confirmLabel="Remove"
+          danger
+          onCancel={() => setRemoving(null)}
+          onConfirm={() => void remove(removing)}
+        />
+      )}
     </div>
   );
 }

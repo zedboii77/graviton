@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, RotateCcw } from 'lucide-react';
 import {
   DEFAULT_AUTO_COMPACTION_SETTINGS,
   type AutoCompactionSettings,
@@ -11,6 +10,8 @@ import {
   SettingsActionBar,
   SettingsGroup,
   SettingsPageHeader,
+  SettingsRow,
+  SettingsToggle,
 } from './settings/SettingsPrimitives';
 
 export interface CompactionDraftState {
@@ -60,21 +61,14 @@ export function isCompactionDraftDirty(
 }
 
 export interface AutoCompactionSettingsCardProps {
-  runtime: RuntimeStatus | null;
+  runtime: RuntimeStatus;
   onRuntimeChange?: (runtime: RuntimeStatus) => void;
   onFeedback?: (fb: { kind: 'ok' | 'err'; text: string } | null) => void;
   /** Optional externally managed draft state so edits persist across tab switches. */
   persistedDraft?: CompactionDraftState | null;
   onPersistDraft?: (next: CompactionDraftState | null) => void;
   onDirtyChange?: (dirty: boolean) => void;
-  standaloneTab?: boolean;
 }
-
-const THRESHOLD_PRESETS: Array<{ label: string; value: number }> = [
-  { label: '70% Lean', value: 70 },
-  { label: '80% Balanced', value: 80 },
-  { label: '90% Max', value: 90 },
-];
 
 export function AutoCompactionSettingsCard({
   runtime,
@@ -83,9 +77,8 @@ export function AutoCompactionSettingsCard({
   persistedDraft,
   onPersistDraft,
   onDirtyChange,
-  standaloneTab = true,
 }: AutoCompactionSettingsCardProps) {
-  const saved = runtime?.autoCompaction ?? DEFAULT_AUTO_COMPACTION_SETTINGS;
+  const saved = runtime.autoCompaction ?? DEFAULT_AUTO_COMPACTION_SETTINGS;
   const savedKey = useMemo(() => JSON.stringify(saved), [saved]);
   // Start from the settings the persisted draft was built from, so changes that
   // arrived while this tab was unmounted are still detected and synced below.
@@ -148,7 +141,7 @@ export function AutoCompactionSettingsCard({
   // The Advanced disclosure opens by default when it holds non-default values, then
   // follows the user's toggle. It is never auto-collapsed while the user is typing.
   const [advancedOpen, setAdvancedOpen] = useState(() =>
-    Boolean(maxCapText || oaiPctText || draft.customInstructions?.trim() || hasValidationError),
+    Boolean(maxCapText || oaiPctText || hasValidationError),
   );
   useEffect(() => {
     if (hasValidationError) setAdvancedOpen(true);
@@ -187,11 +180,11 @@ export function AutoCompactionSettingsCard({
       if (onPersistDraft) onPersistDraft(nextDraft);
       else setLocalState(nextDraft);
       onRuntimeChange?.(res.runtime);
-      onFeedback?.({ kind: 'ok', text: 'Auto-compaction settings saved.' });
+      onFeedback?.({ kind: 'ok', text: 'Saved.' });
     } catch (err) {
       onFeedback?.({
         kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to save auto-compaction settings.',
+        text: err instanceof Error ? err.message : 'These settings could not be saved.',
       });
     } finally {
       setBusy(false);
@@ -210,358 +203,157 @@ export function AutoCompactionSettingsCard({
     else setLocalState(restored);
   };
 
-  const defaultsButton = (
-    <button
-      type="button"
-      className="btn btn-ghost xs"
-      disabled={busy}
-      onClick={handleReset}
-      title="Restore default auto-compaction values"
-    >
-      <RotateCcw size={12} />
-      <span>Defaults</span>
-    </button>
+  const set = (patch: Partial<AutoCompactionSettings>) => setState((p) => ({ ...p, draft: { ...p.draft, ...patch } }));
+  const isDefault = !isCompactionDraftDirty(state, DEFAULT_AUTO_COMPACTION_SETTINGS);
+  const number = (key: 'reserveText' | 'maxCapText' | 'oaiPctText', label: string, placeholder: string, invalid: boolean) => (
+    <input
+      type="text"
+      inputMode="numeric"
+      className={`field-input settings-number${invalid ? ' is-invalid' : ''}`}
+      aria-label={label}
+      aria-invalid={invalid}
+      placeholder={placeholder}
+      value={state[key]}
+      onChange={(e) => {
+        // Accept "250,000" and "250 000" as people write them.
+        const text = e.target.value.replace(/[,\s]/g, '');
+        setState((p) => ({ ...p, [key]: text }));
+      }}
+    />
   );
 
   return (
-    <form className="settings-section compaction-settings-form" onSubmit={(e) => void handleSave(e)}>
-      {standaloneTab && (
-        <SettingsPageHeader
-          title="Auto-Compaction"
-          desc="Automatically summarize long conversations into checkpoints before hitting model context limits, including 3-tier overflow recovery."
-          action={
-            <>
-              <span className={`badge ${draft.enabled ? 'badge-ok' : ''}`}>
-                {draft.enabled ? `On · ${draft.thresholdPercent}%` : 'Disabled'}
-              </span>
-              {defaultsButton}
-            </>
-          }
+    <form className="settings-section" onSubmit={(e) => void handleSave(e)}>
+      <SettingsPageHeader
+        title="Long sessions"
+        desc="A model can only take in so much at once. Compacting replaces the older part of a session with a summary, so it can go on."
+      />
+
+      <SettingsGroup>
+        <SettingsToggle
+          label="Compact automatically"
+          help="A single session can differ: see Context in its side panel."
+          checked={draft.enabled}
+          onChange={(enabled) => set({ enabled })}
         />
-      )}
-
-      <SettingsGroup
-        title="Trigger & timing"
-        desc="Control when proactive compaction runs across primary sessions and custom providers."
-        action={!standaloneTab ? defaultsButton : undefined}
-      >
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Enable auto-compaction</div>
-            <div className="settings-row-help">
-              Proactively compacts sessions when context usage reaches the trigger threshold. Can be overridden per session in the Context panel.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={draft.enabled}
-              onChange={(e) =>
-                setState((p) => ({ ...p, draft: { ...p.draft, enabled: e.target.checked } }))
-              }
-            />
-          </div>
-        </label>
-
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">
-              Trigger threshold ({draft.thresholdPercent}%)
-            </div>
-            <div className="settings-row-help">
-              Percentage of the active model&apos;s context window before proactive compaction runs (50–95%).
-            </div>
-            <div className="compaction-presets">
-              {THRESHOLD_PRESETS.map((preset) => (
-                <button
-                  key={preset.value}
-                  type="button"
-                  className={`compaction-preset-chip${draft.thresholdPercent === preset.value ? ' active' : ''}`}
-                  aria-pressed={draft.thresholdPercent === preset.value}
-                  onClick={() =>
-                    setState((p) => ({
-                      ...p,
-                      draft: { ...p.draft, thresholdPercent: preset.value },
-                    }))
-                  }
-                >
-                  {preset.label}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="settings-row-control compaction-range-wrap">
-            <input
-              type="range"
-              min={50}
-              max={95}
-              step={1}
-              aria-label="Auto-compaction threshold percentage"
-              value={draft.thresholdPercent}
-              onChange={(e) =>
-                setState((p) => ({
-                  ...p,
-                  draft: { ...p.draft, thresholdPercent: Number(e.target.value) },
-                }))
-              }
-            />
-          </div>
-        </div>
-
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Trigger timing</div>
-            <div className="settings-row-help">
-              &ldquo;Post-turn + pre-turn guard&rdquo; compacts quietly right after a turn and also protects before sending when switching to a smaller model or attaching large files.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <select
-              className="field-select"
-              aria-label="Auto-compaction trigger timing"
-              value={draft.timing}
-              onChange={(e) =>
-                setState((p) => ({
-                  ...p,
-                  draft: { ...p.draft, timing: e.target.value as AutoCompactionTiming },
-                }))
-              }
-            >
-              <option value="both">Post-turn + pre-turn guard (Recommended)</option>
-              <option value="pre_turn">Before next turn only</option>
-              <option value="post_turn">After turn only</option>
-            </select>
-          </div>
-        </div>
-      </SettingsGroup>
-
-      <SettingsGroup
-        title="Overflow recovery & scope"
-        desc="Choose how Graviton recovers when a context window fills unexpectedly."
-      >
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Auto-recover on context overflow</div>
-            <div className="settings-row-help">
-              When a turn fails with a context-length error, escalates through native <code>/compact</code>, one-shot bridge emergency trimming, and synthetic session handoff.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={draft.recoverOnOverflow}
-              onChange={(e) =>
-                setState((p) => ({
-                  ...p,
-                  draft: { ...p.draft, recoverOnOverflow: e.target.checked },
-                }))
-              }
-            />
-          </div>
-        </label>
-
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Safe auto-retry after overflow</div>
-            <div className="settings-row-help">
-              Automatically retries the failed prompt after recovery only if zero mutating tools (edits, shell commands, MCP, subagents) ran before the error.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              disabled={!draft.recoverOnOverflow}
-              checked={draft.autoRetryOnOverflow}
-              onChange={(e) =>
-                setState((p) => ({
-                  ...p,
-                  draft: { ...p.draft, autoRetryOnOverflow: e.target.checked },
-                }))
-              }
-            />
-          </div>
-        </label>
-
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Preserve active work context</div>
-            <div className="settings-row-help">
-              Passes edited file paths, open plan steps, and active subagent worktrees into compaction prompts so key state survives summarization.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={draft.preserveWorkContext}
-              onChange={(e) =>
-                setState((p) => ({
-                  ...p,
-                  draft: { ...p.draft, preserveWorkContext: e.target.checked },
-                }))
-              }
-            />
-          </div>
-        </label>
-
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Apply to custom subagent workers (/cswarm)</div>
-            <div className="settings-row-help">
-              Automatically compacts long-running subagent workers and recovers them from context overflow.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              checked={draft.applyToSubagents}
-              onChange={(e) =>
-                setState((p) => ({
-                  ...p,
-                  draft: { ...p.draft, applyToSubagents: e.target.checked },
-                }))
-              }
-            />
-          </div>
-        </label>
-      </SettingsGroup>
-
-      <details
-        className="settings-disclosure"
-        open={advancedOpen}
-        onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
-      >
-        <summary>
-          <ChevronRight size={14} className="ci-chev" aria-hidden="true" />
-          <span>Advanced budgets &amp; custom instructions</span>
-        </summary>
-        <div className="settings-disclosure-body">
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <div className="settings-row-label">Reserve headroom tokens</div>
-              <div className="settings-row-help">
-                Minimum tokens reserved for compaction and the next reply (4,000–128,000; auto-clamped to ≤35% on smaller local models).
-              </div>
-              {reserveInvalid && (
-                <div className="oai-field-error" role="alert">
-                  Enter a value between 4,000 and 128,000.
-                </div>
-              )}
-            </div>
-            <div className="settings-row-control">
+        {draft.enabled && (
+          <>
+            <SettingsRow label="Compact at" help="How full the context may get first.">
               <input
-                type="number"
-                min={4000}
-                max={128000}
-                step={1000}
-                className={`field-input${reserveInvalid ? ' is-invalid' : ''}`}
-                aria-label="Reserve headroom tokens"
-                aria-invalid={reserveInvalid || undefined}
-                value={reserveText}
-                onChange={(e) => setState((p) => ({ ...p, reserveText: e.target.value }))}
-                onBlur={() => {
-                  if (!reserveText.trim()) {
-                    setState((p) => ({
-                      ...p,
-                      reserveText: String(p.draft.reserveTokens || DEFAULT_AUTO_COMPACTION_SETTINGS.reserveTokens),
-                    }));
-                  }
-                }}
-              />
-            </div>
-          </div>
-
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <div className="settings-row-label">Optional soft token ceiling</div>
-              <div className="settings-row-help">
-                Compact even earlier on large 1M-window models (e.g. <code>250000</code>). Leave blank for percentage-only.
-              </div>
-              {maxCapInvalid && (
-                <div className="oai-field-error" role="alert">
-                  Enter a value between 16,000 and 10,000,000, or leave blank.
-                </div>
-              )}
-            </div>
-            <div className="settings-row-control">
-              <input
-                type="number"
-                min={16000}
-                max={10000000}
-                step={10000}
-                className={`field-input${maxCapInvalid ? ' is-invalid' : ''}`}
-                placeholder="No cap"
-                aria-label="Optional soft token ceiling"
-                aria-invalid={maxCapInvalid || undefined}
-                value={maxCapText}
-                onChange={(e) => setState((p) => ({ ...p, maxCapText: e.target.value }))}
-              />
-            </div>
-          </div>
-
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <div className="settings-row-label">OpenAI-compatible threshold override (%)</div>
-              <div className="settings-row-help">
-                Optional separate threshold (50–95%) applied only to custom OpenAI-compatible models.
-              </div>
-              {oaiPctInvalid && (
-                <div className="oai-field-error" role="alert">
-                  Enter a percentage between 50 and 95, or leave blank.
-                </div>
-              )}
-            </div>
-            <div className="settings-row-control">
-              <input
-                type="number"
+                type="range"
                 min={50}
                 max={95}
                 step={1}
-                className={`field-input${oaiPctInvalid ? ' is-invalid' : ''}`}
-                placeholder={`${draft.thresholdPercent}%`}
-                aria-label="OpenAI-compatible threshold percentage"
-                aria-invalid={oaiPctInvalid || undefined}
-                value={oaiPctText}
-                onChange={(e) => setState((p) => ({ ...p, oaiPctText: e.target.value }))}
+                aria-label="Compact at"
+                aria-valuetext={`${draft.thresholdPercent} percent full`}
+                value={draft.thresholdPercent}
+                onChange={(e) => set({ thresholdPercent: Number(e.target.value) })}
               />
-            </div>
-          </div>
-
-          <div className="settings-row stacked">
-            <div className="settings-row-text">
-              <div className="settings-row-label">Custom compaction instructions</div>
-              <div className="settings-row-help">
-                Optional standing note appended to auto-compaction prompts (e.g. &ldquo;Always keep exact SQL migration numbers and failing test names.&rdquo;).
-              </div>
-            </div>
-            <textarea
-              className="field-input"
-              rows={3}
-              maxLength={1000}
-              placeholder="Optional instructions for what summaries must preserve…"
-              value={draft.customInstructions ?? ''}
-              onChange={(e) =>
-                setState((p) => ({
-                  ...p,
-                  draft: { ...p.draft, customInstructions: e.target.value },
-                }))
+              <output className="settings-value">{draft.thresholdPercent}%</output>
+            </SettingsRow>
+            <SettingsRow
+              label="When to compact"
+              help={
+                draft.timing === 'both'
+                  ? 'After a reply, and again before sending if a message would not fit.'
+                  : draft.timing === 'pre_turn'
+                    ? 'You wait for it before your message is sent.'
+                    : 'A very large message can still overflow the context.'
               }
-            />
-          </div>
-        </div>
+            >
+              <select
+                className="field-select"
+                aria-label="When to compact"
+                value={draft.timing}
+                onChange={(e) => set({ timing: e.target.value as AutoCompactionTiming })}
+              >
+                <option value="both">Whenever needed</option>
+                <option value="post_turn">Only after a reply</option>
+                <option value="pre_turn">Only before sending</option>
+              </select>
+            </SettingsRow>
+          </>
+        )}
+      </SettingsGroup>
+
+      <SettingsGroup title="If it fills up anyway">
+        <SettingsToggle
+          label="Recover when the context is full"
+          help="Compacts, and if that is not enough, continues in a fresh session with a summary."
+          checked={draft.recoverOnOverflow}
+          onChange={(recoverOnOverflow) => set({ recoverOnOverflow })}
+        />
+        <SettingsToggle
+          label="Try again after recovering"
+          help="Sends your message again, but only if the agent had not changed anything yet."
+          disabled={!draft.recoverOnOverflow}
+          checked={draft.recoverOnOverflow && draft.autoRetryOnOverflow}
+          onChange={(autoRetryOnOverflow) => set({ autoRetryOnOverflow })}
+        />
+      </SettingsGroup>
+
+      <SettingsGroup title="What the summary covers">
+        <SettingsToggle
+          label="Remember the work in progress"
+          help="Always includes edited files, open plan steps and running agents."
+          checked={draft.preserveWorkContext}
+          onChange={(preserveWorkContext) => set({ preserveWorkContext })}
+        />
+        <SettingsToggle
+          label="Compact swarm agents too"
+          help="Applies to agents started with /cswarm."
+          checked={draft.applyToSubagents}
+          onChange={(applyToSubagents) => set({ applyToSubagents })}
+        />
+        <SettingsRow stacked label="Always keep" help="Added to the instructions for every summary.">
+          <textarea
+            className="field-input"
+            rows={3}
+            maxLength={1000}
+            aria-label="Always keep"
+            placeholder="Exact migration numbers and the names of failing tests"
+            value={draft.customInstructions ?? ''}
+            onChange={(e) => set({ customInstructions: e.target.value })}
+          />
+        </SettingsRow>
+      </SettingsGroup>
+
+      <details className="settings-details" open={advancedOpen} onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}>
+        <summary>Exact limits</summary>
+        <SettingsRow
+          label="Room kept free"
+          help="Tokens set aside for the summary and the next reply. Smaller models use at most 35%."
+          error={reserveInvalid ? 'Enter a number from 4,000 to 128,000.' : null}
+        >
+          {number('reserveText', 'Room kept free', String(DEFAULT_AUTO_COMPACTION_SETTINGS.reserveTokens), reserveInvalid)}
+        </SettingsRow>
+        <SettingsRow
+          label="Never go past"
+          help="Tokens. Compacts earlier on models with a very large context."
+          error={maxCapInvalid ? 'Enter a number from 16,000 to 10,000,000, or leave it empty.' : null}
+        >
+          {number('maxCapText', 'Never go past', 'No limit', maxCapInvalid)}
+        </SettingsRow>
+        <SettingsRow
+          label="Percent for custom provider models"
+          error={oaiPctInvalid ? 'Enter a number from 50 to 95, or leave it empty.' : null}
+        >
+          {number('oaiPctText', 'Percent for custom provider models', `${draft.thresholdPercent}`, oaiPctInvalid)}
+        </SettingsRow>
       </details>
+
+      {!isDefault && (
+        <div>
+          <button type="button" className="btn btn-ghost" disabled={busy} onClick={handleReset}>
+            Fill in the defaults
+          </button>
+        </div>
+      )}
 
       <SettingsActionBar
         dirty={dirty}
         busy={busy}
-        dirtyLabel="Unsaved auto-compaction changes"
-        cleanLabel="All changes saved"
-        saveLabel="Save auto-compaction"
-        saveDisabled={busy || !dirty || hasValidationError}
+        problem={hasValidationError ? 'Check the exact limits first' : null}
         onDiscard={handleDiscard}
       />
     </form>

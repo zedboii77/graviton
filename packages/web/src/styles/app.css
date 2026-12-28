@@ -2993,7 +2993,11 @@ label.option-row:hover {
   opacity: 1;
 }
 
-.swb-chip .model-icon,
+.sw-chip-google {
+  background: color-mix(in srgb, var(--info) 15%, transparent);
+  color: var(--info);
+}
+
 .sw-chip .model-icon,
 .oc-badge .model-icon {
   opacity: 0.95;
@@ -3147,7 +3151,6 @@ label.option-row:hover {
 .token-cell strong { font-family: var(--font-mono); font-size: 12.5px; }
 
 .goal-form,
-.subagent-list,
 .runtime-kv-list {
   display: flex;
   flex-direction: column;
@@ -3163,11 +3166,6 @@ label.option-row:hover {
 }
 
 .goal-save-btn, .runtime-cfg-btn { width: 100%; font-size: 12px; }
-
-.subagent-item { font-size: 12px; }
-.subagent-item-top { display: flex; align-items: center; gap: 6px; }
-.subagent-model { font-family: var(--font-mono); font-size: 11px; color: var(--accent); margin-top: 2px; }
-.subagent-summary { color: var(--text-secondary); margin-top: 2px; }
 
 /* =========================
    Split Panels (Files, Terminal, Settings)
@@ -3403,109 +3401,9 @@ label.option-row:hover {
 .modal-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--border-subtle); }
 .modal-title-row { display: flex; align-items: center; gap: 8px; }
 .modal-title-row h2 { margin: 0; font-size: 15px; font-weight: 650; }
-.settings-body { flex: 1; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 16px; }
-.settings-section { display: flex; flex-direction: column; gap: 12px; }
-.settings-feedback { padding: 9px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; border: 1px solid transparent; }
-.settings-feedback-ok { background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 35%, transparent); color: var(--ok); }
-.settings-feedback-err { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 35%, transparent); color: var(--danger); }
-
-.settings-auth-key-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.settings-auth-key-row .field-input {
-  flex: 1;
-  min-width: 0;
-}
-
-.install-cmd-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; }
-.install-cmd-row code { overflow-x: auto; }
-.settings-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.cli-settings-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.cli-settings-path { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); }
-.cli-rule-input-row { display: flex; gap: 6px; }
-.cli-rule-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
-.cli-rule-item { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; background: var(--bg-elevated); border: 1px solid var(--border-subtle); font-family: var(--font-mono); font-size: 11.5px; }
 .cli-raw-textarea { min-height: 240px; font-family: var(--font-mono); font-size: 12px; }
-.cli-json-error { color: var(--danger); font-size: 12px; }
 
 /* Settings CLI MCP Servers */
-.cli-mcp-add-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.cli-mcp-add-row .field-input {
-  flex: 1;
-  min-width: 130px;
-}
-
-.cli-mcp-transport {
-  width: 92px;
-  flex-shrink: 0;
-}
-
-.cli-mcp-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.cli-mcp-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-}
-
-.cli-mcp-item-main {
-  min-width: 0;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.cli-mcp-item-top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-}
-
-.cli-mcp-item-cmd {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.cli-mcp-item-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.workspace-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.workspace-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--bg-elevated); border: 1px solid var(--border-subtle); }
-.workspace-row-info { min-width: 0; }
-.workspace-row-title { display: flex; align-items: center; gap: 7px; font-size: 13px; }
-.workspace-row-path { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); word-break: break-all; }
-.workspace-add-form { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
 
 /* Shortcuts Modal */
 .shortcuts-modal {
@@ -3549,15 +3447,18 @@ label.option-row:hover {
 
 /* Toast notifications */
 .toast-stack {
+  /* At the top, because every message field and its Send button sits at the bottom */
   position: fixed;
-  right: 16px;
-  bottom: 16px;
+  top: 70px;
+  left: 50%;
+  translate: -50% 0;
   z-index: 950;
   display: flex;
   flex-direction: column;
-  align-items: flex-end;
+  align-items: center;
   gap: 8px;
-  max-width: min(360px, calc(100vw - 32px));
+  width: max-content;
+  max-width: min(400px, calc(100vw - 32px));
   pointer-events: none;
 }
 
@@ -3602,7 +3503,7 @@ label.option-row:hover {
 @keyframes toast-slide-in {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(-8px);
   }
   to {
     opacity: 1;
@@ -4094,7 +3995,7 @@ label.option-row:hover {
   .composer-icon-btn { width: 36px; height: 40px; }
   /* The dedicated effort picker covers reasoning effort on mobile; the only other
      item in the options menu (Chat width) is already hidden here and lives in
-     Settings → Customization → Reading & density. */
+     Settings → Appearance → Size and spacing. */
   .composer-options-trigger { display: none; }
   .composer-select { height: 40px; padding: 0 6px; }
   .composer-select select { font-size: 16px; }
@@ -4116,7 +4017,6 @@ label.option-row:hover {
 
   input, textarea, select, .field-input, .field-select, .composer-textarea { font-size: 16px; }
 
-  .toast-stack { left: 12px; right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); max-width: none; }
 
   .panel-split { flex-direction: column; }
 }

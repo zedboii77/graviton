@@ -1,15 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  ArrowRight,
-  Bot,
-  Check,
-  GitBranch,
-  Info,
-  Plus,
-  Sparkles,
-  Trash2,
-} from 'lucide-react';
+import { MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react';
 import type {
   ReasoningEffort,
   RuntimeStatus,
@@ -21,11 +11,14 @@ import type {
 } from '@graviton/shared';
 import { api } from '../lib/api';
 import { ModelIcon } from './ModelIcon';
-import { SettingsActionBar } from './settings/SettingsPrimitives';
+import { Field } from './PanelField';
+import { SettingsActionBar, SettingsGroup, SettingsPageHeader, SettingsRow, SettingsToggle } from './settings/SettingsPrimitives';
+import { Menu, MenuItem, type MenuAnchor } from './sidebar/Menu';
 
 const PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const RESERVED_IDS = new Set(['default', 'all']);
 const ALL_EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const EFFORT_LABEL: Record<string, string> = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Very high', max: 'Maximum' };
 
 type AvailableSubagentModel = SubagentBridgeStatus['availableModels'][number];
 
@@ -44,28 +37,6 @@ function decodeModelChoice(raw: string): { provider?: SubagentModelProvider; mod
     return { provider: prov, model };
   }
   return { model };
-}
-
-/** Small family mark shown next to model selects so the provider is recognizable at a glance. */
-function ModelChoiceMark({
-  modelId,
-  provider,
-  providerName,
-}: {
-  modelId: string;
-  provider?: SubagentModelProvider;
-  providerName?: string;
-}) {
-  if (!modelId) return null;
-  return (
-    <ModelIcon
-      model={modelId}
-      provider={provider === 'google' ? 'google' : providerName}
-      family={provider === 'google' ? 'Gemini 4' : undefined}
-      size={13}
-      title={modelId}
-    />
-  );
 }
 
 const DEFAULT_CONFIG: SubagentBridgeConfig = {
@@ -95,6 +66,9 @@ export interface SubagentSettingsPanelProps {
   onDirtyChange?: (dirty: boolean) => void;
 }
 
+/** Shown while a fresh copy loads, so coming back to this page does not blank it. */
+let lastStatus: SubagentBridgeStatus | null = null;
+
 let presetKeyCounter = 1;
 function makePresetKey(): string {
   return `subagent-preset-${presetKeyCounter++}`;
@@ -110,8 +84,15 @@ export function SubagentSettingsPanel({
   onPersistDraft,
   onDirtyChange,
 }: SubagentSettingsPanelProps) {
-  const [status, setStatus] = useState<SubagentBridgeStatus | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [status, setStatus] = useState<SubagentBridgeStatus | null>(lastStatus);
+  useEffect(() => {
+    lastStatus = status;
+  }, [status]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  /** Index of the role being edited, by its key. */
+  const [editing, setEditing] = useState<string | null>(null);
+  const [menu, setMenu] = useState<{ index: number; anchor: MenuAnchor } | null>(null);
+  const loadSeq = useRef(0);
   const [saving, setSaving] = useState(false);
   const [localDraft, setLocalDraft] = useState<SubagentBridgeConfig>(
     () => persistedDraft?.draft ?? runtime?.subagentBridge ?? DEFAULT_CONFIG,
@@ -186,10 +167,13 @@ export function SubagentSettingsPanel({
   }, [dirty, onDirtyChange]);
 
   const loadConfig = useCallback(async () => {
-    setLoading(true);
+    const mine = ++loadSeq.current;
     try {
       const res = await api.getSubagentConfig();
+      // A save or a newer load has already brought something fresher.
+      if (mine !== loadSeq.current) return;
       setStatus(res);
+      setLoadError(null);
       setSavedSnapshot(res.config);
       // Adopt fresh server data unless the user has edited the draft since its baseline.
       const edited = JSON.stringify(draftRef.current) !== JSON.stringify(baseRef.current);
@@ -197,14 +181,9 @@ export function SubagentSettingsPanel({
         setDraftValue(res.config);
       }
     } catch (err) {
-      onFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to load Subagent settings.',
-      });
-    } finally {
-      setLoading(false);
+      if (mine === loadSeq.current) setLoadError(err instanceof Error ? err.message : String(err));
     }
-  }, [onFeedback, setDraftValue]);
+  }, [setDraftValue]);
 
   useEffect(() => {
     void loadConfig();
@@ -267,31 +246,22 @@ export function SubagentSettingsPanel({
 
   const validationError = useMemo(() => {
     if (draft.enabled && !draft.defaultModel.trim()) {
-      return 'Select a default worker model before enabling /cswarm.';
+      return 'Choose a default model first';
     }
     const seen = new Set<string>();
     for (let i = 0; i < draft.presets.length; i += 1) {
       const p = draft.presets[i]!;
       const id = p.id.trim().toLowerCase();
-      if (!PRESET_ID_RE.test(id)) {
-        return `Preset #${i + 1}: ID "${p.id}" must be a lowercase slug (a-z, 0-9, -, _).`;
-      }
-      if (RESERVED_IDS.has(id)) {
-        return `Preset #${i + 1}: ID "${id}" is reserved.`;
-      }
-      if (seen.has(id)) {
-        return `Duplicate preset ID "${id}".`;
-      }
+      const name = p.label.trim() || `Role ${i + 1}`;
+      if (!PRESET_ID_RE.test(id)) return `${name} needs a short name of lowercase letters, numbers and dashes`;
+      if (RESERVED_IDS.has(id)) return `“${id}” is reserved. Give ${name} another short name`;
+      if (seen.has(id)) return `Two roles are called “${id}”`;
       seen.add(id);
-      if (!p.label.trim()) {
-        return `Preset "${id}": label is required.`;
-      }
-      if (!p.model.trim()) {
-        return `Preset "${id}": choose a worker model.`;
-      }
+      if (!p.label.trim()) return `Give the role “${id}” a title`;
+      if (!p.model.trim()) return `Choose a model for ${name}`;
     }
     if (draft.maxConcurrent < 1 || draft.maxConcurrent > 8) {
-      return 'Max concurrent workers must be between 1 and 8.';
+      return 'Between 1 and 8 agents can work at once';
     }
     return null;
   }, [draft]);
@@ -305,10 +275,10 @@ export function SubagentSettingsPanel({
     const fallbackModel = draft.defaultModel || preferredFirstModel?.id || '';
     const fallbackMeta = resolveModelMeta(fallbackModel, draft.defaultProvider);
     const existingIds = new Set(draft.presets.map((p) => p.id.trim().toLowerCase()));
-    let candidate = 'worker';
+    let candidate = 'helper';
     let n = 1;
     while (existingIds.has(candidate)) {
-      candidate = `worker-${n++}`;
+      candidate = `helper-${++n}`;
     }
     const entry: SubagentPreset = {
       id: candidate,
@@ -318,7 +288,9 @@ export function SubagentSettingsPanel({
       effort: fallbackMeta?.defaultEffort ?? 'medium',
       systemPrompt: '',
     };
-    presetKeysRef.current = [...presetKeysRef.current, makePresetKey()];
+    const key = makePresetKey();
+    presetKeysRef.current = [...presetKeysRef.current, key];
+    setEditing(key);
     setDraft((prev) => ({ ...prev, presets: [...prev.presets, entry] }));
   };
 
@@ -391,6 +363,7 @@ export function SubagentSettingsPanel({
     }
     setSaving(true);
     onFeedback(null);
+    loadSeq.current += 1;
     try {
       const defaultMeta = resolveModelMeta(draft.defaultModel.trim(), draft.defaultProvider);
       const cleaned: SubagentBridgeConfig = {
@@ -420,16 +393,12 @@ export function SubagentSettingsPanel({
       setDraftValue(res.config);
       setSavedSnapshot(res.config);
       if (res.runtime) onRuntimeChange?.(res.runtime);
-      onFeedback({
-        kind: 'ok',
-        text: res.config.enabled
-          ? 'Custom Subagent Bridge (/cswarm) saved and enabled.'
-          : 'Subagent settings saved.',
-      });
+      setEditing(null);
+      onFeedback({ kind: 'ok', text: res.config.enabled ? 'Saved. /cswarm is ready to use.' : 'Saved.' });
     } catch (err) {
       onFeedback({
         kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to save Subagent settings.',
+        text: err instanceof Error ? err.message : 'These settings could not be saved.',
       });
     } finally {
       setSaving(false);
@@ -437,37 +406,29 @@ export function SubagentSettingsPanel({
   };
 
   const defaultMeta = resolveModelMeta(draft.defaultModel, draft.defaultProvider);
-  const defaultIsGoogle =
-    (defaultMeta?.provider ?? draft.defaultProvider) === 'google';
   const defaultModelEfforts = effortsForModel(draft.defaultModel, draft.defaultProvider);
-  const customProviderLabel = status?.providerName || 'Custom Provider';
-  const googleProviderLabel = status?.googleProviderLabel || 'Google';
 
   const renderModelOptions = (selectedModel: string, selectedProvider?: SubagentModelProvider) => {
     const selectedKey = resolveSelectedKey(selectedModel, selectedProvider);
     const missingFromCatalog = Boolean(selectedModel) && !modelByKey.has(selectedKey);
     return (
       <>
-        <option value="">Select a model…</option>
-        {missingFromCatalog && (
-          <option value={selectedKey}>
-            {selectedProvider === 'google' ? `Google · ${selectedModel}` : `${selectedModel} (custom)`}
-          </option>
-        )}
+        <option value="">Choose a model</option>
+        {missingFromCatalog && <option value={selectedKey}>{selectedModel} (not available right now)</option>}
         {googleModels.length > 0 && (
-          <optgroup label={`${googleProviderLabel} (Primary)`}>
+          <optgroup label={status?.googleProviderLabel || 'Google'}>
             {googleModels.map((m) => (
               <option key={`g-${m.id}`} value={encodeModelChoice('google', m.id)}>
-                Google · {m.label !== m.id ? `${m.label} (${m.id})` : m.id}
+                {m.label || m.id}
               </option>
             ))}
           </optgroup>
         )}
         {customModels.length > 0 && (
-          <optgroup label={`Custom Provider (${customProviderLabel})`}>
+          <optgroup label={status?.providerName || 'Custom provider'}>
             {customModels.map((m) => (
               <option key={`c-${m.id}`} value={encodeModelChoice('openai-compatible', m.id)}>
-                {m.label !== m.id ? `${m.label} (${m.id})` : m.id}
+                {m.label || m.id}
               </option>
             ))}
           </optgroup>
@@ -476,296 +437,239 @@ export function SubagentSettingsPanel({
     );
   };
 
-  return (
-    <form className="settings-section" onSubmit={(e) => void handleSubmit(e)}>
-      <header className="settings-page-head">
-        <div className="settings-page-head-text">
-          <h3>Subagents (/cswarm)</h3>
-          <p>
-            Let your coordinator spawn parallel <code>agy</code> workers backed by your Primary{' '}
-            <strong>Google</strong> models and/or <strong>Custom Provider</strong> models with
-            isolated git worktrees.
-          </p>
-        </div>
-        <div className="settings-page-head-action">
-          <span className={`badge${draft.enabled && status?.providerReady ? ' badge-ok' : ''}`}>
-            <Bot size={12} />
-            <span>{draft.enabled ? 'Enabled' : 'Disabled'}</span>
-          </span>
-        </div>
-      </header>
+  const effortOptions = (efforts: ReasoningEffort[], first: string) => (
+    <>
+      <option value="">{first}</option>
+      {efforts.map((eff) => (
+        <option key={eff} value={eff}>
+          {EFFORT_LABEL[eff] ?? eff}
+        </option>
+      ))}
+    </>
+  );
 
-      {/* Provider readiness status banner */}
-      <div className={`subagent-status-banner${status?.providerReady ? ' ready' : ' warn'}`}>
-        <div className="subagent-status-banner-main">
-          <div className="subagent-status-banner-title">
-            {status?.providerReady ? (
-              <>
-                <Check size={14} className="text-ok" />
-                <span>Subagent models ready</span>
-                {status.googleReady && googleModels.length > 0 && (
-                  <span className="subagent-provider-badge google">
-                    {googleProviderLabel} · {googleModels.length}
-                  </span>
-                )}
-                {status.customProviderReady && customModels.length > 0 && (
-                  <span className="badge">
-                    {customProviderLabel} · {customModels.length}
-                  </span>
-                )}
-              </>
-            ) : (
-              <>
-                <AlertTriangle size={14} className="text-warn" />
-                <span>{loading ? 'Checking available providers…' : status?.providerIssue || 'No subagent model provider ready'}</span>
-              </>
-            )}
-          </div>
-          <p className="subagent-status-banner-desc">
-            {status?.providerReady
-              ? 'Workers run full agy sessions — Google models use your primary sign-in, while Custom Provider models route through Graviton’s localhost bridge (API keys stay in server memory).'
-              : 'Sign in with your Google account or configure an OpenAI-compatible Custom Provider so /cswarm workers have models to run.'}
-          </p>
-        </div>
-        <div className="subagent-banner-actions">
-          {!status?.googleReady && onOpenAccount && (
-            <button type="button" className="btn btn-ghost sm" onClick={onOpenAccount}>
-              <span>Account</span>
-              <ArrowRight size={13} />
-            </button>
+  /** What a number field commits: nothing while it is empty, and never out of range. */
+  const numberField = (
+    label: string,
+    max: number,
+    text: string,
+    setText: (v: string) => void,
+    focused: React.MutableRefObject<boolean>,
+    current: number,
+    commit: (n: number) => void,
+  ) => (
+    <input
+      type="text"
+      inputMode="numeric"
+      className="field-input settings-number"
+      aria-label={label}
+      value={text}
+      onFocus={() => {
+        focused.current = true;
+      }}
+      onChange={(e) => {
+        setText(e.target.value);
+        const n = Number.parseInt(e.target.value, 10);
+        if (Number.isFinite(n)) commit(Math.max(1, Math.min(max, n)));
+      }}
+      onBlur={() => {
+        focused.current = false;
+        setText(String(current));
+      }}
+    />
+  );
+
+  if (!status) {
+    return (
+      <div className="settings-section">
+        <SettingsPageHeader title="Swarm agents" />
+        <div className="panel-empty">
+          {loadError ? (
+            <>
+              <strong>These settings could not be loaded</strong>
+              <span>{loadError}</span>
+              <button type="button" className="btn btn-ghost" onClick={() => void loadConfig()}>
+                Try again
+              </button>
+            </>
+          ) : (
+            <span role="status">Loading…</span>
           )}
-          <button type="button" className="btn btn-ghost sm" onClick={onOpenProviders}>
-            <span>Custom Provider</span>
-            <ArrowRight size={13} />
-          </button>
         </div>
       </div>
+    );
+  }
 
-      {/* Master toggle + Default worker */}
-      <section className="settings-group">
-        <header className="settings-group-head">
-          <div>
-            <h4>Bridge &amp; default worker</h4>
-            <p>
-              Model selection is strictly <strong>Presets + Default only</strong> — arbitrary model
-              names from tool calls are rejected.
-            </p>
-          </div>
-        </header>
-        <div className="settings-group-body">
-          <label className="settings-row">
-            <div className="settings-row-text">
-              <div className="settings-row-label">Enable Custom Subagent Bridge (/cswarm)</div>
-              <div className="settings-row-help">
-                Attaches the <code>graviton-subagents</code> MCP server and coordinator guidance to
-                parent sessions.
-              </div>
-            </div>
-            <div className="settings-row-control">
-              <input
-                type="checkbox"
-                className="gc-switch"
-                checked={draft.enabled}
-                onChange={(e) => {
-                  const nextEnabled = e.target.checked;
-                  setDraft((prev) => ({
-                    ...prev,
-                    enabled: nextEnabled,
-                    defaultModel:
-                      prev.defaultModel || (nextEnabled ? preferredFirstModel?.id || '' : ''),
-                    defaultProvider:
-                      prev.defaultModel
-                        ? prev.defaultProvider
-                        : nextEnabled
-                          ? preferredFirstModel?.provider
-                          : prev.defaultProvider,
-                  }));
-                }}
-              />
-            </div>
-          </label>
+  const roleLine = (p: SubagentPreset) =>
+    [
+      resolveModelMeta(p.model, p.provider)?.label || p.model || 'No model',
+      p.workspace && (p.workspace === 'worktree' ? 'own copy' : 'project folder'),
+    ]
+      .filter(Boolean)
+      .join(', ');
 
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <div className="settings-row-label">
-                <span className="subagent-model-label">
-                  <ModelChoiceMark
-                    modelId={draft.defaultModel}
-                    provider={defaultMeta?.provider ?? draft.defaultProvider}
-                    providerName={status?.providerName}
-                  />
-                  <span>Default worker model</span>
-                </span>
-                {defaultIsGoogle && (
-                  <span className="subagent-provider-badge google">Google</span>
-                )}
-              </div>
-              <div className="settings-row-help">
-                Used whenever the coordinator spawns a worker without specifying a preset.
-              </div>
-            </div>
-            <div className="settings-row-control">
-              <select
-                className="field-select"
-                aria-label="Default worker model"
-                value={resolveSelectedKey(draft.defaultModel, draft.defaultProvider)}
-                onChange={(e) => {
-                  const { provider, model } = decodeModelChoice(e.target.value);
-                  const meta = resolveModelMeta(model, provider);
-                  setDraft((prev) => ({
-                    ...prev,
-                    defaultModel: model,
-                    defaultProvider: meta?.provider ?? provider,
-                    defaultEffort:
-                      prev.defaultEffort && meta?.efforts.includes(prev.defaultEffort)
-                        ? prev.defaultEffort
-                        : meta?.defaultEffort ?? prev.defaultEffort,
-                  }));
-                }}
-              >
-                {renderModelOptions(draft.defaultModel, draft.defaultProvider)}
-              </select>
-            </div>
-          </div>
+  return (
+    <form className="settings-section" onSubmit={(e) => void handleSubmit(e)}>
+      <SettingsPageHeader
+        title="Swarm agents"
+        desc="With /cswarm the main agent can hand parts of a task to several others, on the models you choose here."
+      />
 
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <div className="settings-row-label">Default reasoning effort</div>
-              <div className="settings-row-help">
-                Forwarded to the OpenAI-compatible bridge when supported by the model.
-              </div>
-            </div>
-            <div className="settings-row-control">
-              <select
-                className="field-select"
-                aria-label="Default reasoning effort"
-                value={draft.defaultEffort ?? ''}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    defaultEffort: (e.target.value || undefined) as ReasoningEffort | undefined,
-                  }))
-                }
-              >
-                <option value="">Model default</option>
-                {defaultModelEfforts.map((eff) => (
-                  <option key={eff} value={eff}>
-                    {eff}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <div className="settings-row-label">Default workspace isolation</div>
-              <div className="settings-row-help">
-                Git worktrees isolate parallel file edits on dedicated branches (<code>graviton/sub-*</code>).
-                Applies to the default worker and any preset set to <strong>Use default</strong>; presets with an
-                explicit workspace override keep their own setting.
-              </div>
-            </div>
-            <div className="settings-row-control">
-              <select
-                className="field-select"
-                aria-label="Default workspace isolation"
-                value={draft.defaultWorkspace}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    defaultWorkspace: e.target.value as SubagentWorkspaceMode,
-                  }))
-                }
-              >
-                <option value="worktree">Git worktree (isolated branch)</option>
-                <option value="inherit">Shared workspace (inherit)</option>
-              </select>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Role Presets */}
-      <section className="settings-group">
-        <header className="settings-group-head">
-          <div>
-            <h4>Role presets</h4>
-            <p>
-              Named specialist workers (e.g. <code>coder</code>, <code>researcher</code>,{' '}
-              <code>reviewer</code>) that Gemini can reference in <code>subagent_spawn</code>.
-            </p>
-          </div>
-          <div className="subagent-presets-head-actions">
-            {draft.presets.length === 0 && availableModels.length > 0 && (
-              <button
-                type="button"
-                className="btn btn-ghost sm"
-                onClick={handleLoadStarterPresets}
-              >
-                <Sparkles size={13} />
-                <span>Load starters</span>
-              </button>
-            )}
-            <button type="button" className="btn btn-ghost sm" onClick={handleAddPreset}>
-              <Plus size={13} />
-              <span>Add preset</span>
+      {!status.providerReady && (
+        <div className="settings-banner warn" role="status">
+          <span>{status.providerIssue || 'There is no model for them to run on yet.'}</span>
+          {!status.googleReady && onOpenAccount && (
+            <button type="button" className="btn btn-ghost" onClick={onOpenAccount}>
+              Sign in
             </button>
-          </div>
-        </header>
-        <div className="settings-group-body">
-          {draft.presets.length === 0 ? (
-            <div className="subagent-presets-empty">
-              No role presets yet. Add presets to map roles like <code>coder</code> or{' '}
-              <code>researcher</code> to specific models and workspace modes.
-            </div>
-          ) : (
-            <div className="subagent-preset-list">
-              {draft.presets.map((preset, idx) => {
-                const effs = effortsForModel(preset.model, preset.provider);
-                const presetMeta = resolveModelMeta(preset.model, preset.provider);
-                const presetIsGoogle = (presetMeta?.provider ?? preset.provider) === 'google';
-                return (
-                  <div key={presetKeys[idx]} className="subagent-preset-card">
-                    <div className="subagent-preset-grid">
-                      <label className="subagent-preset-field subagent-field-id">
-                        <span>Preset ID</span>
+          )}
+          <button type="button" className="btn btn-ghost" onClick={onOpenProviders}>
+            Custom provider
+          </button>
+        </div>
+      )}
+
+      <SettingsGroup>
+        <SettingsToggle
+          label="Allow /cswarm"
+          help="Off, only Antigravity’s own /swarm is available."
+          checked={draft.enabled}
+          onChange={(enabled) =>
+            setDraft((prev) => ({
+              ...prev,
+              enabled,
+              ...(enabled && !prev.defaultModel && preferredFirstModel
+                ? { defaultModel: preferredFirstModel.id, defaultProvider: preferredFirstModel.provider }
+                : {}),
+            }))
+          }
+        />
+        <SettingsRow label="Default model" help="For agents started without a role.">
+          <select
+            className="field-select"
+            aria-label="Default model"
+            value={resolveSelectedKey(draft.defaultModel, draft.defaultProvider)}
+            onChange={(e) => {
+              const { provider, model } = decodeModelChoice(e.target.value);
+              const meta = resolveModelMeta(model, provider);
+              setDraft((prev) => ({
+                ...prev,
+                defaultModel: model,
+                defaultProvider: meta?.provider ?? provider,
+                defaultEffort:
+                  prev.defaultEffort && meta?.efforts.includes(prev.defaultEffort)
+                    ? prev.defaultEffort
+                    : (meta?.defaultEffort ?? prev.defaultEffort),
+              }));
+            }}
+          >
+            {renderModelOptions(draft.defaultModel, draft.defaultProvider)}
+          </select>
+        </SettingsRow>
+        <SettingsRow label="Default effort" help="How long the model thinks before it answers, if it can.">
+          <select
+            className="field-select"
+            aria-label="Default effort"
+            value={draft.defaultEffort ?? ''}
+            onChange={(e) =>
+              setDraft((prev) => ({ ...prev, defaultEffort: (e.target.value || undefined) as ReasoningEffort | undefined }))
+            }
+          >
+            {effortOptions(defaultModelEfforts, `The model’s own${defaultMeta ? ` (${EFFORT_LABEL[defaultMeta.defaultEffort] ?? defaultMeta.defaultEffort})` : ''}`)}
+          </select>
+        </SettingsRow>
+        <SettingsRow
+          label="Agents work in"
+          help={
+            draft.defaultWorkspace === 'worktree'
+              ? 'Each gets a git worktree with its own branch, so they do not get in each other’s way.'
+              : 'They all edit the same files, so give them separate parts of the project.'
+          }
+        >
+          <select
+            className="field-select"
+            aria-label="Agents work in"
+            value={draft.defaultWorkspace}
+            onChange={(e) => setDraft((prev) => ({ ...prev, defaultWorkspace: e.target.value as SubagentWorkspaceMode }))}
+          >
+            <option value="worktree">Their own copy</option>
+            <option value="inherit">The project folder</option>
+          </select>
+        </SettingsRow>
+      </SettingsGroup>
+
+      <SettingsGroup
+        title="Roles"
+        desc="Specialists the main agent can ask for by name. It cannot use models that are not listed here."
+        action={
+          <button type="button" className="btn btn-ghost" onClick={handleAddPreset}>
+            <Plus size={15} />
+            Add role
+          </button>
+        }
+      >
+        <ul className="settings-list" aria-label="Roles">
+          {draft.presets.map((preset, idx) => {
+            const key = presetKeys[idx]!;
+            const open = editing === key;
+            return (
+              <li key={key} className={open ? 'is-editing' : undefined}>
+                <ModelIcon
+                  model={preset.model}
+                  provider={preset.provider === 'google' ? 'google' : status.providerName}
+                  size={17}
+                />
+                <div>
+                  <strong>{preset.label || preset.id || 'New role'}</strong>
+                  <span>{roleLine(preset)}</span>
+                </div>
+                {!open && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label={`Actions for ${preset.label || preset.id}`}
+                    aria-haspopup="menu"
+                    onClick={(e) => {
+                      const r = e.currentTarget.getBoundingClientRect();
+                      setMenu({ index: idx, anchor: { x: r.right, top: r.top, bottom: r.bottom, align: 'end' } });
+                    }}
+                  >
+                    <MoreHorizontal size={16} />
+                  </button>
+                )}
+                {open && (
+                  <div className="settings-sheet is-grid">
+                    <Field label="Title">
+                      {(id) => (
                         <input
-                          type="text"
+                          id={id}
                           className="field-input"
-                          placeholder="coder"
-                          value={preset.id}
-                          onChange={(e) =>
-                            updatePreset(idx, {
-                              id: e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ''),
-                            })
-                          }
-                          spellCheck={false}
-                        />
-                      </label>
-                      <label className="subagent-preset-field subagent-field-label">
-                        <span>Label</span>
-                        <input
-                          type="text"
-                          className="field-input"
-                          placeholder="Coder"
+                          autoFocus
                           value={preset.label}
+                          maxLength={60}
                           onChange={(e) => updatePreset(idx, { label: e.target.value })}
                         />
-                      </label>
-                      <label className="subagent-preset-field subagent-preset-field-wide">
-                        <span className="subagent-field-label-row">
-                          <ModelChoiceMark
-                            modelId={preset.model}
-                            provider={presetMeta?.provider ?? preset.provider}
-                            providerName={status?.providerName}
-                          />
-                          <span>Worker model</span>
-                          {presetIsGoogle && (
-                            <span className="subagent-provider-badge google">Google</span>
-                          )}
-                        </span>
+                      )}
+                    </Field>
+                    <Field label="Short name">
+                      {(id) => (
+                        <input
+                          id={id}
+                          className="field-input"
+                          value={preset.id}
+                          maxLength={32}
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          onChange={(e) =>
+                            updatePreset(idx, { id: e.target.value.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9_-]/g, '') })
+                          }
+                        />
+                      )}
+                    </Field>
+                    <Field label="Model">
+                      {(id) => (
                         <select
+                          id={id}
                           className="field-select"
                           value={resolveSelectedKey(preset.model, preset.provider)}
                           onChange={(e) => {
@@ -777,223 +681,128 @@ export function SubagentSettingsPanel({
                               effort:
                                 preset.effort && meta?.efforts.includes(preset.effort)
                                   ? preset.effort
-                                  : meta?.defaultEffort ?? preset.effort,
+                                  : (meta?.defaultEffort ?? preset.effort),
                             });
                           }}
                         >
                           {renderModelOptions(preset.model, preset.provider)}
                         </select>
-                      </label>
-                      <div className="subagent-preset-remove">
-                        <button
-                          type="button"
-                          className="icon-btn danger"
-                          title={`Delete preset ${preset.id || idx + 1}`}
-                          aria-label={`Delete preset ${preset.id || idx + 1}`}
-                          onClick={() => removePreset(idx)}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
-                      <label className="subagent-preset-field subagent-field-effort">
-                        <span>Effort</span>
+                      )}
+                    </Field>
+                    <Field label="Effort">
+                      {(id) => (
                         <select
+                          id={id}
                           className="field-select"
                           value={preset.effort ?? ''}
-                          onChange={(e) =>
-                            updatePreset(idx, {
-                              effort: (e.target.value || undefined) as ReasoningEffort | undefined,
-                            })
-                          }
+                          onChange={(e) => updatePreset(idx, { effort: (e.target.value || undefined) as ReasoningEffort | undefined })}
                         >
-                          <option value="">Default</option>
-                          {effs.map((eff) => (
-                            <option key={eff} value={eff}>
-                              {eff}
-                            </option>
-                          ))}
+                          {effortOptions(effortsForModel(preset.model, preset.provider), 'The model’s own')}
                         </select>
-                      </label>
-                      <label className="subagent-preset-field subagent-field-workspace">
-                        <span>Workspace</span>
+                      )}
+                    </Field>
+                    <Field label="Works in">
+                      {(id) => (
                         <select
+                          id={id}
                           className="field-select"
                           value={preset.workspace ?? ''}
-                          onChange={(e) =>
-                            updatePreset(idx, {
-                              workspace: (e.target.value || undefined) as
-                                | SubagentWorkspaceMode
-                                | undefined,
-                            })
-                          }
+                          onChange={(e) => updatePreset(idx, { workspace: (e.target.value || undefined) as SubagentWorkspaceMode | undefined })}
                         >
-                          <option value="">
-                            Use default ({draft.defaultWorkspace === 'worktree' ? 'Git worktree' : 'Shared'})
-                          </option>
-                          <option value="worktree">Git worktree</option>
-                          <option value="inherit">Shared (inherit)</option>
+                          <option value="">Same as above</option>
+                          <option value="worktree">Its own copy</option>
+                          <option value="inherit">The project folder</option>
                         </select>
-                      </label>
-                    </div>
-                    <label className="subagent-preset-prompt">
-                      <span>Standing instructions (optional)</span>
-                      <textarea
-                        className="field-input"
-                        rows={2}
-                        placeholder="Optional role instructions appended to this worker's system prompt…"
-                        value={preset.systemPrompt ?? ''}
-                        onChange={(e) => updatePreset(idx, { systemPrompt: e.target.value })}
-                      />
-                    </label>
+                      )}
+                    </Field>
+                    <Field label="Standing instructions" optional>
+                      {(id) => (
+                        <textarea
+                          id={id}
+                          className="field-input"
+                          rows={3}
+                          placeholder="Only read, never edit. Answer with file links."
+                          value={preset.systemPrompt ?? ''}
+                          onChange={(e) => updatePreset(idx, { systemPrompt: e.target.value })}
+                        />
+                      )}
+                    </Field>
+                    <footer>
+                      <button type="button" className="btn btn-ghost" onClick={() => setEditing(null)}>
+                        Done
+                      </button>
+                    </footer>
                   </div>
-                );
-              })}
-            </div>
+                )}
+              </li>
+            );
+          })}
+          {draft.presets.length === 0 && (
+            <li className="is-empty">
+              <span>No roles yet, so every agent uses the default model.</span>
+              {availableModels.length > 0 && (
+                <button type="button" className="btn btn-ghost" onClick={handleLoadStarterPresets}>
+                  Add coder, researcher and reviewer
+                </button>
+              )}
+            </li>
           )}
-        </div>
-      </section>
+        </ul>
+      </SettingsGroup>
 
-      {/* Limits & Cleanup */}
-      <section className="settings-group">
-        <header className="settings-group-head">
-          <div>
-            <h4>Limits &amp; cleanup</h4>
-            <p>Control parallel worker concurrency, wait timeouts, and git worktree cleanup.</p>
-          </div>
-        </header>
-        <div className="settings-group-body">
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <div className="settings-row-label">Max concurrent workers</div>
-              <div className="settings-row-help">
-                Maximum simultaneously running custom workers per parent session (1–8).
-              </div>
-            </div>
-            <div className="settings-row-control">
-              <input
-                type="number"
-                className="field-input subagent-num-input"
-                min={1}
-                max={8}
-                aria-label="Max concurrent workers"
-                value={maxConcurrentDraft}
-                onFocus={() => {
-                  maxConcurrentFocusedRef.current = true;
-                }}
-                onBlur={() => {
-                  maxConcurrentFocusedRef.current = false;
-                  const n = Number.parseInt(maxConcurrentDraft.trim(), 10);
-                  if (Number.isFinite(n)) {
-                    const clamped = Math.max(1, Math.min(8, n));
-                    setMaxConcurrentDraft(String(clamped));
-                    setDraft((prev) => ({ ...prev, maxConcurrent: clamped }));
-                  } else {
-                    setMaxConcurrentDraft(String(draft.maxConcurrent));
-                  }
-                }}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setMaxConcurrentDraft(raw);
-                  const n = Number.parseInt(raw.trim(), 10);
-                  if (Number.isFinite(n)) {
-                    setDraft((prev) => ({
-                      ...prev,
-                      maxConcurrent: Math.max(1, Math.min(8, n)),
-                    }));
-                  }
-                }}
-              />
-            </div>
-          </div>
-
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <div className="settings-row-label">Default wait timeout (minutes)</div>
-              <div className="settings-row-help">
-                Default timeout for <code>subagent_wait</code> calls (1–30 minutes).
-              </div>
-            </div>
-            <div className="settings-row-control">
-              <input
-                type="number"
-                className="field-input subagent-num-input"
-                min={1}
-                max={30}
-                aria-label="Default wait timeout in minutes"
-                value={timeoutMinutesDraft}
-                onFocus={() => {
-                  timeoutMinutesFocusedRef.current = true;
-                }}
-                onBlur={() => {
-                  timeoutMinutesFocusedRef.current = false;
-                  const mins = Number.parseInt(timeoutMinutesDraft.trim(), 10);
-                  if (Number.isFinite(mins)) {
-                    const clamped = Math.max(1, Math.min(30, mins));
-                    setTimeoutMinutesDraft(String(clamped));
-                    setDraft((prev) => ({ ...prev, defaultTimeoutMs: clamped * 60_000 }));
-                  } else {
-                    setTimeoutMinutesDraft(String(timeoutMinutes));
-                  }
-                }}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setTimeoutMinutesDraft(raw);
-                  const mins = Number.parseInt(raw.trim(), 10);
-                  if (Number.isFinite(mins)) {
-                    const clamped = Math.max(1, Math.min(30, mins));
-                    setDraft((prev) => ({ ...prev, defaultTimeoutMs: clamped * 60_000 }));
-                  }
-                }}
-              />
-            </div>
-          </div>
-
-          <label className="settings-row">
-            <div className="settings-row-text">
-              <div className="settings-row-label">Auto-cleanup worktrees on session close</div>
-              <div className="settings-row-help">
-                Automatically terminates workers and removes managed worktree checkouts when a
-                parent session is deleted or the server shuts down.
-              </div>
-            </div>
-            <div className="settings-row-control">
-              <input
-                type="checkbox"
-                className="gc-switch"
-                checked={draft.autoCleanup}
-                onChange={(e) => setDraft((prev) => ({ ...prev, autoCleanup: e.target.checked }))}
-              />
-            </div>
-          </label>
-        </div>
-      </section>
-
-      {/* Permission inheritance info note */}
-      <div className="subagent-info-note">
-        <Info size={14} />
-        <div>
-          <strong>Permissions &amp; isolation:</strong> Every worker inherits the parent session’s
-          execution mode (<code>plan</code>, <code>default</code>, <code>auto</code>,{' '}
-          <code>turbo</code>). When a worker requests tool approval, the card is forwarded to your
-          parent chat badged with <code>[worker · model]</code> and its{' '}
-          <GitBranch size={11} style={{ display: 'inline', verticalAlign: '-1px' }} /> worktree
-          location.
-        </div>
-      </div>
-
-      {validationError && <div className="cli-json-error">{validationError}</div>}
+      <SettingsGroup title="Limits">
+        <SettingsRow label="Agents at once" help="Per session, from 1 to 8.">
+          {numberField('Agents at once', 8, maxConcurrentDraft, setMaxConcurrentDraft, maxConcurrentFocusedRef, draft.maxConcurrent, (n) =>
+            setDraft((prev) => ({ ...prev, maxConcurrent: n })),
+          )}
+        </SettingsRow>
+        <SettingsRow label="Wait for an agent" help="Minutes the main agent waits before it carries on, up to 30.">
+          {numberField('Wait for an agent, in minutes', 30, timeoutMinutesDraft, setTimeoutMinutesDraft, timeoutMinutesFocusedRef, timeoutMinutes, (n) =>
+            setDraft((prev) => ({ ...prev, defaultTimeoutMs: n * 60_000 })),
+          )}
+        </SettingsRow>
+        <SettingsToggle
+          label="Clean up when a session is deleted"
+          help="Stops its agents and deletes their copies of the project. Also happens when Graviton shuts down."
+          checked={draft.autoCleanup}
+          onChange={(autoCleanup) => setDraft((prev) => ({ ...prev, autoCleanup }))}
+        />
+      </SettingsGroup>
 
       <SettingsActionBar
         dirty={dirty}
         busy={saving}
-        cleanLabel="All changes saved"
-        saveLabel="Save subagents"
-        saveDisabled={saving || !dirty || Boolean(validationError)}
+        problem={validationError}
         onDiscard={() => {
           presetKeysRef.current = savedSnapshot.presets.map(() => makePresetKey());
+          setEditing(null);
           setDraftValue(savedSnapshot);
         }}
       />
+
+      {menu && draft.presets[menu.index] && (
+        <Menu anchor={menu.anchor} title={draft.presets[menu.index]!.label || 'Role'} onClose={() => setMenu(null)}>
+          <MenuItem
+            icon={<Pencil size={16} />}
+            onSelect={() => {
+              setEditing(presetKeys[menu.index] ?? null);
+              setMenu(null);
+            }}
+          >
+            Edit
+          </MenuItem>
+          <MenuItem
+            danger
+            icon={<Trash2 size={16} />}
+            onSelect={() => {
+              removePreset(menu.index);
+              setMenu(null);
+            }}
+          >
+            Remove
+          </MenuItem>
+        </Menu>
+      )}
     </form>
   );
 }

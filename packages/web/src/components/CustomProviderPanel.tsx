@@ -1,20 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import {
-  AlertTriangle,
-  ArrowRight,
-  Check,
-  FileText,
-  Globe,
-  KeyRound,
-  Layers,
-  Link2,
-  Plus,
-  RefreshCw,
-  Sliders,
-  Sparkles,
-  Trash2,
-  X,
-} from 'lucide-react';
+import { Plus, X } from 'lucide-react';
 import type {
   AntigravityAuthMethod,
   OpenAiModelConfig,
@@ -28,11 +13,14 @@ import {
   InlineConfirmButton,
   SecretInput,
   SettingsActionBar,
-  handleTablistKeyDown,
+  SettingsChoice,
+  SettingsGroup,
+  SettingsPageHeader,
+  SettingsRow,
+  SettingsToggle,
 } from './settings/SettingsPrimitives';
 
 export type CustomProviderSubTab = 'connection' | 'models' | 'advanced';
-const SUB_TAB_IDS: readonly CustomProviderSubTab[] = ['connection', 'models', 'advanced'];
 
 export interface OpenAiSystemPromptDraftRule {
   key: string;
@@ -78,32 +66,24 @@ export const SYSTEM_PROMPT_MODE_OPTIONS: Array<{
   help: string;
   placeholder: string;
 }> = [
-  {
-    id: 'off',
-    label: 'Off',
-    help: 'Pass Antigravity’s system prompt through unchanged. Enabled find & replace rules below still apply.',
-    placeholder: '',
-  },
+  { id: 'off', label: 'As it is', help: 'Antigravity’s instructions go to the model unchanged.', placeholder: '' },
   {
     id: 'append',
-    label: 'Append',
-    help: 'Adds your instructions to the end of Antigravity’s system prompt while keeping built-in tools, skills, and project notes.',
-    placeholder:
-      'e.g. Prefer concise diffs, cite file paths with line numbers, and explain tradeoffs before refactoring…',
+    label: 'Add after',
+    help: 'Your text follows Antigravity’s instructions.',
+    placeholder: 'Keep changes small and explain trade-offs before a refactor.',
   },
   {
     id: 'prepend',
-    label: 'Prepend',
-    help: 'Places your instructions at the start of the system prompt before Antigravity’s built-in instructions.',
-    placeholder:
-      'e.g. You are a senior staff engineer. Follow strict TypeScript types and keep edits minimal…',
+    label: 'Add before',
+    help: 'Your text comes ahead of Antigravity’s instructions.',
+    placeholder: 'You are a senior engineer. Use strict TypeScript.',
   },
   {
     id: 'replace',
     label: 'Replace',
-    help: 'Replaces Antigravity’s entire system prompt with your custom text (leave blank to omit the system message).',
-    placeholder:
-      'Write the full system prompt sent to your OpenAI-compatible model (leave blank to send no system message)…',
+    help: 'Only your text is sent. Antigravity’s guidance on tools and your project notes is lost. Empty sends no instructions at all.',
+    placeholder: 'The complete instructions for the model',
   },
 ];
 
@@ -114,19 +94,19 @@ const SYSTEM_PROMPT_RULE_PRESETS: Array<{
   regex: boolean;
 }> = [
   {
-    label: 'Strip <identity>',
+    label: 'Remove <identity>',
     find: '<identity>[\\s\\S]*?</identity>\\n?',
     replace: '',
     regex: true,
   },
   {
-    label: 'Strip <artifacts>',
+    label: 'Remove <artifacts>',
     find: '<artifacts>[\\s\\S]*?</artifacts>\\n?',
     replace: '',
     regex: true,
   },
   {
-    label: 'Strip <slash_commands>',
+    label: 'Remove <slash_commands>',
     find: '<slash_commands>[\\s\\S]*?</slash_commands>\\n?',
     replace: '',
     regex: true,
@@ -185,69 +165,25 @@ export const OPENAI_PRESETS: Array<{
 export const OPENAI_WEB_SEARCH_OPTIONS: Array<{
   id: OpenAiWebSearchProvider;
   label: string;
-  shortLabel: string;
   needsKey: boolean;
   optionalKey?: boolean;
   needsBaseUrl?: boolean;
-  keyPlaceholder?: string;
   help: string;
 }> = [
-  {
-    id: 'auto',
-    label: 'Built-in auto (Exa + Bing RSS, no key needed)',
-    shortLabel: 'Built-in auto',
-    needsKey: false,
-    help: 'Searches the live web via Exa with automatic Bing RSS and DuckDuckGo/Wikipedia fallbacks so search_web works out of the box.',
-  },
-  {
-    id: 'tavily',
-    label: 'Tavily API',
-    shortLabel: 'Tavily',
-    needsKey: true,
-    keyPlaceholder: 'tvly-...',
-    help: 'AI-focused search with synthesized answers and domain filtering. Falls back to built-in search if unavailable.',
-  },
-  {
-    id: 'brave',
-    label: 'Brave Search API',
-    shortLabel: 'Brave',
-    needsKey: true,
-    keyPlaceholder: 'BSA...',
-    help: 'Independent web index via Brave Search API (X-Subscription-Token). Falls back to built-in search if unavailable.',
-  },
-  {
-    id: 'serper',
-    label: 'Serper.dev (Google)',
-    shortLabel: 'Serper',
-    needsKey: true,
-    keyPlaceholder: 'Serper API key',
-    help: 'Google SERP and answer boxes via Serper.dev. Falls back to built-in search if unavailable.',
-  },
-  {
-    id: 'exa',
-    label: 'Exa Search API',
-    shortLabel: 'Exa',
-    needsKey: true,
-    keyPlaceholder: 'Exa API key',
-    help: 'Dedicated Exa Search API with highlights and domain filtering. Falls back to built-in search if unavailable.',
-  },
+  { id: 'auto', label: 'Built in, no key', needsKey: false, help: 'Uses Exa, then Bing, DuckDuckGo and Wikipedia if it has to.' },
+  { id: 'tavily', label: 'Tavily', needsKey: true, help: 'Built-in search takes over if Tavily does not answer.' },
+  { id: 'brave', label: 'Brave Search', needsKey: true, help: 'Built-in search takes over if Brave does not answer.' },
+  { id: 'serper', label: 'Serper (Google)', needsKey: true, help: 'Built-in search takes over if Serper does not answer.' },
+  { id: 'exa', label: 'Exa', needsKey: true, help: 'Built-in search takes over if Exa does not answer.' },
   {
     id: 'searxng',
-    label: 'SearXNG (self-hosted)',
-    shortLabel: 'SearXNG',
+    label: 'SearXNG (your own)',
     needsKey: false,
     optionalKey: true,
     needsBaseUrl: true,
-    keyPlaceholder: 'Optional Bearer token',
-    help: 'Queries your self-hosted SearXNG instance (/search?format=json). Falls back to built-in search if unreachable.',
+    help: 'Built-in search takes over if your server does not answer.',
   },
-  {
-    id: 'passthrough',
-    label: 'Upstream provider passthrough',
-    shortLabel: 'Passthrough',
-    needsKey: false,
-    help: 'Forwards search_web sub-requests directly to your OpenAI-compatible endpoint (for search-native providers like Perplexity).',
-  },
+  { id: 'passthrough', label: 'The provider itself', needsKey: false, help: 'For providers with search of their own, such as Perplexity.' },
 ];
 
 export function hydrateInitialCatalog(cfg?: OpenAiProviderPublicConfig): OpenAiModelConfig[] {
@@ -331,6 +267,15 @@ export function serializeSavedOpenAiSnapshot(cfg?: OpenAiProviderPublicConfig): 
   return serializeOpenAiDraftSnapshot(buildOpenAiDraftFromSaved(cfg));
 }
 
+/** Keys belong to the machine they were entered for; the server applies the same rule. */
+export function isSameServer(a: string, b: string): boolean {
+  try {
+    return new URL(a.trim()).hostname === new URL(b.trim()).hostname;
+  } catch {
+    return false;
+  }
+}
+
 export interface UrlValidationResult {
   valid: boolean;
   normalized: string;
@@ -350,7 +295,7 @@ export function validateOpenAiBaseUrl(raw: string): UrlValidationResult {
     return {
       valid: false,
       normalized: '',
-      error: 'Enter a valid http:// or https:// URL (e.g. https://openrouter.ai/api/v1).',
+      error: 'Enter a full address, like https://openrouter.ai/api/v1.',
       notice: null,
     };
   }
@@ -358,7 +303,7 @@ export function validateOpenAiBaseUrl(raw: string): UrlValidationResult {
     return {
       valid: false,
       normalized: '',
-      error: 'Base URL must start with http:// or https://.',
+      error: 'The address has to start with http:// or https://.',
       notice: null,
     };
   }
@@ -366,7 +311,7 @@ export function validateOpenAiBaseUrl(raw: string): UrlValidationResult {
     return {
       valid: false,
       normalized: '',
-      error: 'Do not embed credentials in the Base URL; use the API key field instead.',
+      error: 'Leave the user name and password out of the address. Use the key below.',
       notice: null,
     };
   }
@@ -374,7 +319,7 @@ export function validateOpenAiBaseUrl(raw: string): UrlValidationResult {
   let notice: string | null = null;
   if (cleanPath.endsWith('/chat/completions')) {
     cleanPath = cleanPath.slice(0, -'/chat/completions'.length);
-    notice = `Will normalize to ${parsed.origin}${cleanPath} on save.`;
+    notice = `Saved as ${parsed.origin}${cleanPath}`;
   }
   return {
     valid: true,
@@ -396,7 +341,7 @@ export function validateWebSearchBaseUrl(raw: string): UrlValidationResult {
     return {
       valid: false,
       normalized: '',
-      error: 'Enter a valid http:// or https:// SearXNG URL.',
+      error: 'Enter a full address, like https://search.example.com.',
       notice: null,
     };
   }
@@ -404,7 +349,7 @@ export function validateWebSearchBaseUrl(raw: string): UrlValidationResult {
     return {
       valid: false,
       normalized: '',
-      error: 'SearXNG URL must start with http:// or https://.',
+      error: 'The address has to start with http:// or https://.',
       notice: null,
     };
   }
@@ -412,7 +357,7 @@ export function validateWebSearchBaseUrl(raw: string): UrlValidationResult {
     return {
       valid: false,
       normalized: '',
-      error: 'Do not embed credentials in the SearXNG URL; use the optional key field.',
+      error: 'Leave the user name and password out of the address. Use the key below.',
       notice: null,
     };
   }
@@ -432,11 +377,11 @@ export function validateMaxTokens(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (!/^\d+$/.test(trimmed)) {
-    return 'Enter a whole number between 1 and 10,000,000, or leave blank.';
+    return 'Enter a whole number from 1 to 10,000,000, or leave it empty.';
   }
   const num = Number.parseInt(trimmed, 10);
   if (!Number.isSafeInteger(num) || num < 1 || num > 10_000_000) {
-    return 'Max output tokens must be between 1 and 10,000,000.';
+    return 'Enter a whole number from 1 to 10,000,000, or leave it empty.';
   }
   return null;
 }
@@ -444,7 +389,7 @@ export function validateMaxTokens(raw: string): string | null {
 export function validateSystemPromptText(raw: string): string | null {
   const trimmed = raw.trim();
   if (trimmed.length > MAX_SYSTEM_PROMPT_TEXT_CHARS) {
-    return `System prompt text must be at most ${MAX_SYSTEM_PROMPT_TEXT_CHARS.toLocaleString('en-US')} characters.`;
+    return `This is ${(trimmed.length - MAX_SYSTEM_PROMPT_TEXT_CHARS).toLocaleString('en-US')} characters too long.`;
   }
   return null;
 }
@@ -456,7 +401,7 @@ export function validateSystemPromptRules(
   for (const rule of rules) {
     if (rule.find.length === 0) {
       if (rule.replace.length > 0) {
-        errors.set(rule.key, 'Enter text or regex to find, or clear the replacement.');
+        errors.set(rule.key, 'Say what to look for, or clear the replacement.');
       }
       continue;
     }
@@ -480,23 +425,12 @@ export function validateSystemPromptRules(
       } catch (err) {
         errors.set(
           rule.key,
-          `Invalid regex: ${err instanceof Error ? err.message : String(err)}`,
+          `This pattern is not valid: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }
   }
   return errors;
-}
-
-function extractHostLabel(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return '';
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.host;
-  } catch {
-    return trimmed;
-  }
 }
 
 export interface CustomProviderPanelProps {
@@ -570,39 +504,6 @@ export function CustomProviderPanel({
     SYSTEM_PROMPT_MODE_OPTIONS.find((o) => o.id === draft.systemPromptMode) ??
     SYSTEM_PROMPT_MODE_OPTIONS[0];
 
-  const activeSpRuleCount = useMemo(
-    () => draft.systemPromptRules.filter((r) => r.enabled && r.find.length > 0).length,
-    [draft.systemPromptRules],
-  );
-
-  const systemPromptStatus = useMemo(() => {
-    const hasText = draft.systemPromptText.trim().length > 0;
-    if (draft.systemPromptMode === 'replace') {
-      return {
-        active: true,
-        label: hasText ? 'Replace' : 'Omit prompt',
-      };
-    }
-    const parts: string[] = [];
-    if (draft.systemPromptMode === 'append' && hasText) parts.push('Append');
-    if (draft.systemPromptMode === 'prepend' && hasText) parts.push('Prepend');
-    if (activeSpRuleCount > 0) {
-      parts.push(`${activeSpRuleCount} rule${activeSpRuleCount === 1 ? '' : 's'}`);
-    }
-    return {
-      active: parts.length > 0,
-      label: parts.length > 0 ? parts.join(' + ') : 'Default',
-    };
-  }, [draft.systemPromptMode, draft.systemPromptText, activeSpRuleCount]);
-
-  const bridgeHighlights = useMemo(() => {
-    const items: string[] = [];
-    if (systemPromptStatus.active) items.push(`Prompt: ${systemPromptStatus.label}`);
-    if (draft.fastModel.trim()) items.push(`Fast: ${draft.fastModel.trim()}`);
-    if (draft.sendEffort) items.push('Reasoning effort on');
-    return items;
-  }, [systemPromptStatus, draft.fastModel, draft.sendEffort]);
-
   const handleAddSystemPromptRule = (preset?: (typeof SYSTEM_PROMPT_RULE_PRESETS)[number]) => {
     onChangeDraft((prev) => {
       if (prev.systemPromptRules.length >= MAX_SYSTEM_PROMPT_RULES) return prev;
@@ -651,7 +552,7 @@ export function CustomProviderPanel({
 
   const baseUrlMissingError =
     (isSoleProvider || draft.enabled) && !draft.baseUrl.trim()
-      ? 'Base URL is required while Custom Provider is enabled.'
+      ? 'Enter the address of the provider.'
       : null;
 
   const baseUrlError = !baseUrlValidation.valid
@@ -670,59 +571,11 @@ export function CustomProviderPanel({
     () => draft.catalog.filter((m) => m.visible).length,
     [draft.catalog],
   );
-  const defaultModelEntry = useMemo(
-    () =>
-      draft.catalog.find((m) => m.id === draft.model) ??
-      draft.catalog.find((m) => m.visible) ??
-      draft.catalog[0],
-    [draft.catalog, draft.model],
-  );
-
   const hasConnectionIssue = Boolean(
     !baseUrlValidation.valid || ((isSoleProvider || draft.enabled) && !draft.baseUrl.trim()),
   );
   const hasModelsIssue = Boolean(draft.baseUrl.trim() && draft.catalog.length > 0 && visibleCount === 0);
   const hasAdvancedIssue = Boolean(wsUrlError || maxTokensError || hasSystemPromptIssue);
-
-  const statusSummary = useMemo(() => {
-    if (!isSoleProvider && !draft.enabled) {
-      return {
-        label: 'Disabled',
-        tone: 'muted' as const,
-        sub: 'Hidden from model picker',
-      };
-    }
-    if (!draft.baseUrl.trim()) {
-      return {
-        label: 'Setup needed',
-        tone: 'warn' as const,
-        sub: 'Add a Base URL to connect',
-      };
-    }
-    if (!baseUrlValidation.valid) {
-      return {
-        label: 'Invalid URL',
-        tone: 'warn' as const,
-        sub: 'Check your Base URL format',
-      };
-    }
-    if (visibleCount === 0) {
-      return {
-        label: draft.catalog.length > 0 ? 'No visible models' : 'No models yet',
-        tone: 'warn' as const,
-        sub:
-          draft.catalog.length > 0
-            ? 'Show at least one model in Models'
-            : 'Fetch /models or add a model ID',
-      };
-    }
-    const label = draft.name.trim() || extractHostLabel(draft.baseUrl) || 'Connected';
-    return {
-      label: isSoleProvider ? 'Sole provider' : 'Active',
-      tone: 'ok' as const,
-      sub: label,
-    };
-  }, [isSoleProvider, draft.enabled, draft.baseUrl, draft.name, draft.catalog.length, baseUrlValidation.valid, visibleCount]);
 
   const normalizedDraftUrl = baseUrlValidation.valid ? baseUrlValidation.normalized : '';
   const activePreset = useMemo(
@@ -734,8 +587,15 @@ export function CustomProviderPanel({
     [normalizedDraftUrl],
   );
 
-  const showConnTestBanner =
-    connectionTest && connectionTest.testedUrl === draft.baseUrl.trim();
+  const test = connectionTest?.testedUrl === draft.baseUrl.trim() ? connectionTest : null;
+
+  // A saved key stays with the server it was entered for.
+  const movedAway = Boolean(
+    savedConfig?.baseUrl && draft.baseUrl.trim() && baseUrlValidation.valid && !isSameServer(savedConfig.baseUrl, draft.baseUrl),
+  );
+  const keySaved = Boolean(savedConfig?.hasApiKey) && !movedAway;
+  const searchKeySaved =
+    Boolean(savedConfig?.webSearch?.hasApiKey) && savedConfig?.webSearch?.provider === draft.webSearchProvider;
 
   const handleApplyPreset = (preset: (typeof OPENAI_PRESETS)[number]) => {
     setUrlTouched(false);
@@ -771,962 +631,420 @@ export function CustomProviderPanel({
     setSubmitAttempted(false);
   };
 
+  const parts: Array<[CustomProviderSubTab, string, string | null]> = [
+    ['connection', 'Connection', hasConnectionIssue ? 'Needs attention' : null],
+    ['models', 'Models', hasModelsIssue ? 'No model is shown' : null],
+    ['advanced', 'Search and prompt', hasAdvancedIssue ? 'Needs attention' : null],
+  ];
+  const ready = Boolean(draft.baseUrl.trim());
+
   return (
-    <form className="settings-section oai-panel" noValidate onSubmit={(e) => void handleSubmit(e)}>
-      <header className="settings-page-head">
-        <div className="settings-page-head-text">
-          <h3>Custom Provider</h3>
-          <p>
-            {isSoleProvider
-              ? 'Active as your sole backend via Graviton’s localhost Gemini→OpenAI bridge.'
-              : 'Connect OpenRouter, OpenAI, DeepSeek, Ollama, LM Studio, or any OpenAI-compatible /v1 endpoint alongside your primary account.'}
-          </p>
-        </div>
-        <div className="settings-page-head-action">
-          {isSoleProvider ? (
-            <span className="badge badge-ok">Sole provider</span>
-          ) : (
-            <label
-              className="oai-header-toggle"
-              title={
-                dirty
-                  ? 'You have unsaved edits — click Save provider to apply this toggle'
-                  : 'Quick-toggle Custom Provider visibility in the model picker'
-              }
-            >
-              <span>
-                {draft.enabled ? 'Enabled' : 'Disabled'}
-                {dirty ? ' (unsaved)' : ''}
-              </span>
-              <input
-                type="checkbox"
-                className="gc-switch"
-                aria-label="Enable OpenAI-compatible provider alongside primary account"
-                checked={draft.enabled}
-                disabled={busy}
-                onChange={(e) => void onToggleEnabled(e.target.checked)}
-              />
-            </label>
-          )}
-        </div>
-      </header>
+    <form className="settings-section" noValidate onSubmit={(e) => void handleSubmit(e)}>
+      <SettingsPageHeader
+        title="Custom provider"
+        desc="Models from OpenRouter, OpenAI, Ollama or any other server that speaks the OpenAI API."
+      />
 
-      {/* Compact at-a-glance status summary (matches CLI & Runtime visual language) */}
-      <div className="oai-summary-strip">
-        <button
-          type="button"
-          className={`oai-summary-tile${subTab === 'connection' ? ' active' : ''}`}
-          onClick={() => onChangeSubTab('connection')}
-        >
-          <span className="oai-summary-label">Endpoint</span>
-          <strong className={statusSummary.tone === 'ok' ? 'tone-ok' : statusSummary.tone === 'warn' ? 'tone-warn' : ''}>
-            {statusSummary.label}
-          </strong>
-          <span className="oai-summary-sub">{statusSummary.sub}</span>
-        </button>
+      {isSoleProvider ? (
+        <p className="settings-note">
+          This is the only thing Graviton uses.{' '}
+          <button type="button" className="settings-inline-link" onClick={onOpenAccountTab}>
+            Change that under Account
+          </button>
+        </p>
+      ) : (
+        <SettingsGroup>
+          <SettingsToggle
+            label="Show its models"
+            help="They appear in the model picker next to the ones from your account."
+            checked={draft.enabled}
+            disabled={busy}
+            onChange={(on) => void onToggleEnabled(on)}
+          />
+        </SettingsGroup>
+      )}
 
-        <button
-          type="button"
-          className={`oai-summary-tile${subTab === 'models' ? ' active' : ''}`}
-          onClick={() => onChangeSubTab('models')}
-        >
-          <span className="oai-summary-label">Models</span>
-          <strong className={hasModelsIssue ? 'tone-warn' : visibleCount > 0 ? 'tone-ok' : ''}>
-            {visibleCount} visible{draft.catalog.length > 0 ? ` / ${draft.catalog.length}` : ''}
-          </strong>
-          <span className="oai-summary-sub">
-            {defaultModelEntry
-              ? `Default: ${defaultModelEntry.label || defaultModelEntry.id}`
-              : 'None configured'}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className={`oai-summary-tile${subTab === 'advanced' ? ' active' : ''}`}
-          onClick={() => onChangeSubTab('advanced')}
-        >
-          <span className="oai-summary-label">Web search</span>
-          <strong>{activeWsOpt.shortLabel}</strong>
-          <span className="oai-summary-sub">
-            {bridgeHighlights.length > 0 ? bridgeHighlights.join(' · ') : 'Default bridge'}
-          </span>
-        </button>
+      <div className="panel-switch" role="group" aria-label="Part">
+        {parts.map(([id, label, issue]) => (
+          <button key={id} type="button" aria-pressed={subTab === id} onClick={() => onChangeSubTab(id)}>
+            {label}
+            {id === 'models' && visibleCount > 0 && ` ${visibleCount}`}
+            {issue && ready && <span className="settings-dot" role="img" aria-label={issue} title={issue} />}
+          </button>
+        ))}
       </div>
 
-      {/* Sub-navigation bar */}
-      <div
-        className="oai-subnav"
-        role="tablist"
-        aria-label="Custom provider sections"
-        onKeyDown={(e) => handleTablistKeyDown(e, SUB_TAB_IDS, subTab, onChangeSubTab)}
-      >
-        <button
-          id="oai-tab-connection"
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'connection'}
-          aria-controls="oai-panel-connection"
-          tabIndex={subTab === 'connection' ? 0 : -1}
-          className={`oai-subnav-tab${subTab === 'connection' ? ' active' : ''}`}
-          onClick={() => onChangeSubTab('connection')}
-        >
-          <Link2 size={14} />
-          <span>Connection</span>
-          {hasConnectionIssue && (
-            <span className="oai-subnav-dot warn" aria-label="Attention needed" />
-          )}
-        </button>
-        <button
-          id="oai-tab-models"
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'models'}
-          aria-controls="oai-panel-models"
-          tabIndex={subTab === 'models' ? 0 : -1}
-          className={`oai-subnav-tab${subTab === 'models' ? ' active' : ''}`}
-          onClick={() => onChangeSubTab('models')}
-        >
-          <Layers size={14} />
-          <span>Models</span>
-          {hasModelsIssue ? (
-            <span className="oai-subnav-pill warn">0 visible</span>
-          ) : draft.catalog.length > 0 ? (
-            <span className="oai-subnav-pill">{visibleCount}</span>
-          ) : null}
-        </button>
-        <button
-          id="oai-tab-advanced"
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'advanced'}
-          aria-controls="oai-panel-advanced"
-          tabIndex={subTab === 'advanced' ? 0 : -1}
-          className={`oai-subnav-tab${subTab === 'advanced' ? ' active' : ''}`}
-          onClick={() => onChangeSubTab('advanced')}
-        >
-          <Sliders size={14} />
-          <span>Search &amp; Bridge</span>
-          {hasAdvancedIssue && (
-            <span className="oai-subnav-dot warn" aria-label="Attention needed" />
-          )}
-        </button>
-      </div>
-
-      {/* ================= SUB-TAB 1: CONNECTION ================= */}
       {subTab === 'connection' && (
-        <div
-          id="oai-panel-connection"
-          className="oai-subtab-body"
-          role="tabpanel"
-          aria-labelledby="oai-tab-connection"
-        >
-          <section className="settings-group">
-            <header className="settings-group-head">
-              <div>
-                <h4>Quick presets</h4>
-                <p>Prefill a common endpoint URL and label, or enter any OpenAI-compatible server below.</p>
-              </div>
-            </header>
-            <div className="oai-preset-grid">
-              {OPENAI_PRESETS.map((preset) => {
-                const isSelected = activePreset?.label === preset.label;
-                return (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    className={`oai-preset-card${isSelected ? ' active' : ''}`}
-                    disabled={busy}
-                    onClick={() => handleApplyPreset(preset)}
-                  >
-                    <ModelIcon model={preset.sampleModel} size={15} />
-                    <span className="oai-preset-meta">
-                      <strong>{preset.label}</strong>
-                      <span>{preset.local ? 'Local' : 'Cloud'}</span>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-
-          <section className="settings-group">
-            <header className="settings-group-head">
-              <div>
-                <h4>Endpoint &amp; credentials</h4>
-                <p>Base URL should point to your OpenAI-compatible root (typically ending in /v1).</p>
-              </div>
-              {savedConfig?.hasApiKey && (
-                <span className="badge badge-ok">
-                  <KeyRound size={11} />
-                  <span>Key saved</span>
-                </span>
-              )}
-            </header>
-            <div className="settings-group-body">
-              <div className="settings-row stacked">
-                <div className="oai-conn-fields">
-                  <label className="oai-field">
-                    <span className="oai-field-label">Display name</span>
-                    <div className="settings-model-field">
-                      <ModelIcon
-                        model={draft.model}
-                        label={draft.name}
-                        provider={draft.baseUrl}
-                        size={15}
-                      />
-                      <input
-                        type="text"
-                        className="field-input"
-                        placeholder="e.g. OpenRouter, Local Ollama"
-                        aria-label="OpenAI-compatible provider name"
-                        maxLength={64}
-                        value={draft.name}
-                        onChange={(e) => patchDraft({ name: e.target.value })}
-                        autoComplete="off"
-                      />
-                    </div>
-                    <span className="oai-field-hint">Shown as the group header in the model picker.</span>
-                  </label>
-
-                  <label className="oai-field">
-                    <span className="oai-field-label">Base URL</span>
-                    <div className="oai-input-with-action">
-                      <input
-                        type="text"
-                        inputMode="url"
-                        className={`field-input${showBaseUrlError ? ' is-invalid' : ''}`}
-                        placeholder="https://openrouter.ai/api/v1"
-                        aria-label="OpenAI-compatible Base URL"
-                        aria-invalid={showBaseUrlError || undefined}
-                        value={draft.baseUrl}
-                        onChange={(e) => patchDraft({ baseUrl: e.target.value })}
-                        onBlur={() => setUrlTouched(true)}
-                        autoComplete="off"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                      />
-                      {draft.baseUrl && (
-                        <button
-                          type="button"
-                          className="icon-btn xs oai-input-inline-btn"
-                          aria-label="Clear Base URL"
-                          title="Clear Base URL"
-                          disabled={busy}
-                          onClick={() => patchDraft({ baseUrl: '' })}
-                        >
-                          <X size={13} />
-                        </button>
-                      )}
-                    </div>
-                    {showBaseUrlError ? (
-                      <span className="oai-field-error" role="alert">
-                        {baseUrlError}
-                      </span>
-                    ) : baseUrlValidation.notice ? (
-                      <span className="oai-field-hint">{baseUrlValidation.notice}</span>
-                    ) : (
-                      <span className="oai-field-hint">
-                        e.g. <code>https://api.openai.com/v1</code> or <code>http://127.0.0.1:11434/v1</code>
-                      </span>
-                    )}
-                  </label>
-                </div>
-              </div>
-
-              <div className="settings-row stacked">
-                <div className="settings-row-text">
-                  <div className="settings-row-label">API key (optional for local servers)</div>
-                  <div className="settings-row-help">
-                    {savedConfig?.hasApiKey
-                      ? 'Saved privately on the server (0600, persists across restarts). Enter a new key to replace it, or leave blank to keep the existing key.'
-                      : 'Leave blank for local Ollama / LM Studio / vLLM. Saved privately on the server (0600) and never returned to browsers.'}
-                  </div>
-                </div>
-                <div className="settings-row-control">
-                  <div className="settings-auth-key-row">
-                    <SecretInput
-                      value={draft.apiKey}
-                      onChange={(val) => patchDraft({ apiKey: val })}
-                      placeholder={
-                        savedConfig?.hasApiKey ? '•••••••• (saved on server)' : 'sk-...'
-                      }
-                      ariaLabel="OpenAI-compatible API key"
-                      showLabel="Show API key"
-                      hideLabel="Hide API key"
-                    />
-                    {savedConfig?.hasApiKey && (
-                      <InlineConfirmButton
-                        confirmLabel="Clear key"
-                        className="btn btn-ghost"
-                        disabled={busy}
-                        ariaLabel="Remove saved OpenAI-compatible API key"
-                        title="Remove saved API key from server immediately"
-                        onConfirm={() => onClearApiKey()}
-                      >
-                        <X size={14} />
-                        <span>Clear saved key</span>
-                      </InlineConfirmButton>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              <div className="settings-row oai-test-row">
-                <div className="settings-row-text">
-                  <div className="settings-row-label">Test connection &amp; discover models</div>
-                  <div className="settings-row-help">
-                    Calls <code>/models</code> using your current Base URL and key before saving.
-                  </div>
-                </div>
-                <div className="settings-row-control">
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    disabled={busy || fetching || !draft.baseUrl.trim() || !baseUrlValidation.valid}
-                    onClick={() => void onFetchModels({ fromConnectionTest: true })}
-                  >
-                    <RefreshCw size={14} className={fetching ? 'spin' : ''} />
-                    <span>{fetching ? 'Testing…' : 'Test & fetch /models'}</span>
-                  </button>
-                </div>
-              </div>
-
-              {showConnTestBanner && (
-                <div className={`oai-test-result ${connectionTest.kind}`}>
-                  <span className="oai-test-result-ico" aria-hidden="true">
-                    {connectionTest.kind === 'ok' ? (
-                      <Check size={14} />
-                    ) : (
-                      <AlertTriangle size={14} />
-                    )}
-                  </span>
-                  <span className="oai-test-result-text">{connectionTest.text}</span>
-                  {connectionTest.kind === 'ok' && (
-                    <button
-                      type="button"
-                      className="btn btn-ghost xs"
-                      onClick={() => onChangeSubTab('models')}
-                    >
-                      <span>Manage models</span>
-                      <ArrowRight size={12} />
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          </section>
-
-          {!isSoleProvider && (
-            <div className="oai-mode-hint">
-              <Sparkles size={14} aria-hidden="true" />
-              <span>
-                Running side-by-side with your primary account. Want to use this endpoint as your only backend without Google sign-in?{' '}
+        <SettingsGroup>
+          <SettingsRow stacked label="Service">
+            <div className="settings-chips" role="group" aria-label="Service">
+              {OPENAI_PRESETS.map((preset) => (
                 <button
+                  key={preset.label}
                   type="button"
-                  className="settings-inline-link"
-                  onClick={onOpenAccountTab}
+                  aria-pressed={activePreset?.label === preset.label}
+                  disabled={busy}
+                  onClick={() => handleApplyPreset(preset)}
                 >
-                  Switch in Account
+                  <ModelIcon model={preset.sampleModel} size={15} />
+                  {preset.label}
                 </button>
-              </span>
+              ))}
             </div>
-          )}
-        </div>
-      )}
-
-      {/* ================= SUB-TAB 2: MODELS ================= */}
-      {subTab === 'models' && (
-        <div
-          id="oai-panel-models"
-          className="oai-subtab-body"
-          role="tabpanel"
-          aria-labelledby="oai-tab-models"
-        >
-          {!draft.baseUrl.trim() && (
-            <div className="settings-banner warn" role="status">
-              <AlertTriangle size={15} />
-              <span>
-                Set a Base URL in{' '}
-                <button
-                  type="button"
-                  className="settings-inline-link"
-                  onClick={() => onChangeSubTab('connection')}
-                >
-                  Connection
-                </button>{' '}
-                to fetch models automatically from <code>/models</code>, or add model IDs manually below.
-              </span>
-            </div>
-          )}
-
-          {hasModelsIssue && (
-            <div className="settings-banner warn" role="status">
-              <AlertTriangle size={15} />
-              <span>
-                {draft.catalog.length} model{draft.catalog.length === 1 ? '' : 's'} discovered, but none are visible in the Composer picker yet. Click the eye icon on models you want to use.
-              </span>
-            </div>
-          )}
-
-          <section className="settings-group">
-            <div className="settings-group-body flush">
-              <OpenAiModelManager
-                baseUrl={draft.baseUrl}
-                apiKeyDraft={draft.apiKey}
-                catalog={draft.catalog}
-                defaultModel={draft.model}
-                fastModel={draft.fastModel}
-                lastFetchedAt={draft.lastFetchedAt}
-                busy={busy}
-                fetching={fetching}
-                onRequestFetch={() => onFetchModels({ fromConnectionTest: false })}
-                onChangeCatalog={(next) =>
-                  onChangeDraft((prev) => ({
-                    ...prev,
-                    catalog: typeof next === 'function' ? next(prev.catalog) : next,
-                  }))
-                }
-                onChangeDefaultModel={(modelId) => patchDraft({ model: modelId })}
-                onChangeFastModel={(modelId) => patchDraft({ fastModel: modelId })}
+          </SettingsRow>
+          <SettingsRow
+            stacked
+            label="Server address"
+            help={baseUrlValidation.notice ?? 'Usually ends in /v1.'}
+            error={showBaseUrlError ? baseUrlError : null}
+          >
+            <input
+              type="text"
+              inputMode="url"
+              className={`field-input${showBaseUrlError ? ' is-invalid' : ''}`}
+              placeholder="https://openrouter.ai/api/v1"
+              aria-label="Server address"
+              aria-invalid={showBaseUrlError}
+              value={draft.baseUrl}
+              onChange={(e) => patchDraft({ baseUrl: e.target.value })}
+              onBlur={() => setUrlTouched(true)}
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+            />
+          </SettingsRow>
+          <SettingsRow
+            stacked
+            label="API key"
+            help={
+              movedAway && savedConfig?.hasApiKey
+                ? 'The saved key belongs to another server and is not sent to this one. Enter a key for this server, if it needs one.'
+                : keySaved
+                  ? 'A key is saved on the server. It is never shown again.'
+                  : 'Saved on the server and never shown again. Servers on your own machine usually need none.'
+            }
+          >
+            <div className="settings-inline">
+              <SecretInput
+                value={draft.apiKey}
+                onChange={(apiKey) => patchDraft({ apiKey })}
+                placeholder={keySaved ? 'Enter a new key to replace it' : 'Paste your key'}
+                ariaLabel="API key"
               />
+              {keySaved && (
+                <InlineConfirmButton
+                  confirmLabel="Remove key"
+                  className="btn btn-ghost"
+                  disabled={busy}
+                  ariaLabel="Remove the saved key"
+                  onConfirm={() => onClearApiKey()}
+                >
+                  Remove
+                </InlineConfirmButton>
+              )}
             </div>
-          </section>
-
-          <section className="settings-group">
-            <div className="settings-group-body">
-              <label className="settings-row">
-                <div className="settings-row-text">
-                  <div className="settings-row-label">Auto-sync /models on startup</div>
-                  <div className="settings-row-help">
-                    Refreshes available models and context windows while preserving your visibility toggles and custom overrides.
-                  </div>
-                </div>
-                <div className="settings-row-control">
-                  <input
-                    type="checkbox"
-                    className="gc-switch"
-                    checked={draft.autoFetch}
-                    onChange={(e) => patchDraft({ autoFetch: e.target.checked })}
-                  />
-                </div>
-              </label>
-            </div>
-          </section>
-        </div>
+          </SettingsRow>
+          <SettingsRow label="Name" help="How the model picker calls it.">
+            <input
+              type="text"
+              className="field-input"
+              placeholder="OpenRouter"
+              aria-label="Name"
+              maxLength={64}
+              value={draft.name}
+              onChange={(e) => patchDraft({ name: e.target.value })}
+              autoComplete="off"
+            />
+          </SettingsRow>
+          <SettingsRow
+            label="Test the connection"
+            help={test?.kind === 'ok' ? <span className="is-ok">{test.text}</span> : 'Asks the server for its models. Nothing is saved yet.'}
+            error={test?.kind === 'err' ? test.text : null}
+          >
+            {test?.kind === 'ok' && (
+              <button type="button" className="btn btn-ghost" onClick={() => onChangeSubTab('models')}>
+                Choose models
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={busy || fetching || !draft.baseUrl.trim() || !baseUrlValidation.valid}
+              onClick={() => void onFetchModels({ fromConnectionTest: true })}
+            >
+              {fetching ? 'Testing…' : 'Test'}
+            </button>
+          </SettingsRow>
+        </SettingsGroup>
       )}
 
-      {/* ================= SUB-TAB 3: SEARCH & BRIDGE ================= */}
+      {subTab === 'models' && (
+        <SettingsGroup>
+          <OpenAiModelManager
+            baseUrl={draft.baseUrl}
+            catalog={draft.catalog}
+            defaultModel={draft.model}
+            fastModel={draft.fastModel}
+            lastFetchedAt={draft.lastFetchedAt}
+            busy={busy}
+            fetching={fetching}
+            onRequestFetch={() => onFetchModels({ fromConnectionTest: false })}
+            onChangeCatalog={(next) =>
+              onChangeDraft((prev) => ({
+                ...prev,
+                catalog: typeof next === 'function' ? next(prev.catalog) : next,
+              }))
+            }
+            onChangeDefaultModel={(modelId) => patchDraft({ model: modelId })}
+            onChangeFastModel={(modelId) => patchDraft({ fastModel: modelId })}
+          />
+          <SettingsToggle
+            label="Refresh the list at startup"
+            help="What you show, hide or change here is kept."
+            checked={draft.autoFetch}
+            onChange={(autoFetch) => patchDraft({ autoFetch })}
+          />
+        </SettingsGroup>
+      )}
+
       {subTab === 'advanced' && (
-        <div
-          id="oai-panel-advanced"
-          className="oai-subtab-body"
-          role="tabpanel"
-          aria-labelledby="oai-tab-advanced"
-        >
-          <section className="settings-group">
-            <header className="settings-group-head">
-              <div>
-                <h4>Web search (search_web)</h4>
-                <p>Powers live web search when chatting with custom provider models.</p>
-              </div>
-              <span className="badge">
-                <Globe size={11} />
-                <span>{activeWsOpt.shortLabel}</span>
-              </span>
-            </header>
-            <div className="settings-group-body">
-              <div className="settings-row stacked">
-                <div className="settings-row-text">
-                  <div className="settings-row-label">Search backend</div>
-                  <div className="settings-row-help">{activeWsOpt.help}</div>
-                </div>
-                <div className="settings-row-control">
-                  <select
-                    className="field-select"
-                    aria-label="Web search backend for OpenAI-compatible models"
-                    value={draft.webSearchProvider}
-                    onChange={(e) =>
-                      patchDraft({
-                        webSearchProvider: e.target.value as OpenAiWebSearchProvider,
-                      })
-                    }
-                  >
-                    {OPENAI_WEB_SEARCH_OPTIONS.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {activeWsOpt.needsBaseUrl && (
-                <div className="settings-row stacked">
-                  <div className="settings-row-text">
-                    <div className="settings-row-label">SearXNG Base URL</div>
-                    <div className="settings-row-help">
-                      Root URL of your SearXNG server (must allow <code>format=json</code>).
-                    </div>
-                  </div>
-                  <div className="settings-row-control">
-                    <input
-                      type="text"
-                      inputMode="url"
-                      className={`field-input${showWsUrlError ? ' is-invalid' : ''}`}
-                      placeholder="https://search.example.com"
-                      aria-label="SearXNG Base URL"
-                      aria-invalid={showWsUrlError || undefined}
-                      value={draft.webSearchBaseUrl}
-                      onChange={(e) => patchDraft({ webSearchBaseUrl: e.target.value })}
-                      onBlur={() => setWsUrlTouched(true)}
-                      autoComplete="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                    />
-                    {showWsUrlError && (
-                      <span className="oai-field-error" role="alert">
-                        {wsUrlError}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {(activeWsOpt.needsKey || activeWsOpt.optionalKey) && (
-                <div className="settings-row stacked">
-                  <div className="settings-row-text">
-                    <div className="settings-row-label">
-                      {activeWsOpt.optionalKey
-                        ? 'Web search API key (optional)'
-                        : `${activeWsOpt.label} key`}
-                    </div>
-                    <div className="settings-row-help">
-                      {savedConfig?.webSearch?.hasApiKey
-                        ? 'Saved privately on the server (0600, persists across restarts).'
-                        : 'Saved privately on the server (0600) and never returned to browsers.'}
-                    </div>
-                  </div>
-                  <div className="settings-row-control">
-                    <div className="settings-auth-key-row">
-                      <SecretInput
-                        value={draft.webSearchApiKey}
-                        onChange={(val) => patchDraft({ webSearchApiKey: val })}
-                        placeholder={
-                          savedConfig?.webSearch?.hasApiKey
-                            ? '•••••••• (saved on server)'
-                            : (activeWsOpt.keyPlaceholder ?? 'API key')
-                        }
-                        ariaLabel="Web search API key"
-                        showLabel="Show web search API key"
-                        hideLabel="Hide web search API key"
-                      />
-                      {savedConfig?.webSearch?.hasApiKey && (
-                        <InlineConfirmButton
-                          confirmLabel="Clear key"
-                          className="btn btn-ghost"
-                          disabled={busy}
-                          ariaLabel="Remove saved web search API key"
-                          title="Remove saved web search API key from server immediately"
-                          onConfirm={() => onClearWebSearchApiKey()}
-                        >
-                          <X size={14} />
-                          <span>Clear saved key</span>
-                        </InlineConfirmButton>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-          </section>
-
-          <section className="settings-group">
-            <header className="settings-group-head">
-              <div>
-                <h4>System prompt</h4>
-                <p>
-                  Modify Antigravity’s system instruction before requests reach your OpenAI-compatible provider. Skipped on auxiliary calls such as title generation.
-                </p>
-              </div>
-              <span className={`badge${systemPromptStatus.active ? ' badge-ok' : ''}`}>
-                <FileText size={11} />
-                <span>{systemPromptStatus.label}</span>
-              </span>
-            </header>
-            <div className="settings-group-body">
-              <div className="settings-row">
-                <div className="settings-row-text">
-                  <div className="settings-row-label">Modification mode</div>
-                  <div className="settings-row-help">{activeSpModeOpt.help}</div>
-                </div>
-                <div className="settings-row-control">
-                  <div
-                    className="settings-segmented"
-                    role="radiogroup"
-                    aria-label="OpenAI bridge system prompt modification mode"
-                  >
-                    {SYSTEM_PROMPT_MODE_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={draft.systemPromptMode === opt.id}
-                        className={draft.systemPromptMode === opt.id ? 'active' : ''}
-                        disabled={busy}
-                        onClick={() => patchDraft({ systemPromptMode: opt.id })}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {draft.systemPromptMode === 'replace' && (
-                <div className="settings-banner warn oai-sp-banner" role="status">
-                  <AlertTriangle size={15} />
-                  <span>
-                    Replace mode discards Antigravity’s built-in system instructions (tool usage guidance, workspace notes, UI blocks, and subagent role prompts). Leave the text blank to omit the system message completely.
-                  </span>
-                </div>
-              )}
-
-              {draft.systemPromptMode !== 'off' ? (
-                <div className="settings-row stacked">
-                  <div className="oai-sp-label-row">
-                    <div className="settings-row-label">
-                      {draft.systemPromptMode === 'append'
-                        ? 'Instructions to append'
-                        : draft.systemPromptMode === 'prepend'
-                          ? 'Instructions to prepend'
-                          : 'Replacement system prompt'}
-                    </div>
-                    <div className="oai-sp-meta">
-                      <span
-                        className={`oai-sp-count${systemPromptTextError ? ' is-invalid' : ''}`}
-                      >
-                        {draft.systemPromptText.trim().length.toLocaleString('en-US')} /{' '}
-                        {MAX_SYSTEM_PROMPT_TEXT_CHARS.toLocaleString('en-US')}
-                      </span>
-                      {draft.systemPromptText && (
-                        <button
-                          type="button"
-                          className="btn btn-ghost xs"
-                          disabled={busy}
-                          onClick={() => patchDraft({ systemPromptText: '' })}
-                        >
-                          Clear
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <textarea
-                    className={`field-input oai-sp-textarea${systemPromptTextError ? ' is-invalid' : ''}`}
-                    rows={5}
-                    aria-label="OpenAI bridge custom system prompt"
-                    aria-invalid={Boolean(systemPromptTextError) || undefined}
-                    placeholder={activeSpModeOpt.placeholder}
-                    value={draft.systemPromptText}
-                    onChange={(e) => patchDraft({ systemPromptText: e.target.value })}
-                    disabled={busy}
+        <>
+          <SettingsGroup title="Web search">
+            <SettingsRow label="Search with" help={activeWsOpt.help}>
+              <select
+                className="field-select"
+                aria-label="Search with"
+                value={draft.webSearchProvider}
+                onChange={(e) => patchDraft({ webSearchProvider: e.target.value as OpenAiWebSearchProvider, webSearchApiKey: '' })}
+              >
+                {OPENAI_WEB_SEARCH_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </SettingsRow>
+            {activeWsOpt.needsBaseUrl && (
+              <SettingsRow
+                stacked
+                label="Address of SearXNG"
+                help="It has to allow results as JSON."
+                error={showWsUrlError ? wsUrlError : null}
+              >
+                <input
+                  type="text"
+                  inputMode="url"
+                  className={`field-input${showWsUrlError ? ' is-invalid' : ''}`}
+                  placeholder="https://search.example.com"
+                  aria-label="Address of SearXNG"
+                  aria-invalid={showWsUrlError}
+                  value={draft.webSearchBaseUrl}
+                  onChange={(e) => patchDraft({ webSearchBaseUrl: e.target.value })}
+                  onBlur={() => setWsUrlTouched(true)}
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                />
+              </SettingsRow>
+            )}
+            {(activeWsOpt.needsKey || activeWsOpt.optionalKey) && (
+              <SettingsRow
+                stacked
+                label={activeWsOpt.optionalKey ? 'Search key (optional)' : `Key for ${activeWsOpt.label}`}
+                help={
+                  searchKeySaved
+                    ? 'A key is saved on the server. It is never shown again.'
+                    : activeWsOpt.needsKey
+                      ? 'Saved on the server and never shown again. Until there is one, built-in search is used.'
+                      : 'Saved on the server and never shown again.'
+                }
+              >
+                <div className="settings-inline">
+                  <SecretInput
+                    value={draft.webSearchApiKey}
+                    onChange={(webSearchApiKey) => patchDraft({ webSearchApiKey })}
+                    placeholder={searchKeySaved ? 'Enter a new key to replace it' : 'Paste your key'}
+                    ariaLabel="Search key"
                   />
-                  {systemPromptTextError ? (
-                    <span className="oai-field-error" role="alert">
-                      {systemPromptTextError}
-                    </span>
-                  ) : (
-                    <span className="oai-field-hint">
-                      Takes effect on the next OpenAI-bridge request after saving — no session restart required.
-                    </span>
-                  )}
-                </div>
-              ) : draft.systemPromptText.trim() ? (
-                <div className="settings-row oai-sp-paused-row">
-                  <div className="settings-row-text">
-                    <div className="settings-row-help">
-                      Saved custom prompt ({draft.systemPromptText.trim().length.toLocaleString('en-US')} chars) is paused while mode is Off.
-                    </div>
-                  </div>
-                  <div className="settings-row-control">
-                    <button
-                      type="button"
-                      className="btn btn-ghost xs"
+                  {searchKeySaved && (
+                    <InlineConfirmButton
+                      confirmLabel="Remove key"
+                      className="btn btn-ghost"
                       disabled={busy}
-                      onClick={() => patchDraft({ systemPromptText: '' })}
+                      ariaLabel="Remove the saved search key"
+                      onConfirm={() => onClearWebSearchApiKey()}
                     >
-                      Clear saved text
+                      Remove
+                    </InlineConfirmButton>
+                  )}
+                </div>
+              </SettingsRow>
+            )}
+          </SettingsGroup>
+
+          <SettingsGroup title="Instructions for the model">
+            <SettingsRow stacked label="System prompt" help={activeSpModeOpt.help} error={systemPromptTextError}>
+              <SettingsChoice
+                label="System prompt"
+                value={draft.systemPromptMode}
+                options={SYSTEM_PROMPT_MODE_OPTIONS.map((o) => [o.id, o.label] as const)}
+                onChange={(systemPromptMode) => patchDraft({ systemPromptMode })}
+              />
+              {draft.systemPromptMode !== 'off' ? (
+                <textarea
+                  className={`field-input${systemPromptTextError ? ' is-invalid' : ''}`}
+                  rows={5}
+                  aria-label="Your text"
+                  aria-invalid={Boolean(systemPromptTextError)}
+                  placeholder={activeSpModeOpt.placeholder}
+                  value={draft.systemPromptText}
+                  onChange={(e) => patchDraft({ systemPromptText: e.target.value })}
+                  disabled={busy}
+                />
+              ) : (
+                draft.systemPromptText.trim() && (
+                  <p className="settings-note">
+                    Your earlier text is kept but not used.{' '}
+                    <button type="button" className="settings-inline-link" onClick={() => patchDraft({ systemPromptText: '' })}>
+                      Delete it
                     </button>
-                  </div>
-                </div>
-              ) : null}
-
-              {draft.systemPromptMode !== 'replace' ||
-              draft.systemPromptRules.length > 0 ? (
-                <div className="settings-row stacked">
-                  <div className="oai-sp-rules-head">
-                    <div className="settings-row-text">
-                      <div className="settings-row-label">Find &amp; replace rules (optional)</div>
-                      <div className="settings-row-help">
-                        {draft.systemPromptMode === 'replace'
-                          ? 'Rules are paused while Replace mode is active and kept for when you switch back.'
-                          : 'Patch or strip sections of Antigravity’s incoming system prompt in order before sending to your provider.'}
-                      </div>
-                    </div>
-                    {draft.systemPromptMode !== 'replace' && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost xs"
-                        disabled={busy || draft.systemPromptRules.length >= MAX_SYSTEM_PROMPT_RULES}
-                        onClick={() => handleAddSystemPromptRule()}
-                      >
-                        <Plus size={13} />
-                        <span>Add rule</span>
-                      </button>
-                    )}
-                  </div>
-
-                  {draft.systemPromptMode !== 'replace' && (
-                    <div className="oai-sp-presets" aria-label="Quick system prompt strip presets">
-                      {SYSTEM_PROMPT_RULE_PRESETS.map((preset) => {
-                        const alreadyAdded = draft.systemPromptRules.some(
-                          (r) =>
-                            r.find === preset.find &&
-                            r.replace === preset.replace &&
-                            r.regex === preset.regex,
-                        );
-                        return (
+                  </p>
+                )
+              )}
+            </SettingsRow>
+            {draft.systemPromptMode !== 'replace' && (
+              <SettingsRow stacked label="Find and replace" help="Changes parts of Antigravity’s instructions, from top to bottom.">
+                {draft.systemPromptRules.length > 0 && (
+                  <ul className="settings-swaps">
+                    {draft.systemPromptRules.map((rule, idx) => {
+                      const ruleErr = systemPromptRuleErrors.get(rule.key);
+                      const n = idx + 1;
+                      return (
+                        <li key={rule.key} className={rule.enabled ? undefined : 'is-off'}>
+                          <input
+                            type="checkbox"
+                            aria-label={`Use rule ${n}`}
+                            title={rule.enabled ? 'In use' : 'Not in use'}
+                            checked={rule.enabled}
+                            onChange={(e) => handleUpdateSystemPromptRule(rule.key, { enabled: e.target.checked })}
+                          />
+                          <input
+                            type="text"
+                            className={`field-input${ruleErr ? ' is-invalid' : ''}`}
+                            placeholder={rule.regex ? 'Pattern to find' : 'Text to find'}
+                            aria-label={`Rule ${n}: find`}
+                            aria-invalid={Boolean(ruleErr)}
+                            value={rule.find}
+                            autoComplete="off"
+                            spellCheck={false}
+                            onChange={(e) => handleUpdateSystemPromptRule(rule.key, { find: e.target.value })}
+                          />
+                          <input
+                            type="text"
+                            className="field-input"
+                            placeholder="Replace with nothing"
+                            aria-label={`Rule ${n}: replace with`}
+                            value={rule.replace}
+                            autoComplete="off"
+                            spellCheck={false}
+                            onChange={(e) => handleUpdateSystemPromptRule(rule.key, { replace: e.target.value })}
+                          />
                           <button
-                            key={preset.label}
                             type="button"
-                            className="oai-sp-preset-chip"
-                            disabled={
-                              busy ||
-                              alreadyAdded ||
-                              draft.systemPromptRules.length >= MAX_SYSTEM_PROMPT_RULES
-                            }
-                            onClick={() => handleAddSystemPromptRule(preset)}
+                            className="icon-btn settings-regex"
+                            aria-pressed={rule.regex}
+                            aria-label={`Rule ${n}: regular expression`}
+                            title="Regular expression"
+                            onClick={() => handleUpdateSystemPromptRule(rule.key, { regex: !rule.regex })}
                           >
-                            <Plus size={11} />
-                            <span>{preset.label}</span>
+                            .*
                           </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {draft.systemPromptRules.length > 0 && (
-                    <div
-                      className={`oai-sp-rule-list${draft.systemPromptMode === 'replace' ? ' is-paused' : ''}`}
-                    >
-                      {draft.systemPromptRules.map((rule, idx) => {
-                        const ruleErr = systemPromptRuleErrors.get(rule.key);
-                        return (
-                          <div
-                            key={rule.key}
-                            className={`oai-sp-rule-item${!rule.enabled ? ' is-disabled' : ''}${ruleErr ? ' has-error' : ''}`}
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label={`Remove rule ${n}`}
+                            title="Remove"
+                            onClick={() => handleRemoveSystemPromptRule(rule.key)}
                           >
-                            <div className="oai-sp-rule-row">
-                              <input
-                                type="checkbox"
-                                className="oai-sp-rule-check"
-                                aria-label={`Enable system prompt rule ${idx + 1}`}
-                                title={rule.enabled ? 'Rule enabled' : 'Rule disabled'}
-                                checked={rule.enabled}
-                                disabled={busy}
-                                onChange={(e) =>
-                                  handleUpdateSystemPromptRule(rule.key, {
-                                    enabled: e.target.checked,
-                                  })
-                                }
-                              />
-                              <input
-                                type="text"
-                                className={`field-input oai-sp-rule-input oai-sp-rule-find${rule.regex ? ' is-mono' : ''}${ruleErr ? ' is-invalid' : ''}`}
-                                placeholder={
-                                  rule.regex
-                                    ? 'Regex pattern (gm), e.g. <identity>[\\s\\S]*?</identity>'
-                                    : 'Find exact text…'
-                                }
-                                aria-label={`Rule ${idx + 1} find pattern`}
-                                aria-invalid={Boolean(ruleErr) || undefined}
-                                value={rule.find}
-                                disabled={busy}
-                                onChange={(e) =>
-                                  handleUpdateSystemPromptRule(rule.key, {
-                                    find: e.target.value,
-                                  })
-                                }
-                                autoComplete="off"
-                                spellCheck={false}
-                              />
-                              <input
-                                type="text"
-                                className={`field-input oai-sp-rule-input oai-sp-rule-replace${rule.regex ? ' is-mono' : ''}`}
-                                placeholder="Replace with (blank removes)"
-                                aria-label={`Rule ${idx + 1} replacement text`}
-                                value={rule.replace}
-                                disabled={busy}
-                                onChange={(e) =>
-                                  handleUpdateSystemPromptRule(rule.key, {
-                                    replace: e.target.value,
-                                  })
-                                }
-                                autoComplete="off"
-                                spellCheck={false}
-                              />
-                              <div className="oai-sp-rule-actions">
-                                <button
-                                  type="button"
-                                  className={`oai-sp-regex-btn${rule.regex ? ' active' : ''}`}
-                                  aria-pressed={rule.regex}
-                                  aria-label={`Toggle regular expression for rule ${idx + 1}`}
-                                  title="Use regular expression (global + multiline)"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    handleUpdateSystemPromptRule(rule.key, {
-                                      regex: !rule.regex,
-                                    })
-                                  }
-                                >
-                                  .*
-                                </button>
-                                <button
-                                  type="button"
-                                  className="icon-btn xs"
-                                  aria-label={`Remove system prompt rule ${idx + 1}`}
-                                  title="Remove rule"
-                                  disabled={busy}
-                                  onClick={() => handleRemoveSystemPromptRule(rule.key)}
-                                >
-                                  <Trash2 size={13} />
-                                </button>
-                              </div>
-                            </div>
-                            {ruleErr && (
-                              <span className="oai-field-error" role="alert">
-                                {ruleErr}
-                              </span>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              ) : null}
-            </div>
-          </section>
-
-          <section className="settings-group">
-            <header className="settings-group-head">
-              <div>
-                <h4>Bridge &amp; request defaults</h4>
-                <p>Optional tuning for auxiliary calls, token caps, and reasoning parameters.</p>
-              </div>
-            </header>
-            <div className="settings-group-body">
-              <div className="settings-row stacked">
-                <div className="settings-row-text">
-                  <div className="settings-row-label">Fast / title model (optional)</div>
-                  <div className="settings-row-help">
-                    Used for lightweight non-tool calls such as automatic conversation title generation.
-                  </div>
-                </div>
-                <div className="settings-row-control">
-                  <div className="settings-model-field">
-                    <ModelIcon model={draft.fastModel} size={14} />
-                    <input
-                      type="text"
-                      list="oai-fast-model-options"
-                      className="field-input"
-                      placeholder="e.g. gpt-4.1-mini or openai/gpt-4o-mini"
-                      aria-label="Fast model ID"
-                      value={draft.fastModel}
-                      onChange={(e) => patchDraft({ fastModel: e.target.value })}
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
-                    {draft.catalog.length > 0 && (
-                      <datalist id="oai-fast-model-options">
-                        {draft.catalog.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label && m.label !== m.id ? m.label : m.id}
-                          </option>
-                        ))}
-                      </datalist>
-                    )}
-                    {draft.fastModel && (
-                      <button
-                        type="button"
-                        className="icon-btn xs"
-                        aria-label="Clear fast model"
-                        title="Clear"
-                        onClick={() => patchDraft({ fastModel: '' })}
-                      >
-                        <X size={13} />
-                      </button>
+                            <X size={15} />
+                          </button>
+                          {ruleErr && (
+                            <p className="settings-row-error" role="alert">
+                              {ruleErr}
+                            </p>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+                {draft.systemPromptRules.length < MAX_SYSTEM_PROMPT_RULES && (
+                  <div className="settings-chips">
+                    <button type="button" disabled={busy} onClick={() => handleAddSystemPromptRule()}>
+                      <Plus size={14} />
+                      New rule
+                    </button>
+                    {SYSTEM_PROMPT_RULE_PRESETS.filter((p) => !draft.systemPromptRules.some((r) => r.find === p.find && r.replace === p.replace)).map(
+                      (preset) => (
+                        <button key={preset.label} type="button" disabled={busy} onClick={() => handleAddSystemPromptRule(preset)}>
+                          {preset.label}
+                        </button>
+                      ),
                     )}
                   </div>
-                </div>
-              </div>
+                )}
+              </SettingsRow>
+            )}
+          </SettingsGroup>
 
-              <div className="settings-row">
-                <div className="settings-row-text">
-                  <div className="settings-row-label">Default max output tokens</div>
-                  <div className="settings-row-help">
-                    Fallback cap when a model has no per-model override. Leave blank to omit <code>max_tokens</code>.
-                  </div>
-                  {maxTokensError && (
-                    <div className="oai-field-error" role="alert">
-                      {maxTokensError}
-                    </div>
-                  )}
-                </div>
-                <div className="settings-row-control">
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    className={`field-input${maxTokensError ? ' is-invalid' : ''}`}
-                    placeholder="Provider default"
-                    aria-label="Max output tokens"
-                    aria-invalid={Boolean(maxTokensError) || undefined}
-                    value={draft.maxTokens}
-                    onChange={(e) => patchDraft({ maxTokens: e.target.value })}
-                    autoComplete="off"
-                    spellCheck={false}
-                  />
-                </div>
-              </div>
-
-              <label className="settings-row">
-                <div className="settings-row-text">
-                  <div className="settings-row-label">Forward reasoning effort</div>
-                  <div className="settings-row-help">
-                    Sends <code>reasoning_effort</code> for o-series and reasoning models (automatically retries without if unsupported).
-                  </div>
-                </div>
-                <div className="settings-row-control">
-                  <input
-                    type="checkbox"
-                    className="gc-switch"
-                    checked={draft.sendEffort}
-                    onChange={(e) => patchDraft({ sendEffort: e.target.checked })}
-                  />
-                </div>
-              </label>
-            </div>
-          </section>
-        </div>
+          <SettingsGroup title="Requests">
+            <SettingsRow label="Model for small jobs" help="Names sessions, for example. Empty uses the default model.">
+              <input
+                type="text"
+                list="oai-fast-model-options"
+                className="field-input"
+                placeholder="Default model"
+                aria-label="Model for small jobs"
+                value={draft.fastModel}
+                onChange={(e) => patchDraft({ fastModel: e.target.value })}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <datalist id="oai-fast-model-options">
+                {draft.catalog.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label && m.label !== m.id ? m.label : m.id}
+                  </option>
+                ))}
+              </datalist>
+            </SettingsRow>
+            <SettingsRow label="Longest reply" help="In tokens, for models without a limit of their own." error={maxTokensError}>
+              <input
+                type="text"
+                inputMode="numeric"
+                className={`field-input settings-number${maxTokensError ? ' is-invalid' : ''}`}
+                placeholder="No limit"
+                aria-label="Longest reply"
+                aria-invalid={Boolean(maxTokensError)}
+                value={draft.maxTokens}
+                onChange={(e) => patchDraft({ maxTokens: e.target.value.replace(/[,\s]/g, '') })}
+                autoComplete="off"
+              />
+            </SettingsRow>
+            <SettingsToggle
+              label="Send reasoning effort"
+              help="For models that can think longer. If a model refuses it, the request is sent again without."
+              checked={draft.sendEffort}
+              onChange={(sendEffort) => patchDraft({ sendEffort })}
+            />
+          </SettingsGroup>
+        </>
       )}
 
-      {/* Persistent sticky action footer across all sub-tabs */}
       <SettingsActionBar
         dirty={dirty}
         busy={busy}
-        cleanLabel="All changes saved"
-        saveLabel="Save provider"
-        saveDisabled={busy || !dirty}
+        problem={submitAttempted && (hasConnectionIssue || hasAdvancedIssue) ? 'Check the marked field' : null}
         onDiscard={() => {
           setUrlTouched(false);
           setWsUrlTouched(false);

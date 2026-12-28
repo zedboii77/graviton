@@ -1,4 +1,3 @@
-import type React from 'react';
 import type {
   AccountProfileSummary,
   AntigravityAuthMethod,
@@ -81,7 +80,8 @@ export interface SettingsModalProps {
   onLogoutProfile?: (profileId: string) => Promise<void>;
   onRenameProfile?: (profileId: string, name: string) => Promise<void>;
   onDeleteProfile?: (profileId: string) => Promise<void>;
-  onSaveCliSettings: (settings: AntigravityCliSettings) => Promise<void>;
+  /** Resolves to the settings as they are now stored. */
+  onSaveCliSettings: (settings: AntigravityCliSettings) => Promise<AntigravityCliSettings>;
   onAddWorkspace: (path: string, name?: string) => Promise<void>;
   onRemoveWorkspace: (id: string) => Promise<void>;
   onBrowseWorkspace?: () => void;
@@ -101,25 +101,13 @@ export interface SettingsModalProps {
   onResetUiPrefs: () => void;
 }
 
-export interface SettingsNavItemMeta {
-  id: SettingsTab;
-  label: string;
-  icon: React.ReactNode;
-  keywords: string;
-}
-
-export interface SettingsNavGroupMeta {
-  heading: string;
-  items: SettingsNavItemMeta[];
-}
-
 export const SETTINGS_TAB_LABELS: Record<SettingsTab, string> = {
   account: 'Account',
-  providers: 'Custom Provider',
-  cli: 'Agent & Tools',
-  compaction: 'Auto-Compaction',
-  subagents: 'Subagents',
-  workspaces: 'Workspaces',
+  providers: 'Custom provider',
+  cli: 'Permissions and tools',
+  compaction: 'Long sessions',
+  subagents: 'Swarm agents',
+  workspaces: 'Projects',
   customization: 'Appearance',
-  runtime: 'CLI & Runtime',
+  runtime: 'System and updates',
 };

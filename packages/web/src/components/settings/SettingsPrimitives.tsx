@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
-import { Check, Eye, EyeOff } from 'lucide-react';
+import React, { useEffect, useId, useRef, useState } from 'react';
+import { Eye, EyeOff } from 'lucide-react';
+import { copyText } from '../../lib/clipboard';
 
 export function SettingsPageHeader({
   title,
@@ -12,11 +13,13 @@ export function SettingsPageHeader({
 }) {
   return (
     <header className="settings-page-head">
-      <div className="settings-page-head-text">
-        <h3>{title}</h3>
+      <div>
+        <h3 id="settings-page-title" tabIndex={-1}>
+          {title}
+        </h3>
         {desc && <p>{desc}</p>}
       </div>
-      {action && <div className="settings-page-head-action">{action}</div>}
+      {action}
     </header>
   );
 }
@@ -25,25 +28,25 @@ export function SettingsGroup({
   title,
   desc,
   action,
-  flush,
   children,
 }: {
-  title: string;
+  title?: string;
   desc?: React.ReactNode;
   action?: React.ReactNode;
-  flush?: boolean;
   children: React.ReactNode;
 }) {
   return (
     <section className="settings-group">
-      <header className="settings-group-head">
-        <div>
-          <h4>{title}</h4>
-          {desc && <p>{desc}</p>}
-        </div>
-        {action}
-      </header>
-      <div className={`settings-group-body${flush ? ' flush' : ''}`}>{children}</div>
+      {title && (
+        <header className="settings-group-head">
+          <div>
+            <h4 data-setting={title}>{title}</h4>
+            {desc && <p>{desc}</p>}
+          </div>
+          {action}
+        </header>
+      )}
+      <div className="settings-group-body">{children}</div>
     </section>
   );
 }
@@ -51,74 +54,138 @@ export function SettingsGroup({
 export function SettingsRow({
   label,
   help,
+  error,
   stacked,
   children,
 }: {
   label: string;
   help?: React.ReactNode;
+  error?: string | null;
   stacked?: boolean;
   children?: React.ReactNode;
 }) {
   return (
-    <div className={`settings-row${stacked ? ' stacked' : ''}`}>
+    <div className={`settings-row${stacked ? ' stacked' : ''}`} data-setting={label}>
       <div className="settings-row-text">
         <div className="settings-row-label">{label}</div>
         {help && <div className="settings-row-help">{help}</div>}
+        {error && (
+          <div className="settings-row-error" role="alert">
+            {error}
+          </div>
+        )}
       </div>
       {children !== undefined && <div className="settings-row-control">{children}</div>}
     </div>
   );
 }
 
+/** A row that is switched on or off. Clicking anywhere on it works. */
+export function SettingsToggle({
+  label,
+  help,
+  checked,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  help?: React.ReactNode;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  const id = useId();
+  return (
+    <label className={`settings-row${disabled ? ' is-disabled' : ''}`} data-setting={label}>
+      <span className="settings-row-text">
+        <span className="settings-row-label" id={id}>
+          {label}
+        </span>
+        {help && <span className="settings-row-help">{help}</span>}
+      </span>
+      <input
+        type="checkbox"
+        role="switch"
+        className="gc-switch"
+        aria-labelledby={id}
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+    </label>
+  );
+}
+
+export function SettingsChoice<T extends string>({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  value: T;
+  options: ReadonlyArray<readonly [T, string]>;
+  onChange: (next: T) => void;
+}) {
+  return (
+    <div className="settings-segmented" role="group" aria-label={label}>
+      {options.map(([id, text]) => (
+        <button key={id} type="button" aria-pressed={value === id} onClick={() => onChange(id)}>
+          {text}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** Shows for a moment that a value was copied, or says why it was not. */
+export function CopyButton({ value, label }: { value: string; label: string }) {
+  const [state, setState] = useState<'idle' | 'done' | 'failed'>('idle');
+  useEffect(() => {
+    if (state === 'idle') return;
+    const id = window.setTimeout(() => setState('idle'), 1800);
+    return () => window.clearTimeout(id);
+  }, [state]);
+  return (
+    <button
+      type="button"
+      className="btn btn-ghost"
+      aria-label={`Copy ${label}`}
+      onClick={() =>
+        copyText(value).then(
+          () => setState('done'),
+          () => setState('failed'),
+        )
+      }
+    >
+      <span role="status">{state === 'done' ? 'Copied' : state === 'failed' ? 'Copy failed' : 'Copy'}</span>
+    </button>
+  );
+}
+
 export interface SettingsActionBarProps {
   dirty: boolean;
   busy?: boolean;
-  dirtyLabel?: string;
-  cleanLabel?: string;
-  saveLabel: string;
-  savingLabel?: string;
-  saveDisabled?: boolean;
-  onDiscard?: () => void;
-  submitIcon?: React.ReactNode;
+  /** What is stopping a save, if anything. */
+  problem?: string | null;
+  saveLabel?: string;
+  onDiscard: () => void;
 }
 
-/** Unified sticky action footer for settings forms. */
-export function SettingsActionBar({
-  dirty,
-  busy = false,
-  dirtyLabel = 'Unsaved changes',
-  cleanLabel,
-  saveLabel,
-  savingLabel = 'Saving…',
-  saveDisabled,
-  onDiscard,
-  submitIcon,
-}: SettingsActionBarProps) {
+/** Appears once there is something to save, and stays in view until it is saved or undone. */
+export function SettingsActionBar({ dirty, busy = false, problem, saveLabel = 'Save', onDiscard }: SettingsActionBarProps) {
+  if (!dirty && !busy) return null;
   return (
     <div className="settings-actions">
-      {dirty ? (
-        <span className="settings-dirty-hint">
-          <span className="settings-dirty-dot" aria-hidden="true" />
-          {dirtyLabel}
-        </span>
-      ) : cleanLabel ? (
-        <span className="settings-saved-hint">{cleanLabel}</span>
-      ) : null}
-      <div className="settings-actions-btns">
-        {dirty && onDiscard && (
-          <button type="button" className="btn btn-ghost" disabled={busy} onClick={onDiscard}>
-            Discard
-          </button>
-        )}
-        <button
-          type="submit"
-          className="btn btn-primary"
-          disabled={saveDisabled ?? (busy || !dirty)}
-        >
-          {submitIcon ?? <Check size={14} />}
-          <span>{busy ? savingLabel : saveLabel}</span>
-        </button>
-      </div>
+      <span className={problem ? 'is-bad' : undefined} role="status">
+        {problem ?? 'Not saved yet'}
+      </span>
+      <button type="button" className="btn btn-ghost" disabled={busy} onClick={onDiscard}>
+        Undo changes
+      </button>
+      <button type="submit" className="btn btn-primary" disabled={busy || Boolean(problem)}>
+        {busy ? 'Saving…' : saveLabel}
+      </button>
     </div>
   );
 }
@@ -184,7 +251,6 @@ export interface InlineConfirmButtonProps {
   ariaLabel: string;
   onConfirm: () => void | Promise<void>;
   children: React.ReactNode;
-  onConfirmingChange?: (confirming: boolean) => void;
 }
 
 /**
@@ -200,13 +266,18 @@ export function InlineConfirmButton({
   ariaLabel,
   onConfirm,
   children,
-  onConfirmingChange,
 }: InlineConfirmButtonProps) {
   const [confirming, setConfirming] = useState(false);
+  const openerRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const askedRef = useRef(false);
 
+  // The buttons replace each other, so carry keyboard focus along instead of dropping it.
   useEffect(() => {
-    onConfirmingChange?.(confirming);
-  }, [confirming, onConfirmingChange]);
+    if (confirming) cancelRef.current?.focus();
+    else if (askedRef.current) openerRef.current?.focus();
+    askedRef.current = confirming;
+  }, [confirming]);
 
   useEffect(() => {
     if (!confirming) return;
@@ -236,6 +307,7 @@ export function InlineConfirmButton({
           {confirmLabel}
         </button>
         <button
+          ref={cancelRef}
           type="button"
           className="btn btn-ghost xs"
           disabled={disabled}
@@ -249,6 +321,7 @@ export function InlineConfirmButton({
 
   return (
     <button
+      ref={openerRef}
       type="button"
       className={className}
       disabled={disabled}
@@ -259,32 +332,4 @@ export function InlineConfirmButton({
       {children}
     </button>
   );
-}
-
-/**
- * Roving-focus keyboard navigation for horizontal `role="tablist"` controls.
- * Moves focus and activates the adjacent tab on ArrowLeft/ArrowRight/Home/End.
- */
-export function handleTablistKeyDown<T extends string>(
-  e: React.KeyboardEvent<HTMLElement>,
-  tabs: readonly T[],
-  current: T,
-  onSelect: (tab: T) => void,
-) {
-  const idx = tabs.indexOf(current);
-  if (idx < 0) return;
-  let nextIdx = -1;
-  if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
-  else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
-  else if (e.key === 'Home') nextIdx = 0;
-  else if (e.key === 'End') nextIdx = tabs.length - 1;
-  if (nextIdx < 0) return;
-  e.preventDefault();
-  const nextTab = tabs[nextIdx];
-  onSelect(nextTab);
-  const tablist = e.currentTarget;
-  requestAnimationFrame(() => {
-    const buttons = tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-    buttons[nextIdx]?.focus();
-  });
 }

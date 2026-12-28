@@ -58,13 +58,13 @@ export function SshImport({ onImported, onClose }: { onImported: (host: SshHost)
 
   return (
     <div className="ssh">
-      <header className="ssh-head">
+      <header className="pform-head">
         <button type="button" className="icon-btn" title="Back" aria-label="Back to hosts" onClick={onClose}>
           <ArrowLeft size={17} strokeWidth={1.6} />
         </button>
         <strong>Import from ~/.ssh/config</strong>
       </header>
-      <div className="ssh-body">
+      <div className="pform-body">
         {!found ? (
           <p className="ssh-privacy" role="status">
             Reading the file…
@@ -101,7 +101,7 @@ export function SshImport({ onImported, onClose }: { onImported: (host: SshHost)
           ))
         )}
       </div>
-      <footer className="ssh-foot">
+      <footer className="pform-foot">
         {errors.length > 0 && <p role="alert">{errors.join(' ')}</p>}
         <button type="button" className="btn btn-ghost" onClick={onClose} disabled={busy}>
           Cancel

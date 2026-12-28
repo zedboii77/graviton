@@ -43,7 +43,6 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     title: 'Editor and panels',
     items: [
       { label: 'Save file or notes', keys: [['Mod', 'S']] },
-      { label: 'New session', keys: [['Mod', 'Shift', 'N']] },
       { label: 'Open settings', keys: [['Mod', ',']] },
     ],
   },

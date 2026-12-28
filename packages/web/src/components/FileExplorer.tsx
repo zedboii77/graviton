@@ -46,6 +46,7 @@ import {
   setPlace,
   type ViewedFile,
 } from '../lib/explorer-memory';
+import { copyText } from '../lib/clipboard';
 import { formatShortAge } from '../lib/format';
 import { ConfirmDialog, PromptDialog } from './files/ConfirmDialog';
 import { FileViewer } from './files/FileViewer';
@@ -388,7 +389,7 @@ export const FileExplorer = memo(function FileExplorer({
   };
 
   const copyPath = (path: string) =>
-    navigator.clipboard.writeText(path).then(
+    copyText(path).then(
       () => notify('Path copied'),
       () => notify('Copy failed', 'err'),
     );

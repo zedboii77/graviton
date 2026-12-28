@@ -1,39 +1,23 @@
 import React, { useState } from 'react';
-import {
-  Check,
-  Code2,
-  Pencil,
-  Plus,
-  Trash2,
-  Unplug,
-  X,
-} from 'lucide-react';
+import { MoreHorizontal, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type {
   AntigravityCliSettings,
   RuntimeStatus,
   ToolPermissionPreset,
 } from '@graviton/shared';
-import {
-  InlineConfirmButton,
-  SettingsActionBar,
-  SettingsGroup,
-  SettingsPageHeader,
-  SettingsRow,
-} from './SettingsPrimitives';
+import { api } from '../../lib/api';
+import { ConfirmDialog } from '../files/ConfirmDialog';
+import { Field } from '../PanelField';
+import { Menu, MenuItem, type MenuAnchor } from '../sidebar/Menu';
+import { rebaseSettings } from './rebase-settings';
+import { SettingsActionBar, SettingsGroup, SettingsPageHeader, SettingsRow, SettingsToggle } from './SettingsPrimitives';
 import type { SettingsFeedback } from './types';
 
-const PERMISSION_LABELS: Record<ToolPermissionPreset, string> = {
-  'request-review': 'Ask for review',
-  'proceed-in-sandbox': 'Proceed in sandbox',
-  'always-proceed': 'Always proceed (Turbo)',
-  strict: 'Strict',
-};
-
-const TOOL_PERMISSION_PRESETS: ToolPermissionPreset[] = [
-  'request-review',
-  'proceed-in-sandbox',
-  'always-proceed',
-  'strict',
+const PERMISSIONS: Array<[ToolPermissionPreset, string, string]> = [
+  ['request-review', 'Ask me', 'You approve commands and edits as they come up.'],
+  ['proceed-in-sandbox', 'Go ahead in the sandbox', 'Commands run in agy’s sandbox without asking.'],
+  ['always-proceed', 'Never ask (turbo)', 'The agent can run anything on this server without asking.'],
+  ['strict', 'Strict', 'The tightest setting agy has.'],
 ];
 
 export interface McpServerEntry {
@@ -151,8 +135,8 @@ function parseKeyValueLines(raw: string, mode: 'env' | 'headers'): ParsedKeyValu
 function describeBadLine(mode: 'env' | 'headers', line: string): string {
   const shown = line.length > 40 ? `${line.slice(0, 40)}…` : line;
   return mode === 'headers'
-    ? `"${shown}" is not a valid header. Use "Header: value" (one per line).`
-    : `"${shown}" is not a valid env var. Use KEY=VALUE (one per line).`;
+    ? `“${shown}” is not a header. Write one per line, like Authorization: Bearer abc.`
+    : `“${shown}” is not a variable. Write one per line, like API_KEY=abc.`;
 }
 
 const MCP_URL_KEYS = ['url', 'httpUrl', 'serverUrl'] as const;
@@ -229,7 +213,7 @@ export function isCliToolsUiPending(ui: CliToolsUiState): boolean {
 }
 
 export interface CliToolsTabProps {
-  runtime: RuntimeStatus | null;
+  runtime: RuntimeStatus;
   cliSettings: AntigravityCliSettings;
   draftSettings: AntigravityCliSettings;
   onChangeDraftSettings: React.Dispatch<React.SetStateAction<AntigravityCliSettings>>;
@@ -242,7 +226,9 @@ export interface CliToolsTabProps {
   cliDirty: boolean;
   uiState: CliToolsUiState;
   onChangeUiState: React.Dispatch<React.SetStateAction<CliToolsUiState>>;
-  onSaveCliSettings: (settings: AntigravityCliSettings) => Promise<void>;
+  /** What the edits on this page started from. */
+  settingsBase: { current: AntigravityCliSettings };
+  onSaveCliSettings: (settings: AntigravityCliSettings) => Promise<AntigravityCliSettings>;
   onFeedback: (fb: SettingsFeedback | null) => void;
 }
 
@@ -260,6 +246,7 @@ export function CliToolsTab({
   cliDirty,
   uiState,
   onChangeUiState,
+  settingsBase,
   onSaveCliSettings,
   onFeedback,
 }: CliToolsTabProps) {
@@ -292,9 +279,12 @@ export function CliToolsTab({
     patchUi({ editingMcpName: null, editError: null, editOriginal: null });
 
   const [cliBusy, setCliBusy] = useState(false);
+  const [adding, setAdding] = useState(Boolean(newMcpName || newMcpCommandOrUrl));
+  const [menu, setMenu] = useState<{ name: string; anchor: MenuAnchor } | null>(null);
+  const [removing, setRemoving] = useState<string | null>(null);
 
   const pendingEditMessage = (name: string) =>
-    `Apply or cancel your edit to MCP server "${name}" first.`;
+    `Finish or cancel your changes to the MCP server ${name} first.`;
 
   const toggleRawMode = () => {
     if (!rawJsonMode) {
@@ -372,7 +362,7 @@ export function CliToolsTab({
     const clash = Object.keys(currentMap).find((k) => k.toLowerCase() === lowered);
     if (clash !== undefined) {
       patchUi({
-        newMcpError: `An MCP server named "${clash}" already exists. Edit it below or pick a unique name.`,
+        newMcpError: `There is already a server called ${clash}.`,
       });
       return;
     }
@@ -401,6 +391,7 @@ export function CliToolsTab({
       newMcpExtra: '',
       newMcpError: null,
     });
+    setAdding(false);
   };
 
   const startEditMcp = (name: string, entry: McpServerEntry) => {
@@ -437,7 +428,7 @@ export function CliToolsTab({
     const target = editTarget.trim();
     if (!target) {
       patchUi({
-        editError: editTransport === 'http' ? 'Server URL is required.' : 'Command is required.',
+        editError: editTransport === 'http' ? 'Enter its address.' : 'Enter its command.',
       });
       return;
     }
@@ -498,7 +489,7 @@ export function CliToolsTab({
     if (!rawJsonMode && isCliToolsUiPending(uiState)) {
       onFeedback({
         kind: 'err',
-        text: 'You have text in an Add field that was not added yet. Click Add (or clear it) before saving.',
+        text: 'Something you typed was not added yet. Choose Add or clear it, then save.',
       });
       return;
     }
@@ -511,12 +502,6 @@ export function CliToolsTab({
           return;
         }
         payload = parsed;
-        if (
-          !Object.prototype.hasOwnProperty.call(parsed, 'mcpServers') &&
-          Object.keys(getMcpServerMap(cliSettings)).length > 0
-        ) {
-          payload = { ...parsed, mcpServers: {} };
-        }
       } catch (err) {
         onChangeJsonError(err instanceof Error ? err.message : 'Invalid JSON syntax');
         return;
@@ -525,546 +510,392 @@ export function CliToolsTab({
 
     setCliBusy(true);
     try {
-      await onSaveCliSettings(payload);
-      onChangeDraftSettings(payload);
-      onChangeRawJsonText(JSON.stringify(payload, null, 2));
+      // The file may have changed since these edits began, for example by an "always allow" in a chat.
+      const latest = await api.getCliSettings();
+      const next = rebaseSettings(settingsBase.current, payload, latest);
+      const servers = JSON.stringify(getMcpServerMap(next));
+      if (servers === JSON.stringify(getMcpServerMap(latest))) {
+        // Leaving them out keeps sessions running that are connected to those servers.
+        delete next.mcpServers;
+      } else if (!next.mcpServers) {
+        next.mcpServers = {};
+      }
+      const saved = await onSaveCliSettings(next);
+      settingsBase.current = saved;
+      onChangeDraftSettings(saved);
+      onChangeRawJsonText(JSON.stringify(saved, null, 2));
       cancelEditMcp();
-      onFeedback({ kind: 'ok', text: 'Agent & tool settings saved.' });
+      onFeedback({ kind: 'ok', text: 'Saved. New and idle sessions use it from now on.' });
     } catch (err) {
       onFeedback({
         kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to save CLI settings',
+        text: err instanceof Error ? err.message : 'These settings could not be saved.',
       });
     } finally {
       setCliBusy(false);
     }
   };
 
-  const renderRuleGroup = (kind: 'allow' | 'deny') => {
+  const set = (patch: Partial<AntigravityCliSettings>) => onChangeDraftSettings((prev) => ({ ...prev, ...patch }));
+
+  const renderRules = (kind: 'allow' | 'deny', label: string, help: string) => {
     const value = kind === 'allow' ? newAllowRule : newDenyRule;
     const setValue = kind === 'allow' ? setNewAllowRule : setNewDenyRule;
     const rules = draftSettings.permissions?.[kind] ?? [];
     return (
-      <SettingsRow
-        stacked
-        label={kind === 'allow' ? 'Always allow' : 'Always block'}
-        help={
-          kind === 'allow'
-            ? 'Commands that run without prompting for approval.'
-            : 'Commands the agent is never allowed to run.'
-        }
-      >
-        <div className="cli-rule-input-row">
-          <input
-            type="text"
-            className="field-input"
-            placeholder={kind === 'allow' ? 'e.g. Bash(npm test)' : 'e.g. Bash(rm -rf *)'}
-            aria-label={kind === 'allow' ? 'Allow rule' : 'Block rule'}
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                addPermissionRule(kind);
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={!value.trim()}
-            onClick={() => addPermissionRule(kind)}
-          >
-            <Plus size={14} />
-            <span>Add</span>
-          </button>
-        </div>
+      <SettingsRow stacked label={label} help={help}>
         {rules.length > 0 && (
-          <ul className="cli-rule-list">
+          <ul className="settings-rules" aria-label={label}>
             {rules.map((rule) => (
-              <li key={rule} className="cli-rule-item">
+              <li key={rule}>
                 <code>{rule}</code>
-                <button
-                  type="button"
-                  className="icon-btn xs"
-                  onClick={() => removePermissionRule(kind, rule)}
-                  aria-label={`Remove ${kind} rule ${rule}`}
-                >
-                  <X size={13} />
+                <button type="button" aria-label={`Remove ${rule}`} title="Remove" onClick={() => removePermissionRule(kind, rule)}>
+                  <X size={14} />
                 </button>
               </li>
             ))}
           </ul>
         )}
+        <div className="settings-inline">
+          <input
+            type="text"
+            className="field-input"
+            placeholder={kind === 'allow' ? 'Bash(npm test)' : 'Bash(rm -rf *)'}
+            aria-label={`New rule: ${label.toLowerCase()}`}
+            value={value}
+            autoCapitalize="none"
+            spellCheck={false}
+            onChange={(e) => setValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter') return;
+              e.preventDefault();
+              addPermissionRule(kind);
+            }}
+          />
+          <button type="button" className="btn btn-ghost" disabled={!value.trim()} onClick={() => addPermissionRule(kind)}>
+            Add
+          </button>
+        </div>
       </SettingsRow>
     );
   };
 
-  const mcpEntries = Object.entries(getMcpServerMap(draftSettings));
+  /** Command or address with its extras: the same fields for a new server and an existing one. */
+  const renderServerFields = (f: {
+    transport: 'stdio' | 'http';
+    target: string;
+    args: string;
+    extra: string;
+    onTransport: (t: 'stdio' | 'http') => void;
+    onTarget: (v: string) => void;
+    onArgs: (v: string) => void;
+    onExtra: (v: string) => void;
+    onEnter: () => void;
+  }) => {
+    const http = f.transport === 'http';
+    const enter = (e: React.KeyboardEvent) => {
+      if (e.key !== 'Enter') return;
+      // Not the page's own form: that would save everything.
+      e.preventDefault();
+      f.onEnter();
+    };
+    return (
+      <>
+        <Field label="It is">
+          {(id) => (
+            <select id={id} className="field-select" value={f.transport} onChange={(e) => f.onTransport(e.target.value as 'stdio' | 'http')}>
+              <option value="stdio">a program on this server</option>
+              <option value="http">a web address</option>
+            </select>
+          )}
+        </Field>
+        <Field label={http ? 'Address' : 'Command'}>
+          {(id) => (
+            <input
+              id={id}
+              type="text"
+              className="field-input"
+              placeholder={http ? 'https://mcp.example.com/mcp' : 'npx'}
+              value={f.target}
+              autoCapitalize="none"
+              spellCheck={false}
+              onChange={(e) => f.onTarget(e.target.value)}
+              onKeyDown={enter}
+            />
+          )}
+        </Field>
+        {!http && (
+          <Field label="Arguments" optional>
+            {(id) => (
+              <input
+                id={id}
+                type="text"
+                className="field-input"
+                placeholder="-y @modelcontextprotocol/server-github"
+                value={f.args}
+                autoCapitalize="none"
+                spellCheck={false}
+                onChange={(e) => f.onArgs(e.target.value)}
+                onKeyDown={enter}
+              />
+            )}
+          </Field>
+        )}
+        <Field label={http ? 'Headers' : 'Environment variables'} optional hint="One per line.">
+          {(id) => (
+            <textarea
+              id={id}
+              className="field-input settings-code"
+              rows={2}
+              spellCheck={false}
+              placeholder={http ? 'Authorization: Bearer …' : 'API_KEY=…'}
+              value={f.extra}
+              onChange={(e) => f.onExtra(e.target.value)}
+            />
+          )}
+        </Field>
+      </>
+    );
+  };
 
-  // Enter inside MCP inputs must not submit the outer settings form.
-  const submitAddOnEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter') return;
-    e.preventDefault();
-    if (newMcpName.trim() && newMcpCommandOrUrl.trim()) handleAddMcp();
-  };
-  const applyEditOnEnter = (e: React.KeyboardEvent<HTMLInputElement>, name: string) => {
-    if (e.key !== 'Enter') return;
-    e.preventDefault();
-    saveEditMcp(name);
-  };
+  const servers = Object.entries(getMcpServerMap(draftSettings));
+  const setServer = (name: string, enabled: boolean) =>
+    onChangeDraftSettings((prev) => {
+      const map = { ...getMcpServerMap(prev) };
+      const { enabled: _enabled, disabled: _disabled, ...entry } = map[name] ?? {};
+      map[name] = enabled ? entry : { ...entry, disabled: true };
+      return { ...prev, mcpServers: map };
+    });
+  const permission = PERMISSIONS.find(([id]) => id === (draftSettings.toolPermission ?? 'request-review'));
 
   return (
     <form className="settings-section" onSubmit={(e) => void handleSaveCliSettings(e)}>
       <SettingsPageHeader
-        title="Agent & Tools"
-        desc={
-          <code className="settings-inline-code">
-            {runtime?.settingsPath ?? 'agy profile settings.json'}
-          </code>
-        }
+        title="Permissions and tools"
+        desc="What the agent may do by itself, and which extra tools it has."
         action={
           <button type="button" className="btn btn-ghost" onClick={toggleRawMode}>
-            <Code2 size={14} />
-            <span>{rawJsonMode ? 'Back to form' : 'Edit as JSON'}</span>
+            {rawJsonMode ? 'Back to the form' : 'Edit as JSON'}
           </button>
         }
       />
 
       {rawJsonMode ? (
-        <div className="cli-raw-editor">
+        <SettingsRow stacked label="settings.json" help={<span className="settings-path">{runtime.settingsPath}</span>} error={jsonError}>
           <textarea
-            className="field-input cli-raw-textarea"
-            rows={18}
+            className="field-input settings-code cli-raw-textarea"
+            rows={20}
             value={rawJsonText}
             onChange={(e) => handleRawJsonChange(e.target.value)}
             spellCheck={false}
-            aria-label="Raw settings JSON"
+            aria-label="Settings as JSON"
+            aria-invalid={jsonError !== null}
           />
-          {jsonError && <div className="cli-json-error" role="alert">{jsonError}</div>}
-        </div>
+        </SettingsRow>
       ) : (
         <>
-          <SettingsGroup
-            title="Behavior & safety"
-            desc="Default permissions, reply detail, and workspace boundaries for new runs."
-          >
-            <SettingsRow
-              label="Tool permissions"
-              help="When the agent should ask before running tools."
-            >
+          <SettingsGroup>
+            <SettingsRow label="Before running a tool" help={permission?.[2]}>
               <select
                 className="field-select"
-                aria-label="Tool permissions"
+                aria-label="Before running a tool"
                 value={draftSettings.toolPermission ?? 'request-review'}
-                onChange={(e) =>
-                  onChangeDraftSettings((prev) => ({
-                    ...prev,
-                    toolPermission: e.target.value as ToolPermissionPreset,
-                  }))
-                }
+                onChange={(e) => set({ toolPermission: e.target.value as ToolPermissionPreset })}
               >
-                {TOOL_PERMISSION_PRESETS.map((preset) => (
-                  <option key={preset} value={preset}>
-                    {PERMISSION_LABELS[preset]}
+                {PERMISSIONS.map(([id, label]) => (
+                  <option key={id} value={id}>
+                    {label}
                   </option>
                 ))}
               </select>
             </SettingsRow>
-            <SettingsRow
-              label="Default agent mode"
-              help={
-                <>
-                  Default execution mode (<code>agentMode</code>) used by agy CLI/ACP when a session starts.
-                </>
-              }
-            >
+            <SettingsRow label="New sessions start in" help="You can change the mode of any session next to its message field.">
               <select
                 className="field-select"
-                aria-label="Default agent mode"
+                aria-label="New sessions start in"
                 value={draftSettings.agentMode ?? ''}
                 onChange={(e) => {
-                  const nextVal = e.target.value as AntigravityCliSettings['agentMode'];
-                  onChangeDraftSettings((prev) => {
-                    const next = { ...prev };
-                    if (nextVal) next.agentMode = nextVal;
-                    else delete next.agentMode;
-                    return next;
-                  });
+                  const mode = e.target.value as AntigravityCliSettings['agentMode'];
+                  onChangeDraftSettings(({ agentMode: _old, ...rest }) => (mode ? { ...rest, agentMode: mode } : rest));
                 }}
               >
-                <option value="">CLI default</option>
-                <option value="default">Ask (default)</option>
+                <option value="">Whatever agy uses</option>
+                <option value="default">Ask</option>
                 <option value="accept-edits">Accept edits</option>
                 <option value="auto">Auto</option>
                 <option value="plan">Plan</option>
               </select>
             </SettingsRow>
-            <SettingsRow
-              label="Verbosity"
-              help="How much detail agent responses include."
-            >
+            <SettingsRow label="Reply length">
               <select
                 className="field-select"
-                aria-label="Verbosity"
+                aria-label="Reply length"
                 value={draftSettings.verbosity ?? 'medium'}
-                onChange={(e) =>
-                  onChangeDraftSettings((prev) => ({
-                    ...prev,
-                    verbosity: e.target.value as 'low' | 'medium' | 'high',
-                  }))
-                }
+                onChange={(e) => set({ verbosity: e.target.value as 'low' | 'medium' | 'high' })}
               >
-                <option value="low">Low</option>
-                <option value="medium">Medium</option>
-                <option value="high">High</option>
+                <option value="low">Short</option>
+                <option value="medium">Normal</option>
+                <option value="high">Detailed</option>
               </select>
             </SettingsRow>
-            <label className="settings-row">
-              <div className="settings-row-text">
-                <div className="settings-row-label">Access files outside workspace</div>
-                <div className="settings-row-help">
-                  Off by default. Enable when tasks need files outside the workspace root (agy 1.5.16+ still applies permission checks and also supports per-session <code>additionalDirectories</code>).
-                </div>
-              </div>
-              <div className="settings-row-control">
-                <input
-                  type="checkbox"
-                  className="gc-switch"
-                  checked={Boolean(draftSettings.allowNonWorkspaceAccess)}
-                  onChange={(e) =>
-                    onChangeDraftSettings((prev) => ({
-                      ...prev,
-                      allowNonWorkspaceAccess: e.target.checked,
-                    }))
-                  }
-                />
-              </div>
-            </label>
-            <label className="settings-row">
-              <div className="settings-row-text">
-                <div className="settings-row-label">Use AI credits for quota overages</div>
-                <div className="settings-row-help">
-                  Official Antigravity fallback (<code>useG1Credits</code>) for personal accounts after plan quota is exhausted.
-                </div>
-              </div>
-              <div className="settings-row-control">
-                <input
-                  type="checkbox"
-                  className="gc-switch"
-                  checked={Boolean(draftSettings.useG1Credits)}
-                  onChange={(e) =>
-                    onChangeDraftSettings((prev) => ({
-                      ...prev,
-                      useG1Credits: e.target.checked,
-                    }))
-                  }
-                />
-              </div>
-            </label>
+            <SettingsToggle
+              label="Files outside the project"
+              help="Lets the agent reach other folders on this server. Your approval rules still apply."
+              checked={Boolean(draftSettings.allowNonWorkspaceAccess)}
+              onChange={(on) => set({ allowNonWorkspaceAccess: on })}
+            />
+            <SettingsToggle
+              label="Keep going on AI credits"
+              help="Uses the credits you bought when your plan’s quota runs out. Personal Google accounts only."
+              checked={Boolean(draftSettings.useG1Credits)}
+              onChange={(on) => set({ useG1Credits: on })}
+            />
           </SettingsGroup>
 
-          <SettingsGroup
-            title="Command permission rules"
-            desc="Override approval prompts for specific tool patterns."
-          >
-            {renderRuleGroup('allow')}
-            {renderRuleGroup('deny')}
+          <SettingsGroup title="Exceptions" desc="Rules look like Tool(what it runs). A * stands for anything.">
+            {renderRules('allow', 'Always allow', 'Runs without asking.')}
+            {renderRules('deny', 'Always block', 'Never runs.')}
           </SettingsGroup>
 
           <SettingsGroup
             title="MCP servers"
-            desc={
-              <>
-                Stored in{' '}
-                <code className="settings-inline-code">
-                  {runtime?.mcpConfigPath ?? 'config/mcp_config.json'}
-                </code>
-                . Changes apply to new and idle sessions.
-              </>
-            }
-            action={<span className="badge">{mcpEntries.length} configured</span>}
-          >
-            <div className="cli-mcp-add-wrap">
-              <div className="cli-mcp-add-row">
-                <input
-                  type="text"
-                  className={`field-input${newMcpError ? ' is-invalid' : ''}`}
-                  placeholder="Name (e.g. github)"
-                  value={newMcpName}
-                  onChange={(e) => patchUi({ newMcpName: e.target.value, newMcpError: null })}
-                  onKeyDown={submitAddOnEnter}
-                  aria-label="MCP server name"
-                />
-                <select
-                  className="field-select cli-mcp-transport"
-                  value={newMcpTransport}
-                  onChange={(e) =>
-                    patchUi({
-                      newMcpTransport: e.target.value as 'stdio' | 'http',
-                      newMcpExtra: '',
-                      newMcpError: null,
-                    })
-                  }
-                  aria-label="MCP transport"
-                >
-                  <option value="stdio">stdio</option>
-                  <option value="http">http</option>
-                </select>
-                <input
-                  type="text"
-                  className="field-input cli-mcp-target"
-                  placeholder={
-                    newMcpTransport === 'http'
-                      ? 'https://mcp.example.com/mcp'
-                      : 'Command (e.g. npx)'
-                  }
-                  value={newMcpCommandOrUrl}
-                  onChange={(e) => patchUi({ newMcpCommandOrUrl: e.target.value })}
-                  onKeyDown={submitAddOnEnter}
-                  aria-label={newMcpTransport === 'http' ? 'MCP server URL' : 'MCP command'}
-                />
-                {newMcpTransport === 'stdio' && (
-                  <input
-                    type="text"
-                    className="field-input cli-mcp-args"
-                    placeholder="Arguments (e.g. -y @modelcontextprotocol/server-github)"
-                    value={newMcpArgs}
-                    onChange={(e) => setNewMcpArgs(e.target.value)}
-                    onKeyDown={submitAddOnEnter}
-                    aria-label="MCP arguments"
-                  />
-                )}
-                <details className="settings-disclosure cli-mcp-extra-disclosure">
-                  <summary>
-                    {newMcpTransport === 'http'
-                      ? 'Optional HTTP headers'
-                      : 'Optional environment variables'}
-                  </summary>
-                  <div className="settings-disclosure-body">
-                    <textarea
-                      className="field-input cli-mcp-kv-input"
-                      rows={2}
-                      spellCheck={false}
-                      placeholder={
-                        newMcpTransport === 'http'
-                          ? 'Authorization: Bearer … (one per line)'
-                          : 'API_KEY=value (one KEY=VALUE per line)'
-                      }
-                      aria-label={
-                        newMcpTransport === 'http'
-                          ? 'MCP HTTP headers'
-                          : 'MCP environment variables'
-                      }
-                      value={newMcpExtra}
-                      onChange={(e) => setNewMcpExtra(e.target.value)}
-                    />
-                  </div>
-                </details>
-                {newMcpError && (
-                  <div className="oai-field-error cli-mcp-error" role="alert">
-                    {newMcpError}
-                  </div>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  disabled={!newMcpName.trim() || !newMcpCommandOrUrl.trim()}
-                  onClick={handleAddMcp}
-                >
-                  <Plus size={14} />
-                  <span>Add server</span>
+            desc="Extra tools for the agent, such as GitHub or a database."
+            action={
+              !adding && (
+                <button type="button" className="btn btn-ghost" onClick={() => setAdding(true)}>
+                  <Plus size={15} />
+                  Add server
                 </button>
-              </div>
-            </div>
-
-            {mcpEntries.length === 0 ? (
-              <div className="settings-empty">
-                <Unplug size={16} strokeWidth={1.75} />
-                <span>No MCP servers configured yet.</span>
-              </div>
-            ) : (
-              <ul className="cli-mcp-list">
-                {mcpEntries.map(([name, entry]) => {
-                  const url = getEntryUrl(entry);
-                  const transport = url ? 'http' : 'stdio';
-                  const commandOrUrl =
-                    url ??
-                    [
-                      typeof entry.command === 'string' ? entry.command : '',
-                      ...(Array.isArray(entry.args)
-                        ? entry.args.filter((a): a is string => typeof a === 'string')
-                        : []),
-                    ]
-                      .filter(Boolean)
-                      .join(' ');
-                  const disabled = entry.disabled === true || entry.enabled === false;
-                  const envCount =
-                    entry.env && typeof entry.env === 'object' ? Object.keys(entry.env).length : 0;
-                  const headerCount =
-                    entry.headers && typeof entry.headers === 'object'
-                      ? Object.keys(entry.headers).length
-                      : 0;
-                  const isEditing = editingMcpName === name;
-
-                  return (
-                    <li key={name} className={`cli-mcp-item${isEditing ? ' editing' : ''}`}>
-                      <div className="cli-mcp-item-row">
-                        <div className="cli-mcp-item-main">
-                          <div className="cli-mcp-item-top">
-                            <strong>{name}</strong>
-                            <span className="badge">{transport}</span>
-                            {envCount > 0 && (
-                              <span className="badge">{envCount} env</span>
-                            )}
-                            {headerCount > 0 && (
-                              <span className="badge">{headerCount} header{headerCount === 1 ? '' : 's'}</span>
-                            )}
-                            {disabled && <span className="badge badge-warn">Disabled</span>}
-                          </div>
-                          <code className="cli-mcp-item-cmd">{commandOrUrl || '—'}</code>
-                        </div>
-                        <div className="cli-mcp-item-actions">
-                          <input
-                            type="checkbox"
-                            className="gc-switch"
-                            checked={!disabled}
-                            aria-label={`Enable MCP server ${name}`}
-                            title={disabled ? 'Enable server' : 'Disable server'}
-                            onChange={(e) => {
-                              const nextEnabled = e.target.checked;
-                              onChangeDraftSettings((prev) => {
-                                const nextMap = { ...getMcpServerMap(prev) };
-                                const cur = { ...(nextMap[name] ?? {}) };
-                                delete cur.enabled;
-                                if (nextEnabled) {
-                                  delete cur.disabled;
-                                } else {
-                                  cur.disabled = true;
-                                }
-                                nextMap[name] = cur;
-                                return { ...prev, mcpServers: nextMap };
-                              });
-                            }}
-                          />
-                          <button
-                            type="button"
-                            className={`icon-btn xs${isEditing ? ' active' : ''}`}
-                            aria-label={`Edit MCP server ${name}`}
-                            aria-expanded={isEditing}
-                            title="Edit server"
-                            onClick={() =>
-                              isEditing ? cancelEditMcp() : startEditMcp(name, entry)
-                            }
-                          >
-                            <Pencil size={14} strokeWidth={1.75} />
-                          </button>
-                          <InlineConfirmButton
-                            confirmLabel="Remove"
-                            className="icon-btn xs danger"
-                            ariaLabel={`Remove MCP server ${name}`}
-                            title="Remove"
-                            onConfirm={() => {
-                              if (isEditing) cancelEditMcp();
-                              onChangeDraftSettings((prev) => {
-                                const nextMap = { ...getMcpServerMap(prev) };
-                                delete nextMap[name];
-                                return { ...prev, mcpServers: nextMap };
-                              });
-                            }}
-                          >
-                            <Trash2 size={14} strokeWidth={1.75} />
-                          </InlineConfirmButton>
-                        </div>
-                      </div>
-
-                      {isEditing && (
-                        <div className="cli-mcp-editor-card">
-                          <div className="cli-mcp-editor-grid">
-                            <select
-                              className="field-select"
-                              aria-label={`Transport for ${name}`}
-                              value={editTransport}
-                              onChange={(e) =>
-                                changeEditTransport(e.target.value as 'stdio' | 'http')
-                              }
-                            >
-                              <option value="stdio">stdio</option>
-                              <option value="http">http</option>
-                            </select>
-                            <input
-                              type="text"
-                              className="field-input"
-                              placeholder={
-                                editTransport === 'http'
-                                  ? 'https://mcp.example.com/mcp'
-                                  : 'Command (e.g. npx)'
-                              }
-                              aria-label={`Target for ${name}`}
-                              value={editTarget}
-                              onChange={(e) =>
-                                patchUi({ editTarget: e.target.value, editError: null })
-                              }
-                              onKeyDown={(e) => applyEditOnEnter(e, name)}
-                            />
-                          </div>
-                          {editTransport === 'stdio' && (
-                            <input
-                              type="text"
-                              className="field-input"
-                              placeholder="Arguments"
-                              aria-label={`Arguments for ${name}`}
-                              value={editArgs}
-                              onChange={(e) => setEditArgs(e.target.value)}
-                              onKeyDown={(e) => applyEditOnEnter(e, name)}
-                            />
-                          )}
-                          <textarea
-                            className="field-input cli-mcp-kv-input"
-                            rows={2}
-                            spellCheck={false}
-                            placeholder={
-                              editTransport === 'http'
-                                ? 'Headers (Header: value, one per line)'
-                                : 'Env vars (KEY=VALUE, one per line)'
-                            }
-                            aria-label={
-                              editTransport === 'http'
-                                ? `Headers for ${name}`
-                                : `Env vars for ${name}`
-                            }
-                            value={editExtra}
-                            onChange={(e) => setEditExtra(e.target.value)}
-                          />
-                          {editError && (
-                            <div className="oai-field-error" role="alert">
-                              {editError}
-                            </div>
-                          )}
-                          <div className="cli-mcp-editor-actions">
-                            <button
-                              type="button"
-                              className="btn btn-ghost xs"
-                              onClick={cancelEditMcp}
-                            >
-                              Cancel
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-primary xs"
-                              onClick={() => saveEditMcp(name)}
-                            >
-                              <Check size={12} />
-                              <span>Apply</span>
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </li>
-                  );
+              )
+            }
+          >
+            {adding && (
+              <div className="settings-sheet">
+                <Field label="Name">
+                  {(id) => (
+                    <input
+                      id={id}
+                      type="text"
+                      className="field-input"
+                      placeholder="github"
+                      autoFocus
+                      value={newMcpName}
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      onChange={(e) => patchUi({ newMcpName: e.target.value, newMcpError: null })}
+                      onKeyDown={(e) => {
+                        if (e.key !== 'Enter') return;
+                        e.preventDefault();
+                        handleAddMcp();
+                      }}
+                    />
+                  )}
+                </Field>
+                {renderServerFields({
+                  transport: newMcpTransport,
+                  target: newMcpCommandOrUrl,
+                  args: newMcpArgs,
+                  extra: newMcpExtra,
+                  onTransport: (t) => patchUi({ newMcpTransport: t, newMcpExtra: '', newMcpError: null }),
+                  onTarget: (v) => patchUi({ newMcpCommandOrUrl: v }),
+                  onArgs: setNewMcpArgs,
+                  onExtra: setNewMcpExtra,
+                  onEnter: handleAddMcp,
                 })}
-              </ul>
+                {newMcpError && (
+                  <p className="settings-row-error" role="alert">
+                    {newMcpError}
+                  </p>
+                )}
+                <footer>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => {
+                      patchUi({ newMcpName: '', newMcpCommandOrUrl: '', newMcpArgs: '', newMcpExtra: '', newMcpError: null });
+                      setAdding(false);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={!newMcpName.trim() || !newMcpCommandOrUrl.trim()}
+                    onClick={handleAddMcp}
+                  >
+                    Add
+                  </button>
+                </footer>
+              </div>
             )}
+
+            <ul className="settings-list" aria-label="MCP servers">
+              {servers.map(([name, entry]) => {
+                const url = getEntryUrl(entry);
+                const what = url ?? [entry.command, formatShellArgs(entry.args)].filter(Boolean).join(' ');
+                const on = entry.disabled !== true && entry.enabled !== false;
+                const editing = editingMcpName === name;
+                return (
+                  <li key={name} className={editing ? 'is-editing' : undefined}>
+                    <div className={on ? undefined : 'is-off'}>
+                      <strong>{name}</strong>
+                      <span className="settings-path">{what || 'Nothing to start: edit it to add a command or address.'}</span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      className="gc-switch"
+                      checked={on}
+                      aria-label={`Use ${name}`}
+                      title={on ? 'Turn off' : 'Turn on'}
+                      onChange={(e) => setServer(name, e.target.checked)}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label={`Actions for ${name}`}
+                      aria-haspopup="menu"
+                      onClick={(e) => {
+                        const r = e.currentTarget.getBoundingClientRect();
+                        setMenu({ name, anchor: { x: r.right, top: r.top, bottom: r.bottom, align: 'end' } });
+                      }}
+                    >
+                      <MoreHorizontal size={16} />
+                    </button>
+                    {editing && (
+                      <div className="settings-sheet">
+                        {renderServerFields({
+                          transport: editTransport,
+                          target: editTarget,
+                          args: editArgs,
+                          extra: editExtra,
+                          onTransport: changeEditTransport,
+                          onTarget: (v) => patchUi({ editTarget: v, editError: null }),
+                          onArgs: setEditArgs,
+                          onExtra: setEditExtra,
+                          onEnter: () => saveEditMcp(name),
+                        })}
+                        {editError && (
+                          <p className="settings-row-error" role="alert">
+                            {editError}
+                          </p>
+                        )}
+                        <footer>
+                          <button type="button" className="btn btn-ghost" onClick={cancelEditMcp}>
+                            Cancel
+                          </button>
+                          <button type="button" className="btn btn-primary" onClick={() => saveEditMcp(name)}>
+                            Done
+                          </button>
+                        </footer>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+              {servers.length === 0 && !adding && <li className="is-empty">None yet.</li>}
+            </ul>
           </SettingsGroup>
         </>
       )}
@@ -1072,17 +903,60 @@ export function CliToolsTab({
       <SettingsActionBar
         dirty={cliDirty}
         busy={cliBusy}
-        saveLabel="Save changes"
-        savingLabel="Saving…"
-        cleanLabel="All changes saved"
-        saveDisabled={cliBusy || !cliDirty || (rawJsonMode && Boolean(jsonError))}
+        problem={rawJsonMode && jsonError ? 'Fix the JSON first' : null}
         onDiscard={() => {
+          settingsBase.current = cliSettings;
           onChangeDraftSettings(cliSettings);
           onChangeRawJsonText(JSON.stringify(cliSettings, null, 2));
           onChangeJsonError(null);
           onChangeUiState(EMPTY_CLI_TOOLS_UI_STATE);
+          setAdding(false);
         }}
       />
+
+      {menu && (
+        <Menu anchor={menu.anchor} title={menu.name} onClose={() => setMenu(null)}>
+          <MenuItem
+            icon={<Pencil size={16} />}
+            onSelect={() => {
+              setMenu(null);
+              const entry = getMcpServerMap(draftSettings)[menu.name];
+              if (editingMcpName !== null && editingMcpName !== menu.name) {
+                onFeedback({ kind: 'err', text: pendingEditMessage(editingMcpName) });
+              } else if (entry) startEditMcp(menu.name, entry);
+            }}
+          >
+            Edit
+          </MenuItem>
+          <MenuItem
+            danger
+            icon={<Trash2 size={16} />}
+            onSelect={() => {
+              setMenu(null);
+              setRemoving(menu.name);
+            }}
+          >
+            Remove
+          </MenuItem>
+        </Menu>
+      )}
+      {removing && (
+        <ConfirmDialog
+          title={`Remove ${removing}?`}
+          message={<p>The agent loses its tools once you save.</p>}
+          confirmLabel="Remove"
+          danger
+          onCancel={() => setRemoving(null)}
+          onConfirm={() => {
+            if (editingMcpName === removing) cancelEditMcp();
+            onChangeDraftSettings((prev) => {
+              const { [removing]: _gone, ...rest } = getMcpServerMap(prev);
+              return { ...prev, mcpServers: rest };
+            });
+            setRemoving(null);
+          }}
+        />
+      )}
     </form>
   );
 }

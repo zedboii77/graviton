@@ -57,7 +57,8 @@ import { ModelIcon } from './ModelIcon';
 
 export interface ExternalDraftPayload {
   text: string;
-  mode: 'replace' | 'append';
+  /** `prefix` puts a command in front of whatever is already written. */
+  mode: 'replace' | 'append' | 'prefix';
   nonce: number;
   targetDraftKey?: string;
   onlyIfEmpty?: boolean;
@@ -354,7 +355,11 @@ export const Composer = memo(function Composer({
       updateDraft((prev) =>
         externalDraft.mode === 'replace'
           ? externalDraft.text
-          : `${prev ? `${prev}${/\s$/.test(prev) ? '' : ' '}` : ''}${externalDraft.text}`,
+          : externalDraft.mode === 'prefix'
+            ? prev.startsWith(externalDraft.text.trim())
+              ? prev
+              : `${externalDraft.text}${prev}`
+            : `${prev ? `${prev}${/\s$/.test(prev) ? '' : ' '}` : ''}${externalDraft.text}`,
       );
       setHistoryIdx(-1);
       window.requestAnimationFrame(() => {

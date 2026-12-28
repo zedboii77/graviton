@@ -10,6 +10,7 @@ import {
   Quote,
   WrapText,
 } from 'lucide-react';
+import { copyText } from '../../lib/clipboard';
 import { getDraft, setDraft as storeDraft } from '../../lib/explorer-memory';
 import {
   FsError,
@@ -237,7 +238,7 @@ export const FileViewer = memo(function FileViewer({
   };
 
   const copy = () =>
-    navigator.clipboard.writeText(draft ?? file?.content ?? '').then(
+    copyText(draft ?? file?.content ?? '').then(
       () => onNotify('Copied'),
       () => onNotify('Copy failed', 'err'),
     );

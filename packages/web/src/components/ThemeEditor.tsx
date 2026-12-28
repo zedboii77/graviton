@@ -1,19 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Check,
-  Copy,
-  Download,
-  Palette,
-  Plus,
-  Redo2,
-  RotateCcw,
-  Search,
-  Sparkles,
-  Trash2,
-  Undo2,
-  Upload,
-  X,
-} from 'lucide-react';
+import { Copy, Download, MoreHorizontal, Plus, Redo2, RotateCcw, Search, Trash2, Undo2, Upload, X } from 'lucide-react';
 import type { ThemePalette } from '@graviton/shared';
 import {
   deriveAccentTokens,
@@ -31,19 +17,13 @@ import {
   type ThemeColorPath,
   type ThemeStoreState,
 } from '../lib/theme';
-import { handleTablistKeyDown } from './settings/SettingsPrimitives';
+import { copyText } from '../lib/clipboard';
+import { ConfirmDialog } from './files/ConfirmDialog';
+import { Field } from './PanelField';
+import { SettingsChoice } from './settings/SettingsPrimitives';
+import { Menu, MenuItem, type MenuAnchor } from './sidebar/Menu';
 
 type TokenCategory = 'text' | 'surfaces' | 'accent' | 'borders' | 'status' | 'syntax' | 'all';
-const TOKEN_CATEGORY_IDS: readonly TokenCategory[] = [
-  'text',
-  'surfaces',
-  'accent',
-  'borders',
-  'status',
-  'syntax',
-  'all',
-];
-
 interface TokenSpec {
   key: ThemeColorPath;
   label: string;
@@ -57,12 +37,12 @@ interface TokenSpec {
 
 const TOKEN_CATEGORIES: Array<{ id: TokenCategory; label: string }> = [
   { id: 'text', label: 'Text' },
-  { id: 'surfaces', label: 'Surfaces' },
+  { id: 'surfaces', label: 'Backgrounds' },
   { id: 'accent', label: 'Accent' },
-  { id: 'borders', label: 'Borders' },
-  { id: 'status', label: 'Status & Diff' },
-  { id: 'syntax', label: 'Syntax' },
-  { id: 'all', label: 'All' },
+  { id: 'borders', label: 'Lines' },
+  { id: 'status', label: 'Status and changes' },
+  { id: 'syntax', label: 'Code' },
+  { id: 'all', label: 'All colors' },
 ];
 
 const TOKEN_SPECS: TokenSpec[] = [
@@ -661,7 +641,7 @@ export function ThemeEditor({
 }: ThemeEditorProps) {
   const [category, setCategory] = useState<TokenCategory>('text');
   const [search, setSearch] = useState('');
-  const [copied, setCopied] = useState(false);
+  const [menu, setMenu] = useState<MenuAnchor | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState('');
   const [importError, setImportError] = useState('');
@@ -682,19 +662,18 @@ export function ThemeEditor({
     }
   }, [activeTheme.id]);
 
-  // Intercept Escape to close nested import drawer / delete confirmation before the modal closes.
+  // Escape closes the import box first, then the window.
   useEffect(() => {
-    if (!importOpen && !confirmDelete) return;
+    if (!importOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       e.preventDefault();
       e.stopPropagation();
-      if (confirmDelete) setConfirmDelete(false);
-      else if (importOpen) setImportOpen(false);
+      setImportOpen(false);
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [importOpen, confirmDelete]);
+  }, [importOpen]);
 
   const builtin = isBuiltinPreset(activeTheme.id);
   const baselinePreset = useMemo(
@@ -703,9 +682,15 @@ export function ThemeEditor({
   );
   const isModifiedPreset = builtin && Boolean(themeStore.presetOverrides[activeTheme.id]);
 
+  // Dragging in a color picker or typing a name changes the same thing many times a second.
+  // That is one step to undo, not thirty.
+  const lastChange = useRef({ what: '', at: 0 });
   const commitChange = useCallback(
-    (next: ThemePalette) => {
-      setUndoStack((prev) => [...prev.slice(-29), activeTheme]);
+    (next: ThemePalette, what = '') => {
+      const now = Date.now();
+      const same = what !== '' && lastChange.current.what === what && now - lastChange.current.at < 900;
+      lastChange.current = { what, at: now };
+      if (!same) setUndoStack((prev) => [...prev.slice(-29), activeTheme]);
       setRedoStack([]);
       onUpdateTheme(next);
     },
@@ -714,6 +699,7 @@ export function ThemeEditor({
 
   const handleUndo = useCallback(() => {
     if (undoStack.length === 0) return;
+    lastChange.current = { what: '', at: 0 };
     const prevTheme = undoStack[undoStack.length - 1];
     setUndoStack((s) => s.slice(0, -1));
     setRedoStack((s) => [...s.slice(-29), activeTheme]);
@@ -730,7 +716,7 @@ export function ThemeEditor({
 
   const handleColorChange = useCallback(
     (key: ThemeColorPath, value: string | undefined) => {
-      commitChange(setThemeColorValue(activeTheme, key, value));
+      commitChange(setThemeColorValue(activeTheme, key, value), key);
     },
     [activeTheme, commitChange],
   );
@@ -743,18 +729,16 @@ export function ThemeEditor({
     });
     onFeedback?.({
       kind: 'ok',
-      text: 'Updated accent hover, active, and button text colors from primary accent.',
+      text: 'Related colors now follow the accent.',
     });
   };
 
   const handleCopyJson = async () => {
     try {
-      await navigator.clipboard.writeText(exportThemeJson(activeTheme));
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
-      onFeedback?.({ kind: 'ok', text: `Copied "${activeTheme.name}" theme JSON.` });
+      await copyText(exportThemeJson(activeTheme));
+      onFeedback?.({ kind: 'ok', text: `${activeTheme.name} copied as JSON.` });
     } catch {
-      onFeedback?.({ kind: 'err', text: 'Clipboard access failed. Use Download JSON instead.' });
+      onFeedback?.({ kind: 'err', text: 'The browser did not allow copying. Download it instead.' });
     }
   };
 
@@ -783,7 +767,7 @@ export function ThemeEditor({
     setImportText('');
     setImportOpen(false);
     onImportTheme(result.theme);
-    onFeedback?.({ kind: 'ok', text: `Imported custom theme "${result.theme.name}".` });
+    onFeedback?.({ kind: 'ok', text: `${result.theme.name} imported.` });
   };
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -804,7 +788,7 @@ export function ThemeEditor({
       setImportError('');
       setImportText('');
       onImportTheme(result.theme);
-      onFeedback?.({ kind: 'ok', text: `Imported custom theme "${result.theme.name}".` });
+      onFeedback?.({ kind: 'ok', text: `${result.theme.name} imported.` });
     };
     reader.readAsText(file);
   };
@@ -874,128 +858,89 @@ export function ThemeEditor({
 
   return (
     <div className="te-shell">
-      {/* Toolbar: theme identity + undo/redo + duplicate/import/export/reset/delete */}
-      <div className="te-toolbar">
-        <div className="te-toolbar-title">
-          <Palette size={15} className="te-toolbar-ico" />
-          <strong>{activeTheme.name}</strong>
-          <span className={`te-status-chip${isModifiedPreset ? ' is-modified' : !builtin ? ' is-custom' : ''}`}>
-            {!builtin ? 'Custom' : isModifiedPreset ? 'Edited preset' : 'Built-in'}
-          </span>
-        </div>
-
-        <div className="te-toolbar-actions">
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={handleUndo}
-            disabled={undoStack.length === 0}
-            title="Undo last color change"
-          >
-            <Undo2 size={13} />
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={handleRedo}
-            disabled={redoStack.length === 0}
-            title="Redo color change"
-          >
-            <Redo2 size={13} />
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => {
-              onDuplicateTheme(activeTheme);
-              onFeedback?.({ kind: 'ok', text: `Created custom copy of "${activeTheme.name}".` });
-            }}
-            title="Save a copy as a new custom theme"
-          >
-            <Plus size={13} />
-            <span>Duplicate</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={handleCopyJson}
-            title="Copy theme JSON to clipboard"
-          >
-            {copied ? <Check size={13} /> : <Copy size={13} />}
-            <span>{copied ? 'Copied' : 'Copy'}</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={handleDownloadJson}
-            title="Download theme as JSON file"
-          >
-            <Download size={13} />
-            <span>Export</span>
-          </button>
-          <button
-            type="button"
-            className={`btn btn-ghost btn-sm${importOpen ? ' is-active' : ''}`}
-            onClick={() => {
-              setImportOpen((o) => !o);
-              setImportError('');
-            }}
-            title="Import theme from JSON"
-          >
-            <Upload size={13} />
-            <span>Import</span>
-          </button>
+      <div className="settings-bar">
+        <span>{builtin && !isModifiedPreset ? 'Changes apply right away. You can always go back to the original.' : 'Changes apply right away.'}</span>
+        <button type="button" className="icon-btn" aria-label="Undo" title="Undo" disabled={undoStack.length === 0} onClick={handleUndo}>
+          <Undo2 size={16} />
+        </button>
+        <button type="button" className="icon-btn" aria-label="Redo" title="Redo" disabled={redoStack.length === 0} onClick={handleRedo}>
+          <Redo2 size={16} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label="Theme actions"
+          aria-haspopup="menu"
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            setMenu({ x: r.right, top: r.top, bottom: r.bottom, align: 'end' });
+          }}
+        >
+          <MoreHorizontal size={16} />
+        </button>
+      </div>
+      {menu && (
+        <Menu anchor={menu} title={activeTheme.name} onClose={() => setMenu(null)}>
+          {(
+            [
+              ['Duplicate', <Plus size={16} />, () => onDuplicateTheme(activeTheme)],
+              ['Copy as JSON', <Copy size={16} />, () => void handleCopyJson()],
+              ['Download', <Download size={16} />, handleDownloadJson],
+              ['Import…', <Upload size={16} />, () => setImportOpen(true)],
+            ] as const
+          ).map(([label, icon, action]) => (
+            <MenuItem
+              key={label}
+              icon={icon}
+              onSelect={() => {
+                setMenu(null);
+                action();
+              }}
+            >
+              {label}
+            </MenuItem>
+          ))}
           {isModifiedPreset && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => {
-                setUndoStack([]);
+            <MenuItem
+              icon={<RotateCcw size={16} />}
+              onSelect={() => {
+                setMenu(null);
+                // Through the history, so this can be undone like any other change
+                setUndoStack((prev) => [...prev.slice(-29), activeTheme]);
                 setRedoStack([]);
                 onResetPreset(activeTheme.id);
-                onFeedback?.({ kind: 'ok', text: `Restored "${activeTheme.name}" preset defaults.` });
               }}
-              title="Reset this preset back to its factory palette"
             >
-              <RotateCcw size={13} />
-              <span>Reset preset</span>
-            </button>
+              Back to the original
+            </MenuItem>
           )}
           {!builtin && (
-            confirmDelete ? (
-              <span className="te-confirm-del">
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  onClick={() => {
-                    onDeleteCustomTheme(activeTheme.id);
-                    setConfirmDelete(false);
-                    onFeedback?.({ kind: 'ok', text: `Deleted custom theme "${activeTheme.name}".` });
-                  }}
-                >
-                  Delete
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => setConfirmDelete(false)}
-                >
-                  Cancel
-                </button>
-              </span>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm te-del-trigger"
-                onClick={() => setConfirmDelete(true)}
-                title="Delete this custom theme"
-              >
-                <Trash2 size={13} />
-              </button>
-            )
+            <MenuItem
+              danger
+              icon={<Trash2 size={16} />}
+              onSelect={() => {
+                setMenu(null);
+                setConfirmDelete(true);
+              }}
+            >
+              Delete
+            </MenuItem>
           )}
-        </div>
-      </div>
+        </Menu>
+      )}
+      {confirmDelete && (
+        <ConfirmDialog
+          title={`Delete ${activeTheme.name}?`}
+          message={<p>Graviton switches back to a built-in theme.</p>}
+          confirmLabel="Delete"
+          danger
+          onCancel={() => setConfirmDelete(false)}
+          onConfirm={() => {
+            setConfirmDelete(false);
+            onDeleteCustomTheme(activeTheme.id);
+          }}
+        />
+      )}
 
       {/* Hidden file picker for JSON import */}
       <input
@@ -1006,95 +951,67 @@ export function ThemeEditor({
         onChange={handleImportFile}
       />
 
-      {/* Collapsible Import Drawer */}
       {importOpen && (
-        <div className="te-import-box">
-          <div className="te-import-head">
-            <span>Import theme JSON</span>
-            <div className="te-import-head-actions">
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <Upload size={13} />
-                <span>Choose .json file</span>
-              </button>
-              <button
-                type="button"
-                className="icon-btn xs"
-                onClick={() => setImportOpen(false)}
-                aria-label="Close import panel"
-              >
-                <X size={13} />
-              </button>
-            </div>
-          </div>
+        <div className="settings-sheet">
           <textarea
-            className="field-input te-import-textarea"
+            className={`field-input settings-code${importError ? ' is-invalid' : ''}`}
             rows={4}
-            placeholder='Paste exported Graviton theme JSON here (e.g. { "name": "Midnight", "variant": "dark", "bgCanvas": "#0b0d12", ... })'
+            autoFocus
+            aria-label="Theme as JSON"
+            placeholder="Paste a theme here"
             value={importText}
             onChange={(e) => {
               setImportText(e.target.value);
-              if (importError) setImportError('');
+              setImportError('');
             }}
           />
-          {importError && <div className="te-import-err">{importError}</div>}
-          <div className="te-import-foot">
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={!importText.trim()}
-              onClick={handleImportSubmit}
-            >
-              Import as custom theme
+          {importError && (
+            <p className="settings-row-error" role="alert">
+              {importError}
+            </p>
+          )}
+          <footer>
+            <button type="button" className="btn btn-ghost" onClick={() => fileInputRef.current?.click()}>
+              Choose a file
             </button>
-          </div>
+            <button type="button" className="btn btn-ghost" onClick={() => setImportOpen(false)}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-primary" disabled={!importText.trim()} onClick={handleImportSubmit}>
+              Import
+            </button>
+          </footer>
         </div>
       )}
 
-      {/* Theme Metadata (Name, Description, Base Mode) */}
-      <div className="te-meta-grid">
-        <label className="te-meta-field">
-          <span>Name</span>
-          <input
-            type="text"
-            className="field-input"
-            value={activeTheme.name}
-            disabled={builtin}
-            title={builtin ? 'Duplicate this preset to rename it' : 'Custom theme name'}
-            onChange={(e) => commitChange({ ...activeTheme, name: e.target.value })}
+      {!builtin && (
+        <div className="te-meta">
+          <Field label="Name">
+            {(id) => (
+              <input
+                id={id}
+                type="text"
+                className="field-input"
+                value={activeTheme.name}
+                maxLength={60}
+                onChange={(e) => commitChange({ ...activeTheme, name: e.target.value }, 'name')}
+                onBlur={() => {
+                  if (!activeTheme.name.trim()) commitChange({ ...activeTheme, name: 'My theme' }, 'name');
+                }}
+              />
+            )}
+          </Field>
+          <SettingsChoice
+            label="Made for"
+            value={activeTheme.variant}
+            options={[
+              ['light', 'Light'],
+              ['dark', 'Dark'],
+            ]}
+            onChange={(variant) => commitChange({ ...activeTheme, variant })}
           />
-        </label>
-        <label className="te-meta-field te-meta-desc">
-          <span>Description</span>
-          <input
-            type="text"
-            className="field-input"
-            value={activeTheme.description}
-            disabled={builtin}
-            placeholder="Short palette description"
-            onChange={(e) => commitChange({ ...activeTheme, description: e.target.value })}
-          />
-        </label>
-        <div className="te-meta-field te-meta-variant">
-          <span>Base mode</span>
-          <div className="settings-segmented" role="group" aria-label="Base theme mode">
-            {(['dark', 'light'] as const).map((v) => (
-              <button
-                key={v}
-                type="button"
-                className={activeTheme.variant === v ? 'active' : ''}
-                aria-pressed={activeTheme.variant === v}
-                onClick={() => commitChange({ ...activeTheme, variant: v })}
-              >
-                {v === 'dark' ? 'Dark' : 'Light'}
-              </button>
-            ))}
-          </div>
         </div>
-      </div>
+      )}
 
       {/* Live Preview Canvas */}
       <div
@@ -1130,13 +1047,13 @@ export function ThemeEditor({
                 borderColor: pv.borderSubtle,
               }}
             >
-              Adjust text &amp; palette contrast
+              Make the text easier to read
             </span>
           </div>
 
           <div className="te-pv-md">
             <div className="te-pv-heading" style={{ color: pv.foreground }}>
-              Live Palette Preview
+              Preview
             </div>
             <p className="te-pv-body" style={{ color: pv.mdBody }}>
               Edit any{' '}
@@ -1214,9 +1131,8 @@ export function ThemeEditor({
         </div>
       </div>
 
-      {/* Contrast Health Strip */}
-      <div className="te-contrast-strip" aria-label="Contrast check summary">
-        <span className="te-contrast-title">Contrast check:</span>
+      <p className="te-contrast" title="Contrast with what is behind it. 4.5 or more is easy to read.">
+        Contrast:{' '}
         {summaryContrasts.map(
           ({ label, badge }) =>
             badge && (
@@ -1225,93 +1141,54 @@ export function ThemeEditor({
               </span>
             ),
         )}
-      </div>
+      </p>
 
-      {/* Category Tabs + Search + Accent Auto-Derive */}
-      <div className="te-filter-bar">
-        <div
-          className="te-cat-tabs"
-          role="tablist"
-          aria-label="Color token categories"
-          onKeyDown={(e) =>
-            handleTablistKeyDown(e, TOKEN_CATEGORY_IDS, category, (next) => {
-              setSearch('');
-              setCategory(next);
-            })
-          }
+      <div className="settings-bar te-find">
+        <select
+          className="field-select"
+          aria-label="Which colors"
+          value={search.trim() ? 'all' : category}
+          onChange={(e) => {
+            setSearch('');
+            setCategory(e.target.value as TokenCategory);
+          }}
         >
-          {TOKEN_CATEGORIES.map((cat) => {
-            const selected = !search.trim() && category === cat.id;
-            return (
-              <button
-                key={cat.id}
-                id={`te-cat-tab-${cat.id}`}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                aria-controls="te-token-list-panel"
-                tabIndex={selected || (search.trim() !== '' && cat.id === 'all') ? 0 : -1}
-                className={`te-cat-tab${selected ? ' active' : ''}`}
-                onClick={() => {
-                  setSearch('');
-                  setCategory(cat.id);
-                }}
-              >
-                {cat.label}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="te-search-wrap">
-          <Search size={13} className="te-search-ico" />
+          {TOKEN_CATEGORIES.map((cat) => (
+            <option key={cat.id} value={cat.id}>
+              {cat.label}
+            </option>
+          ))}
+        </select>
+        <div className="panel-search">
+          <Search size={15} strokeWidth={1.6} aria-hidden="true" />
           <input
             type="text"
-            className="field-input te-search-input"
-            placeholder="Filter tokens..."
+            role="searchbox"
+            placeholder="Find a color"
+            aria-label="Find a color"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            aria-label="Filter color tokens"
           />
           {search && (
-            <button
-              type="button"
-              className="te-search-clear"
-              onClick={() => setSearch('')}
-              aria-label="Clear filter"
-            >
-              <X size={12} />
+            <button type="button" aria-label="Clear search" onClick={() => setSearch('')}>
+              <X size={15} />
             </button>
           )}
         </div>
       </div>
 
-      {/* Quick Accent Harmonizer when viewing Accent or All */}
       {(category === 'accent' || category === 'all') && !search.trim() && (
-        <div className="te-quick-bar">
-          <span className="te-quick-note">
-            Automatically compute accessible hover, active, and button text colors from your primary accent.
-          </span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={handleAutoDeriveAccent}
-          >
-            <Sparkles size={13} />
-            <span>Auto-tune from accent</span>
+        <div className="settings-bar">
+          <span>Hover, pressed and button text colors can follow the accent.</span>
+          <button type="button" className="btn btn-ghost" onClick={handleAutoDeriveAccent}>
+            Match them
           </button>
         </div>
       )}
 
-      {/* Token List */}
-      <div
-        id="te-token-list-panel"
-        role="tabpanel"
-        aria-labelledby={search.trim() ? undefined : `te-cat-tab-${category}`}
-        className="te-token-list"
-      >
+      <div className="te-token-list">
         {filteredSpecs.length === 0 ? (
-          <div className="te-empty">No color tokens match &ldquo;{search}&rdquo;.</div>
+          <p className="panel-hint">No color matches “{search.trim()}”.</p>
         ) : (
           filteredSpecs.map((spec) => (
             <ColorTokenRow

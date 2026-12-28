@@ -14,13 +14,11 @@ import {
 import {
   WorkingPhraseDeck,
   deriveWorkingSnapshot,
-  deriveWorkerWorkingSnapshot,
   formatElapsedClock,
   formatWorkingLine,
   type ModelDescriptor,
   type PendingSecretRequest,
   type Session,
-  type SwarmWorker,
   type ToolCallItem,
   type WorkingPhase,
   type WorkingSnapshot,
@@ -156,12 +154,10 @@ function PhaseIcon({
  */
 const OrbitalCore = memo(function OrbitalCore({
   snapshot,
-  compact = false,
 }: {
   snapshot: WorkingSnapshot;
-  compact?: boolean;
 }) {
-  const iconSize = compact ? 11 : 13;
+  const iconSize = 13;
   const dualSatellites = snapshot.phase === 'subagent';
 
   return (
@@ -262,14 +258,12 @@ interface WorkingBarCoreProps {
   scopeId: string;
   snapshot: WorkingSnapshot;
   playful: boolean;
-  compact?: boolean;
 }
 
 const WorkingBarCore = memo(function WorkingBarCore({
   scopeId,
   snapshot,
   playful,
-  compact = false,
 }: WorkingBarCoreProps) {
   const [deck] = useState(() => new WorkingPhraseDeck());
 
@@ -440,7 +434,7 @@ const WorkingBarCore = memo(function WorkingBarCore({
 
   return (
     <div
-      className={`aw-bar${compact ? ' aw-compact' : ''}`}
+      className="aw-bar"
       data-phase={snapshot.phase}
       data-family={family}
       role="status"
@@ -448,7 +442,7 @@ const WorkingBarCore = memo(function WorkingBarCore({
     >
       <span className="aw-ribbon" aria-hidden="true" />
 
-      <OrbitalCore snapshot={snapshot} compact={compact} />
+      <OrbitalCore snapshot={snapshot} />
 
       <button
         type="button"
@@ -475,12 +469,10 @@ const WorkingBarCore = memo(function WorkingBarCore({
       </button>
 
       <div className="aw-meta">
-        {!compact && (
-          <span className="aw-phase-pill" data-phase={snapshot.phase}>
-            <PhaseIcon phase={snapshot.phase} toolKind={snapshot.toolKind} />
-            <span>{snapshot.phaseLabel}</span>
-          </span>
-        )}
+        <span className="aw-phase-pill" data-phase={snapshot.phase}>
+          <PhaseIcon phase={snapshot.phase} toolKind={snapshot.toolKind} />
+          <span>{snapshot.phaseLabel}</span>
+        </span>
         <ElapsedClock
           startedAt={stableStartedAt}
           paused={snapshot.phase === 'waiting_permission'}
@@ -525,39 +517,6 @@ export const AgentWorkingBar = memo(function AgentWorkingBar({
           playful={playful}
         />
       </div>
-    </div>
-  );
-});
-
-export interface SwarmWorkerWorkingBarProps {
-  worker: SwarmWorker;
-  models?: ModelDescriptor[];
-  playful?: boolean;
-}
-
-/**
- * Compact animated working indicator docked right above the Swarm Worker Inspector composer.
- */
-export const SwarmWorkerWorkingBar = memo(function SwarmWorkerWorkingBar({
-  worker,
-  models,
-  playful = true,
-}: SwarmWorkerWorkingBarProps) {
-  const snapshot = useMemo(
-    () => deriveWorkerWorkingSnapshot(worker, models),
-    [worker, models],
-  );
-
-  if (!snapshot) return null;
-
-  return (
-    <div className="swb-insp-working">
-      <WorkingBarCore
-        scopeId={`worker:${worker.id}`}
-        snapshot={snapshot}
-        playful={playful}
-        compact
-      />
     </div>
   );
 });

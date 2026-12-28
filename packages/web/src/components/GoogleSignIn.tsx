@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Check, Copy, ExternalLink, LogIn, RefreshCw, X } from 'lucide-react';
 import type { GoogleSignInStatus } from '@graviton/shared';
+import { copyText } from '../lib/clipboard';
 import { api } from '../lib/api';
 import { useAppResume } from '../lib/page-lifecycle';
 
@@ -156,7 +157,7 @@ export function GoogleSignIn({
   const copyLink = async () => {
     if (!status.authorizationUrl) return;
     try {
-      await navigator.clipboard.writeText(status.authorizationUrl);
+      await copyText(status.authorizationUrl);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {

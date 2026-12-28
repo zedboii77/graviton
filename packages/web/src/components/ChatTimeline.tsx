@@ -29,6 +29,7 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
+import { copyText } from '../lib/clipboard';
 import { Logo } from './Logo';
 import { ErrorBoundary } from './ErrorBoundary';
 import { SubagentCard } from './SubagentCard';
@@ -406,9 +407,13 @@ const MinimalToolRow = React.memo(function MinimalToolRow({
 
   const handleCopyBody = () => {
     if (!copyableText) return;
-    void navigator.clipboard.writeText(copyableText);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1400);
+    copyText(copyableText).then(
+      () => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1400);
+      },
+      () => undefined,
+    );
   };
 
   return (
@@ -1126,7 +1131,7 @@ const TurnView = React.memo(function TurnView({
 
   const handleCopy = () => {
     if (!turn.content) return;
-    void navigator.clipboard.writeText(turn.content).catch(() => {});
+    void copyText(turn.content).catch(() => {});
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
   };
@@ -2128,7 +2133,7 @@ export const ChatTimeline = React.memo(function ChatTimeline({
                     title={quoteCopied ? 'Copied' : 'Copy content'}
                     aria-label="Copy attached content"
                     onClick={() => {
-                      void navigator.clipboard.writeText(previewQuote.text).catch(() => {});
+                      void copyText(previewQuote.text).catch(() => {});
                       setQuoteCopied(true);
                       window.setTimeout(() => setQuoteCopied(false), 1500);
                     }}

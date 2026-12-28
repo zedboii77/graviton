@@ -1,44 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Brain,
-  Check,
-  Eye,
-  EyeOff,
-  Image as ImageIcon,
-  Pencil,
-  Plus,
-  RefreshCw,
-  Search,
-  Star,
-  Trash2,
-  Wrench,
-  X,
-} from 'lucide-react';
+import { MoreHorizontal, Pencil, Search, Star, Trash2, X, Zap } from 'lucide-react';
 import type { OpenAiModelConfig, ReasoningEffort } from '@graviton/shared';
-import { api } from '../lib/api';
-import { formatTokens } from '../lib/format';
+import { formatRelativeTime, formatTokens } from '../lib/format';
 import { ModelIcon } from './ModelIcon';
-import { handleTablistKeyDown } from './settings/SettingsPrimitives';
-
-const CONTEXT_PRESETS: Array<{ label: string; value: number }> = [
-  { label: '32K', value: 32_768 },
-  { label: '64K', value: 65_536 },
-  { label: '128K', value: 128_000 },
-  { label: '200K', value: 200_000 },
-  { label: '256K', value: 256_000 },
-  { label: '1M', value: 1_048_576 },
-];
+import { Field } from './PanelField';
+import { SettingsChoice } from './settings/SettingsPrimitives';
+import { Menu, MenuItem, type MenuAnchor } from './sidebar/Menu';
 
 const EFFORT_CHOICES: Array<{ id: ReasoningEffort; label: string }> = [
   { id: 'low', label: 'Low' },
   { id: 'medium', label: 'Medium' },
   { id: 'high', label: 'High' },
-  { id: 'xhigh', label: 'Extra' },
-  { id: 'max', label: 'Max' },
+  { id: 'xhigh', label: 'Very high' },
+  { id: 'max', label: 'Maximum' },
 ];
 
 type FilterMode = 'all' | 'visible' | 'hidden';
-const FILTER_MODES: readonly FilterMode[] = ['all', 'visible', 'hidden'];
 const INITIAL_MODEL_PAGE = 50;
 
 function parseTokenCount(raw: string, min = 256, max = 100_000_000): number | undefined {
@@ -122,51 +99,40 @@ export function mergeDiscoveredCatalog(
 
 export interface OpenAiModelManagerProps {
   baseUrl: string;
-  apiKeyDraft: string;
   catalog: OpenAiModelConfig[];
   defaultModel: string;
   fastModel: string;
   lastFetchedAt?: number;
   busy?: boolean;
   fetching?: boolean;
-  onRequestFetch?: () => Promise<void>;
+  onRequestFetch: () => Promise<void>;
   onChangeCatalog: (
     next: OpenAiModelConfig[] | ((prev: OpenAiModelConfig[]) => OpenAiModelConfig[]),
   ) => void;
   onChangeDefaultModel: (modelId: string) => void;
   onChangeFastModel: (modelId: string) => void;
-  onFetched?: (info: { total: number; added: number; fetchedAt: number }) => void;
-  onError?: (message: string) => void;
 }
 
 export function OpenAiModelManager({
   baseUrl,
-  apiKeyDraft,
   catalog,
   defaultModel,
   fastModel,
   lastFetchedAt,
   busy,
-  fetching: externalFetching,
+  fetching,
   onRequestFetch,
   onChangeCatalog,
   onChangeDefaultModel,
   onChangeFastModel,
-  onFetched,
-  onError,
 }: OpenAiModelManagerProps) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<FilterMode>('all');
   const [displayLimit, setDisplayLimit] = useState(INITIAL_MODEL_PAGE);
-  const [localFetching, setLocalFetching] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [newModelId, setNewModelId] = useState('');
   const [newModelCtx, setNewModelCtx] = useState('');
-  const catalogRef = useRef(catalog);
-  catalogRef.current = catalog;
-  const defaultModelRef = useRef(defaultModel);
-  defaultModelRef.current = defaultModel;
-  const fetching = externalFetching ?? localFetching;
+  const [menu, setMenu] = useState<{ id: string; anchor: MenuAnchor } | null>(null);
 
   const visibleCount = useMemo(
     () => catalog.filter((m) => m.visible).length,
@@ -189,36 +155,11 @@ export function OpenAiModelManager({
     });
   }, [catalog, search, filter]);
 
-  const handleFetch = async () => {
-    if (onRequestFetch) {
-      await onRequestFetch();
-      return;
-    }
-    const trimmedUrl = baseUrl.trim();
-    if (!trimmedUrl) return;
-    setLocalFetching(true);
-    try {
-      const res = await api.discoverOpenAiModels({
-        baseUrl: trimmedUrl,
-        ...(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
-      });
-      const { merged, addedCount } = mergeDiscoveredCatalog(catalogRef.current, res.catalog);
-      onChangeCatalog(merged);
-      if (!defaultModelRef.current.trim() && merged.length > 0) {
-        const firstVisible = merged.find((m) => m.visible);
-        if (firstVisible) onChangeDefaultModel(firstVisible.id);
-      }
-      onFetched?.({ total: res.catalog.length, added: addedCount, fetchedAt: res.fetchedAt });
-    } catch (err) {
-      onError?.(err instanceof Error ? err.message : 'Failed to fetch models from provider');
-    } finally {
-      setLocalFetching(false);
-    }
-  };
+  const ctxInvalid = newModelCtx.trim().length > 0 && parseTokenCount(newModelCtx) === undefined;
 
   const handleAddManual = () => {
     const id = newModelId.trim();
-    if (!id) return;
+    if (!id || ctxInvalid) return;
     const existing = catalog.find((m) => m.id === id);
     if (existing) {
       onChangeCatalog(catalog.map((m) => (m.id === id ? { ...m, visible: true } : m)));
@@ -262,7 +203,7 @@ export function OpenAiModelManager({
     }
   };
 
-  const setFilteredVisibility = (visible: boolean) => {
+  const setAllShown = (visible: boolean) => {
     const targetIds = new Set(filtered.map((m) => m.id));
     onChangeCatalog(
       catalog.map((m) => (targetIds.has(m.id) ? { ...m, visible } : m)),
@@ -305,346 +246,232 @@ export function OpenAiModelManager({
     }));
   };
 
+  const enterAdds = (e: React.KeyboardEvent) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    handleAddManual();
+  };
+  const menuModel = menu && catalog.find((m) => m.id === menu.id);
+  const choose = (action: () => void) => () => {
+    setMenu(null);
+    action();
+  };
+
   return (
-    <div className="oai-manager">
-      <div className="oai-manager-head">
-        <div className="oai-manager-stats">
-          <strong>Model catalog</strong>
-          <span className="oai-manager-counts">
-            {visibleCount} visible · {catalog.length} total
-          </span>
-          {lastFetchedAt && (
-            <span className="oai-manager-fetched" title={new Date(lastFetchedAt).toLocaleString()}>
-              Synced {new Date(lastFetchedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-            </span>
-          )}
-        </div>
-        <button
-          type="button"
-          className="btn btn-ghost xs"
-          disabled={busy || fetching || !baseUrl.trim()}
-          onClick={() => void handleFetch()}
-          title="Fetch available models, context windows, and capabilities from /models"
-        >
-          <RefreshCw size={13} className={fetching ? 'spin' : ''} />
-          <span>{fetching ? 'Fetching…' : 'Fetch /models'}</span>
-        </button>
-      </div>
-
-      {/* Add custom model row */}
-      <div className="oai-add-row">
-        <span className="oai-add-preview" aria-hidden="true">
-          <ModelIcon model={newModelId} size={16} />
+    <div className="settings-models">
+      <div className="settings-bar">
+        <span>
+          {catalog.length === 0
+            ? 'No models yet'
+            : `${visibleCount} of ${catalog.length} shown in the model picker`}
+          {lastFetchedAt ? `, list from ${formatRelativeTime(lastFetchedAt)}` : ''}
         </span>
-        <input
-          type="text"
-          className="field-input oai-add-id"
-          placeholder="Add model ID (e.g. deepseek-v4.1-flash-sg, gpt-4.1)"
-          aria-label="Add custom model ID"
-          value={newModelId}
-          disabled={busy}
-          onChange={(e) => setNewModelId(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              handleAddManual();
-            }
-          }}
-          autoComplete="off"
-          autoCapitalize="none"
-          spellCheck={false}
-        />
-        <input
-          type="text"
-          className="field-input oai-add-ctx"
-          placeholder="Context (e.g. 128K)"
-          aria-label="Context window tokens"
-          value={newModelCtx}
-          disabled={busy}
-          onChange={(e) => setNewModelCtx(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              handleAddManual();
-            }
-          }}
-          autoComplete="off"
-          spellCheck={false}
-        />
-        <button
-          type="button"
-          className="btn btn-ghost"
-          disabled={busy || !newModelId.trim()}
-          onClick={handleAddManual}
-        >
-          <Plus size={14} />
-          <span>Add</span>
+        <button type="button" className="btn btn-ghost" disabled={busy || fetching || !baseUrl.trim()} onClick={() => void onRequestFetch()}>
+          {fetching ? 'Loading…' : catalog.length === 0 ? 'Get the list' : 'Refresh'}
         </button>
       </div>
 
-      {/* Search & visibility filters */}
       {catalog.length > 0 && (
-        <div className="oai-manager-toolbar">
-          <div className="oai-manager-search">
-            <Search size={13} />
+        <div className="settings-bar">
+          <div className="panel-search">
+            <Search size={15} strokeWidth={1.6} aria-hidden="true" />
             <input
               type="text"
-              className="field-input"
-              placeholder="Filter models by ID, label, or owner…"
-              aria-label="Filter OpenAI-compatible models"
+              role="searchbox"
+              placeholder="Find a model"
+              aria-label="Find a model"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setDisplayLimit(INITIAL_MODEL_PAGE);
+              }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') {
+                // Inside the page's form: Enter must not save it.
+                if (e.key === 'Enter') e.preventDefault();
+                if (e.key === 'Escape' && search) {
                   e.preventDefault();
+                  e.stopPropagation();
+                  setSearch('');
                 }
               }}
             />
             {search && (
-              <button
-                type="button"
-                className="icon-btn xs"
-                aria-label="Clear filter"
-                onClick={() => setSearch('')}
-              >
-                <X size={12} />
+              <button type="button" aria-label="Clear search" onClick={() => setSearch('')}>
+                <X size={15} />
               </button>
             )}
           </div>
-
-          <div className="oai-manager-filters">
-            <div
-              className="oai-filter-pills"
-              role="tablist"
-              aria-label="Model visibility filter"
-              onKeyDown={(e) =>
-                handleTablistKeyDown(e, FILTER_MODES, filter, (next) => {
-                  setFilter(next);
-                  setDisplayLimit(INITIAL_MODEL_PAGE);
-                })
-              }
-            >
-              {(
-                [
-                  { id: 'all', label: `All (${catalog.length})` },
-                  { id: 'visible', label: `Visible (${visibleCount})` },
-                  { id: 'hidden', label: `Hidden (${hiddenCount})` },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  id={`oai-filter-tab-${tab.id}`}
-                  type="button"
-                  role="tab"
-                  aria-selected={filter === tab.id}
-                  aria-controls="oai-model-list-panel"
-                  tabIndex={filter === tab.id ? 0 : -1}
-                  className={`oai-filter-pill${filter === tab.id ? ' active' : ''}`}
-                  onClick={() => {
-                    setFilter(tab.id);
-                    setDisplayLimit(INITIAL_MODEL_PAGE);
-                  }}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-
-            {filtered.length > 0 && (
-              <div className="oai-bulk-actions">
-                <button
-                  type="button"
-                  className="btn btn-ghost xs"
-                  disabled={busy || filtered.every((m) => m.visible)}
-                  onClick={() => setFilteredVisibility(true)}
-                  title="Show all matching models in the Composer model picker"
-                >
-                  Show all
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost xs"
-                  disabled={busy || filtered.every((m) => !m.visible)}
-                  onClick={() => setFilteredVisibility(false)}
-                  title="Hide all matching models from the Composer model picker"
-                >
-                  Hide all
-                </button>
-              </div>
-            )}
-          </div>
+          <SettingsChoice<FilterMode>
+            label="Which models"
+            value={filter}
+            options={[
+              ['all', 'All'],
+              ['visible', `Shown ${visibleCount}`],
+              ['hidden', `Hidden ${hiddenCount}`],
+            ]}
+            onChange={(next) => {
+              setFilter(next);
+              setDisplayLimit(INITIAL_MODEL_PAGE);
+            }}
+          />
         </div>
       )}
 
-      {/* Model list */}
-      {catalog.length === 0 ? (
-        <div className="oai-empty">
-          No models configured yet. Click <strong>Fetch /models</strong> to auto-discover models from your endpoint, or add a model ID above.
-        </div>
-      ) : filtered.length === 0 ? (
-        <div className="oai-empty">No models match the current filter.</div>
-      ) : (
-        <>
-        <ul
-          id="oai-model-list-panel"
-          role="tabpanel"
-          aria-labelledby={`oai-filter-tab-${filter}`}
-          className="oai-model-list"
-          aria-label="Managed OpenAI-compatible models"
-        >
-          {filtered.slice(0, displayLimit).map((m) => {
-            const isDefault = defaultModel === m.id;
-            const isFast = fastModel === m.id;
-            const isEditing = editingId === m.id;
-            const ctx = m.contextWindow ?? 128_000;
-            const ctxPrefix = m.contextWindowSource === 'estimated' ? '~' : '';
-            const ctxTitle =
-              m.contextWindowSource === 'provider'
-                ? `${ctx.toLocaleString()} tokens (from provider /models)`
-                : m.contextWindowSource === 'custom'
-                  ? `${ctx.toLocaleString()} tokens (custom)`
-                  : `~${ctx.toLocaleString()} tokens (estimated)`;
-
-            return (
-              <li
-                key={m.id}
-                className={`oai-model-item${m.visible ? ' visible' : ' hidden'}${isEditing ? ' editing' : ''}`}
+      <ul className="settings-list" aria-label="Models">
+        {filtered.slice(0, displayLimit).map((m) => {
+          const isEditing = editingId === m.id;
+          const name = m.label || m.id;
+          const ctx = m.contextWindow ?? 128_000;
+          const facts = [
+            m.label && m.label !== m.id && m.id,
+            `${m.contextWindowSource === 'estimated' ? 'about ' : ''}${formatTokens(ctx)} context`,
+            m.capabilities?.vision && 'images',
+            m.capabilities?.reasoning && 'reasoning',
+            m.capabilities?.tools === false && 'no tools',
+          ].filter(Boolean);
+          return (
+            <li key={m.id} className={isEditing ? 'is-editing' : undefined}>
+              <ModelIcon model={m.id} label={m.label} provider={m.ownedBy} size={17} />
+              <div className={m.visible ? undefined : 'is-off'}>
+                <strong title={m.id}>{name}</strong>
+                {defaultModel === m.id && <span className="panel-tag is-on">Default</span>}
+                {fastModel === m.id && <span className="panel-tag">Small jobs</span>}
+                <span>{facts.join(', ')}</span>
+              </div>
+              <input
+                type="checkbox"
+                role="switch"
+                className="gc-switch"
+                checked={m.visible}
+                disabled={busy}
+                aria-label={`Show ${name}`}
+                title={m.visible ? 'Shown in the model picker' : 'Hidden from the model picker'}
+                onChange={() => toggleVisible(m.id)}
+              />
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={`Actions for ${name}`}
+                aria-haspopup="menu"
+                disabled={busy}
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  setMenu({ id: m.id, anchor: { x: r.right, top: r.top, bottom: r.bottom, align: 'end' } });
+                }}
               >
-                <div className="oai-model-item-main">
-                  <button
-                    type="button"
-                    className={`oai-vis-btn${m.visible ? ' on' : ''}`}
-                    aria-pressed={m.visible}
-                    aria-label={m.visible ? `Hide ${m.id} from model picker` : `Show ${m.id} in model picker`}
-                    title={m.visible ? 'Visible in model picker (click to hide)' : 'Hidden from model picker (click to show)'}
-                    disabled={busy}
-                    onClick={() => toggleVisible(m.id)}
-                  >
-                    {m.visible ? <Eye size={14} /> : <EyeOff size={14} />}
-                  </button>
-
-                  <div className="oai-model-item-info">
-                    <div className="oai-model-item-top">
-                      <ModelIcon
-                        model={m.id}
-                        label={m.label}
-                        provider={m.ownedBy}
-                        size={14}
-                        title={m.label || m.id}
-                      />
-                      <span className="oai-model-item-label" title={m.id}>
-                        {m.label || m.id}
-                      </span>
-                      {isDefault && <span className="badge badge-ok">Default</span>}
-                      {isFast && <span className="badge">Fast</span>}
-                      {m.ownedBy && <span className="oai-model-owner">{m.ownedBy}</span>}
-                    </div>
-                    <div className="oai-model-item-sub">
-                      {m.label && m.label !== m.id && (
-                        <code className="oai-model-raw-id">{m.id}</code>
-                      )}
-                      <span className="oai-model-ctx-pill" title={ctxTitle}>
-                        {ctxPrefix}
-                        {formatTokens(ctx)} ctx
-                      </span>
-                      {m.maxOutputTokens && (
-                        <span className="oai-model-meta-pill" title={`Max output: ${m.maxOutputTokens.toLocaleString()} tokens`}>
-                          {formatTokens(m.maxOutputTokens)} out
-                        </span>
-                      )}
-                      {m.capabilities?.reasoning && (
-                        <span className="oai-cap-pill" title="Reasoning / thinking">
-                          <Brain size={11} />
-                          <span>Reasoning</span>
-                        </span>
-                      )}
-                      {m.capabilities?.vision && (
-                        <span className="oai-cap-pill" title="Vision / image inputs">
-                          <ImageIcon size={11} />
-                          <span>Vision</span>
-                        </span>
-                      )}
-                      {m.capabilities?.tools && (
-                        <span className="oai-cap-pill" title="Tool / function calling">
-                          <Wrench size={11} />
-                          <span>Tools</span>
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="oai-model-item-actions">
-                    <button
-                      type="button"
-                      className={`icon-btn xs${isDefault ? ' active' : ''}`}
-                      title={isDefault ? 'Default OpenAI model' : 'Set as default OpenAI model'}
-                      aria-label={`Set ${m.id} as default model`}
-                      disabled={busy}
-                      onClick={() => {
-                        onChangeDefaultModel(m.id);
-                        if (!m.visible) toggleVisible(m.id);
-                      }}
-                    >
-                      <Star size={13} className={isDefault ? 'star-filled' : ''} />
-                    </button>
-                    <button
-                      type="button"
-                      className={`icon-btn xs${isEditing ? ' active' : ''}`}
-                      title="Edit model metadata (context window, capabilities, label)"
-                      aria-label={`Edit ${m.id}`}
-                      aria-expanded={isEditing}
-                      disabled={busy}
-                      onClick={() => setEditingId(isEditing ? null : m.id)}
-                    >
-                      <Pencil size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-btn xs danger"
-                      title={`Remove ${m.id}`}
-                      aria-label={`Remove ${m.id}`}
-                      disabled={busy}
-                      onClick={() => removeModel(m.id)}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                </div>
-
-                {isEditing && (
-                  <OpenAiModelEditor
-                    key={m.id}
-                    model={m}
-                    isFast={isFast}
-                    onUpdate={(updater) => updateModel(m.id, updater)}
-                    onToggleEffort={(eff) => toggleEffort(m, eff)}
-                    onToggleFast={() => onChangeFastModel(isFast ? '' : m.id)}
-                    onClose={() => setEditingId(null)}
-                  />
-                )}
-              </li>
-            );
-          })}
-        </ul>
-        {filtered.length > displayLimit && (
-          <div className="oai-show-more">
-            <button
-              type="button"
-              className="btn btn-ghost xs"
-              onClick={() => setDisplayLimit((n) => n + INITIAL_MODEL_PAGE)}
-            >
-              Show {Math.min(INITIAL_MODEL_PAGE, filtered.length - displayLimit)} more ({filtered.length - displayLimit} remaining)
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost xs"
-              onClick={() => setDisplayLimit(filtered.length)}
-            >
-              Show all ({filtered.length})
-            </button>
-          </div>
+                <MoreHorizontal size={16} />
+              </button>
+              {isEditing && (
+                <OpenAiModelEditor
+                  key={m.id}
+                  model={m}
+                  onUpdate={(updater) => updateModel(m.id, updater)}
+                  onToggleEffort={(eff) => toggleEffort(m, eff)}
+                  onClose={() => setEditingId(null)}
+                />
+              )}
+            </li>
+          );
+        })}
+        {filtered.length === 0 && (
+          <li className="is-empty">
+            {catalog.length > 0
+              ? 'No model matches.'
+              : baseUrl.trim()
+                ? 'Get the list from the server, or add a model by its ID.'
+                : 'Enter the server address under Connection first, or add a model by its ID.'}
+          </li>
         )}
-        </>
+      </ul>
+
+      {(filtered.length > displayLimit || filtered.length > 1) && (
+        <div className="settings-bar">
+          <span>
+            {filtered.length > displayLimit && `${displayLimit} of ${filtered.length} listed`}
+          </span>
+          {filtered.length > displayLimit && (
+            <button type="button" className="btn btn-ghost" onClick={() => setDisplayLimit((n) => n + INITIAL_MODEL_PAGE)}>
+              List more
+            </button>
+          )}
+          {/* These act on every match, listed or not */}
+          <button type="button" className="btn btn-ghost" disabled={busy || filtered.every((m) => m.visible)} onClick={() => setAllShown(true)}>
+            Show all {filtered.length}
+          </button>
+          <button type="button" className="btn btn-ghost" disabled={busy || filtered.every((m) => !m.visible)} onClick={() => setAllShown(false)}>
+            Hide all {filtered.length}
+          </button>
+        </div>
+      )}
+
+      <div className="settings-row stacked">
+        <div className="settings-row-text">
+          <div className="settings-row-label">Add a model by its ID</div>
+          {ctxInvalid && (
+            <div className="settings-row-error" role="alert">
+              Write the context size like 128K, 200000 or 1M.
+            </div>
+          )}
+        </div>
+        <div className="settings-inline">
+          <input
+            type="text"
+            className="field-input"
+            placeholder="deepseek-chat"
+            aria-label="Model ID"
+            value={newModelId}
+            disabled={busy}
+            onChange={(e) => setNewModelId(e.target.value)}
+            onKeyDown={enterAdds}
+            autoComplete="off"
+            autoCapitalize="none"
+            spellCheck={false}
+          />
+          <input
+            type="text"
+            className={`field-input settings-short${ctxInvalid ? ' is-invalid' : ''}`}
+            placeholder="Context, 128K"
+            aria-label="Context size"
+            aria-invalid={ctxInvalid}
+            value={newModelCtx}
+            disabled={busy}
+            onChange={(e) => setNewModelCtx(e.target.value)}
+            onKeyDown={enterAdds}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <button type="button" className="btn btn-ghost" disabled={busy || !newModelId.trim() || ctxInvalid} onClick={handleAddManual}>
+            Add
+          </button>
+        </div>
+      </div>
+
+      {menu && menuModel && (
+        <Menu anchor={menu.anchor} title={menuModel.label || menuModel.id} onClose={() => setMenu(null)}>
+          {defaultModel !== menuModel.id && (
+            <MenuItem
+              icon={<Star size={16} />}
+              onSelect={choose(() => {
+                if (!menuModel.visible) toggleVisible(menuModel.id);
+                onChangeDefaultModel(menuModel.id);
+              })}
+            >
+              Make it the default
+            </MenuItem>
+          )}
+          <MenuItem
+            icon={<Zap size={16} />}
+            onSelect={choose(() => onChangeFastModel(fastModel === menuModel.id ? '' : menuModel.id))}
+          >
+            {fastModel === menuModel.id ? 'Stop using it for small jobs' : 'Use it for small jobs'}
+          </MenuItem>
+          <MenuItem icon={<Pencil size={16} />} onSelect={choose(() => setEditingId(menuModel.id))}>
+            Edit
+          </MenuItem>
+          <MenuItem danger icon={<Trash2 size={16} />} onSelect={choose(() => removeModel(menuModel.id))}>
+            Remove
+          </MenuItem>
+        </Menu>
       )}
     </div>
   );
@@ -652,19 +479,15 @@ export function OpenAiModelManager({
 
 interface OpenAiModelEditorProps {
   model: OpenAiModelConfig;
-  isFast: boolean;
   onUpdate: (updater: (cur: OpenAiModelConfig) => OpenAiModelConfig) => void;
   onToggleEffort: (eff: ReasoningEffort) => void;
-  onToggleFast: () => void;
   onClose: () => void;
 }
 
 function OpenAiModelEditor({
   model: m,
-  isFast,
   onUpdate,
   onToggleEffort,
-  onToggleFast,
   onClose,
 }: OpenAiModelEditorProps) {
   const [ctxDraft, setCtxDraft] = useState(() =>
@@ -764,41 +587,67 @@ function OpenAiModelEditor({
     }
   };
 
+  const closeOnEnter = (e: React.KeyboardEvent) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    onClose();
+  };
+  const can = (key: 'reasoning' | 'vision' | 'tools', label: string, checked: boolean) => (
+    <label>
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => {
+          const on = e.target.checked;
+          onUpdate((cur) => ({
+            ...cur,
+            capabilities: { ...(cur.capabilities ?? {}), [key]: on },
+            ...(key === 'reasoning' ? { efforts: on ? (cur.efforts?.length ? cur.efforts : ['low', 'medium', 'high']) : [] } : {}),
+          }));
+        }}
+      />
+      {label}
+    </label>
+  );
+
   return (
-    <div className="oai-model-editor">
-      <div className="oai-editor-grid">
-        <label className="oai-editor-field">
-          <span>Display label</span>
+    <div className="settings-sheet is-grid">
+      <Field label="Name" optional>
+        {(id) => (
           <input
+            id={id}
             type="text"
             className="field-input"
+            autoFocus
             placeholder={m.id}
             value={m.label ?? ''}
-            onChange={(e) =>
-              onUpdate((cur) => ({
-                ...cur,
-                label: e.target.value || undefined,
-              }))
-            }
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                onClose();
-              }
-            }}
+            onChange={(e) => onUpdate((cur) => ({ ...cur, label: e.target.value || undefined }))}
+            onKeyDown={closeOnEnter}
           />
-        </label>
-        <label className="oai-editor-field">
-          <span>Context window (tokens)</span>
+        )}
+      </Field>
+      <Field label="Note" optional>
+        {(id) => (
           <input
+            id={id}
             type="text"
             className="field-input"
-            placeholder="e.g. 128000 or 200K"
-            title="Enter token count (256–100M) or shorthand like 128K, 200K, 1M"
-            aria-invalid={ctxInvalid || undefined}
+            placeholder="Shown in the model picker"
+            value={m.description ?? ''}
+            onChange={(e) => onUpdate((cur) => ({ ...cur, description: e.target.value || undefined }))}
+            onKeyDown={closeOnEnter}
+          />
+        )}
+      </Field>
+      <Field label="Context size" hint={ctxInvalid ? <span className="is-bad">Write it like 128K, 200000 or 1M.</span> : 'In tokens, like 128K or 1M.'}>
+        {(id) => (
+          <input
+            id={id}
+            type="text"
+            className={`field-input${ctxInvalid ? ' is-invalid' : ''}`}
+            aria-invalid={ctxInvalid}
             value={ctxDraft}
             autoComplete="off"
-            spellCheck={false}
             onFocus={() => {
               ctxFocusedRef.current = true;
             }}
@@ -807,25 +656,24 @@ function OpenAiModelEditor({
               handleCtxCommit();
             }}
             onChange={(e) => handleCtxChange(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                handleCtxCommit();
-              }
-            }}
+            onKeyDown={closeOnEnter}
           />
-        </label>
-        <label className="oai-editor-field">
-          <span>Max output tokens (optional)</span>
+        )}
+      </Field>
+      <Field
+        label="Longest reply"
+        optional
+        hint={maxOutInvalid ? <span className="is-bad">Write it like 8K or 16000.</span> : 'In tokens.'}
+      >
+        {(id) => (
           <input
+            id={id}
             type="text"
-            className="field-input"
-            placeholder="Provider default (e.g. 16K)"
-            title="Enter token count (1–10M) or shorthand like 8K, 16K, 64K"
-            aria-invalid={maxOutInvalid || undefined}
+            className={`field-input${maxOutInvalid ? ' is-invalid' : ''}`}
+            placeholder="The provider decides"
+            aria-invalid={maxOutInvalid}
             value={maxOutDraft}
             autoComplete="off"
-            spellCheck={false}
             onFocus={() => {
               maxOutFocusedRef.current = true;
             }}
@@ -834,173 +682,52 @@ function OpenAiModelEditor({
               handleMaxOutCommit();
             }}
             onChange={(e) => handleMaxOutChange(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                handleMaxOutCommit();
-              }
-            }}
+            onKeyDown={closeOnEnter}
           />
-        </label>
-      </div>
-
-      <div className="oai-ctx-presets">
-        <span className="oai-editor-label">Quick context:</span>
-        {CONTEXT_PRESETS.map((preset) => (
-          <button
-            key={preset.label}
-            type="button"
-            className={`btn btn-ghost xs${m.contextWindow === preset.value ? ' active' : ''}`}
-            onClick={() => {
-              setCtxDraft(String(preset.value));
-              onUpdate((cur) => ({
-                ...cur,
-                contextWindow: preset.value,
-                contextWindowSource: 'custom',
-              }));
-            }}
-          >
-            {preset.label}
-          </button>
-        ))}
-      </div>
-
-      <div className="oai-editor-caps">
-        <span className="oai-editor-label">Capabilities:</span>
-        <label className="oai-cap-check">
-          <input
-            type="checkbox"
-            checked={Boolean(m.capabilities?.reasoning)}
-            onChange={(e) => {
-              const on = e.target.checked;
-              onUpdate((cur) => ({
-                ...cur,
-                capabilities: { ...(cur.capabilities ?? {}), reasoning: on },
-                efforts: on
-                  ? cur.efforts && cur.efforts.length > 0
-                    ? cur.efforts
-                    : ['low', 'medium', 'high']
-                  : [],
-              }));
-            }}
-          />
-          <span>Reasoning</span>
-        </label>
-        <label className="oai-cap-check">
-          <input
-            type="checkbox"
-            checked={Boolean(m.capabilities?.vision)}
-            onChange={(e) =>
-              onUpdate((cur) => ({
-                ...cur,
-                capabilities: { ...(cur.capabilities ?? {}), vision: e.target.checked },
-              }))
-            }
-          />
-          <span>Vision</span>
-        </label>
-        <label className="oai-cap-check">
-          <input
-            type="checkbox"
-            checked={m.capabilities?.tools !== false}
-            onChange={(e) =>
-              onUpdate((cur) => ({
-                ...cur,
-                capabilities: { ...(cur.capabilities ?? {}), tools: e.target.checked },
-              }))
-            }
-          />
-          <span>Tools</span>
-        </label>
-      </div>
-
-      <div className="oai-editor-efforts">
-        <span className="oai-editor-label">Reasoning efforts:</span>
-        <div className="oai-effort-chips">
-          {EFFORT_CHOICES.map((opt) => {
-            const active = (m.efforts ?? []).includes(opt.id);
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                className={`btn btn-ghost xs${active ? ' active' : ''}`}
-                onClick={() => onToggleEffort(opt.id)}
-              >
-                {active && <Check size={11} />}
-                <span>{opt.label}</span>
-              </button>
-            );
-          })}
-        </div>
-        {(m.efforts?.length ?? 0) > 1 && (
-          <label className="oai-default-effort">
-            <span className="oai-editor-label">Default:</span>
-            <select
-              className="field-select oai-default-effort-select"
-              aria-label={`Default reasoning effort for ${m.id}`}
-              value={
-                m.defaultEffort && m.efforts?.includes(m.defaultEffort)
-                  ? m.defaultEffort
-                  : (m.efforts?.[0] ?? 'medium')
-              }
-              onChange={(e) =>
-                onUpdate((cur) => ({
-                  ...cur,
-                  defaultEffort: e.target.value as ReasoningEffort,
-                }))
-              }
-            >
-              {(m.efforts ?? []).map((eff) => {
-                const label = EFFORT_CHOICES.find((c) => c.id === eff)?.label ?? eff;
-                return (
-                  <option key={eff} value={eff}>
-                    {label}
-                  </option>
-                );
-              })}
-            </select>
-          </label>
         )}
-      </div>
-
-      <label className="oai-editor-field">
-        <span>Description (optional)</span>
-        <input
-          type="text"
-          className="field-input"
-          placeholder="Short note shown in model picker / command palette"
-          value={m.description ?? ''}
-          onChange={(e) =>
-            onUpdate((cur) => ({
-              ...cur,
-              description: e.target.value || undefined,
-            }))
-          }
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              onClose();
-            }
-          }}
-        />
-      </label>
-
-      <div className="oai-editor-foot">
-        <button
-          type="button"
-          className="btn btn-ghost xs"
-          onClick={onToggleFast}
-        >
-          {isFast ? 'Unset fast/title model' : 'Use as fast/title model'}
-        </button>
-        <button
-          type="button"
-          className="btn btn-primary xs"
-          onClick={onClose}
-        >
+      </Field>
+      <fieldset>
+        <legend>It can</legend>
+        {can('tools', 'Use tools', m.capabilities?.tools !== false)}
+        {can('vision', 'See images', Boolean(m.capabilities?.vision))}
+        {can('reasoning', 'Think longer', Boolean(m.capabilities?.reasoning))}
+      </fieldset>
+      {Boolean(m.capabilities?.reasoning) && (
+        <>
+          <fieldset>
+            <legend>Efforts to offer</legend>
+            {EFFORT_CHOICES.map((opt) => (
+              <label key={opt.id}>
+                <input type="checkbox" checked={(m.efforts ?? []).includes(opt.id)} onChange={() => onToggleEffort(opt.id)} />
+                {opt.label}
+              </label>
+            ))}
+          </fieldset>
+          {(m.efforts?.length ?? 0) > 1 && (
+            <Field label="Usual effort">
+              {(id) => (
+                <select
+                  id={id}
+                  className="field-select"
+                  value={m.defaultEffort && m.efforts?.includes(m.defaultEffort) ? m.defaultEffort : (m.efforts?.[0] ?? 'medium')}
+                  onChange={(e) => onUpdate((cur) => ({ ...cur, defaultEffort: e.target.value as ReasoningEffort }))}
+                >
+                  {(m.efforts ?? []).map((eff) => (
+                    <option key={eff} value={eff}>
+                      {EFFORT_CHOICES.find((c) => c.id === eff)?.label ?? eff}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </Field>
+          )}
+        </>
+      )}
+      <footer>
+        <button type="button" className="btn btn-ghost" onClick={onClose}>
           Done
         </button>
-      </div>
+      </footer>
     </div>
   );
 }

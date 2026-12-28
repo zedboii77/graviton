@@ -1,6 +1,7 @@
 import { memo, useState, type Dispatch, type SetStateAction } from 'react';
 import { AtSign, ChevronRight, Copy, FileDown, MoreHorizontal, Pencil, Plug, Plus, Search, Trash2, X } from 'lucide-react';
 import type { SshAuthType, SshHost } from '@graviton/shared';
+import { copyText } from '../lib/clipboard';
 import { api } from '../lib/api';
 import { formatRelativeTime } from '../lib/format';
 import { ConfirmDialog } from './files/ConfirmDialog';
@@ -280,7 +281,7 @@ export const SshHostsPanel = memo(function SshHostsPanel({
           <MenuItem
             icon={<Copy size={16} />}
             onSelect={choose(() =>
-              void navigator.clipboard.writeText(addressOf(menu.host)).then(
+              void copyText(addressOf(menu.host)).then(
                 () => onNotify('Address copied'),
                 () => onNotify('Copy failed', 'error'),
               ),

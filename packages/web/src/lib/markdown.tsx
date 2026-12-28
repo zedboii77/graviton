@@ -17,6 +17,7 @@ import {
   ShieldAlert,
   WrapText,
 } from 'lucide-react';
+import { copyText } from './clipboard';
 import { highlightCodeLines } from './syntax';
 import { FileTypeIcon, getLanguageMeta, LanguageIcon } from './file-icons';
 import { fenceUiBlocks } from './openui/parser';
@@ -607,7 +608,7 @@ const CopyButton = React.memo(function CopyButton({
   const handleCopy = async () => {
     try {
       const resolved = typeof text === 'function' ? text() : text;
-      await navigator.clipboard.writeText(resolved);
+      await copyText(resolved);
       setCopied(true);
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       timerRef.current = window.setTimeout(() => {

@@ -248,7 +248,6 @@ export function CommandPalette({
         group: 'Commands',
         label: 'New session',
         subtitle: 'Start a fresh conversation in this workspace',
-        shortcut: '⌘⇧N',
         icon: <Plus size={16} strokeWidth={1.75} />,
         onSelect: () => {
           onNewSession();
@@ -340,7 +339,7 @@ export function CommandPalette({
         id: 'cmd-open-settings',
         group: 'Commands',
         label: 'Open settings',
-        subtitle: 'Connection, agent options and workspaces',
+        subtitle: 'Account, permissions, projects and appearance',
         shortcut: '⌘,',
         icon: <Settings size={16} strokeWidth={1.75} />,
         onSelect: () => {

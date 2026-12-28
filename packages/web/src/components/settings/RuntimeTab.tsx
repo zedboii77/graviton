@@ -1,30 +1,18 @@
-import React, { useState } from 'react';
-import {
-  AlertTriangle,
-  Check,
-  ChevronRight,
-  Copy,
-  Download,
-  RefreshCw,
-} from 'lucide-react';
-import type {
-  RuntimeStatus,
-  TelemetryStatus,
-  UpdatesStatus,
-} from '@graviton/shared';
+import { useState } from 'react';
+import type { RuntimeStatus, TelemetryStatus, UpdatesStatus } from '@graviton/shared';
 import { api } from '../../lib/api';
-import {
-  SettingsActionBar,
-  SettingsGroup,
-  SettingsPageHeader,
-  SettingsRow,
-} from './SettingsPrimitives';
+import { formatRelativeTime } from '../../lib/format';
+import { ConfirmDialog } from '../files/ConfirmDialog';
+import { CopyButton, SettingsActionBar, SettingsGroup, SettingsPageHeader, SettingsRow, SettingsToggle } from './SettingsPrimitives';
 import type { SettingsFeedback } from './types';
 
-const INSTALL_CMD = 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
+const INSTALL = {
+  unix: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+  windows: 'irm https://antigravity.google/cli/install.ps1 | iex',
+};
 
 export interface RuntimeTabProps {
-  runtime: RuntimeStatus | null;
+  runtime: RuntimeStatus;
   updates: UpdatesStatus | null;
   onUpdatesChange: (next: UpdatesStatus) => void;
   telemetry: TelemetryStatus | null;
@@ -37,10 +25,22 @@ export interface RuntimeTabProps {
   onChangeAgyBin: (value: string) => void;
   onDiscardAgyBin: () => void;
   onSaveAgyBin: (agyBin?: string) => Promise<void>;
-  /** Re-detect the agy binary and refresh runtime status without pinning a path. */
+  /** Look for agy again and refresh its status without fixing a path. */
   onRecheck: () => Promise<void>;
   onFeedback: (fb: SettingsFeedback | null) => void;
 }
+
+/** `agy --version` answers "agy 1.5.25"; other places report the bare number. */
+export const bareVersion = (v: string | undefined) => v?.replace(/^\s*(agy\s+)?v?/i, '');
+
+function systemName(platform: string | undefined): string | undefined {
+  if (!platform) return undefined;
+  const [os = '', arch] = platform.split(' ');
+  const name = { win32: 'Windows', darwin: 'macOS', linux: 'Linux' }[os] ?? os;
+  return `Graviton runs on ${name}${arch ? ` (${arch})` : ''}.`;
+}
+
+type Busy = 'path' | 'recheck' | 'check' | 'auto' | 'telemetry' | 'agy' | 'graviton';
 
 export function RuntimeTab({
   runtime,
@@ -59,569 +59,250 @@ export function RuntimeTab({
   onRecheck,
   onFeedback,
 }: RuntimeTabProps) {
-  const [driverBusy, setDriverBusy] = useState(false);
-  const [recheckBusy, setRecheckBusy] = useState(false);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [checkingUpdates, setCheckingUpdates] = useState(false);
-  const [updateSettingsBusy, setUpdateSettingsBusy] = useState(false);
-  const [telemetryBusy, setTelemetryBusy] = useState(false);
+  const [busy, setBusy] = useState<ReadonlySet<Busy>>(new Set());
+  const [confirming, setConfirming] = useState(false);
 
-  const loginCmd = `agy acp --gemini-dir ${runtime?.profilePath ?? '<profile>'} --app-data-dir antigravity-acp --login`;
-
-  const copyText = async (id: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopiedId(id);
-      window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1800);
-    } catch {
-      setCopiedId(null);
-    }
-  };
-
-  const handleSaveAgyBin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setDriverBusy(true);
+  const run = async (what: Busy, action: () => Promise<string | void>) => {
+    setBusy((set) => new Set(set).add(what));
     onFeedback(null);
     try {
-      await onSaveAgyBin(agyBin.trim() || undefined);
-      onFeedback({ kind: 'ok', text: 'Saved. Antigravity CLI status refreshed.' });
+      const done = await action();
+      if (done) onFeedback({ kind: 'ok', text: done });
+      return true;
     } catch (err) {
-      onFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to check agy',
-      });
+      onFeedback({ kind: 'err', text: err instanceof Error ? err.message : String(err) });
+      return false;
     } finally {
-      setDriverBusy(false);
+      setBusy((set) => new Set([...set].filter((b) => b !== what)));
     }
   };
 
-  const handleRecheck = async () => {
-    setRecheckBusy(true);
-    onFeedback(null);
-    try {
-      await onRecheck();
-      onFeedback({ kind: 'ok', text: 'Antigravity CLI status refreshed.' });
-    } catch (err) {
-      onFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to check agy',
-      });
-    } finally {
-      setRecheckBusy(false);
-    }
-  };
-
-  const handleCheckUpdates = async () => {
-    onFeedback(null);
-    setCheckingUpdates(true);
-    try {
-      const next = await api.checkForUpdates();
-      onUpdatesChange(next);
-      const avail =
-        (next.agy.updateAvailable ? 1 : 0) + (next.graviton.updateAvailable ? 1 : 0);
-      onFeedback({
-        kind: 'ok',
-        text:
-          avail > 0
-            ? `${avail} update${avail === 1 ? '' : 's'} available.`
-            : 'Both Antigravity CLI and Graviton are up to date.',
-      });
-    } catch (err) {
-      onFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to check for updates',
-      });
-    } finally {
-      setCheckingUpdates(false);
-    }
-  };
-
-  const handleToggleAutoUpdate = async (patch: {
-    autoUpdateAgy?: boolean;
-    autoUpdateGraviton?: boolean;
-  }) => {
-    setUpdateSettingsBusy(true);
-    onFeedback(null);
-    try {
-      onUpdatesChange(await api.saveUpdateSettings(patch));
-    } catch (err) {
-      onFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to save auto-update preference',
-      });
-    } finally {
-      setUpdateSettingsBusy(false);
-    }
-  };
-
-  const handleToggleTelemetry = async (enabled: boolean) => {
-    setTelemetryBusy(true);
-    onFeedback(null);
-    try {
-      onTelemetryChange(await api.saveTelemetrySettings({ enabled }));
-    } catch (err) {
-      onFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to save telemetry preference',
-      });
-    } finally {
-      setTelemetryBusy(false);
-    }
-  };
-
-  const handleApplyUpdate = async (target: 'agy' | 'graviton') => {
-    onFeedback(null);
-    try {
+  const applyUpdate = async (target: 'agy' | 'graviton') => {
+    const ok = await run(target, async () => {
       const next = await api.applyUpdate(target);
       onUpdatesChange(next);
-      if (target === 'agy') {
-        onFeedback({
-          kind: 'ok',
-          text: next.agy.currentVersion
-            ? `Antigravity CLI updated to v${next.agy.currentVersion}.`
-            : 'Antigravity CLI updated.',
-        });
-      } else {
-        onFeedback({
-          kind: 'ok',
-          text: next.graviton.restarting
-            ? 'Graviton updated and rebuilt. Restarting service in a few seconds…'
-            : 'Graviton updated and rebuilt. Restart the server to load the new build.',
-        });
-      }
-    } catch (err) {
-      onFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : `Failed to update ${target}`,
-      });
-      void api
-        .getUpdatesStatus()
-        .then(onUpdatesChange)
-        .catch(() => undefined);
-    }
+      if (target === 'agy') return `Antigravity CLI is now version ${bareVersion(next.agy.currentVersion) ?? 'up to date'}.`;
+      return next.graviton.restarting
+        ? 'Graviton is updated and restarts in a few seconds.'
+        : 'Graviton is updated. Restart it to use the new version.';
+    });
+    // The update may have got part of the way: show where it stands.
+    if (!ok) void api.getUpdatesStatus().then(onUpdatesChange).catch(() => undefined);
   };
 
+  const windows = /^win/i.test(runtime.platform ?? '');
+  const installCmd = windows ? INSTALL.windows : INSTALL.unix;
+  const profile = runtime.profilePath;
+  const loginCmd = profile
+    ? `agy acp --gemini-dir ${/\s/.test(profile) ? `"${profile}"` : profile} --app-data-dir antigravity-acp --login`
+    : null;
+
+  const checking = busy.has('check') || Boolean(updates?.checking);
+  const agyVersion = bareVersion(updates?.agy.currentVersion ?? runtime.agyVersion);
+  const updating = Boolean(updates?.agy.updating || updates?.graviton.updating || busy.has('agy') || busy.has('graviton'));
+
+  const state = (kind: 'agy' | 'graviton'): { text: React.ReactNode; bad?: boolean } => {
+    const u = updates?.[kind];
+    const version = kind === 'agy' ? agyVersion : bareVersion(updates?.graviton.currentVersion);
+    if (kind === 'agy' && !runtime.agyInstalled) return { text: 'Not found on this server', bad: true };
+    if (u?.error) return { text: `${version ? `Version ${version}. ` : ''}${u.error}`, bad: true };
+    if (!version) return { text: 'Version unknown' };
+    if (kind === 'graviton' && updates?.graviton.restarting) return { text: 'Updated, restarting now' };
+    if (u?.updateAvailable) {
+      const g = updates!.graviton;
+      const extra = kind === 'graviton' ? (g.canUpdate ? g.latestSummary : g.cannotUpdateReason) : undefined;
+      return { text: `Version ${version}. ${bareVersion(u.latestVersion) ?? 'A newer one'} is available.${extra ? ` ${extra}` : ''}` };
+    }
+    if (!u?.lastCheckedAt) return { text: `Version ${version}` };
+    if (kind === 'graviton' && updates!.graviton.source !== 'git' && updates!.graviton.cannotUpdateReason) {
+      return { text: `Version ${version}. ${updates!.graviton.cannotUpdateReason}` };
+    }
+    return { text: `Version ${version}, up to date` };
+  };
+
+  const updateRow = (kind: 'agy' | 'graviton', label: string) => {
+    const s = state(kind);
+    const u = updates?.[kind];
+    const running = Boolean(u?.updating) || busy.has(kind);
+    const allowed = kind === 'agy' || Boolean(updates?.graviton.canUpdate);
+    return (
+      <SettingsRow label={label} {...(s.bad ? { error: String(s.text) } : { help: s.text })}>
+        {(u?.updateAvailable || running) && allowed ? (
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={updating || checking}
+            onClick={() => (kind === 'graviton' ? setConfirming(true) : void applyUpdate(kind))}
+          >
+            {running ? 'Updating…' : 'Update'}
+          </button>
+        ) : undefined}
+      </SettingsRow>
+    );
+  };
+
+  const telemetryHelp = telemetryError ? (
+    <span className="is-bad">Could not load this setting: {telemetryError}</span>
+  ) : telemetry?.disabledByEnv ? (
+    <>
+      Turned off on the server with <code>{telemetry.disabledByEnv}</code>.
+    </>
+  ) : (
+    'Once a day: a random ID, the Graviton version, and your system and Node versions. Never prompts, code, file names or keys.'
+  );
+
   return (
-    <form className="settings-section" onSubmit={(e) => void handleSaveAgyBin(e)}>
-      <SettingsPageHeader
-        title="CLI & Runtime"
-        desc="Antigravity CLI (agy) binary, isolated profile paths, and server setup helpers."
-        action={
-          <>
-            <button
-              type="button"
-              className="btn btn-ghost xs"
-              disabled={recheckBusy || driverBusy}
-              onClick={() => void handleRecheck()}
-            >
-              <RefreshCw size={13} className={recheckBusy ? 'spin' : ''} />
-              <span>{recheckBusy ? 'Checking…' : 'Re-check'}</span>
-            </button>
-            <span className={`badge ${runtime?.agyInstalled ? 'badge-ok' : 'badge-warn'}`}>
-              {runtime?.agyInstalled ? 'Installed' : 'Not found'}
-            </span>
-          </>
-        }
-      />
+    <form
+      className="settings-section"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void run('path', async () => {
+          await onSaveAgyBin(agyBin.trim() || undefined);
+          return 'Location saved.';
+        });
+      }}
+    >
+      <SettingsPageHeader title="System and updates" desc={systemName(runtime.platform)} />
 
-      <div className="settings-runtime-strip">
-        <div className="settings-runtime-tile">
-          <span className="settings-runtime-label">CLI status</span>
-          <strong className={runtime?.agyInstalled ? 'tone-ok' : 'tone-warn'}>
-            {runtime?.agyInstalled ? 'Ready' : 'Missing'}
-          </strong>
-        </div>
-        <div className="settings-runtime-tile">
-          <span className="settings-runtime-label">Version</span>
-          <strong>{runtime?.agyVersion ?? '—'}</strong>
-        </div>
-        <div className="settings-runtime-tile">
-          <span className="settings-runtime-label">Protocol</span>
-          <strong>{runtime?.acpSupported ? 'ACP v1' : '—'}</strong>
-        </div>
-        <div className="settings-runtime-tile">
-          <span className="settings-runtime-label">Environment</span>
-          <strong>{runtime?.platform ?? '—'}</strong>
-        </div>
-      </div>
-
-      {runtime?.agyVersionWarning && (
+      {runtime.agyVersionWarning && (
         <div className="settings-banner warn" role="alert">
-          <AlertTriangle size={15} />
-          <span>{runtime.agyVersionWarning}</span>
-        </div>
-      )}
-      {runtime && !runtime.agyInstalled && runtime.authHint && (
-        <div className="settings-banner warn" role="alert">
-          <AlertTriangle size={15} />
-          <span>{runtime.authHint}</span>
+          {runtime.agyVersionWarning}
         </div>
       )}
 
       <SettingsGroup
-        title="Updates"
-        desc={
-          updates?.lastCheckedAt
-            ? `Last checked ${new Date(updates.lastCheckedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. Auto-updates only run while idle.`
-            : 'Check for new releases and configure idle-safe automatic updates.'
-        }
+        title="Versions"
+        desc={updates?.lastCheckedAt ? `Checked ${formatRelativeTime(updates.lastCheckedAt)}` : undefined}
         action={
           <button
             type="button"
-            className="btn btn-ghost xs"
-            disabled={
-              checkingUpdates ||
-              Boolean(updates?.checking) ||
-              Boolean(updates?.agy.updating) ||
-              Boolean(updates?.graviton.updating)
+            className="btn btn-ghost"
+            disabled={checking || updating}
+            onClick={() =>
+              void run('check', async () => {
+                const next = await api.checkForUpdates();
+                onUpdatesChange(next);
+                if (next.agy.error || next.graviton.error) return;
+                return next.agy.updateAvailable || next.graviton.updateAvailable
+                  ? 'An update is available.'
+                  : 'Everything is up to date.';
+              })
             }
-            onClick={() => void handleCheckUpdates()}
           >
-            <RefreshCw size={13} className={checkingUpdates || updates?.checking ? 'spin' : ''} />
-            <span>{checkingUpdates || updates?.checking ? 'Checking…' : 'Check for updates'}</span>
+            {checking ? 'Checking…' : 'Check for updates'}
           </button>
         }
       >
-        <SettingsRow
-          label="Antigravity CLI (agy)"
-          help={
-            updates?.agy.error ? (
-              <span className="settings-update-err">{updates.agy.error}</span>
-            ) : updates?.agy.updateAvailable && updates.agy.latestVersion ? (
-              <span className="settings-update-avail">
-                v{updates.agy.currentVersion ?? runtime?.agyVersion ?? '?'} → v
-                {updates.agy.latestVersion} available
-              </span>
-            ) : updates?.agy.lastCheckedAt ? (
-              `v${updates.agy.currentVersion ?? runtime?.agyVersion ?? '—'} · Up to date`
-            ) : runtime?.agyVersion ? (
-              `v${runtime.agyVersion}`
-            ) : (
-              'Not installed'
-            )
-          }
-        >
-          {updates?.agy.updateAvailable ? (
-            <button
-              type="button"
-              className="btn btn-primary xs"
-              disabled={updates.agy.updating || updates.checking}
-              onClick={() => void handleApplyUpdate('agy')}
-            >
-              {updates.agy.updating ? (
-                <RefreshCw size={13} className="spin" />
-              ) : (
-                <Download size={13} />
-              )}
-              <span>
-                {updates.agy.updating
-                  ? 'Updating…'
-                  : `Update to v${updates.agy.latestVersion}`}
-              </span>
-            </button>
-          ) : (
-            <span className={`badge ${updates?.agy.lastCheckedAt && !updates?.agy.error ? 'badge-ok' : ''}`}>
-              {updates?.agy.updating
-                ? 'Updating…'
-                : updates?.agy.lastCheckedAt && !updates?.agy.error
-                  ? 'Up to date'
-                  : runtime?.agyVersion ?? '—'}
-            </span>
-          )}
-        </SettingsRow>
-
-        <SettingsRow
-          label="Graviton"
-          help={
-            updates?.graviton.error ? (
-              <span className="settings-update-err">{updates.graviton.error}</span>
-            ) : updates?.graviton.restarting ? (
-              <span className="settings-update-avail">
-                Updated and rebuilt — restarting service…
-              </span>
-            ) : updates?.graviton.updateAvailable ? (
-              <span className="settings-update-avail">
-                v{updates.graviton.currentVersion} → v
-                {updates.graviton.latestVersion ?? '?'} available
-                {(updates.graviton.behindCount ?? 0) === 0
-                  ? ' (ready on disk — rebuild & restart to apply)'
-                  : updates.graviton.latestSummary
-                    ? ` · ${updates.graviton.latestSummary}`
-                    : ''}
-                {!updates.graviton.canUpdate && updates.graviton.cannotUpdateReason
-                  ? ` — ${updates.graviton.cannotUpdateReason}`
-                  : ''}
-              </span>
-            ) : updates?.graviton.lastCheckedAt &&
-              updates.graviton.source !== 'git' &&
-              updates.graviton.cannotUpdateReason ? (
-              `v${updates.graviton.currentVersion} · ${updates.graviton.cannotUpdateReason}`
-            ) : updates?.graviton.lastCheckedAt ? (
-              `v${updates.graviton.currentVersion} · Up to date`
-            ) : updates?.graviton.currentVersion ? (
-              `v${updates.graviton.currentVersion}`
-            ) : (
-              'Click Check for updates to check for new releases.'
-            )
-          }
-        >
-          {updates?.graviton.updateAvailable ? (
-            <button
-              type="button"
-              className="btn btn-primary xs"
-              disabled={
-                !updates.graviton.canUpdate ||
-                updates.graviton.updating ||
-                checkingUpdates ||
-                updates.checking
-              }
-              title={updates.graviton.cannotUpdateReason}
-              onClick={() => void handleApplyUpdate('graviton')}
-            >
-              {updates.graviton.updating ? (
-                <RefreshCw size={13} className="spin" />
-              ) : (
-                <Download size={13} />
-              )}
-              <span>
-                {updates.graviton.updating
-                  ? 'Updating…'
-                  : (updates.graviton.behindCount ?? 0) === 0
-                    ? `Apply v${updates.graviton.latestVersion ?? ''}`
-                    : `Update to v${updates.graviton.latestVersion ?? ''}`}
-              </span>
-            </button>
-          ) : (
-            <span
-              className={`badge ${
-                updates?.graviton.lastCheckedAt && !updates?.graviton.error
-                  ? 'badge-ok'
-                  : ''
-              }`}
-            >
-              {updates?.graviton.updating
-                ? 'Updating…'
-                : updates?.graviton.restarting
-                  ? 'Restarting…'
-                  : updates?.graviton.lastCheckedAt && !updates?.graviton.error
-                    ? 'Up to date'
-                    : updates?.graviton.currentVersion
-                      ? `v${updates.graviton.currentVersion}`
-                      : '—'}
-            </span>
-          )}
-        </SettingsRow>
-
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Auto-update Antigravity CLI</div>
-            <div className="settings-row-help">
-              Checks every 6 hours and runs <code>agy update</code> automatically while no sessions are active.
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              aria-label="Auto-update Antigravity CLI"
-              checked={Boolean(updates?.settings.autoUpdateAgy)}
-              disabled={updateSettingsBusy}
-              onChange={(e) =>
-                void handleToggleAutoUpdate({ autoUpdateAgy: e.target.checked })
-              }
-            />
-          </div>
-        </label>
-
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Auto-update Graviton</div>
-            <div className="settings-row-help">
-              Fast-forwards from upstream, rebuilds, and restarts automatically when idle (skipped if working tree has local edits).
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              aria-label="Auto-update Graviton"
-              checked={Boolean(updates?.settings.autoUpdateGraviton)}
-              disabled={updateSettingsBusy}
-              onChange={(e) =>
-                void handleToggleAutoUpdate({ autoUpdateGraviton: e.target.checked })
-              }
-            />
-          </div>
-        </label>
+        {updateRow('graviton', 'Graviton')}
+        {updateRow('agy', 'Antigravity CLI')}
+        <SettingsToggle
+          label="Update Graviton by itself"
+          help="Only while no session is working, and never over local changes to its code."
+          checked={Boolean(updates?.settings.autoUpdateGraviton)}
+          disabled={!updates || busy.has('auto')}
+          onChange={(on) => void run('auto', async () => onUpdatesChange(await api.saveUpdateSettings({ autoUpdateGraviton: on })))}
+        />
+        <SettingsToggle
+          label="Update Antigravity CLI by itself"
+          help="Looks every 6 hours and updates while no session is working."
+          checked={Boolean(updates?.settings.autoUpdateAgy)}
+          disabled={!updates || busy.has('auto')}
+          onChange={(on) => void run('auto', async () => onUpdatesChange(await api.saveUpdateSettings({ autoUpdateAgy: on })))}
+        />
       </SettingsGroup>
 
       <SettingsGroup
-        title="Privacy & telemetry"
-        desc="Optional anonymous daily heartbeat to count active Graviton installations. Zero prompts, code, file paths, or credentials are ever sent."
+        title="The agy program"
+        desc="Antigravity’s command line does the actual work. Graviton gives it a window."
+        action={
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={busy.has('recheck') || busy.has('path')}
+            onClick={() =>
+              void run('recheck', async () => {
+                await onRecheck();
+                return 'Looked again for agy.';
+              })
+            }
+          >
+            {busy.has('recheck') ? 'Looking…' : 'Look again'}
+          </button>
+        }
       >
-        <label className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">Send anonymous usage stats</div>
-            <div className="settings-row-help">
-              {telemetryError ? (
-                <span className="settings-update-err">
-                  Could not load telemetry status: {telemetryError}{' '}
-                  <button
-                    type="button"
-                    className="settings-inline-link"
-                    onClick={onRetryTelemetry}
-                  >
-                    Retry
-                  </button>
-                </span>
-              ) : telemetryLoading && !telemetry ? (
-                'Loading telemetry status…'
-              ) : telemetry?.disabledByEnv ? (
-                <>
-                  Disabled by environment (<code>{telemetry.disabledByEnv}</code>).
-                </>
-              ) : telemetry && !telemetry.endpointConfigured ? (
-                <>
-                  Sends a random install ID, Graviton version, OS, architecture, and Node major version once per day. Collector URL is currently unset (dormant until configured).
-                </>
-              ) : (
-                <>
-                  Sends a random install ID, Graviton version, OS, architecture, and Node major version once per day. Also respects <code>DO_NOT_TRACK=1</code> and <code>GRAVITON_TELEMETRY=0</code>.
-                </>
-              )}
-            </div>
+        {!runtime.agyInstalled && runtime.authHint && (
+          <div className="settings-banner warn" role="alert">
+            {runtime.authHint}
           </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="gc-switch"
-              aria-label="Send anonymous usage stats"
-              checked={Boolean(telemetry && telemetry.enabled && !telemetry.disabledByEnv)}
-              disabled={
-                telemetryBusy ||
-                telemetryLoading ||
-                !telemetry ||
-                Boolean(telemetryError) ||
-                Boolean(telemetry.disabledByEnv)
-              }
-              onChange={(e) => void handleToggleTelemetry(e.target.checked)}
-            />
-          </div>
-        </label>
+        )}
+        <SettingsRow stacked label="Location of agy" help="Leave empty to find it by itself.">
+          <input
+            type="text"
+            className="field-input"
+            placeholder={windows ? 'C:\\Tools\\agy.exe' : '/usr/local/bin/agy'}
+            aria-label="Location of agy"
+            value={agyBin}
+            autoComplete="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            onChange={(e) => onChangeAgyBin(e.target.value)}
+          />
+        </SettingsRow>
+        {profile && (
+          <SettingsRow label="Profile folder" help={<span className="settings-path">{profile}</span>}>
+            <CopyButton value={profile} label="profile folder" />
+          </SettingsRow>
+        )}
+      </SettingsGroup>
 
+      <SettingsGroup title="Commands for the server’s terminal">
+        <SettingsRow label="Install or update agy" help={<code>{installCmd}</code>}>
+          <CopyButton value={installCmd} label="install command" />
+        </SettingsRow>
+        {loginCmd && (
+          <SettingsRow label="Sign in to Gemini Enterprise" help={<code>{loginCmd}</code>}>
+            <CopyButton value={loginCmd} label="sign-in command" />
+          </SettingsRow>
+        )}
+      </SettingsGroup>
+
+      <SettingsGroup title="Privacy">
+        <SettingsToggle
+          label="Send anonymous usage stats"
+          help={telemetryHelp}
+          checked={Boolean(telemetry?.enabled && !telemetry.disabledByEnv)}
+          disabled={!telemetry || telemetryLoading || Boolean(telemetryError || telemetry.disabledByEnv) || busy.has('telemetry')}
+          onChange={(on) => void run('telemetry', async () => onTelemetryChange(await api.saveTelemetrySettings({ enabled: on })))}
+        />
+        {telemetryError && (
+          <p className="settings-note">
+            <button type="button" className="settings-inline-link" onClick={onRetryTelemetry}>
+              Try again
+            </button>
+          </p>
+        )}
         {telemetry?.previewPayload && (
-          <details className="settings-more">
-            <summary>
-              <ChevronRight size={13} className="ci-chev" />
-              <span>Preview exact payload</span>
-            </summary>
-            <pre className="settings-telemetry-pre">
-              <code>{JSON.stringify(telemetry.previewPayload, null, 2)}</code>
-            </pre>
+          <details className="settings-details">
+            <summary>See exactly what is sent</summary>
+            <pre>{JSON.stringify(telemetry.previewPayload, null, 2)}</pre>
           </details>
         )}
       </SettingsGroup>
 
-      <SettingsGroup
-        title="Binary & paths"
-        desc="Override the agy executable path or inspect Graviton's isolated profile directory."
-      >
-        <SettingsRow
-          stacked
-          label="Custom agy binary path"
-          help="Optional. Leave empty to resolve agy from your server PATH."
-        >
-          <input
-            type="text"
-            className="field-input"
-            placeholder="/usr/local/bin/agy"
-            value={agyBin}
-            onChange={(e) => onChangeAgyBin(e.target.value)}
-            aria-label="Custom agy binary path"
-          />
-        </SettingsRow>
-        <SettingsRow stacked label="Resolved executable">
-          <div className="settings-copy-row">
-            <code className="settings-path">{runtime?.agyPath ?? 'Not found on PATH'}</code>
-            {runtime?.agyPath && (
-              <button
-                type="button"
-                className="btn btn-ghost xs"
-                onClick={() => void copyText('agyPath', runtime.agyPath!)}
-              >
-                {copiedId === 'agyPath' ? <Check size={13} /> : <Copy size={13} />}
-                <span>{copiedId === 'agyPath' ? 'Copied' : 'Copy'}</span>
-              </button>
-            )}
-          </div>
-        </SettingsRow>
-        <SettingsRow
-          stacked
-          label="Isolated profile directory"
-          help="Graviton stores agy sign-in state and profile settings here."
-        >
-          <div className="settings-copy-row">
-            <code className="settings-path">{runtime?.profilePath ?? '—'}</code>
-            {runtime?.profilePath && (
-              <button
-                type="button"
-                className="btn btn-ghost xs"
-                onClick={() => void copyText('profilePath', runtime.profilePath!)}
-              >
-                {copiedId === 'profilePath' ? <Check size={13} /> : <Copy size={13} />}
-                <span>{copiedId === 'profilePath' ? 'Copied' : 'Copy'}</span>
-              </button>
-            )}
-          </div>
-        </SettingsRow>
-      </SettingsGroup>
+      <SettingsActionBar dirty={agyBinDirty} busy={busy.has('path')} onDiscard={onDiscardAgyBin} />
 
-      <SettingsGroup
-        title="Setup commands"
-        desc="Run these in a terminal on the Graviton server when installing or signing into Gemini Enterprise."
-      >
-        <div className="settings-row stacked">
-          <div className="settings-cmd">
-            <small>Install or update agy</small>
-            <div className="install-cmd-row">
-              <code>{INSTALL_CMD}</code>
-              <button
-                type="button"
-                className="btn btn-ghost xs"
-                onClick={() => void copyText('install', INSTALL_CMD)}
-              >
-                {copiedId === 'install' ? <Check size={13} /> : <Copy size={13} />}
-                <span>{copiedId === 'install' ? 'Copied' : 'Copy'}</span>
-              </button>
-            </div>
-          </div>
-          <div className="settings-cmd">
-            <small>Server terminal sign-in (Gemini Enterprise)</small>
-            <div className="install-cmd-row">
-              <code>{loginCmd}</code>
-              <button
-                type="button"
-                className="btn btn-ghost xs"
-                onClick={() => void copyText('login', loginCmd)}
-              >
-                {copiedId === 'login' ? <Check size={13} /> : <Copy size={13} />}
-                <span>{copiedId === 'login' ? 'Copied' : 'Copy'}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      </SettingsGroup>
-
-      <SettingsActionBar
-        dirty={agyBinDirty}
-        busy={driverBusy}
-        dirtyLabel="Unsaved binary path"
-        cleanLabel="CLI path saved"
-        saveLabel="Save & re-check"
-        savingLabel="Checking…"
-        submitIcon={<RefreshCw size={14} className={driverBusy ? 'spin' : ''} />}
-        onDiscard={onDiscardAgyBin}
-      />
+      {confirming && (
+        <ConfirmDialog
+          title="Update Graviton now?"
+          message={<p>It downloads the new version, rebuilds and restarts. Anything a session is doing at that moment is interrupted.</p>}
+          confirmLabel="Update"
+          onCancel={() => setConfirming(false)}
+          onConfirm={() => {
+            setConfirming(false);
+            void applyUpdate('graviton');
+          }}
+        />
+      )}
     </form>
   );
 }

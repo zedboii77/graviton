@@ -419,55 +419,17 @@
 }
 
 /* =========================================================
-   Compact Variant (Swarm Worker Inspector above composer)
-   ========================================================= */
-
-.aw-bar.aw-compact {
-  min-height: 34px;
-  margin: 0;
-  padding: 5px 8px 5px 7px;
-  gap: 8px;
-  border-radius: var(--radius-sm);
-  box-shadow: none;
-}
-
-.aw-bar.aw-compact .aw-orb,
-.aw-bar.aw-compact .aw-orb-svg {
-  width: 22px;
-  height: 22px;
-}
-
-.aw-bar.aw-compact .aw-copy-btn {
-  font-size: 12px;
-}
-
-.aw-bar.aw-compact .aw-phase-pill {
-  display: none;
-}
-
-.aw-bar.aw-compact .aw-timer {
-  height: 20px;
-  padding: 0 6px;
-  font-size: 11px;
-}
-
-.swb-insp-working {
-  padding: 6px 12px;
-  flex-shrink: 0;
-}
-
-/* =========================================================
    Compact Density & Responsive Breakpoints
    ========================================================= */
 
-:root[data-density='compact'] .aw-bar:not(.aw-compact) {
+:root[data-density='compact'] .aw-bar {
   min-height: 35px;
   padding: 4px 9px 4px 8px;
   margin-bottom: 5px;
 }
 
-:root[data-density='compact'] .aw-bar:not(.aw-compact) .aw-orb,
-:root[data-density='compact'] .aw-bar:not(.aw-compact) .aw-orb-svg {
+:root[data-density='compact'] .aw-bar .aw-orb,
+:root[data-density='compact'] .aw-bar .aw-orb-svg {
   width: 24px;
   height: 24px;
 }
@@ -476,19 +438,19 @@
   .aw-wrap {
     padding: 0 max(10px, env(safe-area-inset-right)) 0 max(10px, env(safe-area-inset-left));
   }
-  .aw-bar:not(.aw-compact) {
+  .aw-bar {
     min-height: 30px;
     gap: 6px;
     padding: 4px 7px;
     margin-bottom: 4px;
     border-radius: var(--radius-sm);
   }
-  .aw-bar:not(.aw-compact) .aw-orb,
-  .aw-bar:not(.aw-compact) .aw-orb-svg {
+  .aw-bar .aw-orb,
+  .aw-bar .aw-orb-svg {
     width: 20px;
     height: 20px;
   }
-  .aw-bar:not(.aw-compact) .aw-orb-core .model-icon {
+  .aw-bar .aw-orb-core .model-icon {
     transform: scale(0.8);
   }
   .aw-copy-btn {
@@ -519,18 +481,18 @@
 }
 
 @media (max-width: 600px) {
-  .aw-bar:not(.aw-compact) {
+  .aw-bar {
     min-height: 27px;
     gap: 5px;
     padding: 3px 6px;
     margin-bottom: 4px;
   }
-  .aw-bar:not(.aw-compact) .aw-orb,
-  .aw-bar:not(.aw-compact) .aw-orb-svg {
+  .aw-bar .aw-orb,
+  .aw-bar .aw-orb-svg {
     width: 18px;
     height: 18px;
   }
-  .aw-bar:not(.aw-compact) .aw-orb-core .model-icon {
+  .aw-bar .aw-orb-core .model-icon {
     transform: scale(0.74);
   }
   .aw-copy-btn {
