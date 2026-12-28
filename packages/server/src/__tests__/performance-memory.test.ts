@@ -131,6 +131,41 @@ describe('Performance & RAM optimizations', () => {
     }
   });
 
+  it('does not close sessions that are still starting when many start at once', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'graviton-perf-burst-'));
+    const driver = new AcpCliDriver(await writeFakeAgy(tmpDir), {
+      profileDir: path.join(tmpDir, 'profile'),
+      getAuth: () => PERSONAL_AUTH,
+      maxIdleSlots: 2,
+    });
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 8 }, async (_, i) => {
+          let result = '';
+          await driver.sendPrompt(
+            { sessionId: `burst-${i}`, cwd: tmpDir, model: 'gemini-4-hydrogen', effort: 'medium', mode: 'auto' },
+            'go',
+            undefined,
+            {
+              onTextDelta: () => {},
+              onToolUpdate: () => {},
+              onPermissionRequest: async () => ({ optionId: 'allow', kind: 'allow_once' }),
+              onTurnComplete: (res) => {
+                result = res.error ?? res.status;
+              },
+            },
+          );
+          return result;
+        }),
+      );
+      assert.deepEqual(results, Array(8).fill('done'));
+      await waitFor(() => driver.getActiveSlotCount() <= 2);
+    } finally {
+      await driver.dispose();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('caps idle ACP child processes (maxIdleSlots) and reaps idle processes after idleSlotTimeoutMs', async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'graviton-perf-acp-'));
     const profileDir = path.join(tmpDir, 'profile');

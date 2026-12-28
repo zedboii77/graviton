@@ -1060,7 +1060,7 @@ export class AcpCliDriver implements CliDriver {
     const now = Date.now();
     const toClose: Array<[string, AcpSessionSlot]> = [];
     for (const [sessionId, slot] of this.slots) {
-      if (slot.closed || slot.closing || slot.activeTurnPromise) continue;
+      if (slot.closed || slot.closing || this.isSlotBusy(sessionId, slot)) continue;
       if (now - slot.lastActivityAt >= this.idleSlotTimeoutMs) {
         toClose.push([sessionId, slot]);
       }
@@ -1071,18 +1071,31 @@ export class AcpCliDriver implements CliDriver {
     this.stopIdleSweepTimerIfEmpty();
   }
 
+  /** Starting up counts as busy: closing a slot before its first prompt goes out fails the turn. */
+  private isSlotBusy(sessionId: string, slot: AcpSessionSlot): boolean {
+    return (
+      Boolean(slot.activeTurnPromise) ||
+      this.initInFlight.has(sessionId) ||
+      this.promptStartInFlight.has(sessionId)
+    );
+  }
+
   private evictExcessIdleSlots(keepSessionId?: string): void {
     if (this.maxIdleSlots <= 0) return;
     const idleEntries: Array<[string, AcpSessionSlot]> = [];
     for (const [sessionId, slot] of this.slots) {
       if (sessionId === keepSessionId) continue;
-      if (slot.closed || slot.closing || slot.activeTurnPromise) continue;
+      if (slot.closed || slot.closing || this.isSlotBusy(sessionId, slot)) continue;
       idleEntries.push([sessionId, slot]);
     }
     // Keep up to `maxIdleSlots` total idle slots (including `keepSessionId` if it is currently idle).
     const keepSlot = keepSessionId ? this.slots.get(keepSessionId) : undefined;
     const keepCountsAsIdle = Boolean(
-      keepSlot && !keepSlot.closed && !keepSlot.closing && !keepSlot.activeTurnPromise,
+      keepSessionId &&
+        keepSlot &&
+        !keepSlot.closed &&
+        !keepSlot.closing &&
+        !this.isSlotBusy(keepSessionId, keepSlot),
     );
     const allowedOthers = Math.max(0, this.maxIdleSlots - (keepCountsAsIdle ? 1 : 0));
     if (idleEntries.length <= allowedOthers) return;
