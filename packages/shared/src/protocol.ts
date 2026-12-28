@@ -63,6 +63,16 @@ export interface AcpAgentCapabilities {
     additionalDirectories?: unknown;
     [key: string]: unknown;
   };
+  mcpCapabilities?: {
+    http?: boolean;
+    sse?: boolean;
+    [key: string]: unknown;
+  };
+  mcp_capabilities?: {
+    http?: boolean;
+    sse?: boolean;
+    [key: string]: unknown;
+  };
   auth?: {
     logout?: unknown;
     [key: string]: unknown;

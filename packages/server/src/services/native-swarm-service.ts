@@ -763,6 +763,7 @@ export class NativeSwarmService {
   private readonly jsonCache = new Map<string, JsonCacheEntry>();
   private readonly transcriptCache = new Map<string, TranscriptCacheEntry>();
   private readonly watches = new Map<string, WatchEntry>();
+  private cacheEvictTimer?: NodeJS.Timeout;
 
   constructor(options: NativeSwarmServiceOptions) {
     this.options = options;
@@ -1304,6 +1305,10 @@ export class NativeSwarmService {
 
   watchSession(sessionId: string, cliConversationId: string): void {
     if (typeof sessionId !== 'string' || !sessionId || !isConversationId(cliConversationId)) return;
+    if (this.cacheEvictTimer) {
+      clearTimeout(this.cacheEvictTimer);
+      this.cacheEvictTimer = undefined;
+    }
     const existing = this.watches.get(sessionId);
     if (existing && existing.cliConversationId === cliConversationId) {
       // Already watching this conversation: refresh idle timer without destroying active fs.watch or resetting poll budget.
@@ -1311,6 +1316,10 @@ export class NativeSwarmService {
       return;
     }
     this.unwatchSession(sessionId);
+    if (this.cacheEvictTimer) {
+      clearTimeout(this.cacheEvictTimer);
+      this.cacheEvictTimer = undefined;
+    }
     const entry: WatchEntry = { sessionId, cliConversationId };
     this.watches.set(sessionId, entry);
     this.armIdleTimer(entry);
@@ -1327,11 +1336,30 @@ export class NativeSwarmService {
     if (!entry) return;
     this.watches.delete(sessionId);
     this.clearEntry(entry);
+    if (this.watches.size === 0 && !this.cacheEvictTimer) {
+      this.cacheEvictTimer = setTimeout(() => {
+        this.cacheEvictTimer = undefined;
+        if (this.watches.size === 0) {
+          this.boardCache.clear();
+          this.jsonCache.clear();
+          this.transcriptCache.clear();
+        }
+      }, 60_000);
+      this.cacheEvictTimer.unref?.();
+    }
   }
 
   dispose(): void {
+    if (this.cacheEvictTimer) {
+      clearTimeout(this.cacheEvictTimer);
+      this.cacheEvictTimer = undefined;
+    }
     for (const sessionId of [...this.watches.keys()]) {
       this.unwatchSession(sessionId);
+    }
+    if (this.cacheEvictTimer) {
+      clearTimeout(this.cacheEvictTimer);
+      this.cacheEvictTimer = undefined;
     }
     this.watches.clear();
     this.boardCache.clear();

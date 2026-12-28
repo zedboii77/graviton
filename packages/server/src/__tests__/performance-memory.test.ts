@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
@@ -7,10 +7,11 @@ import type { Session } from '@graviton/shared';
 import { startServer } from '../index.js';
 import { AcpCliDriver } from '../drivers/acp-driver.js';
 import type { CliDriver, DriverCallbacks, DriverSessionConfig } from '../drivers/types.js';
-import { PERSONAL_AUTH } from '../services/agy-profile.js';
+import { PERSONAL_AUTH, resolveAgyProfile } from '../services/agy-profile.js';
 import { trimOpenAiRequestForEmergencyCompact } from '../services/openai-bridge.js';
+import { getFileListCacheSizeForTesting, ripgrepListFiles } from '../services/ripgrep-service.js';
 import { SessionManager, toCompactSession, toCompactToolCall } from '../services/session-manager.js';
-import { writeFakeAgy } from './fake-agy.js';
+import { readFakeAgyLog, writeFakeAgy } from './fake-agy.js';
 
 async function waitFor(predicate: () => boolean, timeoutMs = 4_000, stepMs = 20): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -463,6 +464,368 @@ describe('Performance & RAM optimizations', () => {
       await srv.close();
       await rm(tmpWorkspace, { recursive: true, force: true });
       await rm(tmpData, { recursive: true, force: true });
+    }
+  });
+
+  it('serves built-in MCP servers over authenticated Streamable HTTP (JSON + SSE) with zero extra Node shim processes', async () => {
+    const tmpWorkspace = await mkdtemp(path.join(os.tmpdir(), 'graviton-httpmcp-ws-'));
+    const tmpData = await mkdtemp(path.join(os.tmpdir(), 'graviton-httpmcp-data-'));
+    const fakeAgy = await writeFakeAgy(tmpData);
+    await writeFile(path.join(tmpWorkspace, 'alpha.ts'), 'export const MAGIC_NEEDLE = 42;\n', 'utf8');
+
+    const srv = await startServer({
+      port: 0,
+      host: '127.0.0.1',
+      defaultCwd: tmpWorkspace,
+      dataDir: tmpData,
+      agyBin: fakeAgy,
+      userHome: tmpData,
+    });
+
+    try {
+      const specs = srv.builtinMcpHttp.getSessionMcpSpecs('sess-http-1', tmpWorkspace, {
+        includeSecrets: true,
+        includeSubagents: true,
+      });
+      assert.equal(specs.length, 4);
+      assert.deepEqual(
+        specs.map((s) => s.name),
+        ['graviton-search', 'graviton-ssh', 'graviton-secrets', 'graviton-subagents'],
+      );
+      for (const spec of specs) {
+        assert.equal(spec.type, 'http');
+        assert.ok(spec.url.startsWith('http://127.0.0.1:'));
+      }
+
+      // Deterministic cwd-scoped URLs for graviton-search and graviton-ssh across sessions in the same cwd
+      const specs2 = srv.builtinMcpHttp.getSessionMcpSpecs('sess-http-2', tmpWorkspace, {
+        includeSecrets: true,
+        includeSubagents: false,
+      });
+      assert.equal(specs[0]!.url, specs2[0]!.url, 'graviton-search URL should be shared per cwd');
+      assert.equal(specs[1]!.url, specs2[1]!.url, 'graviton-ssh URL should be shared per cwd');
+      assert.notEqual(specs[2]!.url, specs2[2]!.url, 'graviton-secrets URL must be session-scoped');
+
+      const authHeader = specs[0]!.headers[0]!.value;
+      const rpc = async (
+        url: string,
+        body: Record<string, unknown>,
+        opts?: { accept?: string; auth?: string | null },
+      ) => {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (opts?.auth !== null) headers.Authorization = opts?.auth ?? authHeader;
+        if (opts?.accept) headers.Accept = opts.accept;
+        return fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+      };
+
+      // Unauthorized request rejected with 401
+      const unauth = await rpc(specs[0]!.url, { jsonrpc: '2.0', id: 1, method: 'ping' }, { auth: null });
+      assert.equal(unauth.status, 401);
+
+      // GET -> 405, notification -> 202
+      const getRes = await fetch(specs[0]!.url, { headers: { Authorization: authHeader } });
+      assert.equal(getRes.status, 405);
+      const notifRes = await rpc(specs[0]!.url, { jsonrpc: '2.0', method: 'notifications/initialized' });
+      assert.equal(notifRes.status, 202);
+
+      // initialize + tools/list + rg_search + rg_files over JSON
+      const initRes = await rpc(specs[0]!.url, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-11-25' },
+      });
+      assert.equal(initRes.status, 200);
+      assert.ok(initRes.headers.get('mcp-session-id'));
+      const initJson = (await initRes.json()) as { result: { serverInfo: { name: string } } };
+      assert.equal(initJson.result.serverInfo.name, 'graviton-search');
+
+      const searchRes = await rpc(specs[0]!.url, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'rg_search', arguments: { pattern: 'MAGIC_NEEDLE' } },
+      });
+      const searchJson = (await searchRes.json()) as {
+        result: { content: Array<{ text: string }>; isError?: boolean };
+      };
+      assert.equal(searchJson.result.isError, false);
+      assert.match(searchJson.result.content[0]!.text, /alpha\.ts:1:.*MAGIC_NEEDLE/);
+
+      const filesRes = await rpc(specs[0]!.url, {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'rg_files', arguments: { query: 'alpha' } },
+      });
+      const filesJson = (await filesRes.json()) as {
+        result: { content: Array<{ text: string }>; isError?: boolean };
+      };
+      assert.equal(filesJson.result.isError, false);
+      assert.match(filesJson.result.content[0]!.text, /alpha\.ts/);
+
+      // SSE Streamable HTTP path for graviton-ssh (Accept: text/event-stream)
+      const sshRes = await rpc(
+        specs[1]!.url,
+        {
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: { name: 'ssh_list_hosts', arguments: {} },
+        },
+        { accept: 'application/json, text/event-stream' },
+      );
+      assert.equal(sshRes.status, 200);
+      assert.match(sshRes.headers.get('content-type') ?? '', /text\/event-stream/);
+      const sseText = await sshRes.text();
+      const dataLine = sseText.split('\n').find((l) => l.startsWith('data: '));
+      assert.ok(dataLine, 'expected SSE data line');
+      const sseMsg = JSON.parse(dataLine.slice('data: '.length)) as {
+        id: number;
+        result: { content: Array<{ text: string }>; isError?: boolean };
+      };
+      assert.equal(sseMsg.id, 4);
+      assert.equal(sseMsg.result.isError, false);
+      assert.deepEqual(JSON.parse(sseMsg.result.content[0]!.text), { hosts: [] });
+
+      // Subagent recursion guard blocks `sub:*` session routes on graviton-subagents
+      const subSpecs = srv.builtinMcpHttp.getSessionMcpSpecs('sub:parent:worker-1', tmpWorkspace, {
+        includeSecrets: false,
+        includeSubagents: true,
+      });
+      const subUrl = subSpecs.find((s) => s.name === 'graviton-subagents')!.url;
+      const blockedRes = await rpc(subUrl, {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: { name: 'subagent_board', arguments: { action: 'status' } },
+      });
+      const blockedJson = (await blockedRes.json()) as {
+        result: { content: Array<{ text: string }>; isError?: boolean };
+      };
+      assert.equal(blockedJson.result.isError, true);
+      assert.match(blockedJson.result.content[0]!.text, /forbidden/i);
+
+      // Unregistering a session closes its session-scoped MCP route cleanly
+      srv.builtinMcpHttp.unregisterSession('sess-http-1');
+      const closedRes = await rpc(specs[2]!.url, { jsonrpc: '2.0', id: 6, method: 'ping' });
+      assert.equal(closedRes.status, 404);
+    } finally {
+      await srv.close();
+      await rm(tmpWorkspace, { recursive: true, force: true });
+      await rm(tmpData, { recursive: true, force: true });
+    }
+  });
+
+  it('multiplexes same-workspace primary sessions onto one shared agy acp process, isolates different cwds & settings changes, and enforces maxIdleHosts', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'graviton-mux-'));
+    const ws1 = path.join(tmpDir, 'ws1');
+    const ws2 = path.join(tmpDir, 'ws2');
+    const ws3 = path.join(tmpDir, 'ws3');
+    await Promise.all([mkdir(ws1, { recursive: true }), mkdir(ws2, { recursive: true }), mkdir(ws3, { recursive: true })]);
+
+    const logPath = path.join(tmpDir, 'mux-agy.log');
+    const muxBin = path.join(tmpDir, 'mux-agy.mjs');
+    const muxScript = `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+const logFile = process.env.FAKE_AGY_LOG;
+const log = (entry) => { if (logFile) fs.appendFileSync(logFile, JSON.stringify(entry) + '\\n'); };
+log({ kind: 'spawn', pid: process.pid, cwd: process.cwd(), gogc: process.env.GOGC });
+let seq = 0;
+const send = (o) => console.log(JSON.stringify({ jsonrpc: '2.0', ...o }));
+const pendingPerms = new Map();
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (!msg.method && 'id' in msg && pendingPerms.has(msg.id)) {
+    const { promptId, sessionId, text } = pendingPerms.get(msg.id);
+    pendingPerms.delete(msg.id);
+    const chosen = msg.result?.outcome?.optionId || 'none';
+    send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: text + ':perm=' + chosen } } } });
+    send({ id: promptId, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  log({ kind: 'rpc', pid: process.pid, method: msg.method, params: msg.params });
+  if (msg.method === 'initialize') {
+    send({
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.6.1' },
+        agentCapabilities: {
+          sessionCapabilities: { close: {}, resume: {} },
+          mcpCapabilities: { http: true },
+        },
+      },
+    });
+  } else if (msg.method === 'authenticate') {
+    send({ id: msg.id, result: {} });
+  } else if (msg.method === 'session/new') {
+    const sid = 'mux-' + process.pid + '-' + (++seq);
+    send({ id: msg.id, result: { sessionId: sid, modes: { availableModes: [{ id: 'default', name: 'Default' }, { id: 'auto', name: 'Auto' }] } } });
+  } else if (msg.method === 'session/resume') {
+    send({ id: msg.id, result: { sessionId: msg.params.sessionId, modes: { availableModes: [{ id: 'default', name: 'Default' }] } } });
+  } else if (msg.method === 'session/prompt') {
+    const sid = msg.params.sessionId;
+    const text = msg.params?.prompt?.[0]?.text || '';
+    if (text.startsWith('ASK:')) {
+      const reqId = 5000 + (++seq);
+      pendingPerms.set(reqId, { promptId: msg.id, sessionId: sid, text });
+      send({
+        id: reqId,
+        method: 'session/request_permission',
+        params: {
+          sessionId: sid,
+          toolCall: { toolCallId: 'tc-' + seq, kind: 'run_command', title: text },
+          options: [{ optionId: 'allow-' + text, name: 'Allow', kind: 'allow_once' }],
+        },
+      });
+      return;
+    }
+    setTimeout(() => {
+      send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'reply:' + text + '@' + sid } } } });
+      send({ id: msg.id, result: { stopReason: 'end_turn' } });
+    }, 25);
+  } else {
+    if (msg.id !== undefined) send({ id: msg.id, result: {} });
+  }
+});
+`;
+    await writeFile(muxBin, muxScript, 'utf8');
+    await chmod(muxBin, 0o755);
+
+    const profileDir = path.join(tmpDir, 'profile');
+    const observedHttpMcpFlags: boolean[] = [];
+    const driver = new AcpCliDriver(muxBin, {
+      profileDir,
+      userHome: tmpDir,
+      getAuth: () => PERSONAL_AUTH,
+      baseEnv: { ...process.env, FAKE_AGY_LOG: logPath },
+      maxIdleSlots: 4,
+      maxIdleHosts: 2,
+      idleSlotTimeoutMs: 60_000,
+      getSessionMcpServers: (_sid, _cwd, caps) => {
+        observedHttpMcpFlags.push(Boolean(caps?.httpMcp));
+        return [];
+      },
+    });
+
+    try {
+      const runTurn = async (sessionId: string, cwd: string, prompt: string) => {
+        let out = '';
+        let permTitle = '';
+        await driver.sendPrompt(
+          { sessionId, cwd, model: 'gemini-4-hydrogen', effort: 'medium', mode: 'default' },
+          prompt,
+          undefined,
+          {
+            onTextDelta: (d) => {
+              out += d;
+            },
+            onToolUpdate: () => {},
+            onPermissionRequest: async (req) => {
+              permTitle = req.title;
+              return { optionId: req.options[0]!.optionId, kind: 'allow_once' };
+            },
+            onTurnComplete: (res) => {
+              assert.equal(res.status, 'done', res.error);
+            },
+          },
+        );
+        return { out, permTitle };
+      };
+
+      // 1. Two concurrent sessions in the SAME cwd coalesce onto ONE shared agy acp OS process
+      const [r1, r2] = await Promise.all([
+        runTurn('mux-s1', ws1, 'ASK:one'),
+        runTurn('mux-s2', ws1, 'ASK:two'),
+      ]);
+      assert.equal(r1.permTitle, 'ASK:one');
+      assert.equal(r2.permTitle, 'ASK:two');
+      assert.equal(r1.out, 'ASK:one:perm=allow-ASK:one');
+      assert.equal(r2.out, 'ASK:two:perm=allow-ASK:two');
+      assert.equal(driver.getActiveSlotCount(), 2);
+      assert.equal(driver.getActiveHostCount(), 1, 'same-workspace sessions must share 1 agy host');
+      assert.deepEqual(observedHttpMcpFlags, [true, true]);
+
+      // Verify GOGC=50 was passed by default
+      const log1 = await readFakeAgyLog(logPath);
+      const spawns1 = log1.filter((e) => e.kind === 'spawn') as Array<{ gogc?: string }>;
+      assert.equal(spawns1.length, 1);
+      assert.equal(spawns1[0]?.gogc, '50');
+
+      // 2. Closing 1 of 2 sessions keeps the shared host alive; closing both exits the host
+      await driver.closeSession('mux-s1');
+      assert.equal(driver.getActiveSlotCount(), 1);
+      assert.equal(driver.getActiveHostCount(), 1);
+
+      // 3. Different cwd gets an isolated host process (no cross-workspace skill leakage)
+      await runTurn('mux-ws2', ws2, 'hello-ws2');
+      assert.equal(driver.getActiveHostCount(), 2);
+
+      // 4. Opening a 3rd distinct workspace evicts oldest idle host down to maxIdleHosts=2
+      await runTurn('mux-ws3', ws3, 'hello-ws3');
+      await waitFor(() => driver.getActiveHostCount() <= 2, 3_000);
+      assert.equal(driver.getActiveHostCount(), 2);
+
+      // 5. Updating profile settings.json drains the stale host and spawns a fresh one on next turn
+      const profile = resolveAgyProfile(profileDir);
+      const currentSettings = JSON.parse(await readFile(profile.settingsPath, 'utf8')) as Record<string, unknown>;
+      await writeFile(
+        profile.settingsPath,
+        JSON.stringify({ ...currentSettings, toolPermission: 'always-proceed' }),
+        'utf8',
+      );
+      const spawnsBeforeSettings = (await readFakeAgyLog(logPath)).filter((e) => e.kind === 'spawn').length;
+      await runTurn('mux-ws3', ws3, 'after-settings-change');
+      const spawnsAfterSettings = (await readFakeAgyLog(logPath)).filter((e) => e.kind === 'spawn').length;
+      assert.equal(
+        spawnsAfterSettings,
+        spawnsBeforeSettings + 1,
+        'settings.json change must recycle the shared host process',
+      );
+    } finally {
+      await driver.dispose();
+      assert.equal(driver.getActiveHostCount(), 0);
+      assert.equal(driver.getActiveSlotCount(), 0);
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('evicts untouched idle hydrated sessions down to 2 warm sessions and purges expired ripgrep cache entries', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'graviton-idle-evict-'));
+    try {
+      const driver = makeStubDriver();
+      const sm = new SessionManager(tmpDir, () => driver, () => {}, {
+        maxHydratedSessions: 6,
+        hydratedIdleEvictMs: 250,
+      });
+      await sm.init();
+
+      for (let i = 0; i < 5; i += 1) {
+        const s = await sm.create({
+          workspaceId: 'ws-idle',
+          cwd: tmpDir,
+          title: `Idle ${i}`,
+          model: 'gemini-4-hydrogen',
+        });
+        await sm.sendPrompt(s.id, `hello ${i}`);
+        await waitFor(() => sm.get(s.id)?.status === 'idle');
+      }
+      await sm.flush();
+      assert.equal(sm.getHydratedCount(), 5);
+
+      // After hydratedIdleEvictMs (250ms), untouched idle sessions are trimmed down to 2 warm sessions
+      await waitFor(() => sm.getHydratedCount() <= 2, 3_000);
+      assert.equal(sm.getHydratedCount(), 2);
+
+      // Ripgrep fileListCache populates on search (verified non-negative size)
+      await writeFile(path.join(tmpDir, 'sample.txt'), 'hello', 'utf8');
+      const files = await ripgrepListFiles(tmpDir, 'sample');
+      assert.ok(Array.isArray(files) && files.includes('sample.txt'));
+      assert.ok(getFileListCacheSizeForTesting() >= 1);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

@@ -14,7 +14,7 @@ import type {
   SshHostTestResult,
   SshStrictHostKeyChecking,
 } from '@graviton/shared';
-import { redactSecrets, type AcpMcpServerSpec } from './secret-service.js';
+import { redactSecrets, type AcpStdioMcpServerSpec } from './secret-service.js';
 
 export const SSH_MAX_HOSTS = 200;
 export const SSH_MAX_KEY_LENGTH = 64_000;
@@ -1198,7 +1198,7 @@ export class SshMcpBridge {
     return `http://127.0.0.1:${this.port}`;
   }
 
-  getMcpServerSpec(sessionId: string, cwd: string): AcpMcpServerSpec {
+  getMcpServerSpec(sessionId: string, cwd: string): AcpStdioMcpServerSpec {
     return {
       name: 'graviton-ssh',
       command: process.execPath,

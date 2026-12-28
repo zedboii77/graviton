@@ -205,6 +205,10 @@ export function buildAgySpawnEnv(
   // agy's troubleshooting docs specify "true"; the interactive CLI keeps self-updating with "1".
   env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
   env.PYTHONUNBUFFERED = '1';
+  // Keep agy's Go heap overhead near 1.5x live objects instead of 2x unless explicitly configured.
+  if (baseEnv.GOGC === undefined) {
+    env.GOGC = '50';
+  }
   return env;
 }
 

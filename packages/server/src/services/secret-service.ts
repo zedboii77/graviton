@@ -1035,12 +1035,21 @@ export class SecretService {
   }
 }
 
-export interface AcpMcpServerSpec {
+export interface AcpStdioMcpServerSpec {
   name: string;
   command: string;
   args: string[];
   env: Array<{ name: string; value: string }>;
 }
+
+export interface AcpHttpMcpServerSpec {
+  type: 'http';
+  name: string;
+  url: string;
+  headers: Array<{ name: string; value: string }>;
+}
+
+export type AcpMcpServerSpec = AcpStdioMcpServerSpec | AcpHttpMcpServerSpec;
 
 /**
  * Loopback-only HTTP bridge authenticating the spawned `secret-mcp-shim.mjs`
@@ -1083,7 +1092,7 @@ export class SecretMcpBridge {
     return `http://127.0.0.1:${this.port}`;
   }
 
-  getMcpServerSpec(sessionId: string, cwd: string): AcpMcpServerSpec {
+  getMcpServerSpec(sessionId: string, cwd: string): AcpStdioMcpServerSpec {
     return {
       name: 'graviton-secrets',
       command: process.execPath,

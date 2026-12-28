@@ -109,7 +109,10 @@ interface SessionStatsSnapshot {
 
 const SAVE_DEBOUNCE_MS = 500;
 const MID_TURN_SAVE_DEBOUNCE_MS = 1_500;
-const DEFAULT_MAX_HYDRATED_SESSIONS = 16;
+const DEFAULT_MAX_HYDRATED_SESSIONS = 6;
+const DEFAULT_HYDRATED_IDLE_EVICT_MS = 5 * 60 * 1_000;
+const MIN_WARM_HYDRATED_SESSIONS = 2;
+const HYDRATED_SWEEP_INTERVAL_MS = 60_000;
 const DELTA_BATCH_MS = 24;
 /**
  * Minimum gap between live usage ticks for one session. Context/usage updates arrive per streamed
@@ -477,8 +480,10 @@ export interface SessionManagerOptions {
   onModelContextWindow?: (modelId: string, contextWindow: number) => void;
   onTurnCanceled?: (sessionId: string) => Promise<void> | void;
   onSessionDeleted?: (sessionId: string) => Promise<void> | void;
-  /** Maximum number of idle full Session transcripts retained in RAM simultaneously (default: 16). */
+  /** Maximum number of idle full Session transcripts retained in RAM simultaneously (default: 6). */
   maxHydratedSessions?: number;
+  /** Idle TTL (ms) after which untouched hydrated sessions beyond 2 warm sessions are evicted (0 disables). */
+  hydratedIdleEvictMs?: number;
 }
 
 export class SessionManager {
@@ -518,6 +523,9 @@ export class SessionManager {
   private readonly indexPath: string;
   private readonly statsIndexPath: string;
   private readonly maxHydratedSessions: number;
+  private readonly hydratedIdleEvictMs: number;
+  private readonly hydratedAccessAt = new Map<string, number>();
+  private hydratedSweepTimer?: NodeJS.Timeout;
   private indexDirty = false;
   private statsIndexDirty = false;
   private deletedStatsDirty = false;
@@ -541,6 +549,10 @@ export class SessionManager {
       options?.maxHydratedSessions !== undefined
         ? Math.max(1, options.maxHydratedSessions)
         : DEFAULT_MAX_HYDRATED_SESSIONS;
+    this.hydratedIdleEvictMs =
+      options?.hydratedIdleEvictMs !== undefined
+        ? Math.max(0, options.hydratedIdleEvictMs)
+        : DEFAULT_HYDRATED_IDLE_EVICT_MS;
   }
 
   getHydratedCount(): number {
@@ -577,6 +589,51 @@ export class SessionManager {
   private touchHydratedSession(session: Session): void {
     this.sessions.delete(session.id);
     this.sessions.set(session.id, session);
+    this.hydratedAccessAt.set(session.id, Date.now());
+    this.ensureHydratedSweepTimer();
+  }
+
+  private ensureHydratedSweepTimer(): void {
+    const minWarm = Math.min(MIN_WARM_HYDRATED_SESSIONS, this.maxHydratedSessions);
+    if (this.hydratedIdleEvictMs <= 0 || this.hydratedSweepTimer || this.sessions.size <= minWarm) {
+      return;
+    }
+    const intervalMs = Math.max(
+      100,
+      Math.min(HYDRATED_SWEEP_INTERVAL_MS, Math.floor(this.hydratedIdleEvictMs / 2) || 100),
+    );
+    this.hydratedSweepTimer = setInterval(() => {
+      this.sweepIdleHydratedSessions();
+    }, intervalMs);
+    this.hydratedSweepTimer.unref?.();
+  }
+
+  private stopHydratedSweepTimerIfLean(): void {
+    const minWarm = Math.min(MIN_WARM_HYDRATED_SESSIONS, this.maxHydratedSessions);
+    if (this.sessions.size <= minWarm && this.hydratedSweepTimer) {
+      clearInterval(this.hydratedSweepTimer);
+      this.hydratedSweepTimer = undefined;
+    }
+  }
+
+  private sweepIdleHydratedSessions(): void {
+    if (this.hydratedIdleEvictMs <= 0) return;
+    const minWarm = Math.min(MIN_WARM_HYDRATED_SESSIONS, this.maxHydratedSessions);
+    if (this.sessions.size <= minWarm) {
+      this.stopHydratedSweepTimerIfLean();
+      return;
+    }
+    const now = Date.now();
+    for (const [id, session] of this.sessions) {
+      if (this.sessions.size <= minWarm) break;
+      if (this.isSessionPinnedInMemory(id, session)) continue;
+      const lastAt = this.hydratedAccessAt.get(id) ?? 0;
+      if (now - lastAt >= this.hydratedIdleEvictMs) {
+        this.sessions.delete(id);
+        this.hydratedAccessAt.delete(id);
+      }
+    }
+    this.stopHydratedSweepTimerIfLean();
   }
 
   private isSessionPinnedInMemory(id: string, s: Session): boolean {
@@ -589,13 +646,18 @@ export class SessionManager {
   }
 
   private evictColdSessions(keepSessionId?: string): void {
-    if (this.sessions.size <= this.maxHydratedSessions) return;
+    if (this.sessions.size <= this.maxHydratedSessions) {
+      this.stopHydratedSweepTimerIfLean();
+      return;
+    }
     for (const [id, session] of this.sessions) {
       if (this.sessions.size <= this.maxHydratedSessions) break;
       if (id === keepSessionId) continue;
       if (this.isSessionPinnedInMemory(id, session)) continue;
       this.sessions.delete(id);
+      this.hydratedAccessAt.delete(id);
     }
+    this.stopHydratedSweepTimerIfLean();
   }
 
   private readColdSessionSync(sessionId: string, rawPreFilterLower?: string): Session | undefined {
@@ -1795,6 +1857,8 @@ export class SessionManager {
     }
 
     this.sessions.delete(sessionId);
+    this.hydratedAccessAt.delete(sessionId);
+    this.stopHydratedSweepTimerIfLean();
     this.summaries.delete(sessionId);
     this.statsSnapshots.delete(sessionId);
     this.compactionStateBySession.delete(sessionId);

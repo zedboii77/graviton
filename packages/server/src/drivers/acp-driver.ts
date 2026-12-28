@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
@@ -45,7 +46,9 @@ import {
   resolveAgyWireAuthMethod,
   writeProfileSettings,
   type AgyAuthConfig,
+  type AgyProfile,
 } from '../services/agy-profile.js';
+import type { AcpMcpServerSpec } from '../services/secret-service.js';
 import {
   parseAcpModels,
   resolveAcpModelSelection,
@@ -69,11 +72,13 @@ const CANCEL_SETTLE_TIMEOUT_MS = 2_000;
 const STEER_ACK_WINDOW_MS = 250;
 const LOGOUT_RPC_TIMEOUT_MS = 5_000;
 const FORK_RPC_TIMEOUT_MS = 10_000;
-const DEFAULT_IDLE_SLOT_TIMEOUT_MS = 10 * 60 * 1_000;
+const DEFAULT_IDLE_SLOT_TIMEOUT_MS = 5 * 60 * 1_000;
 const DEFAULT_MAX_IDLE_SLOTS = 4;
-const IDLE_SWEEP_INTERVAL_MS = 60_000;
+const DEFAULT_MAX_IDLE_HOSTS = 2;
+const IDLE_SWEEP_INTERVAL_MS = 30_000;
 const PROCESS_TERM_WAIT_MS = 500;
 const PROCESS_KILL_ESCALATION_MS = 1_200;
+const ACP_SESSION_ID_COLLISION = 'ACP_SESSION_ID_COLLISION';
 
 function pickSessionHooks(
   callbacks: DriverCallbacks,
@@ -168,18 +173,41 @@ function isPermissionWaitSteerError(err: unknown): boolean {
   );
 }
 
-interface AcpSessionSlot {
+interface AcpHostProcess {
+  id: number;
+  hostKey: string;
+  settingsFingerprint: string;
+  shared: boolean;
   proc: ChildProcessWithoutNullStreams;
-  rl?: readline.Interface;
+  rl: readline.Interface;
+  initResult?: AcpInitializeResult;
+  authResult?: Record<string, unknown>;
+  usesOpenAiBridge: boolean;
+  nextId: number;
+  pending: Map<number | string, PendingRpc>;
+  slotsBySessionId: Map<string, AcpSessionSlot>;
+  slotsByAcpId: Map<string, AcpSessionSlot>;
+  /** Number of sessions currently attaching to this host (`session/new`/`resume`/`load`). */
+  openingCount: number;
+  /** True when settings changed so no new sessions should attach to this host. */
+  draining: boolean;
+  initialized: boolean;
+  closing: boolean;
+  closed: boolean;
+  signInRequired?: boolean;
+}
+
+interface AcpSessionSlot {
+  sessionId: string;
+  host: AcpHostProcess;
   acpSessionId?: string;
   initResult?: AcpInitializeResult;
   cwd: string;
+  additionalDirsKey: string;
   mode: ExecutionMode;
   usesOpenAiBridge: boolean;
   currentModel?: string;
   currentEffort?: ReasoningEffort;
-  nextId: number;
-  pending: Map<number | string, PendingRpc>;
   activeCallbacks?: DriverCallbacks;
   activeRun?: AcpActiveTurnRun;
   sessionHooks?: Pick<
@@ -198,7 +226,6 @@ interface AcpSessionSlot {
   createdFreshSession?: boolean;
   initialized: boolean;
   closed: boolean;
-  signInRequired?: boolean;
   lastActivityAt: number;
 }
 
@@ -224,20 +251,20 @@ export interface AcpDriverOptions {
   onSessionTarget?: (sessionId: string, target: { model: string; effort?: ReasoningEffort }) => void;
   /** Called when a session slot is closed so bridge routing metadata can be cleaned up. */
   onSessionClosed?: (sessionId: string) => void;
-  /** Optional stdio MCP servers attached to each ACP session (e.g. built-in secret ask tool). */
+  /** Optional MCP servers (HTTP or stdio) attached to each ACP session. */
   getSessionMcpServers?: (
     sessionId: string,
     cwd: string,
-  ) => Array<{
-    name: string;
-    command: string;
-    args: string[];
-    env: Array<{ name: string; value: string }>;
-  }>;
+    caps?: { httpMcp?: boolean },
+  ) => AcpMcpServerSpec[];
   /** Idle timeout (ms) after which inactive ACP slots are closed to reclaim RAM (0 disables). */
   idleSlotTimeoutMs?: number;
   /** Maximum number of warm idle ACP slots kept alive simultaneously (default: 4; <= 0 disables cap). */
   maxIdleSlots?: number;
+  /** Maximum number of warm idle `agy acp` OS processes kept alive simultaneously (default: 2; <= 0 disables cap). */
+  maxIdleHosts?: number;
+  /** Multiplex compatible same-workspace primary sessions onto one shared `agy acp` process (default: true). */
+  shareHostProcesses?: boolean;
 }
 
 export function mapAntigravitySessionMode(
@@ -300,6 +327,47 @@ export function extractAcpCapabilitiesSummary(
       ? { autoReview: hasAcpCapability(agyMeta.autoReview) }
       : {}),
   };
+}
+
+/** `initialize` advertises `mcpCapabilities.http === true` when `agy` supports Streamable HTTP MCP servers. */
+export function agySupportsHttpMcp(init: AcpInitializeResult | undefined): boolean {
+  const caps = init?.agentCapabilities;
+  return caps?.mcpCapabilities?.http === true || caps?.mcp_capabilities?.http === true;
+}
+
+/**
+ * Multi-session multiplexing inside one shared `agy acp` process requires both native
+ * `session/close` (to free individual sessions cleanly) and HTTP MCP support (agy 1.6+).
+ */
+export function agySupportsSessionMultiplexing(init: AcpInitializeResult | undefined): boolean {
+  const caps = init?.agentCapabilities;
+  return hasAcpCapability(caps?.sessionCapabilities?.close) && agySupportsHttpMcp(init);
+}
+
+function canonicalAdditionalDirsKey(dirs?: string[]): string {
+  if (!Array.isArray(dirs) || dirs.length === 0) return '';
+  return [...new Set(dirs.map((d) => path.resolve(d)))].sort().join('\0');
+}
+
+function computeHostKey(
+  profileDir: string,
+  auth: AgyAuthConfig,
+  cwd: string,
+  additionalDirsKey: string,
+): string {
+  const authHash = createHash('sha256')
+    .update(JSON.stringify([auth.authMethod, auth.gcpProject, auth.gcpLocation, auth.apiKey]))
+    .digest('hex')
+    .slice(0, 16);
+  return `${path.resolve(profileDir)}\0${authHash}\0${path.resolve(cwd)}\0${additionalDirsKey}`;
+}
+
+async function computeProfileSettingsFingerprint(profile: AgyProfile): Promise<string> {
+  const [settingsRaw, mcpRaw] = await Promise.all([
+    readFile(profile.settingsPath, 'utf8').catch(() => ''),
+    readFile(profile.mcpConfigPath, 'utf8').catch(() => ''),
+  ]);
+  return createHash('sha256').update(settingsRaw).update('\0').update(mcpRaw).digest('hex').slice(0, 24);
 }
 
 /** `initialize` advertises `_meta.antigravity.systemPrompt.append === true` when session setup accepts a prompt extension. */
@@ -1017,31 +1085,54 @@ function extractTextFromAcpContent(content: unknown): string {
  */
 export class AcpCliDriver implements CliDriver {
   private readonly slots = new Map<string, AcpSessionSlot>();
+  private readonly hosts = new Set<AcpHostProcess>();
   private readonly initInFlight = new Map<string, Promise<AcpSessionSlot>>();
+  private readonly hostInitInFlight = new Map<string, Promise<AcpHostProcess>>();
   private readonly promptStartInFlight = new Map<string, Promise<void>>();
   private readonly idleSlotTimeoutMs: number;
   private readonly maxIdleSlots: number;
+  private readonly maxIdleHosts: number;
+  private readonly shareHostProcesses: boolean;
+  private nextHostId = 1;
+  private multiplexingSupported?: boolean;
   private idleSweepTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly agyBin: string,
     private readonly options: AcpDriverOptions,
   ) {
+    const envTimeout = Number(process.env.GRAVITON_IDLE_SLOT_TIMEOUT_MS);
+    const defaultTimeout =
+      Number.isFinite(envTimeout) && envTimeout >= 0 ? envTimeout : DEFAULT_IDLE_SLOT_TIMEOUT_MS;
     this.idleSlotTimeoutMs =
       options.idleSlotTimeoutMs !== undefined
         ? Math.max(0, options.idleSlotTimeoutMs)
-        : DEFAULT_IDLE_SLOT_TIMEOUT_MS;
+        : defaultTimeout;
     this.maxIdleSlots =
       options.maxIdleSlots !== undefined ? options.maxIdleSlots : DEFAULT_MAX_IDLE_SLOTS;
+    this.maxIdleHosts =
+      options.maxIdleHosts !== undefined
+        ? options.maxIdleHosts
+        : this.maxIdleSlots <= 0
+          ? 0
+          : DEFAULT_MAX_IDLE_HOSTS;
+    this.shareHostProcesses = options.shareHostProcesses !== false;
   }
 
   getActiveSlotCount(): number {
     return this.slots.size;
   }
 
+  getActiveHostCount(): number {
+    return this.hosts.size;
+  }
+
   private ensureIdleSweepTimer(): void {
     if (this.idleSlotTimeoutMs <= 0 || this.idleSweepTimer) return;
-    const intervalMs = Math.max(100, Math.min(IDLE_SWEEP_INTERVAL_MS, Math.floor(this.idleSlotTimeoutMs / 2) || 100));
+    const intervalMs = Math.max(
+      100,
+      Math.min(IDLE_SWEEP_INTERVAL_MS, Math.floor(this.idleSlotTimeoutMs / 2) || 100),
+    );
     this.idleSweepTimer = setInterval(() => {
       void this.sweepIdleSlots();
     }, intervalMs);
@@ -1049,7 +1140,7 @@ export class AcpCliDriver implements CliDriver {
   }
 
   private stopIdleSweepTimerIfEmpty(): void {
-    if (this.slots.size === 0 && this.idleSweepTimer) {
+    if (this.slots.size === 0 && this.hosts.size === 0 && this.idleSweepTimer) {
       clearInterval(this.idleSweepTimer);
       this.idleSweepTimer = undefined;
     }
@@ -1068,6 +1159,18 @@ export class AcpCliDriver implements CliDriver {
     if (toClose.length > 0) {
       await Promise.all(toClose.map(([id, slot]) => this.closeSlot(id, slot)));
     }
+    // Also clean up any stray empty hosts whose sessions all closed
+    for (const host of [...this.hosts]) {
+      if (
+        host.initialized &&
+        !host.closed &&
+        !host.closing &&
+        host.slotsBySessionId.size === 0 &&
+        host.openingCount === 0
+      ) {
+        void this.terminateHost(host);
+      }
+    }
     this.stopIdleSweepTimerIfEmpty();
   }
 
@@ -1080,30 +1183,83 @@ export class AcpCliDriver implements CliDriver {
     );
   }
 
-  private evictExcessIdleSlots(keepSessionId?: string): void {
-    if (this.maxIdleSlots <= 0) return;
-    const idleEntries: Array<[string, AcpSessionSlot]> = [];
-    for (const [sessionId, slot] of this.slots) {
-      if (sessionId === keepSessionId) continue;
-      if (slot.closed || slot.closing || this.isSlotBusy(sessionId, slot)) continue;
-      idleEntries.push([sessionId, slot]);
+  private isHostIdle(host: AcpHostProcess): boolean {
+    if (host.closed || host.closing || host.openingCount > 0) return false;
+    for (const [sid, slot] of host.slotsBySessionId) {
+      if (slot.closed || slot.closing) continue;
+      if (this.isSlotBusy(sid, slot)) return false;
     }
-    // Keep up to `maxIdleSlots` total idle slots (including `keepSessionId` if it is currently idle).
-    const keepSlot = keepSessionId ? this.slots.get(keepSessionId) : undefined;
-    const keepCountsAsIdle = Boolean(
-      keepSessionId &&
-        keepSlot &&
-        !keepSlot.closed &&
-        !keepSlot.closing &&
-        !this.isSlotBusy(keepSessionId, keepSlot),
-    );
-    const allowedOthers = Math.max(0, this.maxIdleSlots - (keepCountsAsIdle ? 1 : 0));
-    if (idleEntries.length <= allowedOthers) return;
-    idleEntries.sort((a, b) => a[1].lastActivityAt - b[1].lastActivityAt);
-    const excess = idleEntries.length - allowedOthers;
-    for (let i = 0; i < excess; i += 1) {
-      const [id, slot] = idleEntries[i];
-      void this.closeSlot(id, slot);
+    return true;
+  }
+
+  private hostLastActivityAt(host: AcpHostProcess): number {
+    let latest = 0;
+    for (const slot of host.slotsBySessionId.values()) {
+      if (slot.lastActivityAt > latest) latest = slot.lastActivityAt;
+    }
+    return latest;
+  }
+
+  private evictExcessIdleSlots(keepSessionId?: string): void {
+    const closingSlotIds = new Set<string>();
+    if (this.maxIdleSlots > 0) {
+      const idleEntries: Array<[string, AcpSessionSlot]> = [];
+      for (const [sessionId, slot] of this.slots) {
+        if (sessionId === keepSessionId) continue;
+        if (slot.closed || slot.closing || this.isSlotBusy(sessionId, slot)) continue;
+        idleEntries.push([sessionId, slot]);
+      }
+      // Keep up to `maxIdleSlots` total idle slots (including `keepSessionId` if it is currently idle).
+      const keepSlot = keepSessionId ? this.slots.get(keepSessionId) : undefined;
+      const keepCountsAsIdle = Boolean(
+        keepSessionId &&
+          keepSlot &&
+          !keepSlot.closed &&
+          !keepSlot.closing &&
+          !this.isSlotBusy(keepSessionId, keepSlot),
+      );
+      const allowedOthers = Math.max(0, this.maxIdleSlots - (keepCountsAsIdle ? 1 : 0));
+      if (idleEntries.length > allowedOthers) {
+        idleEntries.sort((a, b) => a[1].lastActivityAt - b[1].lastActivityAt);
+        const excess = idleEntries.length - allowedOthers;
+        for (let i = 0; i < excess; i += 1) {
+          const [id, slot] = idleEntries[i]!;
+          closingSlotIds.add(id);
+          void this.closeSlot(id, slot);
+        }
+      }
+    }
+
+    // Cap distinct idle OS processes (`agy acp` hosts) across workspaces / dedicated OpenAI sessions.
+    if (this.maxIdleHosts > 0) {
+      const keepHost = keepSessionId ? this.slots.get(keepSessionId)?.host : undefined;
+      const keepHostCountsAsIdle = Boolean(keepHost && this.isHostIdle(keepHost));
+      const idleHosts: AcpHostProcess[] = [];
+      for (const host of this.hosts) {
+        if (host === keepHost) continue;
+        if (!this.isHostIdle(host)) continue;
+        // Skip hosts whose remaining slots are already being closed above
+        let remaining = 0;
+        for (const sid of host.slotsBySessionId.keys()) {
+          if (!closingSlotIds.has(sid)) remaining += 1;
+        }
+        if (remaining === 0) continue;
+        idleHosts.push(host);
+      }
+      const allowedOtherHosts = Math.max(0, this.maxIdleHosts - (keepHostCountsAsIdle ? 1 : 0));
+      if (idleHosts.length > allowedOtherHosts) {
+        idleHosts.sort((a, b) => this.hostLastActivityAt(a) - this.hostLastActivityAt(b));
+        const excessHosts = idleHosts.length - allowedOtherHosts;
+        for (let i = 0; i < excessHosts; i += 1) {
+          const host = idleHosts[i]!;
+          for (const [sid, slot] of [...host.slotsBySessionId.entries()]) {
+            if (!closingSlotIds.has(sid)) {
+              closingSlotIds.add(sid);
+              void this.closeSlot(sid, slot);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -1138,16 +1294,16 @@ export class AcpCliDriver implements CliDriver {
     };
   }
 
-  private sendRpcWithId(
-    slot: AcpSessionSlot,
+  private sendHostRpcWithId(
+    host: AcpHostProcess,
     method: string,
     params?: Record<string, unknown>,
     timeoutMs?: number,
   ): { id: number; promise: Promise<unknown> } {
-    if (slot.closed) {
+    if (host.closed) {
       return { id: -1, promise: Promise.reject(new Error('ACP session process is closed')) };
     }
-    const id = slot.nextId++;
+    const id = host.nextId++;
     const req: JsonRpcRequest = { jsonrpc: '2.0', id, method, ...(params ? { params } : {}) };
     const line = JSON.stringify(req);
     const promise = new Promise<unknown>((resolve, reject) => {
@@ -1161,13 +1317,13 @@ export class AcpCliDriver implements CliDriver {
       if (timeoutMs && timeoutMs > 0) {
         timer = setTimeout(() => {
           timer = undefined;
-          if (slot.pending.delete(id)) {
+          if (host.pending.delete(id)) {
             reject(new Error(`${method} timed out`));
           }
         }, timeoutMs);
         timer.unref?.();
       }
-      slot.pending.set(id, {
+      host.pending.set(id, {
         resolve: (value) => {
           cleanup();
           resolve(value);
@@ -1178,20 +1334,41 @@ export class AcpCliDriver implements CliDriver {
         },
       });
       try {
-        slot.proc.stdin.write(`${line}\n`, (err) => {
-          if (err && slot.pending.delete(id)) {
+        host.proc.stdin.write(`${line}\n`, (err) => {
+          if (err && host.pending.delete(id)) {
             cleanup();
             reject(err);
           }
         });
       } catch (err) {
-        if (slot.pending.delete(id)) {
+        if (host.pending.delete(id)) {
           cleanup();
           reject(err instanceof Error ? err : new Error(String(err)));
         }
       }
     });
     return { id, promise };
+  }
+
+  private sendHostRpc(
+    host: AcpHostProcess,
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<unknown> {
+    return this.sendHostRpcWithId(host, method, params, timeoutMs).promise;
+  }
+
+  private sendRpcWithId(
+    slot: AcpSessionSlot,
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): { id: number; promise: Promise<unknown> } {
+    if (slot.closed || slot.host.closed) {
+      return { id: -1, promise: Promise.reject(new Error('ACP session process is closed')) };
+    }
+    return this.sendHostRpcWithId(slot.host, method, params, timeoutMs);
   }
 
   private sendRpc(
@@ -1208,11 +1385,30 @@ export class AcpCliDriver implements CliDriver {
     method: string,
     params?: Record<string, unknown>,
   ): void {
-    if (slot.closed || slot.proc.stdin.destroyed || !slot.proc.stdin.writable) return;
+    const host = slot.host;
+    if (slot.closed || host.closed || host.proc.stdin.destroyed || !host.proc.stdin.writable) return;
     const msg = { jsonrpc: '2.0' as const, method, ...(params ? { params } : {}) };
     const line = JSON.stringify(msg);
     try {
-      slot.proc.stdin.write(`${line}\n`, () => {});
+      host.proc.stdin.write(`${line}\n`, () => {});
+    } catch {
+      // ignore EPIPE on closing process
+    }
+  }
+
+  private sendHostResponse(
+    host: AcpHostProcess,
+    id: number | string,
+    result?: unknown,
+    error?: { code: number; message: string },
+  ): void {
+    if (host.closed || host.proc.stdin.destroyed || !host.proc.stdin.writable) return;
+    const msg = error
+      ? { jsonrpc: '2.0' as const, id, error }
+      : { jsonrpc: '2.0' as const, id, result: result ?? {} };
+    const line = JSON.stringify(msg);
+    try {
+      host.proc.stdin.write(`${line}\n`, () => {});
     } catch {
       // ignore EPIPE on closing process
     }
@@ -1224,57 +1420,15 @@ export class AcpCliDriver implements CliDriver {
     result?: unknown,
     error?: { code: number; message: string },
   ): void {
-    if (slot.closed || slot.proc.stdin.destroyed || !slot.proc.stdin.writable) return;
-    const msg = error
-      ? { jsonrpc: '2.0' as const, id, error }
-      : { jsonrpc: '2.0' as const, id, result: result ?? {} };
-    const line = JSON.stringify(msg);
-    try {
-      slot.proc.stdin.write(`${line}\n`, () => {});
-    } catch {
-      // ignore EPIPE on closing process
-    }
+    if (slot.closed) return;
+    this.sendHostResponse(slot.host, id, result, error);
   }
 
-  private async ensureSlot(config: DriverSessionConfig, callbacks: DriverCallbacks): Promise<AcpSessionSlot> {
-    const inflight = this.initInFlight.get(config.sessionId);
-    if (inflight) {
-      await inflight.catch(() => undefined);
-    }
-
-    const { baseAuth, auth, usesOpenAiBridge } = this.resolveSessionAuth(config.model);
-    const existing = this.slots.get(config.sessionId);
-    if (existing && !existing.closed) {
-      if (existing.usesOpenAiBridge === usesOpenAiBridge) {
-        existing.sessionHooks = pickSessionHooks(callbacks);
-        existing.lastActivityAt = Date.now();
-        return existing;
-      }
-      // Provider changed between primary account and OpenAI-compatible bridge: recycle slot cleanly.
-      await this.closeSlot(config.sessionId, existing);
-    }
-
-    const createPromise = this.spawnAndInitSlot(config, callbacks, baseAuth, auth, usesOpenAiBridge);
-    this.initInFlight.set(config.sessionId, createPromise);
-    try {
-      const slot = await createPromise;
-      this.ensureIdleSweepTimer();
-      this.evictExcessIdleSlots(config.sessionId);
-      return slot;
-    } finally {
-      if (this.initInFlight.get(config.sessionId) === createPromise) {
-        this.initInFlight.delete(config.sessionId);
-      }
-    }
-  }
-
-  private async spawnAndInitSlot(
-    config: DriverSessionConfig,
-    callbacks: DriverCallbacks,
+  private async prepareProfileForSession(
     baseAuth: AgyAuthConfig,
     auth: AgyAuthConfig,
     usesOpenAiBridge: boolean,
-  ): Promise<AcpSessionSlot> {
+  ): Promise<{ profile: AgyProfile; rawProfileDir: string; settingsFingerprint: string }> {
     const configIssue = agyAuthConfigIssue(auth);
     if (configIssue) throw new Error(configIssue);
     const baseEnv = this.options.baseEnv ?? process.env;
@@ -1306,19 +1460,46 @@ export class AcpCliDriver implements CliDriver {
       await mirrorProfileMcpConfig(sourceProfile.mcpConfigPath, profile.mcpConfigPath);
     }
 
-    if (usesOpenAiBridge) {
-      this.options.onSessionTarget?.(config.sessionId, {
-        model: stripOpenAiModelPrefix(config.model),
-        effort: config.effort,
-      });
-    }
-    const bridgeBaseUrl = usesOpenAiBridge
-      ? this.options.getSessionBridgeBaseUrl?.(config.sessionId)
-      : undefined;
-    const spawnEnv = buildAgySpawnEnv(baseEnv, profile, auth, bridgeBaseUrl);
+    const settingsFingerprint = await computeProfileSettingsFingerprint(profile);
+    return { profile, rawProfileDir, settingsFingerprint };
+  }
 
-    const proc = spawn(this.agyBin, buildAcpArgs(profile), {
-      cwd: config.cwd,
+  private findReusableHost(hostKey: string, settingsFingerprint: string): AcpHostProcess | undefined {
+    for (const host of this.hosts) {
+      if (host.closed || host.closing || host.draining || !host.initialized || !host.shared) continue;
+      if (host.hostKey !== hostKey) continue;
+      if (host.settingsFingerprint === settingsFingerprint) {
+        return host;
+      }
+      // Profile settings or MCP config changed on disk: drain stale host and recycle if idle.
+      host.draining = true;
+      if (this.isHostIdle(host)) {
+        for (const [sid, slot] of [...host.slotsBySessionId.entries()]) {
+          void this.closeSlot(sid, slot);
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private async spawnAndInitHost(input: {
+    sessionId: string;
+    cwd: string;
+    profile: AgyProfile;
+    hostKey: string;
+    settingsFingerprint: string;
+    auth: AgyAuthConfig;
+    usesOpenAiBridge: boolean;
+    allowSharing: boolean;
+  }): Promise<AcpHostProcess> {
+    const baseEnv = this.options.baseEnv ?? process.env;
+    const bridgeBaseUrl = input.usesOpenAiBridge
+      ? this.options.getSessionBridgeBaseUrl?.(input.sessionId)
+      : undefined;
+    const spawnEnv = buildAgySpawnEnv(baseEnv, input.profile, input.auth, bridgeBaseUrl);
+
+    const proc = spawn(this.agyBin, buildAcpArgs(input.profile), {
+      cwd: input.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
       env: spawnEnv,
@@ -1327,40 +1508,70 @@ export class AcpCliDriver implements CliDriver {
     proc.stdin.on('error', () => {});
 
     const rl = readline.createInterface({ input: proc.stdout });
-    const slot: AcpSessionSlot = {
+    const host: AcpHostProcess = {
+      id: this.nextHostId++,
+      hostKey: input.hostKey,
+      settingsFingerprint: input.settingsFingerprint,
+      shared: false,
       proc,
       rl,
-      cwd: config.cwd,
-      mode: config.mode,
-      usesOpenAiBridge,
-      currentModel: config.model,
-      currentEffort: config.effort,
+      usesOpenAiBridge: input.usesOpenAiBridge,
       nextId: 1,
       pending: new Map(),
-      // Do not bind activeCallbacks until sendPrompt dispatches session/prompt,
-      // so session/load replay and startup notifications cannot leak into a turn.
-      sessionHooks: pickSessionHooks(callbacks),
-      toolMap: new Map(),
-      subagentMap: new Map(),
-      availableModes: [],
-      configOptions: [],
+      slotsBySessionId: new Map(),
+      slotsByAcpId: new Map(),
+      // Start with openingCount=0; acquireHost increments synchronously when reserving for a slot.
+      openingCount: 0,
+      draining: false,
       initialized: false,
+      closing: false,
       closed: false,
-      lastActivityAt: Date.now(),
     };
 
-    this.slots.set(config.sessionId, slot);
+    this.hosts.add(host);
+
+    const handleHostExit = (reasonErr: Error) => {
+      host.closed = true;
+      this.hosts.delete(host);
+      try {
+        rl.close();
+      } catch {
+        // ignore
+      }
+      for (const [, pending] of host.pending) {
+        pending.reject(
+          host.signInRequired
+            ? new Error(`Antigravity is not signed in. ${SIGN_IN_HINT}`)
+            : reasonErr,
+        );
+      }
+      host.pending.clear();
+      for (const [sid, slot] of [...host.slotsBySessionId.entries()]) {
+        slot.closed = true;
+        slot.activeCallbacks = undefined;
+        slot.sessionHooks = undefined;
+        slot.toolMap.clear();
+        slot.subagentMap.clear();
+        if (this.slots.get(sid) === slot) {
+          this.slots.delete(sid);
+          this.options.onSessionClosed?.(sid);
+        }
+      }
+      host.slotsBySessionId.clear();
+      host.slotsByAcpId.clear();
+      this.stopIdleSweepTimerIfEmpty();
+    };
 
     rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
       if (trimmed.startsWith(AUTH_STDOUT_PREFIX)) {
         // agy wants an interactive sign-in this process cannot complete.
-        slot.signInRequired = true;
+        host.signInRequired = true;
         const err = new Error(`Antigravity is not signed in. ${SIGN_IN_HINT}`);
-        for (const [, pending] of slot.pending) pending.reject(err);
-        slot.pending.clear();
-        slot.closed = true;
+        for (const [, pending] of host.pending) pending.reject(err);
+        host.pending.clear();
+        host.closed = true;
         try {
           rl.close();
         } catch {
@@ -1374,60 +1585,22 @@ export class AcpCliDriver implements CliDriver {
         }
         return;
       }
-      this.handleIncomingLine(config.sessionId, slot, trimmed);
+      this.handleHostIncomingLine(host, trimmed);
     });
 
     // Drain stderr so the child never blocks on a full pipe
     proc.stderr.resume();
 
     proc.on('exit', (code, signal) => {
-      slot.closed = true;
-      slot.activeCallbacks = undefined;
-      slot.sessionHooks = undefined;
-      slot.toolMap.clear();
-      slot.subagentMap.clear();
-      try {
-        rl.close();
-      } catch {
-        // ignore
-      }
-      for (const [, pending] of slot.pending) {
-        pending.reject(
-          slot.signInRequired
-            ? new Error(`Antigravity is not signed in. ${SIGN_IN_HINT}`)
-            : new Error(`agy acp exited unexpectedly (code=${code}, signal=${signal})`),
-        );
-      }
-      slot.pending.clear();
-      if (this.slots.get(config.sessionId) === slot) {
-        this.slots.delete(config.sessionId);
-      }
-      this.stopIdleSweepTimerIfEmpty();
+      handleHostExit(new Error(`agy acp exited unexpectedly (code=${code}, signal=${signal})`));
     });
 
     proc.on('error', (err) => {
-      slot.closed = true;
-      slot.activeCallbacks = undefined;
-      slot.sessionHooks = undefined;
-      slot.toolMap.clear();
-      slot.subagentMap.clear();
-      try {
-        rl.close();
-      } catch {
-        // ignore
-      }
-      for (const [, pending] of slot.pending) {
-        pending.reject(err);
-      }
-      slot.pending.clear();
-      if (this.slots.get(config.sessionId) === slot) {
-        this.slots.delete(config.sessionId);
-      }
-      this.stopIdleSweepTimerIfEmpty();
+      handleHostExit(err);
     });
 
     try {
-      const initResult = (await this.sendRpc(slot, 'initialize', {
+      const initResult = (await this.sendHostRpc(host, 'initialize', {
         protocolVersion: 1,
         clientInfo: { name: 'graviton', title: 'Graviton', version: SERVER_VERSION },
         clientCapabilities: {
@@ -1437,18 +1610,244 @@ export class AcpCliDriver implements CliDriver {
         },
       })) as AcpInitializeResult;
 
-      slot.initResult = initResult;
-      slot.initialized = true;
+      host.initResult = initResult;
 
       // The configured method is authoritative: agy accepts methods (API key, Vertex) it does not list.
-      const authResult = (await this.sendRpc(slot, 'authenticate', {
-        methodId: resolveAgyWireAuthMethod(auth.authMethod),
+      const authResult = (await this.sendHostRpc(host, 'authenticate', {
+        methodId: resolveAgyWireAuthMethod(input.auth.authMethod),
       })) as Record<string, unknown> | undefined;
 
+      host.authResult = authResult;
+      const canMultiplex =
+        input.allowSharing &&
+        !input.usesOpenAiBridge &&
+        this.shareHostProcesses &&
+        agySupportsSessionMultiplexing(initResult);
+      if (input.allowSharing && !input.usesOpenAiBridge && this.shareHostProcesses) {
+        this.multiplexingSupported = canMultiplex;
+      }
+      host.shared = canMultiplex;
+      host.initialized = true;
+      return host;
+    } catch (err) {
+      await this.terminateHost(host);
+      throw err;
+    }
+  }
+
+  private async acquireHost(input: {
+    sessionId: string;
+    cwd: string;
+    profile: AgyProfile;
+    hostKey: string;
+    settingsFingerprint: string;
+    auth: AgyAuthConfig;
+    usesOpenAiBridge: boolean;
+    forceDedicated?: boolean;
+  }): Promise<AcpHostProcess> {
+    const allowSharing = !input.forceDedicated && !input.usesOpenAiBridge && this.shareHostProcesses;
+
+    if (allowSharing) {
+      const existing = this.findReusableHost(input.hostKey, input.settingsFingerprint);
+      if (existing) {
+        existing.openingCount += 1;
+        return existing;
+      }
+
+      // Coalesce concurrent cold starts for the same workspace when multiplexing is supported or unknown.
+      if (this.multiplexingSupported !== false) {
+        const inflight = this.hostInitInFlight.get(input.hostKey);
+        if (inflight) {
+          const waited = await inflight.catch(() => undefined);
+          if (
+            waited &&
+            waited.shared &&
+            waited.initialized &&
+            !waited.closed &&
+            !waited.closing &&
+            !waited.draining &&
+            waited.settingsFingerprint === input.settingsFingerprint
+          ) {
+            waited.openingCount += 1;
+            return waited;
+          }
+          const reusableAfterWait = this.findReusableHost(input.hostKey, input.settingsFingerprint);
+          if (reusableAfterWait) {
+            reusableAfterWait.openingCount += 1;
+            return reusableAfterWait;
+          }
+        }
+      }
+    }
+
+    const spawnPromise = this.spawnAndInitHost({
+      sessionId: input.sessionId,
+      cwd: input.cwd,
+      profile: input.profile,
+      hostKey: input.hostKey,
+      settingsFingerprint: input.settingsFingerprint,
+      auth: input.auth,
+      usesOpenAiBridge: input.usesOpenAiBridge,
+      allowSharing,
+    });
+
+    if (allowSharing && this.multiplexingSupported !== false) {
+      this.hostInitInFlight.set(input.hostKey, spawnPromise);
+      try {
+        const spawned = await spawnPromise;
+        spawned.openingCount += 1;
+        return spawned;
+      } finally {
+        if (this.hostInitInFlight.get(input.hostKey) === spawnPromise) {
+          this.hostInitInFlight.delete(input.hostKey);
+        }
+      }
+    }
+
+    const spawned = await spawnPromise;
+    spawned.openingCount += 1;
+    return spawned;
+  }
+
+  private async ensureSlot(config: DriverSessionConfig, callbacks: DriverCallbacks): Promise<AcpSessionSlot> {
+    const inflight = this.initInFlight.get(config.sessionId);
+    if (inflight) {
+      await inflight.catch(() => undefined);
+    }
+
+    const { baseAuth, auth, usesOpenAiBridge } = this.resolveSessionAuth(config.model);
+    const additionalDirsKey = canonicalAdditionalDirsKey(config.additionalDirectories);
+    const resolvedCwd = path.resolve(config.cwd);
+    const existing = this.slots.get(config.sessionId);
+    if (existing && !existing.closed && !existing.host.closed) {
+      const sameWorkspace =
+        !existing.host.draining &&
+        existing.usesOpenAiBridge === usesOpenAiBridge &&
+        path.resolve(existing.cwd) === resolvedCwd &&
+        existing.additionalDirsKey === additionalDirsKey;
+      if (sameWorkspace) {
+        // Verify profile settings / MCP config have not changed since this host started.
+        let settingsStillFresh = true;
+        if (!usesOpenAiBridge) {
+          const baseEnv = this.options.baseEnv ?? process.env;
+          const primaryProfileDir =
+            typeof this.options.profileDir === 'function'
+              ? this.options.profileDir()
+              : this.options.profileDir;
+          const profile = resolveAgyProfile(primaryProfileDir, baseEnv);
+          const currentFp = await computeProfileSettingsFingerprint(profile);
+          if (currentFp !== existing.host.settingsFingerprint) {
+            settingsStillFresh = false;
+            existing.host.draining = true;
+          }
+        }
+        if (settingsStillFresh) {
+          existing.sessionHooks = pickSessionHooks(callbacks);
+          existing.lastActivityAt = Date.now();
+          return existing;
+        }
+      }
+      // Provider, workspace, additional dirs, or profile settings changed: recycle slot cleanly.
+      await this.closeSlot(config.sessionId, existing);
+    }
+
+    const createPromise = this.spawnAndInitSlot(
+      config,
+      callbacks,
+      baseAuth,
+      auth,
+      usesOpenAiBridge,
+      additionalDirsKey,
+    );
+    this.initInFlight.set(config.sessionId, createPromise);
+    try {
+      const slot = await createPromise;
+      this.ensureIdleSweepTimer();
+      this.evictExcessIdleSlots(config.sessionId);
+      return slot;
+    } finally {
+      if (this.initInFlight.get(config.sessionId) === createPromise) {
+        this.initInFlight.delete(config.sessionId);
+      }
+    }
+  }
+
+  private async spawnAndInitSlot(
+    config: DriverSessionConfig,
+    callbacks: DriverCallbacks,
+    baseAuth: AgyAuthConfig,
+    auth: AgyAuthConfig,
+    usesOpenAiBridge: boolean,
+    additionalDirsKey: string,
+    forceDedicated = false,
+  ): Promise<AcpSessionSlot> {
+    const { profile, rawProfileDir, settingsFingerprint } = await this.prepareProfileForSession(
+      baseAuth,
+      auth,
+      usesOpenAiBridge,
+    );
+
+    if (usesOpenAiBridge) {
+      this.options.onSessionTarget?.(config.sessionId, {
+        model: stripOpenAiModelPrefix(config.model),
+        effort: config.effort,
+      });
+    }
+
+    const hostKey = computeHostKey(rawProfileDir, auth, config.cwd, additionalDirsKey);
+    const host = await this.acquireHost({
+      sessionId: config.sessionId,
+      cwd: config.cwd,
+      profile,
+      hostKey,
+      settingsFingerprint,
+      auth,
+      usesOpenAiBridge,
+      forceDedicated,
+    });
+
+    const slot: AcpSessionSlot = {
+      sessionId: config.sessionId,
+      host,
+      initResult: host.initResult,
+      cwd: config.cwd,
+      additionalDirsKey,
+      mode: config.mode,
+      usesOpenAiBridge,
+      currentModel: config.model,
+      currentEffort: config.effort,
+      // Do not bind activeCallbacks until sendPrompt dispatches session/prompt,
+      // so session/load replay and startup notifications cannot leak into a turn.
+      sessionHooks: pickSessionHooks(callbacks),
+      toolMap: new Map(),
+      subagentMap: new Map(),
+      availableModes: [],
+      configOptions: [],
+      initialized: false,
+      closed: false,
+      lastActivityAt: Date.now(),
+    };
+
+    let openingReleased = false;
+    const releaseOpening = () => {
+      if (!openingReleased) {
+        openingReleased = true;
+        host.openingCount = Math.max(0, host.openingCount - 1);
+      }
+    };
+
+    // acquireHost already incremented host.openingCount synchronously before returning.
+    this.slots.set(config.sessionId, slot);
+    host.slotsBySessionId.set(config.sessionId, slot);
+
+    try {
+      const initResult = host.initResult;
       const sessionMeta = agySessionMeta(initResult, config.systemPromptAppend);
-      const mcpServers = this.options.getSessionMcpServers?.(config.sessionId, config.cwd) ?? [];
+      const httpMcp = agySupportsHttpMcp(initResult);
+      const mcpServers =
+        this.options.getSessionMcpServers?.(config.sessionId, config.cwd, { httpMcp }) ?? [];
       const supportsAdditionalDirs = hasAcpCapability(
-        initResult.agentCapabilities?.sessionCapabilities?.additionalDirectories,
+        initResult?.agentCapabilities?.sessionCapabilities?.additionalDirectories,
       );
       const additionalDirs =
         supportsAdditionalDirs &&
@@ -1469,6 +1868,10 @@ export class AcpCliDriver implements CliDriver {
       let sessionResult: AcpSessionNewResult | undefined;
       const openMethod = chooseSessionOpenMethod(initResult, Boolean(config.cliConversationId));
       if (openMethod !== 'session/new' && config.cliConversationId) {
+        const preBound = !host.slotsByAcpId.has(config.cliConversationId);
+        if (preBound) {
+          host.slotsByAcpId.set(config.cliConversationId, slot);
+        }
         if (openMethod === 'session/load') {
           slot.replaying = true;
         }
@@ -1481,8 +1884,11 @@ export class AcpCliDriver implements CliDriver {
           })) as AcpSessionNewResult | undefined;
           slot.acpSessionId = sessionResult?.sessionId || config.cliConversationId;
         } catch (err) {
-          // A conversation agy no longer has falls back to a fresh one; auth failures surface as-is.
-          if (slot.closed) throw err;
+          if (preBound && host.slotsByAcpId.get(config.cliConversationId) === slot) {
+            host.slotsByAcpId.delete(config.cliConversationId);
+          }
+          // A conversation agy no longer has falls back to a fresh one; auth/process failures surface as-is.
+          if (slot.closed || host.closed) throw err;
           sessionResult = undefined;
         } finally {
           slot.replaying = false;
@@ -1492,6 +1898,17 @@ export class AcpCliDriver implements CliDriver {
         sessionResult = (await this.sendRpc(slot, 'session/new', newSessionParams)) as AcpSessionNewResult;
         slot.acpSessionId = sessionResult.sessionId;
         slot.createdFreshSession = true;
+      }
+
+      if (slot.acpSessionId) {
+        const existingOwner = host.slotsByAcpId.get(slot.acpSessionId);
+        if (existingOwner && existingOwner !== slot) {
+          // Safety net: backend returned a duplicate ACP sessionId on a shared host; isolate cleanly.
+          host.shared = false;
+          host.draining = true;
+          throw new Error(ACP_SESSION_ID_COLLISION);
+        }
+        host.slotsByAcpId.set(slot.acpSessionId, slot);
       }
 
       if (Array.isArray(sessionResult?.modes?.availableModes)) {
@@ -1508,7 +1925,7 @@ export class AcpCliDriver implements CliDriver {
       }
 
       if (sessionResult && !usesOpenAiBridge) {
-        const discovery = parseAcpModels(sessionResult, authResult);
+        const discovery = parseAcpModels(sessionResult, host.authResult);
         if (discovery.models.length > 0) {
           this.options.onAccountModels?.(discovery);
         }
@@ -1521,18 +1938,39 @@ export class AcpCliDriver implements CliDriver {
         mode: config.mode,
       });
 
+      slot.initialized = true;
       slot.lastActivityAt = Date.now();
+      releaseOpening();
       callbacks.onInit?.({
         cliConversationId: slot.acpSessionId,
         model: config.model,
         permissionMode: config.mode,
-        tools: initResult.agentCapabilities ? Object.keys(initResult.agentCapabilities) : undefined,
+        tools: initResult?.agentCapabilities ? Object.keys(initResult.agentCapabilities) : undefined,
       });
 
       return slot;
     } catch (err) {
+      releaseOpening();
+      const isCollision = err instanceof Error && err.message === ACP_SESSION_ID_COLLISION;
+      if (isCollision) {
+        // Detach without sending session/close (the colliding acpSessionId belongs to existingOwner).
+        slot.acpSessionId = undefined;
+      }
       await this.closeSlot(config.sessionId, slot);
+      if (isCollision && !forceDedicated) {
+        return this.spawnAndInitSlot(
+          config,
+          callbacks,
+          baseAuth,
+          auth,
+          usesOpenAiBridge,
+          additionalDirsKey,
+          true,
+        );
+      }
       throw err;
+    } finally {
+      releaseOpening();
     }
   }
 
@@ -1623,7 +2061,33 @@ export class AcpCliDriver implements CliDriver {
     }
   }
 
-  private handleIncomingLine(sessionId: string, slot: AcpSessionSlot, line: string): void {
+  private resolveSlotForMessage(
+    host: AcpHostProcess,
+    params: Record<string, unknown> | undefined,
+    preferActive = false,
+  ): AcpSessionSlot | undefined {
+    const acpSid = typeof params?.sessionId === 'string' ? params.sessionId : undefined;
+    if (acpSid) {
+      const direct = host.slotsByAcpId.get(acpSid);
+      if (direct) return direct;
+    }
+    if (host.slotsBySessionId.size === 1) {
+      return host.slotsBySessionId.values().next().value;
+    }
+    if (preferActive) {
+      let soleActive: AcpSessionSlot | undefined;
+      for (const slot of host.slotsBySessionId.values()) {
+        if (slot.activeCallbacks && !slot.replaying) {
+          if (soleActive) return undefined;
+          soleActive = slot;
+        }
+      }
+      return soleActive;
+    }
+    return undefined;
+  }
+
+  private handleHostIncomingLine(host: AcpHostProcess, line: string): void {
     let msg: JsonRpcMessage;
     try {
       msg = JSON.parse(line) as JsonRpcMessage;
@@ -1633,15 +2097,15 @@ export class AcpCliDriver implements CliDriver {
 
     // Response to one of our outgoing requests
     if ('id' in msg && !('method' in msg)) {
-      const pending = msg.id !== null ? slot.pending.get(msg.id) : undefined;
+      const pending = msg.id !== null ? host.pending.get(msg.id) : undefined;
       if (pending && msg.id !== null) {
-        slot.pending.delete(msg.id);
+        host.pending.delete(msg.id);
         if ('error' in msg) {
           pending.reject(
             formatAcpRpcError(
               msg.error.code,
               msg.error.message,
-              slot.usesOpenAiBridge ? 'openai-compatible' : this.currentAuth().authMethod,
+              host.usesOpenAiBridge ? 'openai-compatible' : this.currentAuth().authMethod,
             ),
           );
         } else {
@@ -1653,13 +2117,30 @@ export class AcpCliDriver implements CliDriver {
 
     // Agent -> Client Request (requires response, e.g. session/request_permission)
     if ('id' in msg && 'method' in msg) {
-      void this.handleAgentRequest(sessionId, slot, msg);
+      const slot = this.resolveSlotForMessage(host, msg.params, true);
+      if (!slot) {
+        if (msg.method === 'session/request_permission') {
+          this.sendHostResponse(host, msg.id, { outcome: { outcome: 'cancelled' } });
+        } else if (msg.method === 'elicitation/create') {
+          this.sendHostResponse(host, msg.id, { action: 'cancel' });
+        } else {
+          this.sendHostResponse(host, msg.id, undefined, {
+            code: -32601,
+            message: `Client method ${msg.method} not implemented`,
+          });
+        }
+        return;
+      }
+      void this.handleAgentRequest(slot.sessionId, slot, msg);
       return;
     }
 
     // Agent -> Client Notification (e.g. session/update)
     if ('method' in msg) {
-      this.handleAgentNotification(sessionId, slot, msg.method, msg.params ?? {});
+      const slot = this.resolveSlotForMessage(host, msg.params, false);
+      if (slot) {
+        this.handleAgentNotification(slot.sessionId, slot, msg.method, msg.params ?? {});
+      }
     }
   }
 
@@ -2424,15 +2905,17 @@ export class AcpCliDriver implements CliDriver {
     model?: string;
     effort?: ReasoningEffort;
   } | null> {
-    const mcpServers = this.options.getSessionMcpServers?.(config.newSessionId, config.cwd) ?? [];
-
     // Fast path: reuse an open live slot for the source session if it advertises session/fork.
     const existing = this.slots.get(config.sourceSessionId);
     if (
       existing &&
       !existing.closed &&
+      !existing.host.closed &&
       hasAcpCapability(existing.initResult?.agentCapabilities?.sessionCapabilities?.fork)
     ) {
+      const httpMcp = agySupportsHttpMcp(existing.initResult);
+      const mcpServers =
+        this.options.getSessionMcpServers?.(config.newSessionId, config.cwd, { httpMcp }) ?? [];
       const supportsAdditionalDirs = hasAcpCapability(
         existing.initResult?.agentCapabilities?.sessionCapabilities?.additionalDirectories,
       );
@@ -2472,6 +2955,8 @@ export class AcpCliDriver implements CliDriver {
         }
       } catch {
         return null;
+      } finally {
+        this.options.onSessionClosed?.(config.newSessionId);
       }
     }
 
@@ -2514,6 +2999,7 @@ export class AcpCliDriver implements CliDriver {
         settled = true;
         clearTimeout(timer);
         if (closeTimer) clearTimeout(closeTimer);
+        this.options.onSessionClosed?.(config.newSessionId);
         try {
           rl.close();
         } catch {
@@ -2571,6 +3057,9 @@ export class AcpCliDriver implements CliDriver {
           }
           send(2, 'authenticate', { methodId: resolveAgyWireAuthMethod(auth.authMethod) });
         } else if (msg.id === 2) {
+          const httpMcp = agySupportsHttpMcp(initCaps);
+          const mcpServers =
+            this.options.getSessionMcpServers?.(config.newSessionId, config.cwd, { httpMcp }) ?? [];
           const supportsAdditionalDirs = hasAcpCapability(
             initCaps?.agentCapabilities?.sessionCapabilities?.additionalDirectories,
           );
@@ -2627,72 +3116,125 @@ export class AcpCliDriver implements CliDriver {
   }
 
   private async closeSlot(sessionId: string, slot: AcpSessionSlot): Promise<void> {
+    const host = slot.host;
     if (this.slots.get(sessionId) === slot) {
       this.slots.delete(sessionId);
       this.options.onSessionClosed?.(sessionId);
     }
-    this.stopIdleSweepTimerIfEmpty();
-    if (slot.closing) return;
+    if (host.slotsBySessionId.get(sessionId) === slot) {
+      host.slotsBySessionId.delete(sessionId);
+    }
+    if (slot.closing) {
+      if (host.slotsBySessionId.size === 0 && host.openingCount === 0) {
+        await this.terminateHost(host);
+      }
+      this.stopIdleSweepTimerIfEmpty();
+      return;
+    }
     slot.closing = true;
     slot.activeCallbacks = undefined;
     slot.sessionHooks = undefined;
     slot.toolMap.clear();
     slot.subagentMap.clear();
+    const acpSessionId = slot.acpSessionId;
     try {
-      if (!slot.closed && slot.acpSessionId) {
+      if (!slot.closed && !host.closed && acpSessionId) {
         const closeAdvertised = hasAcpCapability(
           slot.initResult?.agentCapabilities?.sessionCapabilities?.close,
         );
         const timeoutMs = closeAdvertised
           ? CLOSE_RPC_TIMEOUT_MS
           : CLOSE_RPC_UNADVERTISED_TIMEOUT_MS;
-        await this.sendRpc(
-          slot,
+        await this.sendHostRpc(
+          host,
           'session/close',
-          { sessionId: slot.acpSessionId },
+          { sessionId: acpSessionId },
           timeoutMs,
         ).catch(() => undefined);
       }
     } catch {
       // ignore close RPC errors
     }
+    if (acpSessionId && host.slotsByAcpId.get(acpSessionId) === slot) {
+      host.slotsByAcpId.delete(acpSessionId);
+    }
+    if (slot.activeRun && !slot.activeRun.settled) {
+      const closeErr = new Error('ACP session closed');
+      for (const rpcId of [...slot.activeRun.promptRpcIds]) {
+        const pending = host.pending.get(rpcId);
+        if (pending) {
+          host.pending.delete(rpcId);
+          pending.reject(closeErr);
+        }
+      }
+    }
     slot.closed = true;
+
+    // Terminate the underlying `agy acp` process once its last session closes.
+    if (host.slotsBySessionId.size === 0 && host.openingCount === 0) {
+      await this.terminateHost(host);
+    }
+    this.stopIdleSweepTimerIfEmpty();
+  }
+
+  private async terminateHost(host: AcpHostProcess): Promise<void> {
+    this.hosts.delete(host);
+    if (host.closing || host.closed) {
+      this.stopIdleSweepTimerIfEmpty();
+      return;
+    }
+    host.closing = true;
+    host.closed = true;
     try {
-      slot.rl?.close();
+      host.rl.close();
     } catch {
       // ignore
     }
-    for (const [, pending] of slot.pending) {
+    for (const [, pending] of host.pending) {
       pending.reject(new Error('ACP session closed'));
     }
-    slot.pending.clear();
+    host.pending.clear();
+    for (const [sid, slot] of [...host.slotsBySessionId.entries()]) {
+      slot.closed = true;
+      slot.activeCallbacks = undefined;
+      slot.sessionHooks = undefined;
+      slot.toolMap.clear();
+      slot.subagentMap.clear();
+      if (this.slots.get(sid) === slot) {
+        this.slots.delete(sid);
+        this.options.onSessionClosed?.(sid);
+      }
+    }
+    host.slotsBySessionId.clear();
+    host.slotsByAcpId.clear();
     try {
       const waitExit =
-        slot.proc.exitCode === null && slot.proc.signalCode === null
+        host.proc.exitCode === null && host.proc.signalCode === null
           ? new Promise<void>((resolve) => {
               const onExit = () => {
                 clearTimeout(exitTimer);
                 resolve();
               };
               const exitTimer = setTimeout(() => {
-                slot.proc.off('exit', onExit);
-                slot.proc.off('close', onExit);
+                host.proc.off('exit', onExit);
+                host.proc.off('close', onExit);
                 resolve();
               }, PROCESS_TERM_WAIT_MS);
               exitTimer.unref?.();
-              slot.proc.once('exit', onExit);
-              slot.proc.once('close', onExit);
+              host.proc.once('exit', onExit);
+              host.proc.once('close', onExit);
             })
           : undefined;
-      slot.proc.stdin.end();
-      slot.proc.kill('SIGTERM');
-      scheduleSigkillEscalation(slot.proc);
+      host.proc.stdin.end();
+      host.proc.kill('SIGTERM');
+      scheduleSigkillEscalation(host.proc);
       if (waitExit) {
         await waitExit;
       }
     } catch {
       // ignore cleanup errors
     }
+    this.stopIdleSweepTimerIfEmpty();
   }
 
   async dispose(): Promise<void> {
@@ -2701,6 +3243,7 @@ export class AcpCliDriver implements CliDriver {
       this.idleSweepTimer = undefined;
     }
     await Promise.all([...this.slots.keys()].map((id) => this.closeSession(id)));
+    await Promise.all([...this.hosts].map((host) => this.terminateHost(host)));
   }
 }
 

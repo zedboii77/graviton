@@ -123,12 +123,13 @@ import {
   validateSubagentBridgeConfig,
 } from './services/subagent-bridge.js';
 import { NativeSwarmService } from './services/native-swarm-service.js';
+import { BuiltInMcpHttpServer } from './services/builtin-mcp-http.js';
 
 const gzipAsync = promisify(gzip);
 const GZIP_MIN_BYTES = 2048;
 const GZIP_STATIC_EXTS = new Set(['.js', '.mjs', '.css', '.html', '.svg']);
-const STATIC_CACHE_MAX_ENTRIES = 64;
-const STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const STATIC_CACHE_MAX_ENTRIES = 32;
+const STATIC_CACHE_MAX_BYTES = 6 * 1024 * 1024;
 const STATIC_CACHE_MAX_ENTRY_BYTES = 2 * 1024 * 1024;
 const WS_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024;
 const WS_DROP_EPHEMERAL_BUFFERED_BYTES = 1 * 1024 * 1024;
@@ -139,7 +140,8 @@ interface StaticAssetCacheEntry {
   mtimeMs: number;
   size: number;
   etag: string;
-  content: Buffer;
+  /** Stored only when `gzip` is absent; gzip-cached entries read from disk on rare non-gzip requests. */
+  content?: Buffer;
   gzip?: Buffer;
   bytes: number;
 }
@@ -304,6 +306,7 @@ export interface GravitonServer {
   sshBridge: SshMcpBridge;
   subagentBridge: SubagentMcpBridge;
   subagentService: SubagentBridgeService;
+  builtinMcpHttp: BuiltInMcpHttpServer;
   nativeSwarmService: NativeSwarmService;
   close: () => Promise<void>;
 }
@@ -1098,6 +1101,12 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
   subagentServiceRef = subagentService;
   const subagentBridge = new SubagentMcpBridge(subagentService);
   await subagentBridge.start();
+  const builtinMcpHttp = new BuiltInMcpHttpServer({
+    secretService,
+    sshHostService,
+    subagentService,
+  });
+  await builtinMcpHttp.start();
   void subagentService.worktrees.pruneOrphans().catch(() => undefined);
 
   const getSwarmProfileDirs = (): string[] => {
@@ -1363,15 +1372,25 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       onSessionClosed: (sessionId) => {
         openaiBridge.clearSessionTarget(sessionId);
         secretService.cancelSession(sessionId);
+        builtinMcpHttp.unregisterSession(sessionId);
       },
-      getSessionMcpServers: (sessionId, cwd) => {
+      getSessionMcpServers: (sessionId, cwd, caps) => {
+        const isWorker = isSubagentSlotId(sessionId);
+        const includeSubagents = !isWorker && subagentService.isAvailableForSession(sessionId);
+        if (caps?.httpMcp) {
+          // Zero-process Streamable HTTP MCP path (agy 1.6+): avoids spawning 3–4 Node.js shims per session.
+          return builtinMcpHttp.getSessionMcpSpecs(sessionId, cwd, {
+            includeSecrets: !isWorker,
+            includeSubagents,
+          });
+        }
         const searchSpec = getSearchMcpServerSpec(sessionId, cwd);
         const sshSpec = sshBridge.getMcpServerSpec(sessionId, cwd);
         // Recursion guard: custom worker slots (`sub:...`) never receive graviton-subagents (or parent-bound secret cards),
         // but they do receive Graviton's built-in ripgrep search and SSH host servers.
-        if (isSubagentSlotId(sessionId)) return [searchSpec, sshSpec];
+        if (isWorker) return [searchSpec, sshSpec];
         const specs = [searchSpec, sshSpec, secretBridge.getMcpServerSpec(sessionId, cwd)];
-        if (subagentService.isAvailableForSession(sessionId)) {
+        if (includeSubagents) {
           specs.push(subagentBridge.getMcpServerSpec(sessionId, cwd));
         }
         return specs;
@@ -3485,9 +3504,10 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
             return;
           }
         }
-        headers['Content-Length'] = String(entry.content.length);
+        const rawContent = entry.content ?? (await readFile(fileToServe));
+        headers['Content-Length'] = String(rawContent.length);
         res.writeHead(200, headers);
-        res.end(method === 'HEAD' ? undefined : entry.content);
+        res.end(method === 'HEAD' ? undefined : rawContent);
       } else {
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Graviton API server is running. Build packages/web or run Vite dev server.');
@@ -3549,13 +3569,13 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
         gz = undefined;
       }
     }
-    const entryBytes = content.length + (gz?.length ?? 0);
+    // Keep only the gzipped buffer in RAM when available (drops ~75% duplicate uncompressed cache bytes).
+    const entryBytes = gz ? gz.length : content.length;
     const entry: StaticAssetCacheEntry = {
       mtimeMs: st.mtimeMs,
       size: st.size,
       etag: `W/"${st.size.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}"`,
-      content,
-      ...(gz ? { gzip: gz } : {}),
+      ...(gz ? { gzip: gz } : { content }),
       bytes: entryBytes,
     };
 
@@ -3883,6 +3903,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
     sshBridge,
     subagentBridge,
     subagentService,
+    builtinMcpHttp,
     nativeSwarmService,
     close: async () => {
       serverAbort.abort();
@@ -3898,6 +3919,7 @@ export async function startServer(overrides?: Partial<ServerConfig>): Promise<Gr
       authService.clearSessions();
       await subagentService.dispose();
       await subagentBridge.close();
+      await builtinMcpHttp.close();
       secretService.dispose();
       await secretBridge.close();
       await sshBridge.close();

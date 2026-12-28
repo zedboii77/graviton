@@ -48,7 +48,7 @@ import {
   type OpenAiSessionUsageMeta,
 } from './openai-bridge.js';
 import { classifyContextOverflowError } from './compaction-service.js';
-import type { AcpMcpServerSpec } from './secret-service.js';
+import type { AcpStdioMcpServerSpec } from './secret-service.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -4189,7 +4189,7 @@ export class SubagentMcpBridge {
     return `http://127.0.0.1:${this.port}`;
   }
 
-  getMcpServerSpec(sessionId: string, cwd: string): AcpMcpServerSpec {
+  getMcpServerSpec(sessionId: string, cwd: string): AcpStdioMcpServerSpec {
     return {
       name: 'graviton-subagents',
       command: process.execPath,
