@@ -4,6 +4,7 @@ import type { PermissionRequest, Session, SessionSummary, WorkspaceProject } fro
 import { formatRelativeTime } from '../lib/format';
 import type { WellItem } from '../lib/gravity-well';
 import { GravityWell } from './GravityWell';
+import { Menu, MenuItem, type MenuAnchor } from './sidebar/Menu';
 
 const MAX_NEED = 5;
 const MAX_WORK = 6;
@@ -53,6 +54,7 @@ export const HomeHero = memo(function HomeHero({
   const [detail, setDetail] = useState<Session | null>(null);
   const [approving, setApproving] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const [projectMenu, setProjectMenu] = useState<MenuAnchor | null>(null);
 
   const { items, need, finishedCount } = useMemo(() => {
     const live = sessions.filter((s) => !s.archived).sort((a, b) => b.updatedAt - a.updatedAt);
@@ -127,6 +129,8 @@ export const HomeHero = memo(function HomeHero({
     }
   };
 
+  const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
+
   const greeting =
     need.length === 0
       ? 'What should we build next?'
@@ -179,22 +183,50 @@ export const HomeHero = memo(function HomeHero({
       </GravityWell>
 
       <h1 className="home-greeting">{greeting}</h1>
-      {workspaces.length > 0 && (
-        <label className="home-project">
-          <Folder size={14} strokeWidth={1.75} aria-hidden="true" />
-          <select
-            aria-label="Project for the new session"
-            value={activeWorkspaceId}
-            onChange={(e) => onChooseWorkspace(e.target.value)}
+      {activeWorkspace && (
+        <>
+          <button
+            type="button"
+            className="home-project"
+            aria-label={`Project for the new session: ${activeWorkspace.name}`}
+            aria-haspopup="menu"
+            aria-expanded={Boolean(projectMenu)}
+            title={activeWorkspace.path}
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              setProjectMenu({ x: r.left + r.width / 2, top: r.top, bottom: r.bottom, align: 'center' });
+            }}
           >
-            {workspaces.map((w) => (
-              <option key={w.id} value={w.id}>
-                {w.name}
-              </option>
-            ))}
-          </select>
-          <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
-        </label>
+            <Folder size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span className="home-project-name">{activeWorkspace.name}</span>
+            <ChevronDown size={14} strokeWidth={1.75} className="home-project-chevron" aria-hidden="true" />
+          </button>
+
+          {projectMenu && (
+            <Menu
+              anchor={projectMenu}
+              title="Project"
+              className="home-project-menu"
+              onClose={() => setProjectMenu(null)}
+            >
+              {workspaces.map((w) => (
+                <MenuItem
+                  key={w.id}
+                  icon={<Folder size={14} strokeWidth={1.75} className="home-project-item-icon" aria-hidden="true" />}
+                  checked={w.id === activeWorkspace.id}
+                  radio
+                  title={w.path}
+                  onSelect={() => {
+                    onChooseWorkspace(w.id);
+                    setProjectMenu(null);
+                  }}
+                >
+                  <span className="home-project-item-label">{w.name}</span>
+                </MenuItem>
+              ))}
+            </Menu>
+          )}
+        </>
       )}
     </section>
   );

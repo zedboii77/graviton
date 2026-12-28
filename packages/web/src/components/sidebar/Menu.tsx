@@ -3,11 +3,11 @@ import { createPortal } from 'react-dom';
 import { Check } from 'lucide-react';
 
 export interface MenuAnchor {
-  /** Right edge (for buttons) or pointer x (for right-click), in viewport pixels. */
+  /** Right edge (for buttons), center x (for centered triggers), or pointer x (for right-click), in viewport pixels. */
   x: number;
   top: number;
   bottom: number;
-  align: 'start' | 'end';
+  align: 'start' | 'end' | 'center';
 }
 
 /** Arrow keys, Home and End move between the focusable items inside `container`. */
@@ -36,11 +36,13 @@ export function moveFocus(e: KeyboardEvent<HTMLElement>, selector: string): bool
 export function Menu({
   anchor,
   title,
+  className,
   onClose,
   children,
 }: {
   anchor: MenuAnchor;
   title: string;
+  className?: string;
   onClose: () => void;
   children: ReactNode;
 }) {
@@ -52,7 +54,12 @@ export function Menu({
     const el = ref.current;
     if (!el) return;
     const { offsetWidth: w, offsetHeight: h } = el;
-    const left = anchor.align === 'end' ? anchor.x - w : anchor.x;
+    const left =
+      anchor.align === 'end'
+        ? anchor.x - w
+        : anchor.align === 'center'
+          ? anchor.x - w / 2
+          : anchor.x;
     const below = anchor.bottom + 4;
     const top = below + h > window.innerHeight - 8 ? anchor.top - h - 4 : below;
     el.style.setProperty('--mx', `${Math.max(8, Math.min(left, window.innerWidth - w - 8))}px`);
@@ -64,7 +71,11 @@ export function Menu({
   useLayoutEffect(() => {
     const el = ref.current;
     const opener = document.activeElement as HTMLElement | null;
-    el?.querySelector<HTMLElement>('[role^="menuitem"]')?.focus({ preventScroll: true });
+    const initial =
+      el?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]') ??
+      el?.querySelector<HTMLElement>('[role^="menuitem"]');
+    initial?.focus({ preventScroll: true });
+    initial?.scrollIntoView({ block: 'nearest' });
     return () => {
       const active = document.activeElement;
       // Leave it alone if the chosen action already moved it.
@@ -90,7 +101,7 @@ export function Menu({
       />
       <div
         ref={ref}
-        className="row-menu"
+        className={`row-menu${className ? ` ${className}` : ''}`}
         role="menu"
         aria-label={title}
         onKeyDown={(e) => {
@@ -115,14 +126,19 @@ export function MenuItem({
   icon,
   danger,
   checked,
+  radio,
+  title,
   href,
   onSelect,
   children,
 }: {
   icon: ReactNode;
   danger?: boolean;
-  /** Set for on/off items. */
+  /** Set for on/off or single-choice items. */
   checked?: boolean;
+  /** Uses `menuitemradio` when `checked` is set. */
+  radio?: boolean;
+  title?: string;
   /** Makes the item a download link; `onSelect` still runs. */
   href?: string;
   onSelect: () => void;
@@ -133,6 +149,7 @@ export function MenuItem({
       <a
         role="menuitem"
         className="row-menu-item"
+        title={title}
         href={href}
         download=""
         // Close after the browser has picked up the link
@@ -146,8 +163,9 @@ export function MenuItem({
   return (
     <button
       type="button"
-      role={checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
+      role={checked === undefined ? 'menuitem' : radio ? 'menuitemradio' : 'menuitemcheckbox'}
       aria-checked={checked}
+      title={title}
       className={`row-menu-item ${danger ? 'danger' : ''}`}
       onClick={onSelect}
     >
