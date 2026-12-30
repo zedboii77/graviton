@@ -437,7 +437,7 @@ fn subagents_config(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs 
 
 fn subagents_status(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock } {
     let config = subagents_config(state)
-    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.agy_installed, st.acp.pid) })
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.agy_installed, st.acp.hosts[st.acp.cur].pid) })
     let ready = snapshot.0 || snapshot.1 > 0
     let issue = if ready { "" } else { ",\"providerIssue\":\"agy not installed; workers need the ACP agent\"" }
     "{\"config\":$config,\"providerReady\":$ready,\"providerName\":\"agy (ACP)\"$issue,\"googleReady\":$ready,\"availableModels\":[]}"

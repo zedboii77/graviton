@@ -571,7 +571,7 @@ fn apply_session_options(state: std.sync.Shared<std.sync.Mutex<State>>, session_
     let prev_effort = options.prev_effort.clone()
     let prev_mode = options.prev_mode.clone()
     let snapshot = std.sync.Shared.with_mutex(state, { st =>
-        (session_map_get(st.acp.session_map, session_id) ?? "", st.acp.stage.clone(), st.acp.config_options_json.clone())
+        (session_map_get(st.acp.session_map, session_id) ?? "", st.acp.hosts[st.acp.cur].stage.clone(), st.acp.config_options_json.clone())
     })
     if snapshot.0.is_empty() || snapshot.1 != "ready" {
         return
@@ -582,21 +582,21 @@ fn apply_session_options(state: std.sync.Shared<std.sync.Mutex<State>>, session_
         let wire = if mode == "turbo" { "default" } else { mode.clone() }
         let rpc = next_rpc_id(state)
         std.sync.Shared.with_mutex(state, { mut st => st.acp.config_rpcs.push(ConfigRpc { rpc_id: rpc, session_id, field: "mode", previous: prev_mode.clone(), value: mode.clone() }) })
-        let _sent = acp_write(state, acp_request(rpc, "session/set_mode", "{\"sessionId\":${json_str(acp_session)},\"modeId\":${json_str(wire)}}"))
+        let _sent = acp_write_to(state, session_id, acp_request(rpc, "session/set_mode", "{\"sessionId\":${json_str(acp_session)},\"modeId\":${json_str(wire)}}"))
     }
     if !model.is_empty() {
         let rpc = next_rpc_id(state)
         std.sync.Shared.with_mutex(state, { mut st => st.acp.config_rpcs.push(ConfigRpc { rpc_id: rpc, session_id, field: "model", previous: prev_model.clone(), value: model.clone() }) })
         if !info.0.is_empty() {
-            let _sent = acp_write(state, acp_request(rpc, "session/set_config_option", "{\"sessionId\":${json_str(acp_session)},\"configId\":${json_str(info.0)},\"value\":${json_str(model)}}"))
+            let _sent = acp_write_to(state, session_id, acp_request(rpc, "session/set_config_option", "{\"sessionId\":${json_str(acp_session)},\"configId\":${json_str(info.0)},\"value\":${json_str(model)}}"))
         } else {
-            let _sent = acp_write(state, acp_request(rpc, "session/set_model", "{\"sessionId\":${json_str(acp_session)},\"modelId\":${json_str(model)}}"))
+            let _sent = acp_write_to(state, session_id, acp_request(rpc, "session/set_model", "{\"sessionId\":${json_str(acp_session)},\"modelId\":${json_str(model)}}"))
         }
     }
     if !effort.is_empty() && !info.2.is_empty() {
         let rpc = next_rpc_id(state)
         std.sync.Shared.with_mutex(state, { mut st => st.acp.config_rpcs.push(ConfigRpc { rpc_id: rpc, session_id, field: "effort", previous: prev_effort.clone(), value: effort.clone() }) })
-        let _sent = acp_write(state, acp_request(rpc, "session/set_config_option", "{\"sessionId\":${json_str(acp_session)},\"configId\":${json_str(info.2)},\"value\":${json_str(effort)}}"))
+        let _sent = acp_write_to(state, session_id, acp_request(rpc, "session/set_config_option", "{\"sessionId\":${json_str(acp_session)},\"configId\":${json_str(info.2)},\"value\":${json_str(effort)}}"))
     }
 }
 
@@ -929,7 +929,6 @@ fn start_compaction_tier(state: std.sync.Shared<std.sync.Mutex<State>>, session_
             forget_agent_session(mut st, session_id)
         })
     }
-    ensure_acp(state)
     activate_pending(state)
     true
 }
@@ -1149,7 +1148,7 @@ fn handle_prompt_mode(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.R
             let one = steered_json(session_id, list, true)
             let inner = one[1..one.len() - 1].clone()
             broadcast_ws(state, "{\"type\":\"turn:steered\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(pending.turn_id)},\"steeredMessage\":$inner,\"updatedAt\":$now}")
-            acp_write(state, acp_request(rpc, "session/prompt", "{\"sessionId\":${json_str(acp_session)},\"prompt\":$blocks}"))
+            acp_write_to(state, session_id, acp_request(rpc, "session/prompt", "{\"sessionId\":${json_str(acp_session)},\"prompt\":$blocks}"))
             let body = session_snapshot_json_mode(state, session_id, compact_requested(req)) ?? "{}"
             return reply(200, body)
         }

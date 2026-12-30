@@ -1,0 +1,207 @@
+namespace graviton_blood
+
+// The pool of agy processes. Code that talks to an agent acts on the
+// focused host; whoever changes the focus puts it back.
+
+const AGENT_MAX_IDLE: u64 = 3
+const AGENT_IDLE_MS: u64 = 600000
+
+fn agent_focus(state: std.sync.Shared<std.sync.Mutex<State>>, host: u64) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let back = st.acp.cur
+        if host < st.acp.hosts.len() {
+            st.acp.cur = host
+        }
+        back
+    })
+}
+
+// Does this session run on the custom provider? (original
+// isOpenAiSessionModel)
+pub fn session_on_bridge(st: State, session: Session) -> bool {
+    if session.provider == "claude" || session.model.starts_with("claude:") {
+        return false
+    }
+    session.model.starts_with("openai:") || agent_auth_of(st).method == "openai-compatible"
+}
+
+// Index of the host serving a session; hosts.len() when its own host does
+// not exist yet.
+pub fn agent_host_of(st: State, session_id: u64) -> u64 {
+    let idx = session_index(st, session_id) ?? return 0
+    if !session_on_bridge(st, st.sessions[idx]) {
+        return 0
+    }
+    let i: u64 = 1
+    while i < st.acp.hosts.len() {
+        if st.acp.hosts[i].session_id == session_id {
+            return i
+        }
+        i += 1
+    }
+    i
+}
+
+fn agent_host_owns(st: State, pending: PendingPrompt) -> bool {
+    pending.provider != "claude" && agent_host_of(st, pending.session_id) == st.acp.cur
+}
+
+// Hosts with prompts to start, creating the entry of a session that needs
+// its own.
+fn agent_hosts_waiting(mut st: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let sessions: Vec<u64> = []
+    for pending in st.acp.pending {
+        if pending.provider != "claude" && (pending.stage == "queued" || pending.stage == "waiting_ready") {
+            sessions.push(pending.session_id)
+        }
+    }
+    for session_id in sessions {
+        let host = agent_host_of(st, session_id)
+        if host == st.acp.hosts.len() {
+            st.acp.hosts.push(AcpHost { session_id })
+        }
+        if !out.contains(host) {
+            out.push(host)
+        }
+    }
+    out
+}
+
+// The focused process is gone: nothing it was asked will be answered.
+fn agent_forget_host(mut st: State) {
+    let cur = st.acp.cur
+    let map: Vec<(u64, str)> = []
+    for pair in st.acp.session_map {
+        if agent_host_of(st, pair.0) != cur {
+            map.push((pair.0, pair.1.clone()))
+        }
+    }
+    let fresh: Vec<(u64, u64)> = []
+    for pair in st.acp.session_new_rpc {
+        if agent_host_of(st, pair.1) != cur {
+            fresh.push(pair)
+        }
+    }
+    let reopening: Vec<(u64, u64)> = []
+    for pair in st.acp.reopen_rpc {
+        if agent_host_of(st, pair.1) != cur {
+            reopening.push(pair)
+        }
+    }
+    let steers: Vec<SteerRpc> = []
+    for item in st.acp.steer_rpcs {
+        if agent_host_of(st, item.session_id) != cur {
+            steers.push(item.clone())
+        }
+    }
+    let configs: Vec<ConfigRpc> = []
+    for item in st.acp.config_rpcs {
+        if agent_host_of(st, item.session_id) != cur {
+            configs.push(item.clone())
+        }
+    }
+    st.acp.session_map = map
+    st.acp.session_new_rpc = fresh
+    st.acp.reopen_rpc = reopening
+    st.acp.steer_rpcs = steers
+    st.acp.config_rpcs = configs
+}
+
+fn acp_write_to(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, text: str) -> bool needs { std.sys.Process } {
+    let host = std.sync.Shared.with_mutex(state, { st => agent_host_of(st, session_id) })
+    let back = agent_focus(state, host)
+    let ok = acp_write(state, text)
+    agent_focus(state, back)
+    ok
+}
+
+fn agent_stop_host(mut st: State, host: u64) needs { std.sys.Process } {
+    let taken = st.acp.hosts[host].child.take()
+    match move taken {
+        .Some(owned) => {
+            std.sys.IoChild.close_stdin(mut owned)
+            std.sys.IoChild.abort(move owned)
+        },
+        .None => (),
+    }
+    st.acp.hosts[host].stage = "down"
+    st.acp.hosts[host].pid = 0
+}
+
+fn agent_stop_all(mut st: State) needs { std.sys.Process } {
+    let i: u64 = 0
+    while i < st.acp.hosts.len() {
+        agent_stop_host(mut st, i)
+        i += 1
+    }
+}
+
+fn agent_abort_all(move hosts: Vec<AcpHost>) needs { std.sys.Process } {
+    for host in move hosts {
+        match move host.child {
+            .Some(owned) => std.sys.IoChild.abort(move owned),
+            .None => (),
+        }
+    }
+}
+
+// Stop the process of a session that is gone or moved to another
+// provider, of long idle ones, and of the oldest beyond a few warm ones.
+// The conversation is reopened when it is next used.
+fn agent_idle_sweep(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let stop = std.sync.Shared.with_mutex(state, { mut st =>
+        let out: Vec<u64> = []
+        let idle: Vec<u64> = []
+        let i: u64 = 1
+        while i < st.acp.hosts.len() {
+            if st.acp.hosts[i].pid > 0 {
+                let id = st.acp.hosts[i].session_id
+                let busy = false
+                for pending in st.acp.pending {
+                    if pending.session_id == id && pending.provider != "claude" {
+                        busy = true
+                    }
+                }
+                if agent_host_of(st, id) != i {
+                    out.push(i)
+                } else if busy || st.acp.hosts[i].last_used_ms == 0 {
+                    st.acp.hosts[i].last_used_ms = now
+                } else if now > st.acp.hosts[i].last_used_ms + AGENT_IDLE_MS {
+                    out.push(i)
+                } else {
+                    idle.push(i)
+                }
+            }
+            i += 1
+        }
+        while idle.len() > AGENT_MAX_IDLE {
+            let oldest: u64 = 0
+            let j: u64 = 1
+            while j < idle.len() {
+                if st.acp.hosts[idle[j]].last_used_ms < st.acp.hosts[idle[oldest]].last_used_ms {
+                    oldest = j
+                }
+                j += 1
+            }
+            out.push(idle[oldest])
+            let rest: Vec<u64> = []
+            let k: u64 = 0
+            while k < idle.len() {
+                if k != oldest {
+                    rest.push(idle[k])
+                }
+                k += 1
+            }
+            idle = rest
+        }
+        out
+    })
+    for host in stop {
+        std.sync.Shared.with_mutex(state, { mut st => agent_stop_host(mut st, host) })
+        let back = agent_focus(state, host)
+        handle_child_exit(state)
+        agent_focus(state, back)
+    }
+}

@@ -520,7 +520,6 @@ fn compaction_fallback_finish(state: std.sync.Shared<std.sync.Mutex<State>>, fin
     let reason = if is_compact_unsupported(finish.error_message) { "Native /compact unsupported" } else { "Native /compact failed" }
     broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"${item.session_id}\",\"level\":\"warning\",\"message\":${json_str("$reason (${finish.error_message}); retrying with bridge-trimmed history in a fresh session")}}")
     save_sessions(state)
-    ensure_acp(state)
     activate_pending(state)
     true
 }
@@ -620,7 +619,6 @@ fn retry_after_compaction(state: std.sync.Shared<std.sync.Mutex<State>>, session
     if provider == "claude" {
         claude_start_turn(state, session_id, armed.2.clone(), agent_prompt)
     } else {
-        ensure_acp(state)
         activate_pending(state)
     }
     true

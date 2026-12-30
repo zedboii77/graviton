@@ -321,7 +321,7 @@ fn spawn_agy(cfg: Config, profile: str, auth: AgentAuth, bridge: (str, str)) -> 
 // Models and modes belong to the account, so they are forgotten too.
 fn agent_restart(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     std.sync.Shared.with_mutex(state, { mut st =>
-        let taken = st.acp.child.take()
+        let taken = st.acp.hosts[st.acp.cur].child.take()
         match move taken {
             .Some(owned) => std.sys.IoChild.abort(move owned),
             .None => (),
@@ -367,7 +367,7 @@ fn agent_probe_session(state: std.sync.Shared<std.sync.Mutex<State>>) needs { st
         return
     }
     let rpc = next_rpc_id(state)
-    std.sync.Shared.with_mutex(state, { mut st => st.acp.probe_rpc = rpc })
+    std.sync.Shared.with_mutex(state, { mut st => st.acp.hosts[st.acp.cur].probe_rpc = rpc })
     let _ = acp_write(state, acp_request(rpc, "session/new", "{\"cwd\":${json_str(cwd)},\"mcpServers\":[]}"))
 }
 

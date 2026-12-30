@@ -74,7 +74,7 @@ fn mcp_url(cfg: Config, server: str, session_id: u64) -> str {
 // ACP session/new mcpServers specs: HTTP when advertised, else stdio
 // shim specs (this binary, mcp-shim subcommand) when stdio is allowed.
 fn mcp_specs_json(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.acp.mcp_http, st.acp.mcp_stdio) })
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.acp.hosts[st.acp.cur].mcp_http, st.acp.hosts[st.acp.cur].mcp_stdio) })
     if !snapshot.1 && !snapshot.2 {
         return "[]"
     }

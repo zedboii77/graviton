@@ -560,7 +560,7 @@ fn launchable(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
 // Existence probe only: never executes agy (a --version exec would be a
 // side effect; version comes from the ACP initialize agentInfo instead).
 fn probe_agy_installed(state: std.sync.Shared<std.sync.Mutex<State>>, force: bool) needs { std.sys.Fs, std.sys.Env } {
-    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.agy_probed, st.acp.pid) })
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.agy_probed, st.acp.hosts[st.acp.cur].pid) })
     if snapshot.1 && !force {
         return
     }

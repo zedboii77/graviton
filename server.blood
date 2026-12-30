@@ -279,23 +279,47 @@ pub struct WsConn {
     dead: bool = false
 }
 
-pub struct AcpState {
+// One `agy acp` process. Host 0 serves every session of the signed-in
+// account; each session on a custom provider has a host of its own,
+// because agy takes the provider's address from its environment.
+pub struct AcpHost {
+    // 0 = the shared account host.
+    session_id: u64 = 0
     child: Option<std.sys.IoChild> = .None
     pid: u64 = 0
     // down | init | auth | ready | failed
     stage: str = "down"
     detail: str = "agy acp not started yet"
-    agent_version: str = ""
     buffer: str = ""
     // Tail of a UTF-8 character still arriving.
     split: Vec<u8> = []
-    next_rpc: u64 = 10
-    spawn_count: u64 = 0
     init_rpc: u64 = 0
     auth_rpc: u64 = 0
+    // The empty conversation that discovers models.
+    probe_rpc: u64 = 0
+    // agy advertised agentCapabilities.mcpCapabilities.http (1.6+).
+    mcp_http: bool = false
+    // stdio MCP is the ACP baseline; only an explicit false disables it.
+    mcp_stdio: bool = true
+    // Accepts a system-prompt extension on session/new.
+    prompt_append: bool = false
+    // session/resume | session/load | "" (cannot reopen conversations)
+    reopen: str = ""
+    last_used_ms: u64 = 0
+}
+
+pub struct AcpState {
+    hosts: Vec<AcpHost> = []
+    // Host the running code acts on; see agent_focus.
+    cur: u64 = 0
+    agent_version: str = ""
+    next_rpc: u64 = 10
+    spawn_count: u64 = 0
     session_map: Vec<(u64, str)> = []
     // rpc id -> Graviton session id, for in-flight session/new
     session_new_rpc: Vec<(u64, u64)> = []
+    // rpc id -> Graviton session id for an in-flight reopen.
+    reopen_rpc: Vec<(u64, u64)> = []
     pending: Vec<PendingPrompt> = []
     perms: Vec<PermReq> = []
     elics: Vec<ElicReq> = []
@@ -309,22 +333,10 @@ pub struct AcpState {
     config_options_json: str = "[]"
     models_source: str = ""
     capabilities_json: str = ""
-    // agy advertised agentCapabilities.mcpCapabilities.http (1.6+).
-    mcp_http: bool = false
-    // stdio MCP is the ACP baseline; only an explicit false disables it.
-    mcp_stdio: bool = true
     // The active profile has no usable sign-in.
     auth_required: bool = false
     account_tier: str = ""
-    // The empty conversation that discovers models was asked for.
     probed: bool = false
-    probe_rpc: u64 = 0
-    // Agent accepts a system-prompt extension on session/new.
-    prompt_append: bool = false
-    // session/resume | session/load | "" (cannot reopen conversations)
-    reopen: str = ""
-    // rpc id -> Graviton session id for an in-flight reopen.
-    reopen_rpc: Vec<(u64, u64)> = []
 }
 
 pub struct State {
@@ -1433,7 +1445,7 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
     std.sync.Shared.with_mutex(state, { st =>
         let cfg = st.cfg.clone()
         let profile = profile_dir(cfg, st.active_profile)
-        let installed = st.agy_installed || st.acp.pid > 0
+        let installed = st.agy_installed || st.acp.hosts[st.acp.cur].pid > 0
         let out = "{\"agyInstalled\":$installed,\"agyPath\":${json_str(cfg.agy_bin)}"
         if !st.acp.agent_version.is_empty() {
             out.push(",\"agyVersion\":${json_str(st.acp.agent_version)}")
@@ -1666,14 +1678,14 @@ fn env_key_removed(key: str) -> bool {
 fn acp_write(state: std.sync.Shared<std.sync.Mutex<State>>, text: str) -> bool needs { std.sys.Process } {
     std.sync.Shared.with_mutex(state, { mut st =>
         let ok = false
-        let taken = st.acp.child.take()
+        let taken = st.acp.hosts[st.acp.cur].child.take()
         match move taken {
             .Some(owned) => {
                 ok = true
                 std.sys.IoChild.write_all(mut owned, std.bytes.of_str(text)) ?? {
                     ok = false
                 }
-                let previous = std.mem.replace(mut st.acp.child, .Some(move owned))
+                let previous = std.mem.replace(mut st.acp.hosts[st.acp.cur].child, .Some(move owned))
                 match move previous {
                     .Some(old) => std.sys.IoChild.abort(move old),
                     .None => (),
@@ -1696,7 +1708,7 @@ fn next_rpc_id(state: std.sync.Shared<std.sync.Mutex<State>>) -> u64 {
 // Start the persistent child + initialize/authenticate handshake if needed.
 // Returns false only when spawning failed (detail recorded in state).
 fn ensure_acp(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let stage = std.sync.Shared.with_mutex(state, { st => st.acp.stage.clone() })
+    let stage = std.sync.Shared.with_mutex(state, { st => st.acp.hosts[st.acp.cur].stage.clone() })
     if stage == "init" || stage == "auth" || stage == "ready" {
         return true
     }
@@ -1706,8 +1718,8 @@ fn ensure_acp(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std
     let issue = agent_auth_issue(auth)
     if !issue.is_empty() {
         std.sync.Shared.with_mutex(state, { mut st =>
-            st.acp.stage = "failed"
-            st.acp.detail = issue.clone()
+            st.acp.hosts[st.acp.cur].stage = "failed"
+            st.acp.hosts[st.acp.cur].detail = issue.clone()
         })
         return false
     }
@@ -1717,9 +1729,9 @@ fn ensure_acp(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std
         .Some(spawned) => spawned,
         .None => {
             std.sync.Shared.with_mutex(state, { mut st =>
-                st.acp.stage = "failed"
-                st.acp.detail = "agy binary not available: ${cfg.agy_bin}"
-                st.acp.pid = 0
+                st.acp.hosts[st.acp.cur].stage = "failed"
+                st.acp.hosts[st.acp.cur].detail = "agy binary not available: ${cfg.agy_bin}"
+                st.acp.hosts[st.acp.cur].pid = 0
             })
             return false
         },
@@ -1727,24 +1739,24 @@ fn ensure_acp(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std
     let pid = std.sys.IoChild.pid(owned).to_u64()
     let rpc = next_rpc_id(state)
     std.sync.Shared.with_mutex(state, { mut st =>
-        let previous = std.mem.replace(mut st.acp.child, .Some(move owned))
+        let previous = std.mem.replace(mut st.acp.hosts[st.acp.cur].child, .Some(move owned))
         match move previous {
             .Some(old) => std.sys.IoChild.abort(move old),
             .None => (),
         }
-        st.acp.pid = pid
+        st.acp.hosts[st.acp.cur].pid = pid
         st.acp.spawn_count += 1
-        st.acp.stage = "init"
-        st.acp.init_rpc = rpc
-        st.acp.buffer = ""
-        st.acp.detail = "agy acp spawned, initializing"
+        st.acp.hosts[st.acp.cur].stage = "init"
+        st.acp.hosts[st.acp.cur].init_rpc = rpc
+        st.acp.hosts[st.acp.cur].buffer = ""
+        st.acp.hosts[st.acp.cur].detail = "agy acp spawned, initializing"
     })
     acp_write(state, acp_request(rpc, "initialize", acp_initialize_params()))
     true
 }
 
 fn acp_detail(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
-    std.sync.Shared.with_mutex(state, { st => st.acp.detail.clone() })
+    std.sync.Shared.with_mutex(state, { st => st.acp.hosts[st.acp.cur].detail.clone() })
 }
 
 // --- Turn lifecycle ---
@@ -1846,7 +1858,6 @@ fn start_turn_payload(state: std.sync.Shared<std.sync.Mutex<State>>, session_id:
     if is_claude {
         claude_start_turn(state, session_id, info.0.clone(), agent_prompt)
     } else {
-        ensure_acp(state)
         activate_pending(state)
     }
     .Some(info.0)
@@ -1855,14 +1866,24 @@ fn start_turn_payload(state: std.sync.Shared<std.sync.Mutex<State>>, session_id:
 // Move queued prompts forward: one active prompt per Graviton session,
 // many sessions multiplexed on the one ACP child.
 fn activate_pending(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let stage = std.sync.Shared.with_mutex(state, { st => st.acp.stage.clone() })
+    let wanted = std.sync.Shared.with_mutex(state, { mut st => agent_hosts_waiting(mut st) })
+    for host in wanted {
+        let back = agent_focus(state, host)
+        activate_pending_host(state)
+        agent_focus(state, back)
+    }
+}
+
+// Start or continue the queued prompts of the focused host.
+fn activate_pending_host(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let stage = std.sync.Shared.with_mutex(state, { st => st.acp.hosts[st.acp.cur].stage.clone() })
     if stage == "failed" || stage == "down" {
         if !ensure_acp(state) {
             let detail = acp_detail(state)
             let waiting = std.sync.Shared.with_mutex(state, { st =>
                 let out: Vec<PendingPrompt> = []
                 for pending in st.acp.pending {
-                    if pending.provider != "claude" && (pending.stage == "queued" || pending.stage == "waiting_ready") {
+                    if agent_host_owns(st, pending) && (pending.stage == "queued" || pending.stage == "waiting_ready") {
                         out.push(pending.clone())
                     }
                 }
@@ -1874,11 +1895,11 @@ fn activate_pending(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
             return
         }
     }
-    let ready = std.sync.Shared.with_mutex(state, { st => st.acp.stage == "ready" })
+    let ready = std.sync.Shared.with_mutex(state, { st => st.acp.hosts[st.acp.cur].stage == "ready" })
     let queued = std.sync.Shared.with_mutex(state, { st =>
         let out: Vec<PendingPrompt> = []
         for pending in st.acp.pending {
-            if pending.provider != "claude" && (pending.stage == "queued" || pending.stage == "waiting_ready") {
+            if agent_host_owns(st, pending) && (pending.stage == "queued" || pending.stage == "waiting_ready") {
                 out.push(pending.clone())
             }
         }
@@ -1930,8 +1951,8 @@ fn activate_pending(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
             let reopen = std.sync.Shared.with_mutex(state, { st =>
                 let out = ("", "")
                 if session_index(st, pending.session_id) is .Some(idx) {
-                    if !st.acp.reopen.is_empty() && !st.sessions[idx].acp_session.is_empty() {
-                        out = (st.acp.reopen.clone(), st.sessions[idx].acp_session.clone())
+                    if !st.acp.hosts[st.acp.cur].reopen.is_empty() && !st.sessions[idx].acp_session.is_empty() {
+                        out = (st.acp.hosts[st.acp.cur].reopen.clone(), st.sessions[idx].acp_session.clone())
                     }
                 }
                 out
@@ -1967,7 +1988,7 @@ fn activate_pending(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
                 acp_write(state, acp_request(rpc, reopen.0, "{\"sessionId\":${json_str(reopen.1)},\"cwd\":${json_str(cwd)},\"mcpServers\":$specs}"))
                 continue
             }
-            let append = std.sync.Shared.with_mutex(state, { st => st.acp.prompt_append })
+            let append = std.sync.Shared.with_mutex(state, { st => st.acp.hosts[st.acp.cur].prompt_append })
             let guidance = if append { agent_guidance(state, pending.session_id) } else { "" }
             let meta = if guidance.is_empty() { "" } else { ",\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":${json_str(guidance)}}}}" }
             let params = "{\"cwd\":${json_str(cwd)},\"mcpServers\":$specs$meta}"
@@ -2240,7 +2261,7 @@ fn cancel_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -
         }
     })
     if acp_session is .Some(sid) {
-        acp_write(state, acp_notification("session/cancel", "{\"sessionId\":${json_str(sid)}}"))
+        acp_write_to(state, session_id, acp_notification("session/cancel", "{\"sessionId\":${json_str(sid)}}"))
     }
     true
 }
@@ -2293,7 +2314,7 @@ fn resolve_permission(state: std.sync.Shared<std.sync.Mutex<State>>, perm_id: st
     } else {
         "{\"jsonrpc\":\"2.0\",\"id\":${perm.rpc_id},\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n"
     }
-    acp_write(state, answer)
+    acp_write_to(state, perm.session_id, answer)
     broadcast_ws(state, "{\"type\":\"permission:resolved\",\"sessionId\":\"${perm.session_id}\",\"permissionId\":${json_str(perm.id)},\"optionId\":${json_str(option_id ?? "")}}")
     let patch = std.sync.Shared.with_mutex(state, { st =>
         let status = "running"
@@ -2347,7 +2368,7 @@ fn resolve_elicitation(state: std.sync.Shared<std.sync.Mutex<State>>, elic_id: s
     if action == "accept" && !content_json.is_empty() {
         content_part = ",\"content\":$content_json"
     }
-    acp_write(state, "{\"jsonrpc\":\"2.0\",\"id\":${elic.rpc_id},\"result\":{\"action\":${json_str(action)}$content_part}}\n")
+    acp_write_to(state, elic.session_id, "{\"jsonrpc\":\"2.0\",\"id\":${elic.rpc_id},\"result\":{\"action\":${json_str(action)}$content_part}}\n")
     broadcast_ws(state, "{\"type\":\"elicitation:resolved\",\"sessionId\":\"${elic.session_id}\",\"elicitationId\":${json_str(elic.id)},\"action\":${json_str(action)}}")
     let patch = std.sync.Shared.with_mutex(state, { st =>
         let status = "running"
@@ -2893,13 +2914,13 @@ fn handle_elicitation_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc
 
 fn fail_handshake(state: std.sync.Shared<std.sync.Mutex<State>>, detail: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     std.sync.Shared.with_mutex(state, { mut st =>
-        st.acp.stage = "failed"
-        st.acp.detail = detail.clone()
+        st.acp.hosts[st.acp.cur].stage = "failed"
+        st.acp.hosts[st.acp.cur].detail = detail.clone()
     })
     let waiting = std.sync.Shared.with_mutex(state, { st =>
         let out: Vec<PendingPrompt> = []
         for pending in st.acp.pending {
-            if pending.stage == "queued" || pending.stage == "waiting_ready" || pending.stage == "waiting_session" {
+            if agent_host_owns(st, pending) && (pending.stage == "queued" || pending.stage == "waiting_ready" || pending.stage == "waiting_session") {
                 out.push(pending.clone())
             }
         }
@@ -2949,7 +2970,7 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
         return
     }
     let rpc_id = msg.id ?? 0
-    let stage_info = std.sync.Shared.with_mutex(state, { st => (st.acp.stage.clone(), st.acp.init_rpc, st.acp.auth_rpc) })
+    let stage_info = std.sync.Shared.with_mutex(state, { st => (st.acp.hosts[st.acp.cur].stage.clone(), st.acp.hosts[st.acp.cur].init_rpc, st.acp.hosts[st.acp.cur].auth_rpc) })
     if rpc_id == stage_info.1 && stage_info.0 == "init" {
         if msg.is_error {
             fail_handshake(state, "agy acp initialize returned an error")
@@ -3002,18 +3023,18 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
                     }
                 }
                 std.sync.Shared.with_mutex(state, { mut st =>
-                    st.acp.prompt_append = append
-                    st.acp.reopen = reopen.clone()
-                    st.acp.mcp_http = mcp_http
-                    st.acp.mcp_stdio = mcp_stdio
+                    st.acp.hosts[st.acp.cur].prompt_append = append
+                    st.acp.hosts[st.acp.cur].reopen = reopen.clone()
+                    st.acp.hosts[st.acp.cur].mcp_http = mcp_http
+                    st.acp.hosts[st.acp.cur].mcp_stdio = mcp_stdio
                 })
                 capabilities = "{\"load\":$load,\"embeddedContext\":$embedded,\"mcpHttp\":$mcp_http,\"mcpStdio\":$mcp_stdio}"
             }
         }
         std.sync.Shared.with_mutex(state, { mut st =>
-            st.acp.stage = "auth"
-            st.acp.auth_rpc = rpc
-            st.acp.detail = "agy acp initialized, authenticating"
+            st.acp.hosts[st.acp.cur].stage = "auth"
+            st.acp.hosts[st.acp.cur].auth_rpc = rpc
+            st.acp.hosts[st.acp.cur].detail = "agy acp initialized, authenticating"
             if !agent_version.is_empty() {
                 st.acp.agent_version = agent_version.clone()
             }
@@ -3034,8 +3055,8 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
         }
         agent_record_tier(state, value)
         std.sync.Shared.with_mutex(state, { mut st =>
-            st.acp.stage = "ready"
-            st.acp.detail = "agy acp initialize + authenticate succeeded"
+            st.acp.hosts[st.acp.cur].stage = "ready"
+            st.acp.hosts[st.acp.cur].detail = "agy acp initialize + authenticate succeeded"
             st.acp.auth_required = false
         })
         agent_probe_session(state)
@@ -3043,8 +3064,8 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
         return
     }
     // The empty discovery conversation: learn the models, then close it.
-    if rpc_id > 0 && rpc_id == std.sync.Shared.with_mutex(state, { st => st.acp.probe_rpc }) {
-        std.sync.Shared.with_mutex(state, { mut st => st.acp.probe_rpc = 0 })
+    if rpc_id > 0 && rpc_id == std.sync.Shared.with_mutex(state, { st => st.acp.hosts[st.acp.cur].probe_rpc }) {
+        std.sync.Shared.with_mutex(state, { mut st => st.acp.hosts[st.acp.cur].probe_rpc = 0 })
         if !msg.is_error {
             let result = jobj(value, "result") ?? value.clone()
             capture_discovery(state, 0, result, true)
@@ -3265,23 +3286,19 @@ fn check_timeouts(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys
 
 fn handle_child_exit(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let detail = std.sync.Shared.with_mutex(state, { mut st =>
-        st.acp.stage = "down"
-        st.acp.pid = 0
-        st.acp.session_map = []
-        st.acp.session_new_rpc = []
-        st.acp.reopen_rpc = []
-        st.acp.probe_rpc = 0
-        st.acp.steer_rpcs = []
-        st.acp.config_rpcs = []
-        st.acp.buffer = ""
-        st.acp.split = []
-        st.acp.detail = "agy acp exited; will restart on next prompt"
-        st.acp.detail.clone()
+        st.acp.hosts[st.acp.cur].stage = "down"
+        st.acp.hosts[st.acp.cur].pid = 0
+        agent_forget_host(mut st)
+        st.acp.hosts[st.acp.cur].probe_rpc = 0
+        st.acp.hosts[st.acp.cur].buffer = ""
+        st.acp.hosts[st.acp.cur].split = []
+        st.acp.hosts[st.acp.cur].detail = "agy acp exited; will restart on next prompt"
+        st.acp.hosts[st.acp.cur].detail.clone()
     })
     let active = std.sync.Shared.with_mutex(state, { st =>
         let out: Vec<PendingPrompt> = []
         for pending in st.acp.pending {
-            if pending.stage == "running" || pending.stage == "waiting_session" || pending.stage == "cancelling" {
+            if agent_host_owns(st, pending) && (pending.stage == "running" || pending.stage == "waiting_session" || pending.stage == "cancelling") {
                 out.push(pending.clone())
             }
         }
@@ -3303,6 +3320,19 @@ fn handle_child_exit(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.
 // ticker and from streaming flights; never blocks the reactor for long.
 fn acp_pump(state: std.sync.Shared<std.sync.Mutex<State>>, timeout_ns: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     check_timeouts(state)
+    let count = std.sync.Shared.with_mutex(state, { st => st.acp.hosts.len() })
+    let host: u64 = 0
+    while host < count {
+        let back = agent_focus(state, host)
+        // Only the shared host may wait for output.
+        acp_pump_host(state, if host == 0 { timeout_ns } else { 0 })
+        agent_focus(state, back)
+        host += 1
+    }
+    agent_idle_sweep(state)
+}
+
+fn acp_pump_host(state: std.sync.Shared<std.sync.Mutex<State>>, timeout_ns: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let rounds: u64 = 0
     while rounds < 8 {
         rounds += 1
@@ -3311,7 +3341,7 @@ fn acp_pump(state: std.sync.Shared<std.sync.Mutex<State>>, timeout_ns: u64) need
         // never has to move out of state. Lines are processed after release.
         let read_result = std.sync.Shared.with_mutex(state, { mut st =>
             let out: Option<(u64, Vec<u8>, bool)> = .None
-            let taken = st.acp.child.take()
+            let taken = st.acp.hosts[st.acp.cur].child.take()
             match move taken {
                 .Some(owned) => {
                 let buf = std.bytes.Bytes.new()
@@ -3325,7 +3355,7 @@ fn acp_pump(state: std.sync.Shared<std.sync.Mutex<State>>, timeout_ns: u64) need
                     }
                 }
                 out = .Some((n, buf.view_of().to_vec(), exited))
-                let previous = std.mem.replace(mut st.acp.child, .Some(move owned))
+                let previous = std.mem.replace(mut st.acp.hosts[st.acp.cur].child, .Some(move owned))
                 match move previous {
                     .Some(old) => std.sys.IoChild.abort(move old),
                     .None => (),
@@ -3341,7 +3371,7 @@ fn acp_pump(state: std.sync.Shared<std.sync.Mutex<State>>, timeout_ns: u64) need
         let result = read_result ?? return
         if result.2 {
             std.sync.Shared.with_mutex(state, { mut st =>
-                let taken = st.acp.child.take()
+                let taken = st.acp.hosts[st.acp.cur].child.take()
                 match move taken {
                     .Some(old) => std.sys.IoChild.abort(move old),
                     .None => (),
@@ -3356,15 +3386,15 @@ fn acp_pump(state: std.sync.Shared<std.sync.Mutex<State>>, timeout_ns: u64) need
         let lines: Vec<str> = []
         std.sync.Shared.with_mutex(state, { mut st =>
             for b in result.1 {
-                st.acp.split.push(b)
+                st.acp.hosts[st.acp.cur].split.push(b)
             }
-            let whole = utf8_complete_len(st.acp.split)
-            st.acp.buffer.push(bytes_text(st.acp.split.slice(0, whole)))
-            st.acp.split = st.acp.split.slice(whole, st.acp.split.len())
+            let whole = utf8_complete_len(st.acp.hosts[st.acp.cur].split)
+            st.acp.hosts[st.acp.cur].buffer.push(bytes_text(st.acp.hosts[st.acp.cur].split.slice(0, whole)))
+            st.acp.hosts[st.acp.cur].split = st.acp.hosts[st.acp.cur].split.slice(whole, st.acp.hosts[st.acp.cur].split.len())
             while true {
-                let nl = find_char(st.acp.buffer, 10) ?? break
-                lines.push(st.acp.buffer[0..nl].clone())
-                st.acp.buffer = st.acp.buffer[nl + 1..st.acp.buffer.len()].clone()
+                let nl = find_char(st.acp.hosts[st.acp.cur].buffer, 10) ?? break
+                lines.push(st.acp.hosts[st.acp.cur].buffer[0..nl].clone())
+                st.acp.hosts[st.acp.cur].buffer = st.acp.hosts[st.acp.cur].buffer[nl + 1..st.acp.hosts[st.acp.cur].buffer.len()].clone()
             }
         })
         for line in lines {
@@ -3376,16 +3406,7 @@ fn acp_pump(state: std.sync.Shared<std.sync.Mutex<State>>, timeout_ns: u64) need
 fn acp_shutdown(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Env } {
     std.sync.Shared.with_mutex(state, { mut st =>
         st.shutting_down = true
-        let taken = st.acp.child.take()
-        match move taken {
-            .Some(owned) => {
-                std.sys.IoChild.close_stdin(mut owned)
-                std.sys.IoChild.abort(move owned)
-            },
-            .None => (),
-        }
-        st.acp.stage = "down"
-        st.acp.pid = 0
+        agent_stop_all(mut st)
         let i: u64 = 0
         while i < st.ws.len() {
             st.ws[i].dead = true
@@ -3707,7 +3728,7 @@ fn handle_acp_status(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Outc
     // with a turn in flight the ticker/flights are already pumping.
     let rounds: u64 = 0
     while rounds < 16 {
-        let stage = std.sync.Shared.with_mutex(state, { st => st.acp.stage.clone() })
+        let stage = std.sync.Shared.with_mutex(state, { st => st.acp.hosts[st.acp.cur].stage.clone() })
         if stage == "ready" || stage == "failed" || stage == "down" {
             break
         }
@@ -3725,8 +3746,8 @@ fn handle_acp_status(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Outc
             sessions.push("\"${pair.0}\":${json_str(pair.1)}")
         }
         sessions.push("}")
-        let available = st.acp.stage == "ready"
-        "{\"available\":$available,\"detail\":${json_str(st.acp.detail)},\"agy_bin\":${json_str(st.cfg.agy_bin)},\"stage\":${json_str(st.acp.stage)},\"pid\":${st.acp.pid},\"spawn_count\":${st.acp.spawn_count},\"session_count\":${st.acp.session_map.len()},\"sessions\":$sessions}"
+        let available = st.acp.hosts[st.acp.cur].stage == "ready"
+        "{\"available\":$available,\"detail\":${json_str(st.acp.hosts[st.acp.cur].detail)},\"agy_bin\":${json_str(st.cfg.agy_bin)},\"stage\":${json_str(st.acp.hosts[st.acp.cur].stage)},\"pid\":${st.acp.hosts[st.acp.cur].pid},\"spawn_count\":${st.acp.spawn_count},\"session_count\":${st.acp.session_map.len()},\"sessions\":$sessions}"
     })
     reply(200, body)
 }
@@ -4256,10 +4277,7 @@ fn shutdown_layer(move state: std.sync.Shared<std.sync.Mutex<State>>, move signa
         }
     })
     std.sync.Shared.release_mutex_with(move state, { move st =>
-        match move st.acp.child {
-            .Some(child) => std.sys.IoChild.abort(move child),
-            .None => (),
-        }
+        agent_abort_all(move st.acp.hosts)
         proc_abort_all(move st.procs)
         for conn in move st.ws {
             match move conn.fd {
@@ -4271,7 +4289,9 @@ fn shutdown_layer(move state: std.sync.Shared<std.sync.Mutex<State>>, move signa
 }
 
 fn new_state(cfg: Config) -> std.sync.Shared<std.sync.Mutex<State>> {
-    std.sync.Shared.new_mutex<State>(State { cfg: cfg.clone() })
+    let hosts: Vec<AcpHost> = []
+    hosts.push(AcpHost {})
+    std.sync.Shared.new_mutex<State>(State { cfg: cfg.clone(), acp: AcpState { hosts } })
 }
 
 // The app layer: Exchange for HTTP/WS/SSE plus Ticker as the cooperative
