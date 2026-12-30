@@ -64,7 +64,15 @@ send the password as `x-graviton-password: <secret>` or
 - `GET /api/acp/status` — spawns `agy acp`, runs ACP `initialize`
 - `POST /api/terminal` — one-shot command in the workspace
 - `GET /api/providers`, `POST /api/providers/key` (memory-only keys)
-- `GET /api/quota` — stub, not ported yet
+- Sessions depth: `GET/PATCH/DELETE /api/sessions/:id`, fork, search,
+  export, persistence to `<data-dir>/sessions.json` (+ brief aliases)
+- File manager: `/api/files/{list,tree,read,open,save,create,mkdir,rename,delete,download,search,upload*}`
+- `GET /api/git/status`, `GET /api/git/diff?path=`
+- Persistent terminal shells: `POST /api/terminal/{session,input,close}`,
+  `GET /api/terminal/output` (FIFO pipes, no PTY)
+- Providers/profiles/sign-in: `/api/providers/*`, `/api/agy/profiles`,
+  `/api/agy/signin/*`, `/api/claude`, `/api/runtime/{env,openai,quota}`
+- `GET /api/quota` (real `agy usage --json`), `/api/extensions/{skills,mcp}`
 
 ## Layout
 
@@ -72,6 +80,7 @@ send the password as `x-graviton-password: <secret>` or
 - `config.blood` — CLI/env parsing (pure, tested)
 - `util.blood` — path safety, query parsing, ACP JSON-RPC framing (tested)
 - `server.blood` — HTTP app layer, state, file API, ACP probe
+- `workspace_depth.blood` — sessions/files/git/terminal/providers/quota/skills-MCP
 - `ui.blood` — embedded WebUI (no external assets)
 - `package.blood` / `package.lock` — Blood manifest, pinned toolchain 0.0.28
 

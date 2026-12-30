@@ -21,6 +21,15 @@ pub struct Session {
     id: u64
     title: str
     messages: Vec<ChatMessage>
+    pinned: bool = false
+    archived: bool = false
+    model: str = ""
+    effort: str = "medium"
+    mode: str = "default"
+    workspace_id: str = "default"
+    cwd: str = ""
+    created_at: u64 = 0
+    updated_at: u64 = 0
 }
 
 pub struct State {
@@ -31,6 +40,18 @@ pub struct State {
     next_note: u64 = 1
     next_session: u64 = 1
     provider_keys: Vec<(str, str)> = []
+    sessions_loaded: bool = false
+    provider_configs: Vec<ProviderConfig> = []
+    providers_loaded: bool = false
+    active_profile: str = "default"
+    profile_names: Vec<(str, str)> = []
+    terminals: Vec<TermSlot> = []
+    next_terminal: u64 = 1
+    uploads: Vec<UploadSlot> = []
+    next_upload: u64 = 1
+    signin: SigninSlot = SigninSlot {}
+    claude_enabled: bool = true
+    claude_models: Vec<str> = []
 }
 
 fn json_response(status: u16, body: str) -> http.Response {
@@ -247,23 +268,8 @@ fn handle_notes(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request
     json_response(200, std.json.encode(notes))
 }
 
-fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response {
-    if req.method() == http.Method.Post {
-        let title = body_field(req, "title")
-        let session = std.sync.Shared.with_mutex(state, { mut st =>
-            let name = title.clone()
-            if name.trim().is_empty() {
-                name = "Session ${st.next_session}"
-            }
-            let made = Session { id: st.next_session, title: name, messages: [] }
-            st.next_session += 1
-            st.sessions.push(made.clone())
-            made
-        })
-        return json_response(201, std.json.encode(session))
-    }
-    let sessions = std.sync.Shared.with_mutex(state, { st => st.sessions.clone() })
-    json_response(200, std.json.encode(sessions))
+fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    ws_handle_sessions(state, req)
 }
 
 
@@ -468,7 +474,8 @@ pub fn acp_prompt(cfg: Config, message: str) -> (bool, str) needs { std.sys.Proc
     (true, reply)
 }
 
-fn handle_chat(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+fn handle_chat(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_sessions(state)
     let message = body_field(req, "message")
     if message.trim().is_empty() {
         return error_response(400, "message is required")
@@ -500,10 +507,15 @@ fn handle_chat(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request)
             idx = .Some(st.sessions.len() - 1)
         }
         let at = idx ?? 0
+        if st.sessions[at].messages.is_empty() && st.sessions[at].title.starts_with("Session ") {
+            st.sessions[at].title = auto_title(message)
+        }
+        st.sessions[at].updated_at = now_ms()
         st.sessions[at].messages.push(ChatMessage { role: "user", text: message.clone() })
         st.sessions[at].messages.push(ChatMessage { role: "assistant", text: reply.clone() })
         st.sessions[at].id
     })
+    save_sessions(state)
     json_response(200, "{\"reply\":${json_str(reply)},\"session_id\":$session_id,\"provider\":${json_str(provider)}}")
 }
 
@@ -534,37 +546,14 @@ fn handle_terminal(cfg: Config, req: http.Request) -> http.Response needs { std.
     json_response(200, "{\"stdout\":${json_str(out.stdout)},\"stderr\":${json_str(out.stderr)},\"exit_code\":$code}")
 }
 
-fn handle_providers(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response {
+fn handle_providers(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
     if req.method() == http.Method.Post {
-        let provider = body_field(req, "provider")
-        let key = body_field(req, "api_key")
-        if provider.is_empty() || key.is_empty() {
-            return error_response(400, "provider and api_key are required")
-        }
-        // Memory only: never persisted, never echoed back.
-        std.sync.Shared.with_mutex(state, { mut st =>
-            let kept: Vec<(str, str)> = []
-            for pair in st.provider_keys {
-                if pair.0 != provider {
-                    kept.push(pair.clone())
-                }
-            }
-            kept.push((provider.clone(), key.clone()))
-            st.provider_keys = kept
-        })
-        return json_response(200, "{\"ok\":true,\"provider\":${json_str(provider)},\"stored\":\"memory\"}")
+        return ws_providers_key(state, req)
     }
-    let names = std.sync.Shared.with_mutex(state, { st =>
-        let out: Vec<str> = []
-        for pair in st.provider_keys {
-            out.push(pair.0.clone())
-        }
-        out
-    })
-    json_response(200, "{\"configured\":${std.json.encode(names)},\"available\":[\"google\",\"gemini\",\"claude\",\"openai-compatible\"]}")
+    ws_providers_list(state)
 }
 
-fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } {
     if http.unmatched_response(req) is .Some(answer) {
         return answer
     }
@@ -599,7 +588,84 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
         12 => handle_terminal(cfg, req),
         13 => handle_providers(state, req),
         14 => handle_providers(state, req),
-        16 => json_response(200, "{\"quota\":null,\"detail\":\"quota profiles not ported yet\"}"),
+        16 => ws_quota(state),
+        17 => ws_handle_session_get(state, parse_id_text(qparam(req, "id"))),
+        18 => ws_session_rename(state, body_field_u64(req, "id"), body_field(req, "title")),
+        19 => ws_session_delete(state, body_field_u64(req, "id")),
+        20 => ws_session_fork(state, body_field_u64(req, "id")),
+        21 => ws_sessions_search(state, req),
+        22 => ws_session_export(state, parse_id_text(qparam(req, "id")), false),
+        23 => ws_handle_session_get(state, parse_id_text(req.param(0) ?? "")),
+        24 => ws_session_patch(state, req, parse_id_text(req.param(0) ?? "")),
+        25 => ws_session_delete(state, parse_id_text(req.param(0) ?? "")),
+        26 => ws_session_fork(state, parse_id_text(req.param(0) ?? "")),
+        27 => ws_session_export(state, parse_id_text(req.param(0) ?? ""), true),
+        28 => ws_files_create(cfg, req, true),
+        29 => ws_files_rename(cfg, req),
+        30 => ws_files_delete(cfg, req),
+        31 => ws_files_upload_raw(cfg, req),
+        32 => ws_files_download(cfg, req),
+        33 => ws_files_list(cfg, req),
+        34 => json_response(200, tree_json(cfg, "", 0, 2000).0),
+        35 => ws_files_open(cfg, req, false),
+        36 => ws_files_open(cfg, req, true),
+        37 => ws_files_save(cfg, req),
+        38 => ws_files_create(cfg, req, false),
+        39 => ws_files_save(cfg, req),
+        40 => ws_files_search(cfg, req),
+        41 => ws_upload_init(state, req),
+        42 => ws_upload_chunk(state, req),
+        43 => ws_upload_status(state, req),
+        44 => ws_upload_finish(state, req),
+        45 => ws_upload_cancel(state, req),
+        46 => ws_git_status(cfg),
+        47 => ws_git_diff(cfg, req),
+        48 => ws_terminal_create(state),
+        49 => ws_terminal_input(state, req),
+        50 => ws_terminal_output(state, req),
+        51 => ws_terminal_close(state, req),
+        52 => ws_google_login(state, req),
+        53 => ws_profiles_list(state),
+        54 => ws_profile_switch(state, body_field(req, "id")),
+        55 => ws_claude(state, req),
+        56 => ws_providers_config(state, req),
+        57 => ws_openai_chat(state, req),
+        58 => ws_skills(cfg),
+        59 => ws_mcp(state),
+        60 => ws_skills(cfg),
+        61 => ws_mcp(state),
+        62 => ws_quota(state),
+        63 => ws_profiles_list(state),
+        64 => ws_profile_create(state, req),
+        65 => ws_profile_rename(state, req, req.param(0) ?? ""),
+        66 => ws_profile_switch(state, req.param(0) ?? ""),
+        67 => ws_profile_delete(state, req.param(0) ?? ""),
+        68 => error_response(501, "profile logout not ported yet"),
+        69 => ws_google_status(state),
+        70 => ws_google_login(state, req),
+        71 => ws_google_submit(state, req),
+        72 => ws_google_cancel(state),
+        73 => ws_claude(state, req),
+        74 => ws_claude(state, req),
+        75 => ws_claude(state, req),
+        76 => ws_runtime_env(state, req),
+        77 => ws_runtime_env(state, req),
+        78 => ws_runtime_openai(state, req),
+        79 => ws_runtime_openai(state, req),
+        80 => ws_openai_models(state, req),
+        81 => ws_providers_list(state),
+        82 => error_response(501, "claude install not ported yet"),
+        83 => error_response(501, "claude install not ported yet"),
+        84 => error_response(501, "claude accounts not ported yet"),
+        85 => error_response(501, "claude accounts not ported yet"),
+        86 => error_response(501, "claude accounts not ported yet"),
+        87 => error_response(501, "claude accounts not ported yet"),
+        88 => error_response(501, "claude accounts not ported yet"),
+        89 => error_response(501, "claude accounts not ported yet"),
+        90 => json_response(200, "{\"phase\":\"idle\"}"),
+        91 => error_response(501, "claude sign-in not ported yet"),
+        92 => error_response(501, "claude sign-in not ported yet"),
+        93 => error_response(501, "claude sign-in not ported yet"),
         _ => error_response(404, "not found"),
     }
 }
@@ -608,7 +674,7 @@ fn new_state(cfg: Config) -> std.sync.Shared<std.sync.Mutex<State>> {
     std.sync.Shared.new_mutex<State>(State { cfg: cfg.clone() })
 }
 
-pub layer App.Live(move cfg: Config): http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+pub layer App.Live(move cfg: Config): http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } {
     let state: std.sync.Shared<std.sync.Mutex<State>> = new_state(cfg)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -629,6 +695,83 @@ pub layer App.Live(move cfg: Config): http.App needs { std.sys.Fs, std.sys.Proce
         b.add(.Post, "/api/providers/key", 14)?
         b.add(.Get, "/manifest.webmanifest", 15)?
         b.add(.Get, "/api/quota", 16)?
+        b.add(.Get, "/api/session", 17)?
+        b.add(.Post, "/api/sessions/rename", 18)?
+        b.add(.Post, "/api/sessions/delete", 19)?
+        b.add(.Post, "/api/sessions/fork", 20)?
+        b.add(.Get, "/api/sessions/search", 21)?
+        b.add(.Get, "/api/sessions/export", 22)?
+        b.add(.Get, "/api/sessions/{id}", 23)?
+        b.add(.Patch, "/api/sessions/{id}", 24)?
+        b.add(.Delete, "/api/sessions/{id}", 25)?
+        b.add(.Post, "/api/sessions/{id}/fork", 26)?
+        b.add(.Get, "/api/sessions/{id}/export", 27)?
+        b.add(.Post, "/api/files/mkdir", 28)?
+        b.add(.Post, "/api/files/rename", 29)?
+        b.add(.Post, "/api/files/delete", 30)?
+        b.add(.Post, "/api/files/upload", 31)?
+        b.add(.Get, "/api/files/download", 32)?
+        b.add(.Get, "/api/files/list", 33)?
+        b.add(.Get, "/api/files/tree", 34)?
+        b.add(.Get, "/api/files/read", 35)?
+        b.add(.Get, "/api/files/open", 36)?
+        b.add(.Post, "/api/files/save", 37)?
+        b.add(.Post, "/api/files/create", 38)?
+        b.add(.Post, "/api/files/write", 39)?
+        b.add(.Get, "/api/files/search", 40)?
+        b.add(.Post, "/api/files/upload/init", 41)?
+        b.add(.Put, "/api/files/upload/chunk", 42)?
+        b.add(.Get, "/api/files/upload/status", 43)?
+        b.add(.Post, "/api/files/upload/finish", 44)?
+        b.add(.Delete, "/api/files/upload", 45)?
+        b.add(.Get, "/api/git/status", 46)?
+        b.add(.Get, "/api/git/diff", 47)?
+        b.add(.Post, "/api/terminal/session", 48)?
+        b.add(.Post, "/api/terminal/input", 49)?
+        b.add(.Get, "/api/terminal/output", 50)?
+        b.add(.Post, "/api/terminal/close", 51)?
+        b.add(.Post, "/api/providers/google/login", 52)?
+        b.add(.Get, "/api/providers/profiles", 53)?
+        b.add(.Post, "/api/providers/profiles/switch", 54)?
+        b.add(.Get, "/api/providers/claude", 55)?
+        b.add(.Post, "/api/providers/config", 56)?
+        b.add(.Post, "/api/providers/openai/chat", 57)?
+        b.add(.Get, "/api/skills", 58)?
+        b.add(.Get, "/api/mcp", 59)?
+        b.add(.Get, "/api/extensions/skills", 60)?
+        b.add(.Get, "/api/extensions/mcp", 61)?
+        b.add(.Get, "/api/runtime/quota", 62)?
+        b.add(.Get, "/api/agy/profiles", 63)?
+        b.add(.Post, "/api/agy/profiles", 64)?
+        b.add(.Patch, "/api/agy/profiles/{id}", 65)?
+        b.add(.Post, "/api/agy/profiles/{id}/activate", 66)?
+        b.add(.Delete, "/api/agy/profiles/{id}", 67)?
+        b.add(.Post, "/api/agy/profiles/{id}/logout", 68)?
+        b.add(.Get, "/api/agy/signin/status", 69)?
+        b.add(.Post, "/api/agy/signin/start", 70)?
+        b.add(.Post, "/api/agy/signin/submit", 71)?
+        b.add(.Post, "/api/agy/signin/cancel", 72)?
+        b.add(.Get, "/api/claude", 73)?
+        b.add(.Post, "/api/claude", 74)?
+        b.add(.Post, "/api/claude/refresh", 75)?
+        b.add(.Get, "/api/runtime/env", 76)?
+        b.add(.Post, "/api/runtime/env", 77)?
+        b.add(.Get, "/api/runtime/openai", 78)?
+        b.add(.Post, "/api/runtime/openai", 79)?
+        b.add(.Post, "/api/runtime/openai/models", 80)?
+        b.add(.Get, "/api/providers/config", 81)?
+        b.add(.Post, "/api/claude/install", 82)?
+        b.add(.Post, "/api/claude/install/cancel", 83)?
+        b.add(.Post, "/api/claude/accounts", 84)?
+        b.add(.Patch, "/api/claude/accounts/{id}", 85)?
+        b.add(.Delete, "/api/claude/accounts/{id}", 86)?
+        b.add(.Post, "/api/claude/accounts/{id}/activate", 87)?
+        b.add(.Post, "/api/claude/accounts/{id}/signout", 88)?
+        b.add(.Post, "/api/claude/accounts/{id}/env", 89)?
+        b.add(.Get, "/api/claude/signin/status", 90)?
+        b.add(.Post, "/api/claude/signin/start", 91)?
+        b.add(.Post, "/api/claude/signin/submit", 92)?
+        b.add(.Post, "/api/claude/signin/cancel", 93)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

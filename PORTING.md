@@ -82,16 +82,109 @@ docked file tree + editor, multi-shell terminal, notes, quota monitor,
 - **Tests**: 8 unit tests (config, path safety, query decoding, secret
   compare, ACP framing) — `blood test` green, `blood lint` clean.
 
+
+## Workspace-depth workstream (2026-12-31, feat/workspace-depth)
+
+Master's direction: **keep the original React UI, rewrite the backend.**
+Endpoints therefore serve the original frontend's routes/shapes
+(`packages/web/src/lib/api.ts`, `files-api.ts`, shared types; see
+CONTRACT.md in the UI worktree) *and* the brief's simpler contract as
+aliases. All logic is in `workspace_depth.blood` (Blood reserves
+`workspace.blood` for the workspace manifest, so that filename cannot be
+a source file) with dispatch/state hooks in `server.blood` and HTTP-client
+wiring in `main.blood` (`http.ClientFetch` + `tls.Unaudited`; `tls` is now
+a direct dep, replacing the `http`→`tls` grant).
+
+Working and smoke-verified (73 curl checks, mock agy + mock
+OpenAI-compatible server, restart persistence, password 401):
+
+- **Sessions**: persisted to `<data-dir>/sessions.json` (atomic write via
+  `Fs.write_atomic`), loaded on first use, saved on every mutation
+  including chat. Auto-title from the first user message (chat hook).
+  Original: `GET/POST /api/sessions` (SessionSummary[] / Session with
+  turns[]), `GET/PATCH/DELETE /api/sessions/:id`, `POST .../:id/fork`,
+  `GET /api/sessions/search?q=` (MessageSearchHit[]), `GET .../:id/export`
+  ({filename, markdown}). Brief aliases: `GET /api/session?id=`,
+  `POST /api/sessions/{rename,delete,fork}`, `GET /api/sessions/export?id=`
+  (markdown download). Session ids are strings in original-shape payloads
+  (numericId also emitted); brief payloads keep messages[].
+- **File manager**: original `list/tree/read/open/save/create/rename/
+  delete/download/search` + chunked `upload/{init,chunk,status,finish}` +
+  brief `mkdir`, raw `POST /api/files/upload?path=`. All containment-checked
+  (resolve-then-prefix, symlink escapes rejected). `cwd` must resolve to
+  the configured workspace (single-workspace server). Caps: save 8 MiB,
+  raw upload 32 MiB, chunked/download 64 MiB. Delete: recursive only with
+  `{recursive:true}` (brief) or `{confirm:true}` (original UI spelling).
+  Not ported: `files/preview*` absolute external paths (deliberate —
+  containment), download Range/zip-of-directory/HEAD semantics.
+- **Git** (no original HTTP routes): `GET /api/git/status` →
+  {branch, isRepo, entries:[{path,status}]}, `GET /api/git/diff?path=` →
+  {path, diff}. Subprocess, scrubbed env, timeout, capped output.
+- **Terminal**: `POST /api/terminal/session|input|close`,
+  `GET /api/terminal/output?id=&since=` → {output, next, alive}. The
+  `pty` package needs FFI approval (`allow_ffi`), so **no real PTY**:
+  each session is a persistent `sh` process with FIFO stdin (held open
+  read-write on fd 3) and append-log stdout/stderr; cwd/env/shell state
+  persist, multiple sessions, buffer rotates at 1 MiB. No TTY/job
+  control/ANSI addressing. Original UI terminal is WebSocket
+  (`terminal:exec/kill` → `terminal:output/exit`) — that transport is the
+  ACP/WS workstream's; these HTTP endpoints are the brief contract.
+- **Providers**: `GET /api/providers` (configured flags, never keys),
+  `POST /api/providers/key` (memory-only), `POST /api/providers/config`
+  (non-secret config persisted to `<data-dir>/providers.json`),
+  original `GET/POST /api/runtime/env` (Gemini key memory-only, Vertex
+  project/location), `GET/POST /api/runtime/openai`,
+  `POST /api/runtime/openai/models` (real upstream /models fetch),
+  `POST /api/providers/openai/chat` (real forwarding to
+  `<base_url>/chat/completions` via Blood http client, bearer key from
+  memory, 2 MiB cap, 60 s timeout; ClientFetch allows http+private IPs
+  for local endpoints — base_url is operator-configured, route is
+  password-gated; TLS is Blood's unaudited TLS 1.3).
+- **Profiles/sign-in**: `GET/POST /api/agy/profiles`,
+  `PATCH/DELETE /api/agy/profiles/:id`, `POST .../:id/activate` +
+  brief `GET /api/providers/profiles`, `POST .../switch`. Named profiles
+  are `<data-dir>/agy-profiles/<id>`, default is `<data-dir>/agy-profile`;
+  active profile persisted in `<data-dir>/active-profile.txt`, display
+  names in `profile-names.json`; no token copying. Profile responses
+  include `runtime:{}` placeholder (RuntimeStatus is another workstream).
+  Logout → 501. Google sign-in: `POST /api/providers/google/login` +
+  original `POST /api/agy/signin/{start,submit,cancel}`,
+  `GET /api/agy/signin/status` — spawns `agy acp --gemini-dir <profile>
+  --app-data-dir antigravity-acp --login` (scrubbed env, no DISPLAY),
+  captures the accounts.google.com URL from its output, code submitted
+  via FIFO stdin. Honest 502 when agy is missing.
+- **Claude**: `GET /api/claude` + `GET /api/providers/claude` detect the
+  binary and `--version`, full ClaudeProviderStatus shape, honest
+  not-installed; `POST /api/claude` stores enabled/customModels in memory,
+  `POST /api/claude/refresh` re-detects. Install/accounts/sign-in → 501
+  (signin status returns idle).
+- **Quota**: `GET /api/quota` + `GET /api/runtime/quota` — real:
+  `agy usage --json` with profile env, fallback
+  `agy -p /usage --output-format json`, normalized to
+  AccountQuotaSnapshot {available, groups, fetchedAt, error?} plus brief
+  {reason, windows[]}. TSV `/usage` parsing not ported; agy missing →
+  available:false with reason.
+- **Skills/MCP**: `GET /api/extensions/{skills,mcp}` + brief
+  `/api/{skills,mcp}`. Skills scanned from `~/.gemini/config/skills`,
+  `~/.gemini/antigravity-cli/skills`, `~/.agents/skills`, workspace
+  `.gemini/skills` (SKILL.md frontmatter, capped 200). MCP parsed from
+  profile `config/mcp_config.json`, `~/.gemini/config/mcp_config.json`,
+  settings files, workspace `.mcp.json` — names/transport/command only,
+  env/headers never emitted.
+
+Auth note: all new routes sit behind the existing password gate
+(`x-graviton-password`/Bearer). The original UI's cookie login
+(`/api/auth/*`) is not in this workstream; until it lands the kept UI
+cannot log in with a password set (no-password loopback works).
+
 ## Stubbed / partial
 
 - **Chat streaming**: agent text is collected server-side and returned
   whole; token-by-token streaming to the browser (WS/SSE) and a
   persistent agent process across messages are not done yet.
-- **Quota**: `/api/quota` returns a stub.
-- **Providers**: keys are stored but no provider calls are made;
-  Google/Claude sign-in flows not ported.
-- **Sessions**: in-memory only; no persistence, fork/rewind, search.
-- **Terminal**: one-shot only; no interactive PTY, no multi-shell.
+- **Providers**: Claude install/accounts/sign-in and profile logout are 501.
+- **Sessions**: rewind/queue/steer/compact not in this workstream.
+- **Terminal**: persistent shells over FIFO pipes; no PTY (FFI approval), no WS transport here.
 
 ## Original scope notes (from full inventory)
 
