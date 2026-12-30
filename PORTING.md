@@ -61,11 +61,18 @@ docked file tree + editor, multi-shell terminal, notes, quota monitor,
 - **Notes**: create/list, persisted to `<data-dir>/notes.json`.
 - **Sessions/chat**: in-memory sessions with message history; chat
   records messages and reports provider state honestly.
-- **ACP client**: `GET /api/acp/status` spawns `agy acp` and runs the
-  `initialize` handshake. Chat performs a full round-trip per message:
-  `initialize` -> `session/new` -> `session/prompt`, collecting
-  `agent_message_chunk` updates; `session/request_permission` is
-  answered `cancelled` until the approval UI lands. Verified end to
+- **ACP client**: spawns `agy acp --gemini-dir <data-dir>/agy-profile
+  --app-data-dir antigravity-acp` with the original's scrubbed
+  environment (ambient Gemini/Google/GCP/password vars removed,
+  `GEMINI_HOME` + file credential storage set) and managed
+  `settings.json`. `GET /api/acp/status` runs `initialize` +
+  `authenticate` (oauth-personal). Chat performs a full round-trip per
+  message: `initialize` -> `authenticate` -> `session/new` ->
+  `session/prompt`, collecting `agent_message_chunk` updates;
+  `session/request_permission` is answered `cancelled` and
+  `elicitation/create` cancelled until the approval UI lands; the
+  plain-text sign-in line is detected. Capabilities advertised match
+  the original (fs/terminal false, elicitation form). Verified end to
   end against a mock `agy` speaking NDJSON JSON-RPC (real `agy` is not
   installed in this environment).
 - **Terminal**: one-shot command execution in the workspace with
@@ -85,6 +92,20 @@ docked file tree + editor, multi-shell terminal, notes, quota monitor,
   Google/Claude sign-in flows not ported.
 - **Sessions**: in-memory only; no persistence, fork/rewind, search.
 - **Terminal**: one-shot only; no interactive PTY, no multi-shell.
+
+## Original scope notes (from full inventory)
+
+The original is larger than its README headline: ~110 HTTP routes, a
+WebSocket event protocol (`turn:delta`, `tool:update`,
+`permission:requested`, terminal streaming, …), Claude provider,
+Gemini->OpenAI bridge (~3.5k LOC), Graviton-managed subagents/swarm
+(~4.3k LOC) + native swarm inspection, SSH hosts, secrets tool,
+builtin MCP tools (search/ssh/secrets/subagents), auto-compaction,
+self-update, telemetry, and ~18.5k LOC of server tests with a fake
+agy. Tier 1 for parity: session store + ACP driver depth + Google
+sign-in + chat UI depth. Tier 2: profiles, other providers, notes/
+terminal/file-manager depth, fork/rewind/search, compaction, themes.
+Tier 3: swarm/subagents, SSH, secrets, theme editor, self-update.
 
 ## Not ported yet (roadmap, roughly in order)
 

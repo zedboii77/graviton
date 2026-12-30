@@ -140,7 +140,7 @@ pub fn acp_notification(method: str, params_json: str) -> str {
 }
 
 pub fn acp_initialize_params() -> str {
-    "{\"protocolVersion\":1,\"clientInfo\":{\"name\":\"graviton\",\"version\":\"0.1.0\"},\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":true}}"
+    "{\"protocolVersion\":1,\"clientInfo\":{\"name\":\"graviton\",\"title\":\"Graviton\",\"version\":\"0.1.0\"},\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false,\"elicitation\":{\"form\":{}}}}"
 }
 
 @derive(std.Show)

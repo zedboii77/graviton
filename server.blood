@@ -266,12 +266,45 @@ fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
     json_response(200, std.json.encode(sessions))
 }
 
-// Spawn `agy acp`, send initialize, wait briefly for the response line.
-// Returns (available, detail). Never logs credentials; agy manages its own.
-pub fn probe_agy(cfg: Config) -> (bool, str) needs { std.sys.Process } {
+
+fn agy_profile_dir(cfg: Config) -> str {
+    if cfg.data_dir.is_empty() {
+        return ".graviton-blood/agy-profile"
+    }
+    "${cfg.data_dir}/agy-profile"
+}
+
+fn env_key_removed(key: str) -> bool {
+    let k = std.text.ascii_lower_str(key)
+    k == "gemini_api_key" || k == "google_api_key" || k == "google_gemini_base_url" || k == "gemini_api_base_url" || k == "google_application_credentials" || k == "google_cloud_project" || k == "google_cloud_location" || k == "google_cloud_quota_project" || k == "google_genai_use_vertexai" || k == "gcloud_project" || k == "cloudsdk_core_project" || k == "agy_acp_ccpa_project" || k == "agy_acp_enable_oauth" || k == "gemini_home" || k == "agy_acp_force_file_storage" || k == "agy_cli_disable_auto_update" || k == "browser" || k == "pythonunbuffered" || k == "electron_run_as_node" || k == "chrome_crashpad_pipe_name" || k == "graviton_password" || k == "graviton_password_file"
+}
+
+fn spawn_agy(cfg: Config) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let profile = agy_profile_dir(cfg)
+    std.sys.Fs.make_dir_all("$profile/antigravity-acp") ?? ()
+    let settings = "$profile/antigravity-acp/settings.json"
+    if !(std.sys.Fs.exists(settings) ?? false) {
+        std.sys.write_text(settings, "{\"auth\":{\"type\":\"oauth-personal\"}}\n") ?? ()
+    }
     let cmd = std.sys.command(cfg.agy_bin)
     std.sys.arg(mut cmd, "acp")
+    std.sys.arg(mut cmd, "--gemini-dir")
+    std.sys.arg(mut cmd, profile)
+    std.sys.arg(mut cmd, "--app-data-dir")
+    std.sys.arg(mut cmd, "antigravity-acp")
     std.sys.in_dir(mut cmd, cfg.dir)
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if !env_key_removed(pair.0) {
+            env.push("${pair.0}=${pair.1}")
+        }
+    }
+    env.push("GEMINI_HOME=$profile")
+    env.push("AGY_ACP_FORCE_FILE_STORAGE=1")
+    env.push("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+    env.push("PYTHONUNBUFFERED=1")
+    env.push("SSH_CONNECTION=127.0.0.1 0 127.0.0.1 0")
+    cmd.env = .Some(env)
     let options = std.sys.SpawnOptions {
         stdin: .Pipe,
         stdout: .Capture,
@@ -280,13 +313,20 @@ pub fn probe_agy(cfg: Config) -> (bool, str) needs { std.sys.Process } {
         reset_sigpipe: true,
     }
     let spawned = try std.sys.spawn_io(cmd, options)
-    let child = spawned.ok() ?? return (false, "agy binary not available: ${cfg.agy_bin}")
+    spawned.ok()
+}
+
+// Spawn `agy acp`, send initialize, wait briefly for the response line.
+// Returns (available, detail). Never logs credentials; agy manages its own.
+pub fn probe_agy(cfg: Config) -> (bool, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let child = spawn_agy(cfg) ?? return (false, "agy binary not available: ${cfg.agy_bin}")
     let request = acp_request(1, "initialize", acp_initialize_params())
     std.sys.IoChild.write_all(mut child, std.bytes.of_str(request)) ?? ()
     let buf = std.bytes.Bytes.new()
     let rounds: u64 = 0
     let detail = "agy acp spawned but no initialize response within timeout"
     let available = false
+    let authed = false
     while rounds < 4 && !available {
         let n = std.sys.IoChild.read_stdout_within(mut child, mut buf, 500000000) ?? 0
         rounds += 1
@@ -295,10 +335,25 @@ pub fn probe_agy(cfg: Config) -> (bool, str) needs { std.sys.Process } {
         }
         let text = buf.clone().into_str_lossy()
         for line in text.lines() {
+            if line.starts_with("Open the following link to authenticate") {
+                detail = "agy is not signed in; sign in with Google first"
+                available = false
+                authed = true
+                continue
+            }
             if acp_classify(line) is .Some(msg) {
-                if msg.is_response && (msg.id ?? 0) == 1 {
+                if msg.is_response && (msg.id ?? 0) == 1 && !authed {
+                    if msg.is_error {
+                        detail = "agy acp initialize returned an error"
+                        authed = true
+                    } else {
+                        authed = true
+                        let auth = acp_request(2, "authenticate", "{\"methodId\":\"oauth-personal\"}")
+                        std.sys.IoChild.write_all(mut child, std.bytes.of_str(auth)) ?? ()
+                    }
+                } else if msg.is_response && (msg.id ?? 0) == 2 {
                     available = !msg.is_error
-                    detail = if msg.is_error { "agy acp initialize returned an error" } else { "agy acp initialize handshake succeeded" }
+                    detail = if msg.is_error { "agy acp authenticate failed (not signed in?)" } else { "agy acp initialize + authenticate succeeded" }
                 }
             }
         }
@@ -312,19 +367,8 @@ pub fn probe_agy(cfg: Config) -> (bool, str) needs { std.sys.Process } {
 // session/prompt, collect agent_message_chunk text until the prompt
 // response arrives. Permission requests are answered "cancelled" for now
 // (safe default until the approval UI is ported). Returns (ok, text).
-pub fn acp_prompt(cfg: Config, message: str) -> (bool, str) needs { std.sys.Process } {
-    let cmd = std.sys.command(cfg.agy_bin)
-    std.sys.arg(mut cmd, "acp")
-    std.sys.in_dir(mut cmd, cfg.dir)
-    let options = std.sys.SpawnOptions {
-        stdin: .Pipe,
-        stdout: .Capture,
-        stderr: .Capture,
-        own_group: false,
-        reset_sigpipe: true,
-    }
-    let spawned = try std.sys.spawn_io(cmd, options)
-    let child = spawned.ok() ?? return (false, "agy binary not available: ${cfg.agy_bin}")
+pub fn acp_prompt(cfg: Config, message: str) -> (bool, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let child = spawn_agy(cfg) ?? return (false, "agy binary not available: ${cfg.agy_bin}")
     std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(1, "initialize", acp_initialize_params()))) ?? ()
     let stage: u64 = 0
     let agent_session = ""
@@ -350,6 +394,17 @@ pub fn acp_prompt(cfg: Config, message: str) -> (bool, str) needs { std.sys.Proc
             }
             let value = std.json.Value.parse(line.trim()) ?? continue
             let msg = acp_classify(line) ?? continue
+            if line.starts_with("Open the following link to authenticate") {
+                failed = "agy is not signed in; sign in with Google first"
+                done = true
+                continue
+            }
+            if msg.method == "elicitation/create" {
+                let rid = msg.id ?? 0
+                let answer = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"result\":{\"action\":\"cancel\"}}\n"
+                std.sys.IoChild.write_all(mut child, std.bytes.of_str(answer)) ?? ()
+                continue
+            }
             if msg.method == "session/request_permission" {
                 let rid = msg.id ?? 0
                 let answer = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n"
@@ -380,18 +435,21 @@ pub fn acp_prompt(cfg: Config, message: str) -> (bool, str) needs { std.sys.Proc
                     done = true
                 } else if stage == 0 && (msg.id ?? 0) == 1 {
                     stage = 1
-                    let params = "{\"cwd\":${json_str(cfg.dir)},\"mcpServers\":[]}"
-                    std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(2, "session/new", params))) ?? ()
+                    std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(2, "authenticate", "{\"methodId\":\"oauth-personal\"}"))) ?? ()
                 } else if stage == 1 && (msg.id ?? 0) == 2 {
                     stage = 2
+                    let params = "{\"cwd\":${json_str(cfg.dir)},\"mcpServers\":[]}"
+                    std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(3, "session/new", params))) ?? ()
+                } else if stage == 2 && (msg.id ?? 0) == 3 {
+                    stage = 3
                     if value.get_view("result") is .Some(result) {
                         if result.get_view("sessionId") is .Some(sid) {
                             agent_session = sid.as_str() ?? ""
                         }
                     }
                     let params = "{\"sessionId\":${json_str(agent_session)},\"prompt\":[{\"type\":\"text\",\"text\":${json_str(message)}}]}"
-                    std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(3, "session/prompt", params))) ?? ()
-                } else if stage == 2 && (msg.id ?? 0) == 3 {
+                    std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(4, "session/prompt", params))) ?? ()
+                } else if stage == 3 && (msg.id ?? 0) == 4 {
                     done = true
                 }
             }
@@ -401,7 +459,7 @@ pub fn acp_prompt(cfg: Config, message: str) -> (bool, str) needs { std.sys.Proc
     if !failed.is_empty() {
         return (false, failed)
     }
-    if stage < 2 {
+    if stage < 3 {
         return (false, "agy acp did not complete the handshake (stage $stage)")
     }
     if reply.is_empty() {
@@ -410,7 +468,7 @@ pub fn acp_prompt(cfg: Config, message: str) -> (bool, str) needs { std.sys.Proc
     (true, reply)
 }
 
-fn handle_chat(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Process } {
+fn handle_chat(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let message = body_field(req, "message")
     if message.trim().is_empty() {
         return error_response(400, "message is required")
