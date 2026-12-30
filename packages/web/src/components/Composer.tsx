@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import {
   ANTIGRAVITY_SLASH_COMMANDS,
+  isClaudeModelId,
   findModelDescriptor,
   type ChatWidth,
   type ElicitationAnswerPayload,
@@ -315,7 +316,7 @@ export const Composer = memo(function Composer({
 
   const availableWireModes = runtime?.availableModes;
   const isModeSupported = (mode: ExecutionMode): boolean => {
-    if (mode === 'turbo' || mode === 'default') return true;
+    if (mode === 'turbo' || mode === 'default' || currentModel?.provider === 'claude') return true;
     if (!availableWireModes || availableWireModes.length === 0) return true;
     return availableWireModes.includes(mode);
   };
@@ -465,6 +466,7 @@ export const Composer = memo(function Composer({
 
   // `/` slash commands (static + live ACP session commands) & slash-invocable skills
   const sessionCommands = session?.availableCommands;
+  const onClaude = isClaudeModelId(session?.model);
   const slashMatches = useMemo(() => {
     if (!draft.startsWith('/') || draft.includes(' ')) return [];
     const q = draft.toLowerCase();
@@ -476,7 +478,11 @@ export const Composer = memo(function Composer({
       badge?: string;
     }> = [];
 
-    for (const c of ANTIGRAVITY_SLASH_COMMANDS) {
+    // Claude brings its own commands, skills included, once a session has started.
+    const builtIn = onClaude
+      ? ANTIGRAVITY_SLASH_COMMANDS.filter((c) => c.command === '/compact')
+      : ANTIGRAVITY_SLASH_COMMANDS;
+    for (const c of builtIn) {
       const key = c.command.toLowerCase();
       seen.add(key);
       if (key.startsWith(q)) {
@@ -507,7 +513,7 @@ export const Composer = memo(function Composer({
       builtin: 1,
     };
     const bestSkills = new Map<string, SkillDescriptor>();
-    for (const s of skills) {
+    for (const s of onClaude ? [] : skills) {
       if (s.disableSlashCommand) continue;
       const key = `/${s.name}`.toLowerCase();
       if (seen.has(key)) continue;
@@ -533,12 +539,12 @@ export const Composer = memo(function Composer({
     }
 
     return combined.slice(0, 10);
-  }, [draft, skills, sessionCommands]);
+  }, [draft, skills, sessionCommands, onClaude]);
 
   // `$` skills trigger (convenience alias that inserts `/<skill>`)
   const skillMatches = useMemo(() => {
     const m = draft.match(/(?:^|\s)\$([^\s$]*)$/);
-    if (!m) return [];
+    if (!m || onClaude) return [];
     const q = (m[1] ?? '').toLowerCase();
     return skills
       .filter(
@@ -547,7 +553,7 @@ export const Composer = memo(function Composer({
           (s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q)),
       )
       .slice(0, 8);
-  }, [draft, skills]);
+  }, [draft, skills, onClaude]);
 
   // `@` VM SSH mentions (synchronous, supports `@<name>` and `@vm:<name>`)
   const vmMentionMatches = useMemo(() => {
@@ -612,11 +618,12 @@ export const Composer = memo(function Composer({
     );
   }, [models, modelSearch]);
 
-  const { favoriteModels, otherModels, primaryOtherModels, openAiOtherModels } = useMemo(() => {
+  const { favoriteModels, otherModels, primaryOtherModels, claudeOtherModels, openAiOtherModels } = useMemo(() => {
     const favSet = new Set(favorites);
     const favs: ModelDescriptor[] = [];
     const others: ModelDescriptor[] = [];
     const primary: ModelDescriptor[] = [];
+    const claude: ModelDescriptor[] = [];
     const openai: ModelDescriptor[] = [];
     for (const m of filteredModels) {
       if (favSet.has(m.id)) {
@@ -624,6 +631,7 @@ export const Composer = memo(function Composer({
       } else {
         others.push(m);
         if (m.provider === 'openai-compatible') openai.push(m);
+        else if (m.provider === 'claude') claude.push(m);
         else primary.push(m);
       }
     }
@@ -631,30 +639,34 @@ export const Composer = memo(function Composer({
       favoriteModels: favs,
       otherModels: others,
       primaryOtherModels: primary,
+      claudeOtherModels: claude,
       openAiOtherModels: openai,
     };
   }, [filteredModels, favorites]);
 
   const { hasMultipleProviders, openAiProviderLabel } = useMemo(() => {
     let hasPrimary = false;
+    let hasClaude = false;
     let hasOpenAi = false;
     let label = runtime?.openaiProvider?.name || 'OpenAI-compatible';
     for (const m of models) {
       if (m.provider === 'openai-compatible') {
         if (!hasOpenAi && m.providerName) label = m.providerName;
         hasOpenAi = true;
+      } else if (m.provider === 'claude') {
+        hasClaude = true;
       } else {
         hasPrimary = true;
       }
     }
-    return { hasMultipleProviders: hasPrimary && hasOpenAi, openAiProviderLabel: label };
+    return { hasMultipleProviders: Number(hasPrimary) + Number(hasClaude) + Number(hasOpenAi) > 1, openAiProviderLabel: label };
   }, [models, runtime?.openaiProvider?.name]);
 
   const formatCtxTooltip = (m: ModelDescriptor): string => {
     const n = m.contextWindow.toLocaleString();
     switch (m.contextWindowSource) {
       case 'observed':
-        return `${n} tokens (reported by Antigravity)`;
+        return `${n} tokens (reported by ${m.provider === 'claude' ? 'Claude' : 'Antigravity'})`;
       case 'provider':
         return `${n} tokens (reported by provider /models)`;
       case 'custom':
@@ -686,7 +698,7 @@ export const Composer = memo(function Composer({
             size={14}
           />
           <span className="oc-model-row-label-text">{m.label}</span>
-          {showProviderTag && m.provider === 'openai-compatible' && (
+          {showProviderTag && (m.provider === 'openai-compatible' || m.provider === 'claude') && (
             <span className="oc-model-provider-tag">
               {m.providerName || 'OpenAI'}
             </span>
@@ -1300,6 +1312,30 @@ export const Composer = memo(function Composer({
                             : 'Primary account'}
                         </div>
                         {primaryOtherModels.map((m) => renderModelRow(m, false, false))}
+                      </>
+                    )}
+                    {claudeOtherModels.length > 0 && (
+                      <>
+                        <div className="composer-popover-title oc-model-group-head">
+                          <span>
+                            {/^claude/i.test(claudeOtherModels[0]!.providerName ?? '')
+                              ? claudeOtherModels[0]!.providerName
+                              : `Claude (${claudeOtherModels[0]!.providerName})`}
+                          </span>
+                          {onOpenSettings && (
+                            <button
+                              type="button"
+                              className="oc-model-manage-link"
+                              onClick={() => {
+                                setModelPickerOpen(false);
+                                onOpenSettings('claude');
+                              }}
+                            >
+                              Manage
+                            </button>
+                          )}
+                        </div>
+                        {claudeOtherModels.map((m) => renderModelRow(m, false, false))}
                       </>
                     )}
                     {openAiOtherModels.length > 0 && (

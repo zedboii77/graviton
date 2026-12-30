@@ -470,7 +470,7 @@ export function CommandPalette({
       label: m.label,
       subtitle: m.description,
       keywords: `${m.id} ${m.upstreamModelId ?? ''} ${m.family} ${m.providerName ?? ''} ${m.provider === 'openai-compatible' ? 'openai custom' : ''}`,
-      badge: m.provider === 'openai-compatible' ? (m.providerName || m.badge || 'OpenAI') : m.badge,
+      badge: m.provider === 'openai-compatible' ? (m.providerName || m.badge || 'OpenAI') : m.provider === 'claude' ? m.providerName : m.badge,
       icon: (
         <ModelIcon
           model={m.upstreamModelId ?? m.id}

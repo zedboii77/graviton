@@ -25,6 +25,16 @@
     "concurrently": "^9.1.2",
     "typescript": "^5.8.2"
   },
+  "overrides": {
+    "@anthropic-ai/claude-agent-sdk-darwin-arm64": "file:./tools/claude-native-stub",
+    "@anthropic-ai/claude-agent-sdk-darwin-x64": "file:./tools/claude-native-stub",
+    "@anthropic-ai/claude-agent-sdk-linux-arm64": "file:./tools/claude-native-stub",
+    "@anthropic-ai/claude-agent-sdk-linux-arm64-musl": "file:./tools/claude-native-stub",
+    "@anthropic-ai/claude-agent-sdk-linux-x64": "file:./tools/claude-native-stub",
+    "@anthropic-ai/claude-agent-sdk-linux-x64-musl": "file:./tools/claude-native-stub",
+    "@anthropic-ai/claude-agent-sdk-win32-arm64": "file:./tools/claude-native-stub",
+    "@anthropic-ai/claude-agent-sdk-win32-x64": "file:./tools/claude-native-stub"
+  },
   "allowScripts": {
     "esbuild@0.28.2": true,
     "esbuild@0.25.12": true

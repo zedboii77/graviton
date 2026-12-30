@@ -180,6 +180,7 @@ summary::-webkit-details-marker { display: none; }
 .gsi { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .gsi-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .gsi-actions a.btn { text-decoration: none; }
+.gsi-actions .field-select { flex: 0 1 auto; width: auto; max-width: 100%; }
 .gsi-state {
   display: flex;
   align-items: center;

@@ -57,6 +57,8 @@ export interface ServerConfig {
   host: string;
   defaultCwd: string;
   agyBin: string;
+  /** Command or path of the Claude CLI, unless one is set in Settings. */
+  claudeBin?: string;
   uiPassword?: string;
   trustProxy?: boolean;
   authOptions?: WebUiAuthOptions;
@@ -124,6 +126,7 @@ export function loadServerConfig(overrides?: Partial<ServerConfig>): ServerConfi
   const envHost = process.env.GRAVITON_HOST;
   const envCwd = process.env.GRAVITON_CWD;
   const envAgyBin = process.env.GRAVITON_AGY_BIN;
+  const envClaudeBin = process.env.GRAVITON_CLAUDE_BIN?.trim();
   const envDataDir = process.env.GRAVITON_DATA_DIR;
   const envStaticDir = process.env.GRAVITON_STATIC_DIR;
   const envTrustProxy = parseBoolEnv(process.env.GRAVITON_TRUST_PROXY);
@@ -134,6 +137,7 @@ export function loadServerConfig(overrides?: Partial<ServerConfig>): ServerConfi
     host: envHost && envHost.trim() ? envHost.trim() : '127.0.0.1',
     defaultCwd: path.resolve(envCwd && envCwd.trim() ? envCwd.trim() : process.cwd()),
     agyBin: envAgyBin && envAgyBin.trim() ? envAgyBin.trim() : 'agy',
+    ...(envClaudeBin ? { claudeBin: envClaudeBin } : {}),
     uiPassword: envPassword,
     trustProxy: envTrustProxy,
     dataDir: path.resolve(
@@ -154,6 +158,7 @@ export function loadServerConfig(overrides?: Partial<ServerConfig>): ServerConfi
     host: overrides.host ?? base.host,
     defaultCwd: overrides.defaultCwd ? path.resolve(overrides.defaultCwd) : base.defaultCwd,
     agyBin: overrides.agyBin ?? base.agyBin,
+    claudeBin: overrides.claudeBin ?? base.claudeBin,
     uiPassword: overrides.uiPassword !== undefined ? (overrides.uiPassword || undefined) : base.uiPassword,
     trustProxy: overrides.trustProxy !== undefined ? overrides.trustProxy : base.trustProxy,
     authOptions: overrides.authOptions,

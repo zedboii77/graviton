@@ -1,4 +1,4 @@
-import { findModelDescriptor, stripOpenAiModelPrefix } from './catalog.js';
+import { findModelDescriptor, stripClaudeModelPrefix, stripOpenAiModelPrefix } from './catalog.js';
 import type {
   MessageTurn,
   ModelDescriptor,
@@ -180,7 +180,7 @@ export function formatWorkingModelName(
   const rawId = modelId?.trim() || undefined;
   const descriptor = rawId && models ? findModelDescriptor(models, rawId) : undefined;
   const fullName =
-    descriptor?.label?.trim() || (rawId ? stripOpenAiModelPrefix(rawId).trim() : '') || 'Agent';
+    descriptor?.label?.trim() || (rawId ? stripClaudeModelPrefix(stripOpenAiModelPrefix(rawId)).trim() : '') || 'Agent';
 
   let displayName = fullName.replace(TRAILING_EFFORT_PAREN_RE, '').trim();
   if (!descriptor && displayName.includes('/')) {

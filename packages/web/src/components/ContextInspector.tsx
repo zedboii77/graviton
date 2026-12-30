@@ -166,16 +166,20 @@ export const ContextInspector = memo(function ContextInspector({
     ['Effort', EFFORT_LABELS[session.effort]],
     ['Mode', MODE_LABELS[session.mode] ?? session.mode],
     ['Folder', session.cwd],
-    ['Plan', runtime?.accountTier],
+    ['Plan', model?.provider === 'claude' ? undefined : runtime?.accountTier],
     [
       'Sign-in',
       model?.provider === 'openai-compatible'
         ? `OpenAI-compatible${model.providerName ? ` (${model.providerName})` : ''}`
+        : model?.provider === 'claude'
+          ? (model.providerName ?? 'Claude')
         : runtime?.agyInstalled
           ? AUTH_LABELS[runtime.authMethod ?? 'oauth-personal']
           : undefined,
     ],
-    ['agy', runtime ? (runtime.agyInstalled ? (runtime.agyVersion?.replace(/^agy\s+/, '') ?? 'Installed') : 'Not installed') : undefined],
+    model?.provider === 'claude'
+      ? ['Claude', runtime?.claudeProvider?.version]
+      : ['agy', runtime ? (runtime.agyInstalled ? (runtime.agyVersion?.replace(/^agy\s+/, '') ?? 'Installed') : 'Not installed') : undefined],
   ];
 
   return (

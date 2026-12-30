@@ -412,14 +412,14 @@ export function chooseSessionOpenMethod(
   return 'session/new';
 }
 
-function truncateToolOutput(output: string | undefined): string | undefined {
+export function truncateToolOutput(output: string | undefined): string | undefined {
   if (output === undefined) return undefined;
   if (output.length <= MAX_TOOL_OUTPUT_CHARS) return output;
   const keepLen = Math.max(0, MAX_TOOL_OUTPUT_CHARS - TRUNCATED_OUTPUT_PREFIX.length);
   return `${TRUNCATED_OUTPUT_PREFIX}${output.slice(output.length - keepLen)}`;
 }
 
-function truncateToolDiff(diff: string | undefined): string | undefined {
+export function truncateToolDiff(diff: string | undefined): string | undefined {
   if (diff === undefined) return undefined;
   if (diff.length <= MAX_TOOL_DIFF_CHARS) return diff;
   const keepLen = Math.max(0, MAX_TOOL_DIFF_CHARS - TRUNCATED_DIFF_SUFFIX.length);
@@ -466,7 +466,7 @@ const PRIORITY_PARAM_KEYS = new Set([
   'file',
 ]);
 
-function sanitizeToolParameters(
+export function sanitizeToolParameters(
   params: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
   if (!params) return undefined;

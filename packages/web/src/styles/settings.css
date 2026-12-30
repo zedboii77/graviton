@@ -139,6 +139,7 @@ label.settings-row.is-disabled { cursor: default; }
 .settings-value { min-width: 40px; text-align: right; font-variant-numeric: tabular-nums; }
 .settings-section textarea.field-input { min-height: 0; padding: 9px 11px; line-height: 1.5; resize: vertical; }
 .settings-code { font-family: var(--font-mono); }
+code.settings-code { flex: 1; min-width: 0; padding: 7px 11px; border-radius: 9px; background: var(--bg-code); font-size: 12.5px; overflow-wrap: anywhere; }
 .settings-section textarea.settings-code { font-size: 12.5px; }
 .settings-path { font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
 
@@ -150,6 +151,11 @@ label.settings-row.is-disabled { cursor: default; }
 
 .settings-inline { display: flex; align-items: center; gap: 8px; width: 100%; }
 .settings-inline > :is(.field-input, .settings-secret-wrap) { flex: 1; min-width: 0; }
+.settings-inline > span { flex: 1; min-width: 0; }
+.settings-inline > .settings-install-size { flex: none; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.settings-install { display: flex; flex-direction: column; gap: 10px; padding: 10px 0 14px; }
+.settings-install .meter { flex: none; width: 100%; }
+.settings-install .meter > span { transition: width 1s linear; }
 .settings-inline > .settings-short { flex: 0 1 170px; }
 .settings-group-body > .settings-inline { padding: 8px 0; }
 

@@ -31,6 +31,7 @@ Options:
   --dir <path>            Default workspace directory (default: cwd)
   --data-dir <path>       Data & session directory (default: ~/.graviton)
   --agy-bin <path>            Path or name of agy executable (default: agy)
+  --claude-bin <path>         Path or name of claude executable (default: claude)
   --ui-password <secret>      Optional WebUI access password (prefer GRAVITON_PASSWORD or --ui-password-file)
   --ui-password-file <path>   Read WebUI access password from a file
   -v, --version               Print Graviton version and exit
@@ -88,6 +89,9 @@ function parseArgs(argv) {
         break;
       case '--agy-bin':
         process.env.GRAVITON_AGY_BIN = readNextValue();
+        break;
+      case '--claude-bin':
+        process.env.GRAVITON_CLAUDE_BIN = readNextValue();
         break;
       case '--ui-password':
         console.warn(

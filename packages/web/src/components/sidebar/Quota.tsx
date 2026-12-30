@@ -1,5 +1,6 @@
 import { memo, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
+import { isClaudeModelId } from '@graviton/shared';
 import type {
   AccountProfileSummary,
   AccountQuotaSnapshot,
@@ -8,6 +9,7 @@ import type {
 } from '@graviton/shared';
 
 function shortGroupLabel(name: string): string {
+  if (name === CLAUDE_ACCOUNT_GROUP) return name;
   const lower = name.toLowerCase();
   if (lower.includes('gemini')) return 'Gemini';
   if (lower.includes('claude') && lower.includes('gpt')) return 'Claude & GPT';
@@ -42,26 +44,27 @@ function quotaTone(pct: number): 'ok' | 'warn' | 'danger' {
   return 'ok';
 }
 
-function inferPreferredGroupIndex(groups: QuotaGroup[], activeModelId?: string): number {
-  if (groups.length <= 1 || !activeModelId) return 0;
-  const lower = activeModelId.toLowerCase();
-  const isPartner = lower.includes('claude') || lower.includes('gpt') || lower.includes('openai');
-  const idx = groups.findIndex((g) => {
-    const gLower = g.name.toLowerCase();
-    return isPartner
-      ? gLower.includes('claude') || gLower.includes('gpt')
-      : gLower.includes('gemini');
-  });
-  return idx >= 0 ? idx : 0;
-}
+/** Limits of the user's own Claude account, next to agy's allowance for Claude models. */
+const CLAUDE_ACCOUNT_GROUP = 'Claude account';
 
-/** The quota group that applies to the active model. */
+/** The quota group that applies to the active model. None, rather than the limits of another account. */
 export function activeQuotaGroup(
   quota: AccountQuotaSnapshot | null,
   activeModelId?: string,
+  onClaude = isClaudeModelId(activeModelId),
 ): QuotaGroup | undefined {
   if (!quota?.available) return undefined;
-  return quota.groups[inferPreferredGroupIndex(quota.groups, activeModelId)];
+  if (onClaude) return quota.groups.find((g) => g.name === CLAUDE_ACCOUNT_GROUP);
+  const groups = quota.groups.filter((g) => g.name !== CLAUDE_ACCOUNT_GROUP);
+  if (!activeModelId) return groups[0];
+  const lower = activeModelId.toLowerCase();
+  const isPartner = lower.includes('claude') || lower.includes('gpt') || lower.includes('openai');
+  return (
+    groups.find((g) => {
+      const gLower = g.name.toLowerCase();
+      return isPartner ? gLower.includes('claude') || gLower.includes('gpt') : gLower.includes('gemini');
+    }) ?? groups[0]
+  );
 }
 
 function percentLeft(bucket: QuotaBucket): number {
@@ -137,7 +140,7 @@ export const QuotaDetails = memo(function QuotaDetails({
   }, [quota?.fetchedAt]);
 
   const groups = quota?.available ? quota.groups : [];
-  const group = groups.find((g) => g.name === groupName) ?? activeQuotaGroup(quota, activeModelId);
+  const group = groups.find((g) => g.name === groupName) ?? activeQuotaGroup(quota, activeModelId) ?? groups[0];
 
   return (
     <section className="quota-details" aria-label="Account quota">
@@ -174,7 +177,7 @@ export const QuotaDetails = memo(function QuotaDetails({
         </button>
       </div>
 
-      {groups.length > 1 && (
+      {(groups.length > 1 || group?.name === CLAUDE_ACCOUNT_GROUP) && (
         <div className="quota-groups" role="group" aria-label="Models">
           {groups.map((g) => (
             <button
