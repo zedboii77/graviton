@@ -1,8 +1,23 @@
 namespace graviton_blood
 
-// HTTP application: WebUI, workspace file API, notes, sessions, chat,
-// provider keys (memory only), one-shot terminal, and an ACP probe that
-// spawns `agy acp` and performs the initialize handshake when present.
+// HTTP application: workspace file API, notes, sessions, chat, provider keys
+// (memory only), one-shot terminal, and the ACP client.
+//
+// ACP/chat architecture (see PORTING.md): one persistent `agy acp` child is
+// reused across messages, with an ACP session per Graviton session. The
+// server is a single-threaded http.Exchange reactor; turns run
+// asynchronously and are pumped cooperatively from the Ticker (every
+// reactor tick) and from streaming Pull flights, so permission/cancel
+// requests interleave with a running turn instead of deadlocking behind it.
+//
+// Two client contracts are served from the same turn engine:
+//   * the original Graviton frontend (kept React UI): REST
+//     /api/sessions/{id}/prompt|cancel|permissions|elicitations plus
+//     WebSocket /ws carrying ServerEvent JSON (turn:delta, tool:update,
+//     permission:requested, ...), and
+//   * the invented slice contract: POST /api/chat, POST /api/chat/stream
+//     (SSE), GET /api/events (long-poll), /api/permissions/decide,
+//     /api/elicitations/decide, /api/chat/cancel.
 
 @derive(std.Json, Eq, Show)
 pub struct Note {
@@ -17,10 +32,152 @@ pub struct ChatMessage {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct ToolCall {
+    id: str = ""
+    name: str = ""
+    kind: str = "other"
+    status: str = "running"
+    title: str = ""
+    parameters_json: str = ""
+    output: str = ""
+    diff: str = ""
+    file_path: str = ""
+    started_at: u64 = 0
+    finished_at: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Turn {
+    id: str = ""
+    role: str = "assistant"
+    content: str = ""
+    thinking: str = ""
+    tool_calls: Vec<ToolCall> = []
+    plan_json: str = "[]"
+    status: str = "streaming"
+    error: str = ""
+    usage_json: str = ""
+    created_at: u64 = 0
+    finished_at: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
 pub struct Session {
     id: u64
     title: str
-    messages: Vec<ChatMessage>
+    messages: Vec<ChatMessage> = []
+    turns: Vec<Turn> = []
+    status: str = "idle"
+    model: str = ""
+    effort: str = "medium"
+    mode: str = "default"
+    cwd: str = ""
+    workspace_id: str = "default"
+    pinned: bool = false
+    archived: bool = false
+    num_turns: u64 = 0
+    context_used: u64 = 0
+    context_size: u64 = 0
+    in_tokens: u64 = 0
+    out_tokens: u64 = 0
+    total_tokens: u64 = 0
+    created_at: u64 = 0
+    updated_at: u64 = 0
+}
+
+// One in-flight (or queued) prompt turn against the persistent ACP child.
+@derive(Eq, Show)
+pub struct PendingPrompt {
+    session_id: u64
+    turn_id: str
+    prompt: str
+    // queued | waiting_ready | waiting_session | running | cancelling
+    stage: str = "queued"
+    rpc_id: u64 = 0
+    cancel_deadline_ms: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct PermReq {
+    id: str
+    session_id: u64
+    turn_id: str
+    rpc_id: u64
+    tool_call_id: str = ""
+    tool_name: str = "tool"
+    title: str = "Permission required"
+    description: str = ""
+    command: str = ""
+    file_path: str = ""
+    diff_preview: str = ""
+    // (optionId, label, kind)
+    options: Vec<(str, str, str)> = []
+    created_at: u64 = 0
+    deadline_ms: u64 = 0
+    resolved: bool = false
+    resolved_option: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ElicReq {
+    id: str
+    session_id: u64
+    turn_id: str
+    rpc_id: u64
+    elicitation_id: str = ""
+    mode: str = "form"
+    message: str = ""
+    url: str = ""
+    fields_json: str = "[]"
+    created_at: u64 = 0
+    deadline_ms: u64 = 0
+    resolved: bool = false
+}
+
+@derive(Eq, Show)
+pub struct EventRec {
+    seq: u64
+    session_id: u64
+    json: str
+}
+
+@derive(Eq, Show)
+pub struct Flight {
+    id: u64
+    session_id: u64
+    turn_id: str = ""
+    // stream (SSE) | chat (JSON) | events (long-poll JSON)
+    kind: str = "stream"
+    cursor: u64 = 0
+    deadline_ms: u64 = 0
+    done: bool = false
+}
+
+pub struct WsConn {
+    id: u64
+    fd: Option<std.os.Fd> = .None
+    rx: Vec<u8> = []
+    out: Vec<u8> = []
+    dead: bool = false
+}
+
+pub struct AcpState {
+    child: Option<std.sys.IoChild> = .None
+    pid: u64 = 0
+    // down | init | auth | ready | failed
+    stage: str = "down"
+    detail: str = "agy acp not started yet"
+    buffer: str = ""
+    next_rpc: u64 = 10
+    spawn_count: u64 = 0
+    init_rpc: u64 = 0
+    auth_rpc: u64 = 0
+    session_map: Vec<(u64, str)> = []
+    // rpc id -> Graviton session id, for in-flight session/new
+    session_new_rpc: Vec<(u64, u64)> = []
+    pending: Vec<PendingPrompt> = []
+    perms: Vec<PermReq> = []
+    elics: Vec<ElicReq> = []
 }
 
 pub struct State {
@@ -31,6 +188,26 @@ pub struct State {
     next_note: u64 = 1
     next_session: u64 = 1
     provider_keys: Vec<(str, str)> = []
+    acp: AcpState = AcpState {}
+    events: Vec<EventRec> = []
+    next_seq: u64 = 1
+    flights: Vec<Flight> = []
+    next_flight: u64 = 1
+    ws: Vec<WsConn> = []
+    next_ws: u64 = 1
+    auth_tokens: Vec<str> = []
+    next_perm: u64 = 1
+    next_elic: u64 = 1
+    next_turn: u64 = 1
+    shutting_down: bool = false
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 {
+        return 0
+    }
+    (ns / 1000000).to_u64()
 }
 
 fn json_response(status: u16, body: str) -> http.Response {
@@ -42,8 +219,20 @@ fn error_response(status: u16, message: str) -> http.Response {
     json_response(status, "{\"error\":$m}")
 }
 
+fn reply(status: u16, body: str) -> http.Outcome {
+    http.Outcome.Reply(json_response(status, body))
+}
+
+fn reply_error(status: u16, message: str) -> http.Outcome {
+    http.Outcome.Reply(error_response(status, message))
+}
+
 fn body_text(req: http.Request) -> str {
     std.text.from_utf8_slice(req.body_bytes()) ?? ""
+}
+
+fn body_value(req: http.Request) -> std.json.Value {
+    std.json.Value.parse(body_text(req)) ?? std.json.Value.Null
 }
 
 fn body_field(req: http.Request, key: str) -> str {
@@ -57,12 +246,26 @@ fn body_field(req: http.Request, key: str) -> str {
 fn body_field_u64(req: http.Request, key: str) -> u64 {
     let value = std.json.Value.parse(body_text(req)) ?? return 0
     if value.get_view(key) is .Some(field) {
-        return field.as_u64() ?? 0
+        // Accept a JSON number or a numeric string (frontend ids are strings).
+        if field.as_u64() is .Some(n) {
+            return n
+        }
+        return parse_u64_or(field.as_str() ?? "", 0)
     }
     0
 }
 
-fn authorized(cfg: Config, req: http.Request) -> bool {
+fn body_field_bool(req: http.Request, key: str) -> Option<bool> {
+    let value = std.json.Value.parse(body_text(req)) ?? return .None
+    if value.get_view(key) is .Some(field) {
+        return field.as_bool()
+    }
+    .None
+}
+
+// Password gate: header password / Bearer (slice contract) or the
+// `graviton_auth` cookie issued by POST /api/auth/login (kept frontend).
+fn authorized(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, req: http.Request) -> bool {
     if cfg.password.is_empty() {
         return true
     }
@@ -72,9 +275,38 @@ fn authorized(cfg: Config, req: http.Request) -> bool {
     }
     let auth = req.header("authorization") ?? ""
     if auth.starts_with("Bearer ") {
-        return secret_eq(auth[7..auth.len()].clone(), cfg.password)
+        if secret_eq(auth[7..auth.len()].clone(), cfg.password) {
+            return true
+        }
     }
-    false
+    let token = cookie_value(req.header("cookie") ?? "", "graviton_auth")
+    if token.is_empty() {
+        return false
+    }
+    std.sync.Shared.with_mutex(state, { st =>
+        let ok = false
+        for known in st.auth_tokens {
+            if secret_eq(token, known) {
+                ok = true
+            }
+        }
+        ok
+    })
+}
+
+fn hex_u64(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 60
+    while true {
+        let nibble = (value >> shift) & 15
+        out.push(digits[nibble..nibble + 1].clone())
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    out
 }
 
 // Resolve root and target through symlinks and require target under root.
@@ -151,8 +383,6 @@ fn handle_write_file(cfg: Config, req: http.Request) -> http.Response needs { st
     if safe.is_empty() {
         return error_response(400, "path is required")
     }
-    // Parent must resolve inside the workspace (symlink-safe); the leaf is
-    // then written under that resolved parent.
     let parent_rel = parent_of(safe)
     let parent = resolve_under(cfg, parent_rel) ?? return error_response(404, "parent not found or outside workspace")
     let leaf = leaf_of(safe)
@@ -247,25 +477,500 @@ fn handle_notes(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request
     json_response(200, std.json.encode(notes))
 }
 
-fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response {
-    if req.method() == http.Method.Post {
-        let title = body_field(req, "title")
-        let session = std.sync.Shared.with_mutex(state, { mut st =>
-            let name = title.clone()
-            if name.trim().is_empty() {
-                name = "Session ${st.next_session}"
-            }
-            let made = Session { id: st.next_session, title: name, messages: [] }
-            st.next_session += 1
-            st.sessions.push(made.clone())
-            made
-        })
-        return json_response(201, std.json.encode(session))
-    }
-    let sessions = std.sync.Shared.with_mutex(state, { st => st.sessions.clone() })
-    json_response(200, std.json.encode(sessions))
+// --- Frontend (original Graviton) JSON projections ---
+
+fn usage_json(in_tokens: u64, out_tokens: u64, total_tokens: u64) -> str {
+    "{\"inputTokens\":$in_tokens,\"outputTokens\":$out_tokens,\"thinkingTokens\":0,\"cacheReadTokens\":0,\"totalTokens\":$total_tokens}"
 }
 
+fn tool_json(tool: ToolCall) -> str {
+    let out = "{\"id\":${json_str(tool.id)},\"name\":${json_str(tool.name)},\"kind\":${json_str(tool.kind)},\"status\":${json_str(tool.status)},\"title\":${json_str(tool.title)}"
+    if !tool.parameters_json.is_empty() {
+        out.push(",\"parameters\":${tool.parameters_json},\"hasParameters\":true")
+    }
+    if !tool.output.is_empty() {
+        out.push(",\"output\":${json_str(tool.output)},\"hasOutput\":true")
+    }
+    if !tool.diff.is_empty() {
+        out.push(",\"diff\":${json_str(tool.diff)},\"hasDiff\":true")
+    }
+    if !tool.file_path.is_empty() {
+        out.push(",\"filePath\":${json_str(tool.file_path)}")
+    }
+    out.push(",\"startedAt\":${tool.started_at}")
+    if tool.finished_at > 0 {
+        out.push(",\"finishedAt\":${tool.finished_at}")
+    }
+    out.push("}")
+    out
+}
+
+fn turn_json(turn: Turn) -> str {
+    let tools = ""
+    let first = true
+    for tool in turn.tool_calls {
+        if !first {
+            tools.push(",")
+        }
+        first = false
+        tools.push(tool_json(tool))
+    }
+    let out = "{\"id\":${json_str(turn.id)},\"role\":${json_str(turn.role)},\"content\":${json_str(turn.content)}"
+    if !turn.thinking.is_empty() {
+        out.push(",\"thinking\":${json_str(turn.thinking)}")
+    }
+    out.push(",\"toolCalls\":[$tools],\"subagents\":[]")
+    if turn.plan_json != "[]" && !turn.plan_json.is_empty() {
+        out.push(",\"plan\":${turn.plan_json}")
+    }
+    out.push(",\"status\":${json_str(turn.status)}")
+    if !turn.error.is_empty() {
+        out.push(",\"error\":${json_str(turn.error)}")
+    }
+    if !turn.usage_json.is_empty() {
+        out.push(",\"usage\":${turn.usage_json}")
+    }
+    out.push(",\"createdAt\":${turn.created_at}")
+    if turn.finished_at > 0 {
+        out.push(",\"finishedAt\":${turn.finished_at}")
+    }
+    out.push("}")
+    out
+}
+
+fn permission_json(perm: PermReq) -> str {
+    let options = ""
+    let first = true
+    for opt in perm.options {
+        if !first {
+            options.push(",")
+        }
+        first = false
+        options.push("{\"optionId\":${json_str(opt.0)},\"label\":${json_str(opt.1)},\"kind\":${json_str(opt.2)}}")
+    }
+    let out = "{\"id\":${json_str(perm.id)},\"sessionId\":\"${perm.session_id}\""
+    if !perm.tool_call_id.is_empty() {
+        out.push(",\"toolCallId\":${json_str(perm.tool_call_id)}")
+    }
+    out.push(",\"toolName\":${json_str(perm.tool_name)},\"title\":${json_str(perm.title)},\"description\":${json_str(perm.description)}")
+    if !perm.command.is_empty() {
+        out.push(",\"command\":${json_str(perm.command)}")
+    }
+    if !perm.file_path.is_empty() {
+        out.push(",\"filePath\":${json_str(perm.file_path)}")
+    }
+    if !perm.diff_preview.is_empty() {
+        out.push(",\"diffPreview\":${json_str(perm.diff_preview)}")
+    }
+    out.push(",\"options\":[$options],\"createdAt\":${perm.created_at}")
+    if perm.resolved {
+        let kind = "allow_once"
+        for opt in perm.options {
+            if opt.0 == perm.resolved_option {
+                kind = opt.2.clone()
+            }
+        }
+        out.push(",\"resolved\":{\"optionId\":${json_str(perm.resolved_option)},\"kind\":${json_str(kind)},\"resolvedAt\":${perm.created_at}}")
+    }
+    out.push("}")
+    out
+}
+
+fn elicitation_json(elic: ElicReq) -> str {
+    let out = "{\"id\":${json_str(elic.id)},\"sessionId\":\"${elic.session_id}\""
+    if !elic.elicitation_id.is_empty() {
+        out.push(",\"elicitationId\":${json_str(elic.elicitation_id)}")
+    }
+    out.push(",\"mode\":${json_str(elic.mode)},\"message\":${json_str(elic.message)}")
+    if !elic.url.is_empty() {
+        out.push(",\"url\":${json_str(elic.url)}")
+    }
+    out.push(",\"fields\":${elic.fields_json},\"createdAt\":${elic.created_at}}")
+    out
+}
+
+// Session projection in the kept frontend's `Session` shape. `perms`/`elics`
+// are the unresolved records for this session; `acp_session` is the mapped
+// ACP session id (cliConversationId) or "".
+fn session_json(cfg: Config, session: Session, perms: Vec<PermReq>, elics: Vec<ElicReq>, acp_session: str) -> str {
+    let turns = ""
+    let first = true
+    for turn in session.turns {
+        if !first {
+            turns.push(",")
+        }
+        first = false
+        turns.push(turn_json(turn))
+    }
+    let perm_list = ""
+    first = true
+    for perm in perms {
+        if !first {
+            perm_list.push(",")
+        }
+        first = false
+        perm_list.push(permission_json(perm))
+    }
+    let elic_list = ""
+    first = true
+    for elic in elics {
+        if !first {
+            elic_list.push(",")
+        }
+        first = false
+        elic_list.push(elicitation_json(elic))
+    }
+    let model = session.model.clone()
+    if model.is_empty() {
+        model = "default"
+    }
+    let cwd = session.cwd.clone()
+    if cwd.is_empty() {
+        cwd = cfg.dir.clone()
+    }
+    let out = "{\"id\":\"${session.id}\""
+    if !acp_session.is_empty() {
+        out.push(",\"cliConversationId\":${json_str(acp_session)}")
+    }
+    out.push(",\"workspaceId\":${json_str(session.workspace_id)},\"cwd\":${json_str(cwd)},\"title\":${json_str(session.title)},\"pinned\":${session.pinned},\"archived\":${session.archived},\"model\":${json_str(model)},\"effort\":${json_str(session.effort)},\"mode\":${json_str(session.mode)},\"status\":${json_str(session.status)},\"turns\":[$turns],\"pendingPermissions\":[$perm_list],\"pendingElicitations\":[$elic_list],\"queuedPrompts\":[]")
+    if session.context_size > 0 {
+        out.push(",\"contextUsage\":{\"used\":${session.context_used},\"size\":${session.context_size},\"source\":\"acp\"}")
+    }
+    out.push(",\"cumulativeUsage\":${usage_json(session.in_tokens, session.out_tokens, session.total_tokens)},\"numTurns\":${session.num_turns},\"createdAt\":${session.created_at},\"updatedAt\":${session.updated_at}}")
+    out
+}
+
+fn summary_json(cfg: Config, session: Session, pending_permissions: u64) -> str {
+    let model = session.model.clone()
+    if model.is_empty() {
+        model = "default"
+    }
+    let cwd = session.cwd.clone()
+    if cwd.is_empty() {
+        cwd = cfg.dir.clone()
+    }
+    "{\"id\":\"${session.id}\",\"workspaceId\":${json_str(session.workspace_id)},\"cwd\":${json_str(cwd)},\"title\":${json_str(session.title)},\"pinned\":${session.pinned},\"archived\":${session.archived},\"model\":${json_str(model)},\"effort\":${json_str(session.effort)},\"mode\":${json_str(session.mode)},\"status\":${json_str(session.status)},\"numTurns\":${session.num_turns},\"pendingPermissionCount\":$pending_permissions,\"totalTokens\":${session.total_tokens},\"createdAt\":${session.created_at},\"updatedAt\":${session.updated_at}}"
+}
+
+fn find_session(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> Option<Session> {
+    std.sync.Shared.with_mutex(state, { st =>
+        let found: Option<Session> = .None
+        for session in st.sessions {
+            if session.id == session_id {
+                found = .Some(session.clone())
+            }
+        }
+        found
+    })
+}
+
+fn session_snapshot_json(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> Option<str> {
+    std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<str> = .None
+        for session in st.sessions {
+            if session.id == session_id {
+                let perms: Vec<PermReq> = []
+                for perm in st.acp.perms {
+                    if perm.session_id == session_id && !perm.resolved {
+                        perms.push(perm.clone())
+                    }
+                }
+                let elics: Vec<ElicReq> = []
+                for elic in st.acp.elics {
+                    if elic.session_id == session_id && !elic.resolved {
+                        elics.push(elic.clone())
+                    }
+                }
+                let acp_session = session_map_get(st.acp.session_map, session_id) ?? ""
+                out = .Some(session_json(st.cfg, session, perms, elics, acp_session))
+            }
+        }
+        out
+    })
+}
+
+@derive(Eq, Show)
+pub struct SessionSpec {
+    title: str = "",
+    model: str = "",
+    effort: str = "",
+    mode: str = "",
+    cwd: str = "",
+    workspace_id: str = "",
+}
+
+fn create_session(state: std.sync.Shared<std.sync.Mutex<State>>, spec: SessionSpec) -> Session needs { std.sys.Clock } {
+    let title = spec.title.clone()
+    let model = spec.model.clone()
+    let effort = spec.effort.clone()
+    let mode = spec.mode.clone()
+    let cwd = spec.cwd.clone()
+    let workspace_id = spec.workspace_id.clone()
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let name = title.clone()
+        if name.trim().is_empty() {
+            name = "New session"
+        }
+        let made = Session {
+            id: st.next_session,
+            title: name,
+            model: model.clone(),
+            effort: if effort.is_empty() { "medium" } else { effort.clone() },
+            mode: if mode.is_empty() { "default" } else { mode.clone() },
+            cwd: cwd.clone(),
+            workspace_id: if workspace_id.is_empty() { "default" } else { workspace_id.clone() },
+            created_at: now,
+            updated_at: now,
+        }
+        st.next_session += 1
+        st.sessions.push(made.clone())
+        made
+    })
+}
+
+fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Clock } {
+    if req.method() == http.Method.Post {
+        let made = create_session(state, SessionSpec {
+            title: body_field(req, "title"),
+            model: body_field(req, "model"),
+            effort: body_field(req, "effort"),
+            mode: body_field(req, "mode"),
+            cwd: body_field(req, "cwd"),
+            workspace_id: body_field(req, "workspaceId"),
+        })
+        let body = session_snapshot_json(state, made.id) ?? "{}"
+        return reply(201, body)
+    }
+    let body = std.sync.Shared.with_mutex(state, { st =>
+        let out = "["
+        let first = true
+        for session in st.sessions {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            let pending: u64 = 0
+            for perm in st.acp.perms {
+                if perm.session_id == session.id && !perm.resolved {
+                    pending += 1
+                }
+            }
+            out.push(summary_json(st.cfg, session, pending))
+        }
+        out.push("]")
+        out
+    })
+    reply(200, body)
+}
+
+fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Clock } {
+    let session_id = parse_u64_or(req.param(0) ?? "", 0)
+    if req.method() == http.Method.Delete {
+        let removed = std.sync.Shared.with_mutex(state, { mut st =>
+            let kept: Vec<Session> = []
+            let found = false
+            for session in st.sessions {
+                if session.id == session_id {
+                    found = true
+                } else {
+                    kept.push(session.clone())
+                }
+            }
+            st.sessions = kept
+            st.acp.session_map = session_map_remove(st.acp.session_map, session_id)
+            found
+        })
+        if removed {
+            broadcast_ws(state, "{\"type\":\"session:deleted\",\"sessionId\":\"$session_id\"}")
+            return reply(200, "{\"ok\":true}")
+        }
+        return reply_error(404, "Session not found")
+    }
+    if req.method() == http.Method.Patch {
+        let title = body_field(req, "title")
+        let model = body_field(req, "model")
+        let effort = body_field(req, "effort")
+        let mode = body_field(req, "mode")
+        let pinned = body_field_bool(req, "pinned")
+        let archived = body_field_bool(req, "archived")
+        let now = now_ms()
+        let found = std.sync.Shared.with_mutex(state, { mut st =>
+            let ok = false
+            let i: u64 = 0
+            while i < st.sessions.len() {
+                if st.sessions[i].id == session_id {
+                    ok = true
+                    if !title.is_empty() {
+                        st.sessions[i].title = title.clone()
+                    }
+                    if !model.is_empty() {
+                        st.sessions[i].model = model.clone()
+                    }
+                    if !effort.is_empty() {
+                        st.sessions[i].effort = effort.clone()
+                    }
+                    if !mode.is_empty() {
+                        st.sessions[i].mode = mode.clone()
+                    }
+                    if pinned is .Some(v) {
+                        st.sessions[i].pinned = v
+                    }
+                    if archived is .Some(v) {
+                        st.sessions[i].archived = v
+                    }
+                    st.sessions[i].updated_at = now
+                }
+                i += 1
+            }
+            ok
+        })
+        if !found {
+            return reply_error(404, "Session not found")
+        }
+    }
+    let body = session_snapshot_json(state, session_id) ?? return reply_error(404, "Session not found")
+    reply(200, body)
+}
+
+fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
+    std.sync.Shared.with_mutex(state, { st =>
+        let cfg = st.cfg.clone()
+        let profile = agy_profile_dir(cfg)
+        let ready = st.acp.stage == "ready"
+        "{\"agyInstalled\":${st.acp.pid > 0},\"agyPath\":${json_str(cfg.agy_bin)},\"acpSupported\":$ready,\"profilePath\":${json_str(profile)},\"settingsPath\":${json_str("$profile/antigravity-acp/settings.json")},\"activeProfileId\":\"default\",\"minAgyVersion\":\"0.0.0\",\"recommendedAgyVersion\":\"0.0.0\",\"authRequired\":${!cfg.password.is_empty()},\"availableModels\":[],\"availableModes\":[\"default\",\"accept-edits\",\"auto\",\"plan\"],\"serverPort\":${cfg.port},\"hostname\":${json_str(cfg.host)},\"platform\":\"linux\"}"
+    })
+}
+
+fn handle_auth(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, rid: u32) -> http.Outcome needs { std.sys.Clock } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    if rid == 31 {
+        let required = !cfg.password.is_empty()
+        let authenticated = authorized(state, cfg, req)
+        return reply(200, "{\"required\":$required,\"authenticated\":$authenticated}")
+    }
+    if rid == 32 {
+        if cfg.password.is_empty() {
+            return reply(200, "{\"ok\":true}")
+        }
+        let given = body_field(req, "password")
+        if !secret_eq(given, cfg.password) {
+            return reply_error(401, "Invalid password")
+        }
+        let token = std.sync.Shared.with_mutex(state, { mut st =>
+            let seed = std.rand.splitmix_mix(now_ms() ^ (st.auth_tokens.len() + 1))
+            let made = "${hex_u64(std.rand.splitmix_mix(seed))}${hex_u64(std.rand.splitmix_mix(seed + 1))}"
+            st.auth_tokens.push(made.clone())
+            made
+        })
+        let response = json_response(200, "{\"ok\":true}")
+            .with_added_header("Set-Cookie", "graviton_auth=$token; HttpOnly; Path=/; SameSite=Strict")
+        return http.Outcome.Reply(response)
+    }
+    // logout
+    let token = cookie_value(req.header("cookie") ?? "", "graviton_auth")
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<str> = []
+        for known in st.auth_tokens {
+            if known != token {
+                kept.push(known.clone())
+            }
+        }
+        st.auth_tokens = kept
+        let i: u64 = 0
+        while i < st.ws.len() {
+            st.ws[i].dead = true
+            st.ws[i].out = []
+            i += 1
+        }
+    })
+    let response = json_response(200, "{\"ok\":true}")
+        .with_added_header("Set-Cookie", "graviton_auth=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0")
+    http.Outcome.Reply(response)
+}
+
+// --- Event fan-out ---
+
+// Append an invented-contract event to the replay queue (SSE/long-poll).
+fn emit_event(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, json: str) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let seq = st.next_seq
+        st.next_seq += 1
+        st.events.push(EventRec { seq, session_id, json: json.clone() })
+        if st.events.len() > 2000 {
+            let kept: Vec<EventRec> = []
+            let i: u64 = st.events.len() - 1000
+            while i < st.events.len() {
+                kept.push(st.events[i].clone())
+                i += 1
+            }
+            st.events = kept
+        }
+    })
+}
+
+// Queue a ServerEvent JSON text frame to every connected /ws client.
+// Actual socket writes happen in the tick pump (ws_pump).
+fn broadcast_ws(state: std.sync.Shared<std.sync.Mutex<State>>, json: str) {
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(json), .None)
+    let bytes: Vec<u8> = []
+    for b in frame.view_of() {
+        bytes.push(b)
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.ws.len() {
+            if !st.ws[i].dead {
+                if st.ws[i].out.len() + bytes.len() > 4194304 {
+                    st.ws[i].dead = true
+                } else {
+                    for b in bytes {
+                        st.ws[i].out.push(b)
+                    }
+                }
+            }
+            i += 1
+        }
+    })
+}
+
+fn session_patch_json(session_id: u64, patch: str) -> str {
+    "{\"type\":\"session:patch\",\"sessionId\":\"$session_id\",\"patch\":$patch}"
+}
+
+fn pending_perms_json(st: State, session_id: u64) -> str {
+    let out = "["
+    let first = true
+    for perm in st.acp.perms {
+        if perm.session_id == session_id && !perm.resolved {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push(permission_json(perm))
+        }
+    }
+    out.push("]")
+    out
+}
+
+fn pending_elics_json(st: State, session_id: u64) -> str {
+    let out = "["
+    let first = true
+    for elic in st.acp.elics {
+        if elic.session_id == session_id && !elic.resolved {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push(elicitation_json(elic))
+        }
+    }
+    out.push("]")
+    out
+}
+
+// --- ACP child lifecycle ---
 
 fn agy_profile_dir(cfg: Config) -> str {
     if cfg.data_dir.is_empty() {
@@ -279,6 +984,8 @@ fn env_key_removed(key: str) -> bool {
     k == "gemini_api_key" || k == "google_api_key" || k == "google_gemini_base_url" || k == "gemini_api_base_url" || k == "google_application_credentials" || k == "google_cloud_project" || k == "google_cloud_location" || k == "google_cloud_quota_project" || k == "google_genai_use_vertexai" || k == "gcloud_project" || k == "cloudsdk_core_project" || k == "agy_acp_ccpa_project" || k == "agy_acp_enable_oauth" || k == "gemini_home" || k == "agy_acp_force_file_storage" || k == "agy_cli_disable_auto_update" || k == "browser" || k == "pythonunbuffered" || k == "electron_run_as_node" || k == "chrome_crashpad_pipe_name" || k == "graviton_password" || k == "graviton_password_file"
 }
 
+// Spawn semantics preserved from the first slice: isolated profile dir,
+// managed settings.json, scrubbed environment, file credential storage.
 fn spawn_agy(cfg: Config) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let profile = agy_profile_dir(cfg)
     std.sys.Fs.make_dir_all("$profile/antigravity-acp") ?? ()
@@ -316,202 +1023,1728 @@ fn spawn_agy(cfg: Config) -> Option<std.sys.IoChild> needs { std.sys.Process, st
     spawned.ok()
 }
 
-// Spawn `agy acp`, send initialize, wait briefly for the response line.
-// Returns (available, detail). Never logs credentials; agy manages its own.
-pub fn probe_agy(cfg: Config) -> (bool, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let child = spawn_agy(cfg) ?? return (false, "agy binary not available: ${cfg.agy_bin}")
-    let request = acp_request(1, "initialize", acp_initialize_params())
-    std.sys.IoChild.write_all(mut child, std.bytes.of_str(request)) ?? ()
-    let buf = std.bytes.Bytes.new()
-    let rounds: u64 = 0
-    let detail = "agy acp spawned but no initialize response within timeout"
-    let available = false
-    let authed = false
-    while rounds < 4 && !available {
-        let n = std.sys.IoChild.read_stdout_within(mut child, mut buf, 500000000) ?? 0
-        rounds += 1
-        if n == 0 {
+fn acp_write(state: std.sync.Shared<std.sync.Mutex<State>>, text: str) -> bool needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let ok = false
+        let taken = st.acp.child.take()
+        match move taken {
+            .Some(owned) => {
+                ok = true
+                std.sys.IoChild.write_all(mut owned, std.bytes.of_str(text)) ?? {
+                    ok = false
+                }
+                let previous = std.mem.replace(mut st.acp.child, .Some(move owned))
+                match move previous {
+                    .Some(old) => std.sys.IoChild.abort(move old),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        ok
+    })
+}
+
+fn next_rpc_id(state: std.sync.Shared<std.sync.Mutex<State>>) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let id = st.acp.next_rpc
+        st.acp.next_rpc += 1
+        id
+    })
+}
+
+// Start the persistent child + initialize/authenticate handshake if needed.
+// Returns false only when spawning failed (detail recorded in state).
+fn ensure_acp(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let stage = std.sync.Shared.with_mutex(state, { st => st.acp.stage.clone() })
+    if stage == "init" || stage == "auth" || stage == "ready" {
+        return true
+    }
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let child = spawn_agy(cfg)
+    let owned = match move child {
+        .Some(spawned) => spawned,
+        .None => {
+            std.sync.Shared.with_mutex(state, { mut st =>
+                st.acp.stage = "failed"
+                st.acp.detail = "agy binary not available: ${cfg.agy_bin}"
+                st.acp.pid = 0
+            })
+            return false
+        },
+    }
+    let pid = std.sys.IoChild.pid(owned).to_u64()
+    let rpc = next_rpc_id(state)
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let previous = std.mem.replace(mut st.acp.child, .Some(move owned))
+        match move previous {
+            .Some(old) => std.sys.IoChild.abort(move old),
+            .None => (),
+        }
+        st.acp.pid = pid
+        st.acp.spawn_count += 1
+        st.acp.stage = "init"
+        st.acp.init_rpc = rpc
+        st.acp.buffer = ""
+        st.acp.detail = "agy acp spawned, initializing"
+    })
+    acp_write(state, acp_request(rpc, "initialize", acp_initialize_params()))
+    true
+}
+
+fn acp_detail(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
+    std.sync.Shared.with_mutex(state, { st => st.acp.detail.clone() })
+}
+
+// --- Turn lifecycle ---
+
+fn session_index(st: State, session_id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < st.sessions.len() {
+        if st.sessions[i].id == session_id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn active_pending_for(st: State, session_id: u64) -> Option<PendingPrompt> {
+    for pending in st.acp.pending {
+        if pending.session_id == session_id && pending.stage != "queued" {
+            return .Some(pending.clone())
+        }
+    }
+    .None
+}
+
+fn start_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, prompt: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let made: Option<(str, Turn, Turn, u64, str)> = std.sync.Shared.with_mutex(state, { mut st =>
+        let idx = session_index(st, session_id) ?? 0
+        if st.sessions.len() == 0 || st.sessions[idx].id != session_id {
+            return Option<(str, Turn, Turn, u64, str)>.None
+        }
+        let user_id = "turn-${st.next_turn}"
+        st.next_turn += 1
+        let assistant_id = "turn-${st.next_turn}"
+        st.next_turn += 1
+        let title = ""
+        if st.sessions[idx].num_turns == 0 && (st.sessions[idx].title == "New session" || st.sessions[idx].title.is_empty()) {
+            let flat = prompt.trim()
+            st.sessions[idx].title = if flat.len() > 60 { flat[0..60].clone() } else { flat.clone() }
+            title = st.sessions[idx].title.clone()
+        }
+        let user_turn = Turn { id: user_id, role: "user", content: prompt.clone(), status: "done", created_at: now, finished_at: now }
+        let assistant_turn = Turn { id: assistant_id.clone(), role: "assistant", content: "", thinking: "", status: "streaming", created_at: now }
+        st.sessions[idx].turns.push(user_turn.clone())
+        st.sessions[idx].turns.push(assistant_turn.clone())
+        st.sessions[idx].num_turns += 1
+        st.sessions[idx].status = "running"
+        st.sessions[idx].updated_at = now
+        st.acp.pending.push(PendingPrompt { session_id, turn_id: assistant_id.clone(), prompt: prompt.clone(), stage: "queued" })
+        .Some((assistant_id, user_turn, assistant_turn, st.sessions[idx].num_turns, title))
+    })
+    if made is .None {
+        return .None
+    }
+    let info = made ?? return .None
+    let title_part = ""
+    if !info.4.is_empty() {
+        title_part = ",\"title\":${json_str(info.4)}"
+    }
+    broadcast_ws(state, "{\"type\":\"turn:added\",\"sessionId\":\"$session_id\",\"turns\":[${turn_json(info.1)},${turn_json(info.2)}],\"status\":\"running\",\"numTurns\":${info.3}$title_part,\"updatedAt\":$now}")
+    ensure_acp(state)
+    activate_pending(state)
+    .Some(info.0)
+}
+
+// Move queued prompts forward: one active prompt per Graviton session,
+// many sessions multiplexed on the one ACP child.
+fn activate_pending(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let stage = std.sync.Shared.with_mutex(state, { st => st.acp.stage.clone() })
+    if stage == "failed" || stage == "down" {
+        if !ensure_acp(state) {
+            let detail = acp_detail(state)
+            let waiting = std.sync.Shared.with_mutex(state, { st =>
+                let out: Vec<PendingPrompt> = []
+                for pending in st.acp.pending {
+                    if pending.stage == "queued" || pending.stage == "waiting_ready" {
+                        out.push(pending.clone())
+                    }
+                }
+                out
+            })
+            for pending in waiting {
+                finish_turn(state, TurnFinish { turn_id: pending.turn_id.clone(), status: "error", stop_reason: "", error_message: detail.clone() })
+            }
+            return
+        }
+    }
+    let ready = std.sync.Shared.with_mutex(state, { st => st.acp.stage == "ready" })
+    let queued = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<PendingPrompt> = []
+        for pending in st.acp.pending {
+            if pending.stage == "queued" || pending.stage == "waiting_ready" {
+                out.push(pending.clone())
+            }
+        }
+        out
+    })
+    for pending in queued {
+        let blocked = std.sync.Shared.with_mutex(state, { st =>
+            let busy = false
+            for other in st.acp.pending {
+                if other.session_id == pending.session_id && other.turn_id != pending.turn_id && other.stage != "queued" && other.stage != "waiting_ready" {
+                    busy = true
+                }
+            }
+            busy
+        })
+        if blocked {
             continue
         }
-        let text = buf.clone().into_str_lossy()
-        for line in text.lines() {
-            if line.starts_with("Open the following link to authenticate") {
-                detail = "agy is not signed in; sign in with Google first"
-                available = false
-                authed = true
-                continue
-            }
-            if acp_classify(line) is .Some(msg) {
-                if msg.is_response && (msg.id ?? 0) == 1 && !authed {
-                    if msg.is_error {
-                        detail = "agy acp initialize returned an error"
-                        authed = true
-                    } else {
-                        authed = true
-                        let auth = acp_request(2, "authenticate", "{\"methodId\":\"oauth-personal\"}")
-                        std.sys.IoChild.write_all(mut child, std.bytes.of_str(auth)) ?? ()
+        if !ready {
+            std.sync.Shared.with_mutex(state, { mut st =>
+                let i: u64 = 0
+                while i < st.acp.pending.len() {
+                    if st.acp.pending[i].turn_id == pending.turn_id {
+                        st.acp.pending[i].stage = "waiting_ready"
                     }
-                } else if msg.is_response && (msg.id ?? 0) == 2 {
-                    available = !msg.is_error
-                    detail = if msg.is_error { "agy acp authenticate failed (not signed in?)" } else { "agy acp initialize + authenticate succeeded" }
+                    i += 1
+                }
+            })
+            continue
+        }
+        let acp_session = std.sync.Shared.with_mutex(state, { st => session_map_get(st.acp.session_map, pending.session_id) })
+        let rpc = next_rpc_id(state)
+        if acp_session is .Some(sid) {
+            std.sync.Shared.with_mutex(state, { mut st =>
+                let i: u64 = 0
+                while i < st.acp.pending.len() {
+                    if st.acp.pending[i].turn_id == pending.turn_id {
+                        st.acp.pending[i].stage = "running"
+                        st.acp.pending[i].rpc_id = rpc
+                    }
+                    i += 1
+                }
+            })
+            let params = "{\"sessionId\":${json_str(sid)},\"prompt\":[{\"type\":\"text\",\"text\":${json_str(pending.prompt)}}]}"
+            acp_write(state, acp_request(rpc, "session/prompt", params))
+        } else {
+            let cwd = std.sync.Shared.with_mutex(state, { st =>
+                let dir = st.cfg.dir.clone()
+                if session_index(st, pending.session_id) is .Some(idx) {
+                    if !st.sessions[idx].cwd.is_empty() {
+                        dir = st.sessions[idx].cwd.clone()
+                    }
+                }
+                dir
+            })
+            std.sync.Shared.with_mutex(state, { mut st =>
+                let i: u64 = 0
+                while i < st.acp.pending.len() {
+                    if st.acp.pending[i].turn_id == pending.turn_id {
+                        st.acp.pending[i].stage = "waiting_session"
+                        st.acp.pending[i].rpc_id = rpc
+                    }
+                    i += 1
+                }
+                st.acp.session_new_rpc.push((rpc, pending.session_id))
+            })
+            let params = "{\"cwd\":${json_str(cwd)},\"mcpServers\":[]}"
+            acp_write(state, acp_request(rpc, "session/new", params))
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct TurnFinish {
+    turn_id: str = "",
+    status: str = "",
+    stop_reason: str = "",
+    error_message: str = "",
+}
+
+fn finish_turn(state: std.sync.Shared<std.sync.Mutex<State>>, finish: TurnFinish) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    finish_turn_usage(state, finish, 0, 0, 0)
+}
+
+fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: TurnFinish, in_tokens: u64, out_tokens: u64, total_tokens: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let turn_id = finish.turn_id.clone()
+    let status = finish.status.clone()
+    let stop_reason = finish.stop_reason.clone()
+    let error_message = finish.error_message.clone()
+    let now = now_ms()
+    let done: Option<(PendingPrompt, Option<Turn>, str, str)> = std.sync.Shared.with_mutex(state, { mut st =>
+        let pending: Option<PendingPrompt> = .None
+        let kept: Vec<PendingPrompt> = []
+        for item in st.acp.pending {
+            if item.turn_id == turn_id {
+                pending = .Some(item.clone())
+            } else {
+                kept.push(item.clone())
+            }
+        }
+        if pending is .None {
+            return Option<(PendingPrompt, Option<Turn>, str, str)>.None
+        }
+        st.acp.pending = kept
+        let item = pending ?? PendingPrompt { session_id: 0, turn_id: "", prompt: "" }
+        let session_status = "idle"
+        if status == "error" {
+            session_status = "error"
+        }
+        // Another queued/active turn for this session keeps it running.
+        for other in st.acp.pending {
+            if other.session_id == item.session_id {
+                session_status = "running"
+            }
+        }
+        let turn_snapshot: Option<Turn> = .None
+        let cumulative = usage_json(0, 0, 0)
+        if session_index(st, item.session_id) is .Some(idx) {
+            let t: u64 = 0
+            while t < st.sessions[idx].turns.len() {
+                if st.sessions[idx].turns[t].id == turn_id {
+                    st.sessions[idx].turns[t].status = status.clone()
+                    st.sessions[idx].turns[t].finished_at = now
+                    if !error_message.is_empty() {
+                        st.sessions[idx].turns[t].error = error_message.clone()
+                    }
+                    if total_tokens > 0 || in_tokens > 0 || out_tokens > 0 {
+                        st.sessions[idx].turns[t].usage_json = usage_json(in_tokens, out_tokens, total_tokens)
+                    }
+                    turn_snapshot = .Some(st.sessions[idx].turns[t].clone())
+                }
+                t += 1
+            }
+            st.sessions[idx].in_tokens += in_tokens
+            st.sessions[idx].out_tokens += out_tokens
+            st.sessions[idx].total_tokens += total_tokens
+            cumulative = usage_json(st.sessions[idx].in_tokens, st.sessions[idx].out_tokens, st.sessions[idx].total_tokens)
+            st.sessions[idx].status = session_status.clone()
+            st.sessions[idx].updated_at = now
+            let reply = ""
+            if turn_snapshot is .Some(snap) {
+                reply = snap.content.clone()
+                if reply.is_empty() && !error_message.is_empty() {
+                    reply = error_message.clone()
+                }
+            }
+            st.sessions[idx].messages.push(ChatMessage { role: "user", text: item.prompt.clone() })
+            st.sessions[idx].messages.push(ChatMessage { role: "assistant", text: reply })
+        }
+        // Resolve any permission/elicitation still open for this turn.
+        let i: u64 = 0
+        while i < st.acp.perms.len() {
+            if st.acp.perms[i].turn_id == turn_id {
+                st.acp.perms[i].resolved = true
+            }
+            i += 1
+        }
+        i = 0
+        while i < st.acp.elics.len() {
+            if st.acp.elics[i].turn_id == turn_id {
+                st.acp.elics[i].resolved = true
+            }
+            i += 1
+        }
+        let f: u64 = 0
+        while f < st.flights.len() {
+            if st.flights[f].turn_id == turn_id {
+                st.flights[f].done = true
+            }
+            f += 1
+        }
+        .Some((item, turn_snapshot, session_status, cumulative))
+    })
+    if done is .None {
+        return
+    }
+    let info = done ?? return
+    let session_id = info.0.session_id
+    if info.1 is .Some(turn) {
+        broadcast_ws(state, "{\"type\":\"turn:finished\",\"sessionId\":\"$session_id\",\"turn\":${turn_json(turn)},\"status\":${json_str(info.2)},\"cumulativeUsage\":${info.3},\"updatedAt\":$now}")
+        if status == "error" {
+            emit_event(state, session_id, event_error(session_id, turn_id, error_message))
+        } else {
+            emit_event(state, session_id, event_done(session_id, turn_id, turn.content, if stop_reason.is_empty() { "end_turn" } else { stop_reason.clone() }))
+        }
+    }
+    broadcast_ws(state, session_patch_json(session_id, "{\"status\":${json_str(info.2)},\"pendingPermissions\":[],\"pendingElicitations\":[],\"updatedAt\":$now}"))
+    activate_pending(state)
+}
+
+fn cancel_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let exists = find_session(state, session_id).is_some()
+    if !exists {
+        return false
+    }
+    let pending = std.sync.Shared.with_mutex(state, { st =>
+        let found: Option<PendingPrompt> = .None
+        for item in st.acp.pending {
+            if item.session_id == session_id && found.is_none() {
+                found = .Some(item.clone())
+            }
+        }
+        found
+    })
+    if pending is .None {
+        return true
+    }
+    let item = pending ?? return true
+    // Unblock permission/elicitation waiters first (ACP cancelled answers).
+    let perm_ids = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<str> = []
+        for perm in st.acp.perms {
+            if perm.turn_id == item.turn_id && !perm.resolved {
+                out.push(perm.id.clone())
+            }
+        }
+        out
+    })
+    for perm_id in perm_ids {
+        resolve_permission(state, perm_id, .None)
+    }
+    let elic_ids = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<str> = []
+        for elic in st.acp.elics {
+            if elic.turn_id == item.turn_id && !elic.resolved {
+                out.push(elic.id.clone())
+            }
+        }
+        out
+    })
+    for elic_id in elic_ids {
+        resolve_elicitation(state, elic_id, "cancel", "")
+    }
+    if item.stage == "queued" || item.stage == "waiting_ready" {
+        finish_turn(state, TurnFinish { turn_id: item.turn_id.clone(), status: "canceled", stop_reason: "cancelled", error_message: "" })
+        return true
+    }
+    let acp_session = std.sync.Shared.with_mutex(state, { st => session_map_get(st.acp.session_map, session_id) })
+    let deadline = now_ms() + 5000
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.acp.pending.len() {
+            if st.acp.pending[i].turn_id == item.turn_id {
+                st.acp.pending[i].stage = "cancelling"
+                st.acp.pending[i].cancel_deadline_ms = deadline
+            }
+            i += 1
+        }
+    })
+    if acp_session is .Some(sid) {
+        acp_write(state, acp_notification("session/cancel", "{\"sessionId\":${json_str(sid)}}"))
+    }
+    true
+}
+
+// --- Permission / elicitation resolution ---
+
+// option_id .None answers ACP `cancelled` (timeout, cancel, reject with no
+// reject option). Returns false when the id is unknown/already resolved.
+fn resolve_permission(state: std.sync.Shared<std.sync.Mutex<State>>, perm_id: str, option_id: Option<str>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let now = now_ms()
+    let chosen_option = option_id.clone()
+    let found = std.sync.Shared.with_mutex(state, { mut st =>
+        let out: Option<PermReq> = .None
+        let i: u64 = 0
+        while i < st.acp.perms.len() {
+            if st.acp.perms[i].id == perm_id && !st.acp.perms[i].resolved {
+                st.acp.perms[i].resolved = true
+                st.acp.perms[i].resolved_option = (chosen_option ?? "").clone()
+                out = .Some(st.acp.perms[i].clone())
+            }
+            i += 1
+        }
+        if out is .Some(perm) {
+            let still = false
+            for other in st.acp.perms {
+                if other.session_id == perm.session_id && !other.resolved {
+                    still = true
+                }
+            }
+            for other in st.acp.elics {
+                if other.session_id == perm.session_id && !other.resolved {
+                    still = true
+                }
+            }
+            if session_index(st, perm.session_id) is .Some(idx) {
+                if st.sessions[idx].status == "waiting_permission" {
+                    st.sessions[idx].status = if still { "waiting_permission" } else { "running" }
+                    st.sessions[idx].updated_at = now
                 }
             }
         }
+        out
+    })
+    if found is .None {
+        return false
     }
-    std.sys.IoChild.abort(move child)
-    (available, detail)
+    let perm = found ?? return false
+    let answer = if option_id is .Some(oid) {
+        "{\"jsonrpc\":\"2.0\",\"id\":${perm.rpc_id},\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${json_str(oid)}}}}\n"
+    } else {
+        "{\"jsonrpc\":\"2.0\",\"id\":${perm.rpc_id},\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n"
+    }
+    acp_write(state, answer)
+    broadcast_ws(state, "{\"type\":\"permission:resolved\",\"sessionId\":\"${perm.session_id}\",\"permissionId\":${json_str(perm.id)},\"optionId\":${json_str(option_id ?? "")}}")
+    let patch = std.sync.Shared.with_mutex(state, { st =>
+        let status = "running"
+        if session_index(st, perm.session_id) is .Some(idx) {
+            status = st.sessions[idx].status.clone()
+        }
+        "{\"status\":${json_str(status)},\"pendingPermissions\":${pending_perms_json(st, perm.session_id)},\"updatedAt\":$now}"
+    })
+    broadcast_ws(state, session_patch_json(perm.session_id, patch))
+    true
 }
 
-
-// One ACP round-trip: spawn `agy acp`, initialize, session/new,
-// session/prompt, collect agent_message_chunk text until the prompt
-// response arrives. Permission requests are answered "cancelled" for now
-// (safe default until the approval UI is ported). Returns (ok, text).
-pub fn acp_prompt(cfg: Config, message: str) -> (bool, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let child = spawn_agy(cfg) ?? return (false, "agy binary not available: ${cfg.agy_bin}")
-    std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(1, "initialize", acp_initialize_params()))) ?? ()
-    let stage: u64 = 0
-    let agent_session = ""
-    let reply = ""
-    let buffer = ""
-    let done = false
-    let failed = ""
-    let rounds: u64 = 0
-    while rounds < 60 && !done {
-        let buf = std.bytes.Bytes.new()
-        let n = std.sys.IoChild.read_stdout_within(mut child, mut buf, 500000000) ?? 0
-        rounds += 1
-        if n == 0 {
-            continue
+fn resolve_elicitation(state: std.sync.Shared<std.sync.Mutex<State>>, elic_id: str, action: str, content_json: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let now = now_ms()
+    let found = std.sync.Shared.with_mutex(state, { mut st =>
+        let out: Option<ElicReq> = .None
+        let i: u64 = 0
+        while i < st.acp.elics.len() {
+            if st.acp.elics[i].id == elic_id && !st.acp.elics[i].resolved {
+                st.acp.elics[i].resolved = true
+                out = .Some(st.acp.elics[i].clone())
+            }
+            i += 1
         }
-        buffer.push(buf.into_str_lossy())
-        while true {
-            let nl = find_char(buffer, 10) ?? break
-            let line = buffer[0..nl].clone()
-            buffer = buffer[nl + 1..buffer.len()].clone()
-            if line.trim().is_empty() {
-                continue
+        if out is .Some(elic) {
+            let still = false
+            for other in st.acp.perms {
+                if other.session_id == elic.session_id && !other.resolved {
+                    still = true
+                }
             }
-            let value = std.json.Value.parse(line.trim()) ?? continue
-            let msg = acp_classify(line) ?? continue
-            if line.starts_with("Open the following link to authenticate") {
-                failed = "agy is not signed in; sign in with Google first"
-                done = true
-                continue
+            for other in st.acp.elics {
+                if other.session_id == elic.session_id && !other.resolved {
+                    still = true
+                }
             }
-            if msg.method == "elicitation/create" {
-                let rid = msg.id ?? 0
-                let answer = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"result\":{\"action\":\"cancel\"}}\n"
-                std.sys.IoChild.write_all(mut child, std.bytes.of_str(answer)) ?? ()
-                continue
+            if session_index(st, elic.session_id) is .Some(idx) {
+                if st.sessions[idx].status == "waiting_permission" {
+                    st.sessions[idx].status = if still { "waiting_permission" } else { "running" }
+                    st.sessions[idx].updated_at = now
+                }
             }
-            if msg.method == "session/request_permission" {
-                let rid = msg.id ?? 0
-                let answer = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n"
-                std.sys.IoChild.write_all(mut child, std.bytes.of_str(answer)) ?? ()
-                continue
+        }
+        out
+    })
+    if found is .None {
+        return false
+    }
+    let elic = found ?? return false
+    let content_part = ""
+    if action == "accept" && !content_json.is_empty() {
+        content_part = ",\"content\":$content_json"
+    }
+    acp_write(state, "{\"jsonrpc\":\"2.0\",\"id\":${elic.rpc_id},\"result\":{\"action\":${json_str(action)}$content_part}}\n")
+    broadcast_ws(state, "{\"type\":\"elicitation:resolved\",\"sessionId\":\"${elic.session_id}\",\"elicitationId\":${json_str(elic.id)},\"action\":${json_str(action)}}")
+    let patch = std.sync.Shared.with_mutex(state, { st =>
+        let status = "running"
+        if session_index(st, elic.session_id) is .Some(idx) {
+            status = st.sessions[idx].status.clone()
+        }
+        "{\"status\":${json_str(status)},\"pendingElicitations\":${pending_elics_json(st, elic.session_id)},\"updatedAt\":$now}"
+    })
+    broadcast_ws(state, session_patch_json(elic.session_id, patch))
+    true
+}
+
+// --- ACP message processing ---
+
+fn jstr(value: std.json.Value, key: str) -> str {
+    if value.get_view(key) is .Some(field) {
+        return field.as_str() ?? ""
+    }
+    ""
+}
+
+fn ju64(value: std.json.Value, key: str) -> u64 {
+    if value.get_view(key) is .Some(field) {
+        return field.as_u64() ?? 0
+    }
+    0
+}
+
+fn jobj(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if value.get_view(key) is .Some(field) {
+        return .Some(field.to_owned())
+    }
+    .None
+}
+
+// Graviton session id for an ACP session id, 0 when unmapped.
+fn graviton_session_for(state: std.sync.Shared<std.sync.Mutex<State>>, acp_session: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { st =>
+        let found: u64 = 0
+        for pair in st.acp.session_map {
+            if pair.1 == acp_session {
+                found = pair.0
             }
-            if msg.method == "session/update" {
-                if value.get_view("params") is .Some(params) {
-                    if params.get_view("update") is .Some(update) {
-                        let kind = ""
-                        if update.get_view("sessionUpdate") is .Some(k) {
-                            kind = k.as_str() ?? ""
+        }
+        found
+    })
+}
+
+fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, update: std.json.Value) needs { std.sys.Clock } {
+    let kind = jstr(update, "sessionUpdate")
+    if kind.is_empty() {
+        kind = jstr(update, "type")
+    }
+    let now = now_ms()
+    // Session-level updates (valid outside a turn).
+    if kind == "usage_update" {
+        let used = ju64(update, "used")
+        let size = ju64(update, "size")
+        if size > 0 {
+            std.sync.Shared.with_mutex(state, { mut st =>
+                if session_index(st, session_id) is .Some(idx) {
+                    st.sessions[idx].context_used = used
+                    st.sessions[idx].context_size = size
+                }
+            })
+            broadcast_ws(state, "{\"type\":\"session:usage\",\"sessionId\":\"$session_id\",\"contextUsage\":{\"used\":$used,\"size\":$size,\"source\":\"acp\"}}")
+        }
+        return
+    }
+    if kind == "session_info_update" {
+        let title = jstr(update, "title")
+        if !title.is_empty() {
+            std.sync.Shared.with_mutex(state, { mut st =>
+                if session_index(st, session_id) is .Some(idx) {
+                    st.sessions[idx].title = title.clone()
+                    st.sessions[idx].updated_at = now
+                }
+            })
+            broadcast_ws(state, session_patch_json(session_id, "{\"title\":${json_str(title)},\"updatedAt\":$now}"))
+        }
+        return
+    }
+    if kind == "current_mode_update" {
+        let mode = jstr(update, "currentModeId")
+        if mode.is_empty() {
+            mode = jstr(update, "modeId")
+        }
+        if mode == "default" || mode == "accept-edits" || mode == "auto" || mode == "plan" {
+            std.sync.Shared.with_mutex(state, { mut st =>
+                if session_index(st, session_id) is .Some(idx) {
+                    st.sessions[idx].mode = mode.clone()
+                }
+            })
+            broadcast_ws(state, session_patch_json(session_id, "{\"mode\":${json_str(mode)},\"updatedAt\":$now}"))
+        }
+        return
+    }
+    if kind == "available_commands_update" {
+        let commands = match jobj(update, "availableCommands") {  .Some(v) => Option<std.json.Value>.Some(v), .None => jobj(update, "commands") }
+        if commands is .Some(list) {
+            let out = "["
+            let first = true
+            let i: u64 = 0
+            while i < list.len() {
+                if list.at_view(i) is .Some(item) {
+                    let name = jstr(item.clone(), "name")
+                    if !name.is_empty() {
+                        if !first {
+                            out.push(",")
                         }
+                        first = false
+                        out.push("{\"command\":${json_str(name)},\"category\":\"Tools & Tasks\",\"description\":${json_str(jstr(item.clone(), "description"))}}")
+                    }
+                }
+                i += 1
+            }
+            out.push("]")
+            broadcast_ws(state, session_patch_json(session_id, "{\"availableCommands\":$out,\"updatedAt\":$now}"))
+        }
+        return
+    }
+    // Turn-scoped updates need an active turn.
+    let pending = std.sync.Shared.with_mutex(state, { st => active_pending_for(st, session_id) })
+    if pending is .None {
+        return
+    }
+    let turn_id = (pending ?? return).turn_id
+    if kind == "agent_message_chunk" || kind == "agent_thought_chunk" {
+        let text = ""
+        if jobj(update, "content") is .Some(content) {
+            text = acp_content_text(content)
+        }
+        if text.is_empty() {
+            return
+        }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            if session_index(st, session_id) is .Some(idx) {
+                let t: u64 = 0
+                while t < st.sessions[idx].turns.len() {
+                    if st.sessions[idx].turns[t].id == turn_id {
                         if kind == "agent_message_chunk" {
-                            if update.get_view("content") is .Some(content) {
-                                if content.get_view("text") is .Some(t) {
-                                    reply.push(t.as_str() ?? "")
+                            st.sessions[idx].turns[t].content.push(text.clone())
+                        } else {
+                            st.sessions[idx].turns[t].thinking.push(text.clone())
+                        }
+                    }
+                    t += 1
+                }
+                st.sessions[idx].updated_at = now
+            }
+        })
+        if kind == "agent_message_chunk" {
+            broadcast_ws(state, "{\"type\":\"turn:delta\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"textDelta\":${json_str(text)}}")
+            emit_event(state, session_id, event_delta(session_id, turn_id, text))
+        } else {
+            broadcast_ws(state, "{\"type\":\"turn:delta\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"thinkingDelta\":${json_str(text)}}")
+            emit_event(state, session_id, event_thought(session_id, turn_id, text))
+        }
+        return
+    }
+    if kind == "tool_call" || kind == "tool_call_update" {
+        let tool_id = jstr(update, "toolCallId")
+        if tool_id.is_empty() {
+            tool_id = "tool-$now"
+        }
+        let snapshot = std.sync.Shared.with_mutex(state, { mut st =>
+            let out: Option<ToolCall> = .None
+            if session_index(st, session_id) is .Some(idx) {
+                let t: u64 = 0
+                while t < st.sessions[idx].turns.len() {
+                    if st.sessions[idx].turns[t].id == turn_id {
+                        let at: Option<u64> = .None
+                        let c: u64 = 0
+                        while c < st.sessions[idx].turns[t].tool_calls.len() {
+                            if st.sessions[idx].turns[t].tool_calls[c].id == tool_id {
+                                at = .Some(c)
+                            }
+                            c += 1
+                        }
+                        if at is .None {
+                            st.sessions[idx].turns[t].tool_calls.push(ToolCall { id: tool_id.clone(), started_at: now })
+                            at = .Some(st.sessions[idx].turns[t].tool_calls.len() - 1)
+                        }
+                        let c = at ?? 0
+                        let title = jstr(update, "title")
+                        if !title.is_empty() {
+                            st.sessions[idx].turns[t].tool_calls[c].title = title.clone()
+                        }
+                        let name = jstr(update, "name")
+                        if name.is_empty() {
+                            name = jstr(update, "kind")
+                        }
+                        if !name.is_empty() {
+                            st.sessions[idx].turns[t].tool_calls[c].name = name.clone()
+                            st.sessions[idx].turns[t].tool_calls[c].kind = infer_tool_kind(name)
+                        }
+                        if st.sessions[idx].turns[t].tool_calls[c].title.is_empty() {
+                            st.sessions[idx].turns[t].tool_calls[c].title = st.sessions[idx].turns[t].tool_calls[c].name.clone()
+                        }
+                        let status = jstr(update, "status")
+                        if !status.is_empty() {
+                            st.sessions[idx].turns[t].tool_calls[c].status = map_tool_status(status)
+                            let mapped = st.sessions[idx].turns[t].tool_calls[c].status.clone()
+                            if mapped == "done" || mapped == "error" || mapped == "denied" {
+                                st.sessions[idx].turns[t].tool_calls[c].finished_at = now
+                            }
+                        }
+                        if jobj(update, "rawInput") is .Some(raw) {
+                            st.sessions[idx].turns[t].tool_calls[c].parameters_json = raw.encode()
+                            let path = jstr(raw, "TargetFile")
+                            if path.is_empty() {
+                                path = jstr(raw, "path")
+                            }
+                            if !path.is_empty() {
+                                st.sessions[idx].turns[t].tool_calls[c].file_path = path
+                            }
+                        }
+                        if jobj(update, "content") is .Some(content) {
+                            let text = acp_content_text(content)
+                            if !text.is_empty() {
+                                st.sessions[idx].turns[t].tool_calls[c].output = text
+                            }
+                            let diff = acp_content_diff(content)
+                            if !diff.is_empty() {
+                                st.sessions[idx].turns[t].tool_calls[c].diff = diff
+                            }
+                        }
+                        out = .Some(st.sessions[idx].turns[t].tool_calls[c].clone())
+                    }
+                    t += 1
+                }
+                st.sessions[idx].updated_at = now
+            }
+            out
+        })
+        if snapshot is .Some(tool) {
+            let tool_str = tool_json(tool)
+            broadcast_ws(state, "{\"type\":\"tool:update\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"toolCall\":$tool_str}")
+            emit_event(state, session_id, "{\"type\":\"tool\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"tool_call\":$tool_str,\"toolCall\":$tool_str}")
+        }
+        return
+    }
+    if kind == "plan" {
+        if jobj(update, "entries") is .Some(entries) {
+            let plan = "["
+            let first = true
+            let i: u64 = 0
+            while i < entries.len() {
+                if entries.at_view(i) is .Some(entry) {
+                    let title = jstr(entry.clone(), "content")
+                    if title.is_empty() {
+                        title = jstr(entry.clone(), "title")
+                    }
+                    if !first {
+                        plan.push(",")
+                    }
+                    first = false
+                    plan.push("{\"id\":\"plan-$i\",\"title\":${json_str(title)},\"status\":${json_str(map_plan_status(jstr(entry.clone(), "status")))}}")
+                }
+                i += 1
+            }
+            plan.push("]")
+            std.sync.Shared.with_mutex(state, { mut st =>
+                if session_index(st, session_id) is .Some(idx) {
+                    let t: u64 = 0
+                    while t < st.sessions[idx].turns.len() {
+                        if st.sessions[idx].turns[t].id == turn_id {
+                            st.sessions[idx].turns[t].plan_json = plan.clone()
+                        }
+                        t += 1
+                    }
+                }
+            })
+            broadcast_ws(state, "{\"type\":\"turn:plan\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"plan\":$plan,\"updatedAt\":$now}")
+            emit_event(state, session_id, "{\"type\":\"plan\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"plan\":$plan}")
+        }
+        return
+    }
+}
+
+fn handle_permission_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_id: u64, params: std.json.Value) needs { std.sys.Process, std.sys.Clock } {
+    let now = now_ms()
+    let acp_session = jstr(params, "sessionId")
+    let session_id = graviton_session_for(state, acp_session)
+    let pending: Option<PendingPrompt> = if session_id > 0 {
+        std.sync.Shared.with_mutex(state, { st => active_pending_for(st, session_id) })
+    } else {
+        Option<PendingPrompt>.None
+    }
+    if pending is .None {
+        // No active turn: never prompt, answer cancelled (original behavior).
+        acp_write(state, "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n")
+        return
+    }
+    let turn_id = (pending ?? return).turn_id
+    let tool_call = jobj(params, "toolCall") ?? std.json.Value.Null
+    let options: Vec<(str, str, str)> = []
+    if jobj(params, "options") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(item) {
+                let raw_kind = jstr(item.clone(), "kind")
+                let kind = if raw_kind == "allow_always" || raw_kind == "reject_once" || raw_kind == "reject_always" { raw_kind.clone() } else { "allow_once" }
+                let option_id = jstr(item.clone(), "optionId")
+                if option_id.is_empty() {
+                    option_id = jstr(item.clone(), "id")
+                }
+                if option_id.is_empty() {
+                    option_id = kind.clone()
+                }
+                let label = jstr(item.clone(), "name")
+                if label.is_empty() {
+                    label = jstr(item.clone(), "label")
+                }
+                if label.is_empty() {
+                    label = kind.clone()
+                }
+                options.push((option_id, label, kind))
+            }
+            i += 1
+        }
+    }
+    if options.len() == 0 {
+        options.push(("allow_once", "Allow once", "allow_once"))
+        options.push(("allow_always", "Always allow", "allow_always"))
+        options.push(("reject_once", "Deny", "reject_once"))
+    }
+    let raw_input = jobj(tool_call, "rawInput") ?? std.json.Value.Null
+    let command = jstr(raw_input, "CommandLine")
+    if command.is_empty() {
+        command = jstr(raw_input, "command")
+    }
+    let file_path = jstr(raw_input, "TargetFile")
+    if file_path.is_empty() {
+        file_path = jstr(raw_input, "path")
+    }
+    let description = if !command.is_empty() {
+        "Antigravity CLI wants to run a command"
+    } else if !file_path.is_empty() {
+        "Antigravity CLI wants to modify $file_path"
+    } else {
+        "Antigravity CLI requests approval to proceed"
+    }
+    let diff_preview = ""
+    if jobj(tool_call, "content") is .Some(content) {
+        diff_preview = acp_content_diff(content)
+    }
+    let perm = std.sync.Shared.with_mutex(state, { mut st =>
+        let made = PermReq {
+            id: "perm-${st.next_perm}",
+            session_id,
+            turn_id: turn_id.clone(),
+            rpc_id,
+            tool_call_id: jstr(tool_call, "toolCallId"),
+            tool_name: if jstr(tool_call, "kind").is_empty() { "tool" } else { jstr(tool_call, "kind") },
+            title: if jstr(tool_call, "title").is_empty() { "Permission required" } else { jstr(tool_call, "title") },
+            description: description.clone(),
+            command: command.clone(),
+            file_path: file_path.clone(),
+            diff_preview: diff_preview.clone(),
+            options: options.clone(),
+            created_at: now,
+            deadline_ms: now + 120000,
+        }
+        st.next_perm += 1
+        st.acp.perms.push(made.clone())
+        if session_index(st, session_id) is .Some(idx) {
+            st.sessions[idx].status = "waiting_permission"
+            st.sessions[idx].updated_at = now
+        }
+        made
+    })
+    broadcast_ws(state, "{\"type\":\"permission:requested\",\"sessionId\":\"$session_id\",\"permission\":${permission_json(perm)}}")
+    let patch = std.sync.Shared.with_mutex(state, { st =>
+        "{\"status\":\"waiting_permission\",\"pendingPermissions\":${pending_perms_json(st, session_id)},\"updatedAt\":$now}"
+    })
+    broadcast_ws(state, session_patch_json(session_id, patch))
+    let invented_options = "["
+    let first = true
+    for opt in perm.options {
+        if !first {
+            invented_options.push(",")
+        }
+        first = false
+        invented_options.push("{\"id\":${json_str(opt.0)},\"name\":${json_str(opt.1)},\"kind\":${json_str(opt.2)}}")
+    }
+    invented_options.push("]")
+    emit_event(state, session_id, "{\"type\":\"permission\",\"id\":${json_str(perm.id)},\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"title\":${json_str(perm.title)},\"options\":$invented_options,\"permission\":${permission_json(perm)}}")
+}
+
+fn elicitation_fields_json(params: std.json.Value) -> str {
+    let out = "["
+    let schema = jobj(params, "requestedSchema")
+    if schema is .None {
+        return "[]"
+    }
+    let required: Vec<str> = []
+    if jobj(schema ?? return "[]", "required") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(item) {
+                required.push(item.as_str() ?? "")
+            }
+            i += 1
+        }
+    }
+    let props = jobj(schema ?? return "[]", "properties")
+    if props is .None {
+        return "[]"
+    }
+    let object = props ?? return "[]"
+    match object {
+        std.json.Value.Object { keys, values } => {
+            let first = true
+            let i: u64 = 0
+            while i < keys.len() {
+                let name = keys[i].clone()
+                let prop = values[i].clone()
+                let field_type = jstr(prop, "type")
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                let is_required = false
+                for req in required {
+                    if req == name {
+                        is_required = true
+                    }
+                }
+                out.push("{\"name\":${json_str(name)},\"type\":${json_str(if field_type.is_empty() { "string" } else { field_type.clone() })}")
+                let title = jstr(prop, "title")
+                if !title.is_empty() {
+                    out.push(",\"title\":${json_str(title)}")
+                }
+                let description = jstr(prop, "description")
+                if !description.is_empty() {
+                    out.push(",\"description\":${json_str(description)}")
+                }
+                if is_required {
+                    out.push(",\"required\":true")
+                }
+                if jobj(prop, "enum") is .Some(choices) {
+                    let opts = "["
+                    let first_opt = true
+                    let c: u64 = 0
+                    while c < choices.len() {
+                        if choices.at_view(c) is .Some(choice) {
+                            if !first_opt {
+                                opts.push(",")
+                            }
+                            first_opt = false
+                            opts.push("{\"value\":${choice.encode()}}")
+                        }
+                        c += 1
+                    }
+                    opts.push("]")
+                    out.push(",\"options\":$opts")
+                }
+                out.push("}")
+                i += 1
+            }
+        },
+        _ => return "[]",
+    }
+    out.push("]")
+    out
+}
+
+fn handle_elicitation_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_id: u64, params: std.json.Value) needs { std.sys.Process, std.sys.Clock } {
+    let now = now_ms()
+    let session_id = graviton_session_for(state, jstr(params, "sessionId"))
+    let pending: Option<PendingPrompt> = if session_id > 0 {
+        std.sync.Shared.with_mutex(state, { st => active_pending_for(st, session_id) })
+    } else {
+        Option<PendingPrompt>.None
+    }
+    if pending is .None {
+        acp_write(state, "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"result\":{\"action\":\"cancel\"}}\n")
+        return
+    }
+    let turn_id = (pending ?? return).turn_id
+    let message = jstr(params, "message")
+    let elic = std.sync.Shared.with_mutex(state, { mut st =>
+        let made = ElicReq {
+            id: "elic-${st.next_elic}",
+            session_id,
+            turn_id: turn_id.clone(),
+            rpc_id,
+            elicitation_id: jstr(params, "elicitationId"),
+            mode: if jstr(params, "mode") == "url" { "url" } else { "form" },
+            message: if message.trim().is_empty() { "Additional information is needed to continue." } else { message.clone() },
+            url: jstr(params, "url"),
+            fields_json: elicitation_fields_json(params),
+            created_at: now,
+            deadline_ms: now + 120000,
+        }
+        st.next_elic += 1
+        st.acp.elics.push(made.clone())
+        if session_index(st, session_id) is .Some(idx) {
+            st.sessions[idx].status = "waiting_permission"
+            st.sessions[idx].updated_at = now
+        }
+        made
+    })
+    broadcast_ws(state, "{\"type\":\"elicitation:requested\",\"sessionId\":\"$session_id\",\"elicitation\":${elicitation_json(elic)}}")
+    let patch = std.sync.Shared.with_mutex(state, { st =>
+        "{\"status\":\"waiting_permission\",\"pendingElicitations\":${pending_elics_json(st, session_id)},\"updatedAt\":$now}"
+    })
+    broadcast_ws(state, session_patch_json(session_id, patch))
+    emit_event(state, session_id, "{\"type\":\"elicitation\",\"id\":${json_str(elic.id)},\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"message\":${json_str(elic.message)},\"mode\":${json_str(elic.mode)},\"fields\":${elic.fields_json},\"elicitation\":${elicitation_json(elic)}}")
+}
+
+fn fail_handshake(state: std.sync.Shared<std.sync.Mutex<State>>, detail: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.acp.stage = "failed"
+        st.acp.detail = detail.clone()
+    })
+    let waiting = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<PendingPrompt> = []
+        for pending in st.acp.pending {
+            if pending.stage == "queued" || pending.stage == "waiting_ready" || pending.stage == "waiting_session" {
+                out.push(pending.clone())
+            }
+        }
+        out
+    })
+    for pending in waiting {
+        finish_turn(state, TurnFinish { turn_id: pending.turn_id.clone(), status: "error", stop_reason: "", error_message: detail.clone() })
+    }
+}
+
+fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    if trimmed.starts_with("Open the following link to authenticate") {
+        fail_handshake(state, "agy is not signed in; sign in with Google first")
+        return
+    }
+    let value = std.json.Value.parse(trimmed) ?? return
+    let msg = acp_classify(trimmed) ?? return
+    if msg.method == "session/update" {
+        let params = jobj(value, "params") ?? return
+        let session_id = graviton_session_for(state, jstr(params, "sessionId"))
+        if session_id == 0 {
+            return
+        }
+        let update = jobj(params, "update") ?? params.clone()
+        handle_update(state, session_id, update)
+        return
+    }
+    if msg.method == "session/request_permission" {
+        handle_permission_request(state, msg.id ?? 0, jobj(value, "params") ?? value.clone())
+        return
+    }
+    if msg.method == "elicitation/create" {
+        handle_elicitation_request(state, msg.id ?? 0, jobj(value, "params") ?? value.clone())
+        return
+    }
+    if !msg.method.is_empty() {
+        if msg.id is .Some(rpc_id) {
+            acp_write(state, "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"error\":{\"code\":-32601,\"message\":\"Client method not implemented\"}}\n")
+        }
+        return
+    }
+    if !msg.is_response {
+        return
+    }
+    let rpc_id = msg.id ?? 0
+    let stage_info = std.sync.Shared.with_mutex(state, { st => (st.acp.stage.clone(), st.acp.init_rpc, st.acp.auth_rpc) })
+    if rpc_id == stage_info.1 && stage_info.0 == "init" {
+        if msg.is_error {
+            fail_handshake(state, "agy acp initialize returned an error")
+            return
+        }
+        let rpc = next_rpc_id(state)
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.acp.stage = "auth"
+            st.acp.auth_rpc = rpc
+            st.acp.detail = "agy acp initialized, authenticating"
+        })
+        acp_write(state, acp_request(rpc, "authenticate", "{\"methodId\":\"oauth-personal\"}"))
+        return
+    }
+    if rpc_id == stage_info.2 && stage_info.0 == "auth" {
+        if msg.is_error {
+            fail_handshake(state, "agy acp authenticate failed (not signed in?)")
+            return
+        }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.acp.stage = "ready"
+            st.acp.detail = "agy acp initialize + authenticate succeeded"
+        })
+        activate_pending(state)
+        return
+    }
+    // session/new response?
+    let new_session_for = std.sync.Shared.with_mutex(state, { mut st =>
+        let found: u64 = 0
+        let kept: Vec<(u64, u64)> = []
+        for pair in st.acp.session_new_rpc {
+            if pair.0 == rpc_id {
+                found = pair.1
+            } else {
+                kept.push(pair)
+            }
+        }
+        st.acp.session_new_rpc = kept
+        found
+    })
+    if new_session_for > 0 {
+        if msg.is_error {
+            let pending = std.sync.Shared.with_mutex(state, { st =>
+                let out: Option<PendingPrompt> = .None
+                for item in st.acp.pending {
+                    if item.session_id == new_session_for && item.stage == "waiting_session" {
+                        out = .Some(item.clone())
+                    }
+                }
+                out
+            })
+            if pending is .Some(item) {
+                finish_turn(state, TurnFinish { turn_id: item.turn_id.clone(), status: "error", stop_reason: "", error_message: "agy acp session/new returned an error" })
+            }
+            return
+        }
+        let result = jobj(value, "result") ?? value.clone()
+        let acp_session = jstr(result, "sessionId")
+        if acp_session.is_empty() {
+            return
+        }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.acp.session_map = session_map_put(st.acp.session_map, new_session_for, acp_session)
+            // Back to queued so activate_pending sends the prompt now mapped.
+            let i: u64 = 0
+            while i < st.acp.pending.len() {
+                if st.acp.pending[i].session_id == new_session_for && st.acp.pending[i].stage == "waiting_session" {
+                    st.acp.pending[i].stage = "queued"
+                }
+                i += 1
+            }
+        })
+        activate_pending(state)
+        return
+    }
+    // session/prompt response?
+    let pending = std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<PendingPrompt> = .None
+        for item in st.acp.pending {
+            if item.rpc_id == rpc_id && (item.stage == "running" || item.stage == "cancelling") {
+                out = .Some(item.clone())
+            }
+        }
+        out
+    })
+    if pending is .Some(item) {
+        if msg.is_error {
+            let message = "agy acp returned an error"
+            if jobj(value, "error") is .Some(err) {
+                let detail = jstr(err, "message")
+                if !detail.is_empty() {
+                    message = detail
+                }
+            }
+            finish_turn(state, TurnFinish { turn_id: item.turn_id.clone(), status: "error", stop_reason: "", error_message: message.clone() })
+            return
+        }
+        let result = jobj(value, "result") ?? value.clone()
+        let stop_reason = jstr(result, "stopReason")
+        let in_tokens: u64 = 0
+        let out_tokens: u64 = 0
+        let total_tokens: u64 = 0
+        if jobj(result, "usage") is .Some(usage) {
+            in_tokens = ju64(usage, "inputTokens")
+            out_tokens = ju64(usage, "outputTokens")
+            total_tokens = ju64(usage, "totalTokens")
+            if total_tokens == 0 {
+                total_tokens = in_tokens + out_tokens
+            }
+        }
+        if stop_reason == "cancelled" || item.stage == "cancelling" {
+            finish_turn_usage(state, TurnFinish { turn_id: item.turn_id.clone(), status: "canceled", stop_reason: "cancelled" }, in_tokens, out_tokens, total_tokens)
+        } else {
+            finish_turn_usage(state, TurnFinish { turn_id: item.turn_id.clone(), status: "done", stop_reason: if stop_reason.is_empty() { "end_turn" } else { stop_reason.clone() } }, in_tokens, out_tokens, total_tokens)
+        }
+    }
+}
+
+fn check_timeouts(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let expired_perms = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<str> = []
+        for perm in st.acp.perms {
+            if !perm.resolved && perm.deadline_ms > 0 && now >= perm.deadline_ms {
+                out.push(perm.id.clone())
+            }
+        }
+        out
+    })
+    for perm_id in expired_perms {
+        resolve_permission(state, perm_id, .None)
+    }
+    let expired_elics = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<str> = []
+        for elic in st.acp.elics {
+            if !elic.resolved && elic.deadline_ms > 0 && now >= elic.deadline_ms {
+                out.push(elic.id.clone())
+            }
+        }
+        out
+    })
+    for elic_id in expired_elics {
+        resolve_elicitation(state, elic_id, "cancel", "")
+    }
+    let expired_cancels = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<PendingPrompt> = []
+        for pending in st.acp.pending {
+            if pending.stage == "cancelling" && pending.cancel_deadline_ms > 0 && now >= pending.cancel_deadline_ms {
+                out.push(pending.clone())
+            }
+        }
+        out
+    })
+    for pending in expired_cancels {
+        finish_turn(state, TurnFinish { turn_id: pending.turn_id.clone(), status: "canceled", stop_reason: "cancelled", error_message: "" })
+    }
+}
+
+fn handle_child_exit(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let detail = std.sync.Shared.with_mutex(state, { mut st =>
+        st.acp.stage = "down"
+        st.acp.pid = 0
+        st.acp.session_map = []
+        st.acp.session_new_rpc = []
+        st.acp.buffer = ""
+        st.acp.detail = "agy acp exited; will restart on next prompt"
+        st.acp.detail.clone()
+    })
+    let active = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<PendingPrompt> = []
+        for pending in st.acp.pending {
+            if pending.stage == "running" || pending.stage == "waiting_session" || pending.stage == "cancelling" {
+                out.push(pending.clone())
+            }
+        }
+        out
+    })
+    for pending in active {
+        if pending.stage == "cancelling" {
+            finish_turn(state, TurnFinish { turn_id: pending.turn_id.clone(), status: "canceled", stop_reason: "cancelled", error_message: "" })
+        } else {
+            finish_turn(state, TurnFinish { turn_id: pending.turn_id.clone(), status: "error", stop_reason: "", error_message: detail.clone() })
+        }
+    }
+    // Queued/waiting turns restart the child on the next activate.
+    activate_pending(state)
+}
+
+// Read whatever the child has produced (waiting up to timeout_ns for the
+// first chunk), process complete lines, enforce deadlines. Called from the
+// ticker and from streaming flights; never blocks the reactor for long.
+fn acp_pump(state: std.sync.Shared<std.sync.Mutex<State>>, timeout_ns: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    check_timeouts(state)
+    let rounds: u64 = 0
+    while rounds < 8 {
+        rounds += 1
+        let wait_ns = if rounds == 1 { timeout_ns } else { 0 }
+        // Read inside the lock: single reactor thread, and the linear child
+        // never has to move out of state. Lines are processed after release.
+        let read_result = std.sync.Shared.with_mutex(state, { mut st =>
+            let out: Option<(u64, str, bool)> = .None
+            let taken = st.acp.child.take()
+            match move taken {
+                .Some(owned) => {
+                let buf = std.bytes.Bytes.new()
+                let n = std.sys.IoChild.read_stdout_within(mut owned, mut buf, wait_ns) ?? 0
+                let err_buf = std.bytes.Bytes.new()
+                std.sys.IoChild.read_stderr_within(mut owned, mut err_buf, 0) ?? 0
+                let exited = false
+                if n == 0 {
+                    if (std.sys.IoChild.try_wait(mut owned) ?? .None) is .Some(_exit) {
+                        exited = true
+                    }
+                }
+                out = .Some((n, buf.into_str_lossy(), exited))
+                let previous = std.mem.replace(mut st.acp.child, .Some(move owned))
+                match move previous {
+                    .Some(old) => std.sys.IoChild.abort(move old),
+                    .None => (),
+                }
+                },
+                .None => (),
+            }
+            out
+        })
+        if read_result is .None {
+            return
+        }
+        let result = read_result ?? return
+        if result.2 {
+            std.sync.Shared.with_mutex(state, { mut st =>
+                let taken = st.acp.child.take()
+                match move taken {
+                    .Some(old) => std.sys.IoChild.abort(move old),
+                    .None => (),
+                }
+            })
+            handle_child_exit(state)
+            return
+        }
+        if result.0 == 0 {
+            return
+        }
+        let lines: Vec<str> = []
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.acp.buffer.push(result.1.clone())
+            while true {
+                let nl = find_char(st.acp.buffer, 10) ?? break
+                lines.push(st.acp.buffer[0..nl].clone())
+                st.acp.buffer = st.acp.buffer[nl + 1..st.acp.buffer.len()].clone()
+            }
+        })
+        for line in lines {
+            process_acp_line(state, line)
+        }
+    }
+}
+
+fn acp_shutdown(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Net, std.sys.Env } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.shutting_down = true
+        let taken = st.acp.child.take()
+        match move taken {
+            .Some(owned) => {
+                std.sys.IoChild.close_stdin(mut owned)
+                std.sys.IoChild.abort(move owned)
+            },
+            .None => (),
+        }
+        st.acp.stage = "down"
+        st.acp.pid = 0
+        let i: u64 = 0
+        while i < st.ws.len() {
+            st.ws[i].dead = true
+            i += 1
+        }
+    })
+    ws_pump(state)
+}
+
+// --- WebSocket client pump ---
+
+fn ws_send_json(state: std.sync.Shared<std.sync.Mutex<State>>, conn_id: u64, json: str) {
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(json), .None)
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.ws.len() {
+            if st.ws[i].id == conn_id {
+                for b in frame.view_of() {
+                    st.ws[i].out.push(b)
+                }
+            }
+            i += 1
+        }
+    })
+}
+
+fn handle_ws_message(state: std.sync.Shared<std.sync.Mutex<State>>, conn_id: u64, text: str) needs { std.sys.Process, std.sys.Env } {
+    let value = std.json.Value.parse(text) ?? return
+    let kind = jstr(value, "type")
+    if kind == "ping" {
+        let ts = ju64(value, "ts")
+        if ts > 0 {
+            ws_send_json(state, conn_id, "{\"type\":\"pong\",\"ts\":$ts}")
+        } else {
+            ws_send_json(state, conn_id, "{\"type\":\"pong\"}")
+        }
+        return
+    }
+    if kind == "terminal:exec" {
+        // One-shot exec over WS (interactive PTY is a later workstream):
+        // run to completion in the workspace, stream output + exit events.
+        let terminal_id = jstr(value, "terminalId")
+        let command = jstr(value, "command")
+        let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+        if command.trim().is_empty() {
+            ws_send_json(state, conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(terminal_id)},\"code\":0,\"cwd\":${json_str(cfg.dir)}}")
+            return
+        }
+        let result = run_terminal(cfg, command)
+        if !result.0.is_empty() {
+            ws_send_json(state, conn_id, "{\"type\":\"terminal:output\",\"terminalId\":${json_str(terminal_id)},\"stream\":\"stdout\",\"data\":${json_str(result.0)}}")
+        }
+        if !result.1.is_empty() {
+            ws_send_json(state, conn_id, "{\"type\":\"terminal:output\",\"terminalId\":${json_str(terminal_id)},\"stream\":\"stderr\",\"data\":${json_str(result.1)}}")
+        }
+        ws_send_json(state, conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(terminal_id)},\"code\":${result.2},\"cwd\":${json_str(cfg.dir)}}")
+        return
+    }
+    // subscribe / terminal:kill: no per-connection state to update here;
+    // events are broadcast to all sockets like the original server.
+}
+
+fn ws_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Net, std.sys.Env } {
+    let ids = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<u64> = []
+        for conn in st.ws {
+            out.push(conn.id)
+        }
+        out
+    })
+    for conn_id in ids {
+        // Socket IO inside the lock (single reactor thread; the linear fd
+        // stays in state). Client messages are handled after release.
+        let messages: Vec<str> = []
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let i: u64 = 0
+            while i < st.ws.len() {
+                if st.ws[i].id == conn_id && st.ws[i].fd.is_some() {
+                    let dead = st.ws[i].dead
+                    if st.ws[i].fd is .Some(fd) {
+                        if st.ws[i].out.len() > 0 && !dead {
+                            let result = try std.sys.Net.send_vectored2(fd, st.ws[i].out, "")
+                            if result is .Ok(n) {
+                                let rest: Vec<u8> = []
+                                let at = n
+                                while at < st.ws[i].out.len() {
+                                    rest.push(st.ws[i].out[at])
+                                    at += 1
+                                }
+                                st.ws[i].out = rest
+                            } else if result is .Err(err) {
+                                if err.kind != std.sys.IoKind.WouldBlock {
+                                    dead = true
+                                }
+                            }
+                        }
+                        if !dead {
+                            let incoming = std.bytes.Bytes.new()
+                            let result = try std.sys.Net.recv_upto(fd, mut incoming, 65536)
+                            if result is .Ok(n) {
+                                if n == 0 {
+                                    dead = true
+                                } else {
+                                    for b in incoming.view_of() {
+                                        st.ws[i].rx.push(b)
+                                    }
+                                }
+                            } else if result is .Err(err) {
+                                if err.kind != std.sys.IoKind.WouldBlock {
+                                    dead = true
                                 }
                             }
                         }
                     }
-                }
-                continue
-            }
-            if msg.is_response {
-                if msg.is_error {
-                    failed = "agy acp returned an error at stage $stage"
-                    done = true
-                } else if stage == 0 && (msg.id ?? 0) == 1 {
-                    stage = 1
-                    std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(2, "authenticate", "{\"methodId\":\"oauth-personal\"}"))) ?? ()
-                } else if stage == 1 && (msg.id ?? 0) == 2 {
-                    stage = 2
-                    let params = "{\"cwd\":${json_str(cfg.dir)},\"mcpServers\":[]}"
-                    std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(3, "session/new", params))) ?? ()
-                } else if stage == 2 && (msg.id ?? 0) == 3 {
-                    stage = 3
-                    if value.get_view("result") is .Some(result) {
-                        if result.get_view("sessionId") is .Some(sid) {
-                            agent_session = sid.as_str() ?? ""
+                    while true {
+                        match http.ws_decode_frame(st.ws[i].rx, 1048576) {
+                            http.WsDecoded.Frame { frame, consumed } => {
+                                let rest: Vec<u8> = []
+                                let at = consumed
+                                while at < st.ws[i].rx.len() {
+                                    rest.push(st.ws[i].rx[at])
+                                    at += 1
+                                }
+                                st.ws[i].rx = rest
+                                if frame.opcode == http.WS_OPCODE_TEXT {
+                                    messages.push(std.text.from_utf8(frame.payload) ?? "")
+                                } else if frame.opcode == http.WS_OPCODE_PING {
+                                    let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload, .None)
+                                    for b in pong.view_of() {
+                                        st.ws[i].out.push(b)
+                                    }
+                                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                                    dead = true
+                                }
+                            },
+                            http.WsDecoded.Incomplete => break,
+                            _ => {
+                                dead = true
+                                break
+                            },
                         }
                     }
-                    let params = "{\"sessionId\":${json_str(agent_session)},\"prompt\":[{\"type\":\"text\",\"text\":${json_str(message)}}]}"
-                    std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(4, "session/prompt", params))) ?? ()
-                } else if stage == 3 && (msg.id ?? 0) == 4 {
-                    done = true
+                    if dead {
+                        st.ws[i].dead = true
+                        st.ws[i].rx = []
+                        st.ws[i].out = []
+                        let taken = st.ws[i].fd.take()
+                        match move taken {
+                            .Some(fd) => std.sys.Net.close(move fd) ?? (),
+                            .None => (),
+                        }
+                    }
                 }
+                i += 1
             }
+        })
+        for message in messages {
+            handle_ws_message(state, conn_id, message)
         }
     }
-    std.sys.IoChild.abort(move child)
-    if !failed.is_empty() {
-        return (false, failed)
-    }
-    if stage < 3 {
-        return (false, "agy acp did not complete the handshake (stage $stage)")
-    }
-    if reply.is_empty() {
-        return (true, "(agent returned no text)")
-    }
-    (true, reply)
 }
 
-fn handle_chat(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let message = body_field(req, "message")
-    if message.trim().is_empty() {
-        return error_response(400, "message is required")
+// --- Chat / prompt handlers ---
+
+fn ensure_session(state: std.sync.Shared<std.sync.Mutex<State>>, wanted: u64) -> u64 needs { std.sys.Clock } {
+    if wanted > 0 && find_session(state, wanted).is_some() {
+        return wanted
     }
-    let wanted = body_field_u64(req, "session_id")
-    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    let result = acp_prompt(cfg, message)
-    let reply = ""
-    let provider = "offline"
-    if result.0 {
-        provider = "agy-acp"
-        reply = result.1.clone()
-    } else {
-        reply = "No agent provider is connected yet (${result.1}). Install agy or add a provider key, then try again. Your message was recorded in this session."
-    }
-    let session_id = std.sync.Shared.with_mutex(state, { mut st =>
-        let idx: Option<u64> = .None
+    create_session(state, SessionSpec {}).id
+}
+
+fn new_flight(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, kind: str, deadline_ms: u64) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let id = st.next_flight
+        st.next_flight += 1
+        st.flights.push(Flight {
+            id,
+            session_id,
+            turn_id: turn_id.clone(),
+            kind: kind.clone(),
+            cursor: st.next_seq - 1,
+            deadline_ms,
+            done: false,
+        })
+        id
+    })
+}
+
+// Attach a flight to its turn; if the turn already finished synchronously
+// (spawn failure), mark the flight done so pull emits the final payload.
+fn bind_flight_turn(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, turn_id: str) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let finished = true
+        for pending in st.acp.pending {
+            if pending.turn_id == turn_id {
+                finished = false
+            }
+        }
         let i: u64 = 0
-        while i < st.sessions.len() {
-            if st.sessions[i].id == wanted {
-                idx = .Some(i)
+        while i < st.flights.len() {
+            if st.flights[i].id == flight_id {
+                st.flights[i].turn_id = turn_id.clone()
+                if finished {
+                    st.flights[i].done = true
+                }
             }
             i += 1
         }
-        if idx is .None {
-            let made = Session { id: st.next_session, title: "Session ${st.next_session}", messages: [] }
-            st.next_session += 1
-            st.sessions.push(made)
-            idx = .Some(st.sessions.len() - 1)
-        }
-        let at = idx ?? 0
-        st.sessions[at].messages.push(ChatMessage { role: "user", text: message.clone() })
-        st.sessions[at].messages.push(ChatMessage { role: "assistant", text: reply.clone() })
-        st.sessions[at].id
     })
-    json_response(200, "{\"reply\":${json_str(reply)},\"session_id\":$session_id,\"provider\":${json_str(provider)}}")
 }
 
-fn handle_terminal(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Process, std.sys.Env } {
-    let command = body_field(req, "command")
-    if command.trim().is_empty() {
-        return error_response(400, "command is required")
+fn pull_head(content_type: str) -> http.ResponseHead {
+    http.ResponseHead.ok().with_content_type(content_type) ?? http.ResponseHead.ok()
+}
+
+// POST /api/chat {session_id, message} — invented contract. The turn runs
+// asynchronously; this Pull flight waits for it so permission/cancel
+// requests interleave, then emits the same JSON shape as the first slice
+// plus tool_calls.
+fn handle_chat(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let message = body_field(req, "message")
+    if message.trim().is_empty() {
+        return reply_error(400, "message is required")
     }
+    let session_id = ensure_session(state, body_field_u64(req, "session_id"))
+    let flight_id = new_flight(state, session_id, "", "chat", 0)
+    let turn_id = start_turn(state, session_id, message) ?? return reply_error(404, "Session not found")
+    bind_flight_turn(state, flight_id, turn_id)
+    http.Outcome.Pull { head: pull_head("application/json"), flight: http.FlightId.new(flight_id) }
+}
+
+// POST /api/chat/stream {session_id, message} — SSE invented contract.
+fn handle_chat_stream(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let message = body_field(req, "message")
+    if message.trim().is_empty() {
+        return reply_error(400, "message is required")
+    }
+    let session_id = ensure_session(state, body_field_u64(req, "session_id"))
+    let flight_id = new_flight(state, session_id, "", "stream", 0)
+    let turn_id = start_turn(state, session_id, message) ?? return reply_error(404, "Session not found")
+    bind_flight_turn(state, flight_id, turn_id)
+    http.Outcome.Pull { head: pull_head("text/event-stream"), flight: http.FlightId.new(flight_id) }
+}
+
+// GET /api/events?session_id=&since=N — long-poll fallback (25s) returning
+// queued invented-contract events as JSON.
+fn handle_events(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Clock } {
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    let session_id = parse_u64_or(query_param(query, "session_id") ?? "", 0)
+    let since = parse_u64_or(query_param(query, "since") ?? "", 0)
+    let flight_id = std.sync.Shared.with_mutex(state, { mut st =>
+        let id = st.next_flight
+        st.next_flight += 1
+        st.flights.push(Flight {
+            id,
+            session_id,
+            kind: "events",
+            cursor: since,
+            deadline_ms: now_ms() + 25000,
+            done: false,
+        })
+        id
+    })
+    http.Outcome.Pull { head: pull_head("application/json"), flight: http.FlightId.new(flight_id) }
+}
+
+// POST /api/sessions/{id}/prompt {prompt,...} — kept-frontend contract:
+// returns the Session immediately (status running); streaming arrives on /ws.
+fn handle_prompt(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let session_id = parse_u64_or(req.param(0) ?? "", 0)
+    if find_session(state, session_id).is_none() {
+        return reply_error(404, "Session not found")
+    }
+    let prompt = body_field(req, "prompt")
+    if prompt.trim().is_empty() {
+        return reply_error(400, "Prompt cannot be empty")
+    }
+    start_turn(state, session_id, prompt)
+    let body = session_snapshot_json(state, session_id) ?? "{}"
+    reply(200, body)
+}
+
+fn handle_cancel(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !cancel_turn(state, session_id) {
+        return reply_error(404, "Session not found")
+    }
+    reply(200, "{\"ok\":true,\"session_id\":$session_id,\"sessionId\":\"$session_id\"}")
+}
+
+fn decide_permission(state: std.sync.Shared<std.sync.Mutex<State>>, perm_id: str, option_id: str, decision: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let perm = std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<PermReq> = .None
+        for item in st.acp.perms {
+            if item.id == perm_id && !item.resolved {
+                out = .Some(item.clone())
+            }
+        }
+        out
+    })
+    if perm is .None {
+        return false
+    }
+    let record = perm ?? return false
+    if !option_id.is_empty() {
+        // Frontend contract: exact optionId (unknown id falls back to first,
+        // mirroring the original resolvePermission).
+        let known = false
+        for opt in record.options {
+            if opt.0 == option_id {
+                known = true
+            }
+        }
+        if known {
+            return resolve_permission(state, perm_id, .Some(option_id.clone()))
+        }
+        if record.options.len() > 0 {
+            return resolve_permission(state, perm_id, .Some(record.options[0].0.clone()))
+        }
+        return resolve_permission(state, perm_id, .None)
+    }
+    let pairs: Vec<(str, str)> = []
+    for opt in record.options {
+        pairs.push((opt.0.clone(), opt.2.clone()))
+    }
+    let chosen = choose_permission_option(pairs, decision)
+    resolve_permission(state, perm_id, chosen)
+}
+
+fn handle_acp_status(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    ensure_acp(state)
+    // Drive the handshake briefly when idle so the answer is meaningful;
+    // with a turn in flight the ticker/flights are already pumping.
+    let rounds: u64 = 0
+    while rounds < 16 {
+        let stage = std.sync.Shared.with_mutex(state, { st => st.acp.stage.clone() })
+        if stage == "ready" || stage == "failed" || stage == "down" {
+            break
+        }
+        acp_pump(state, 50000000)
+        rounds += 1
+    }
+    let body = std.sync.Shared.with_mutex(state, { st =>
+        let sessions = "{"
+        let first = true
+        for pair in st.acp.session_map {
+            if !first {
+                sessions.push(",")
+            }
+            first = false
+            sessions.push("\"${pair.0}\":${json_str(pair.1)}")
+        }
+        sessions.push("}")
+        let available = st.acp.stage == "ready"
+        "{\"available\":$available,\"detail\":${json_str(st.acp.detail)},\"agy_bin\":${json_str(st.cfg.agy_bin)},\"stage\":${json_str(st.acp.stage)},\"pid\":${st.acp.pid},\"spawn_count\":${st.acp.spawn_count},\"session_count\":${st.acp.session_map.len()},\"sessions\":$sessions}"
+    })
+    reply(200, body)
+}
+
+fn run_terminal(cfg: Config, command: str) -> (str, str, i64) needs { std.sys.Process, std.sys.Env } {
     let cmd = std.sys.shell_command(command)
     std.sys.in_dir(mut cmd, cfg.dir)
     let options = std.sys.SpawnOptions {
@@ -522,16 +2755,25 @@ fn handle_terminal(cfg: Config, req: http.Request) -> http.Response needs { std.
         reset_sigpipe: true,
     }
     let spawned = try std.sys.spawn_io(cmd, options)
-    let child = spawned.ok() ?? return error_response(500, "failed to start command")
+    let child = spawned.ok() ?? return ("", "failed to start command", -1)
     let finished = try std.sys.IoChild.close(move child)
-    let out = finished.ok() ?? return error_response(500, "command failed to run")
+    let out = finished.ok() ?? return ("", "command failed to run", -1)
     let code: i64 = -1
     match out.status {
         std.sys.Exit.Code { code: c } => code = c.to_i64(),
         std.sys.Exit.Signal { number: n } => code = 128 + n.to_i64(),
         std.sys.Exit.Unknown => code = -1,
     }
-    json_response(200, "{\"stdout\":${json_str(out.stdout)},\"stderr\":${json_str(out.stderr)},\"exit_code\":$code}")
+    (out.stdout, out.stderr, code)
+}
+
+fn handle_terminal(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Process, std.sys.Env } {
+    let command = body_field(req, "command")
+    if command.trim().is_empty() {
+        return error_response(400, "command is required")
+    }
+    let result = run_terminal(cfg, command)
+    json_response(200, "{\"stdout\":${json_str(result.0)},\"stderr\":${json_str(result.1)},\"exit_code\":${result.2}}")
 }
 
 fn handle_providers(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response {
@@ -564,52 +2806,313 @@ fn handle_providers(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Req
     json_response(200, "{\"configured\":${std.json.encode(names)},\"available\":[\"google\",\"gemini\",\"claude\",\"openai-compatible\"]}")
 }
 
-fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn handle_tool_details(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome {
+    let session_id = parse_u64_or(req.param(0) ?? "", 0)
+    let turn_id = req.param(1) ?? ""
+    let tool_id = req.param(2) ?? ""
+    let body = std.sync.Shared.with_mutex(state, { st =>
+        let out = ""
+        if session_index(st, session_id) is .Some(idx) {
+            for turn in st.sessions[idx].turns {
+                if turn.id == turn_id {
+                    for tool in turn.tool_calls {
+                        if tool.id == tool_id {
+                            out = "{\"id\":${json_str(tool.id)}"
+                            if !tool.output.is_empty() {
+                                out.push(",\"output\":${json_str(tool.output)}")
+                            }
+                            if !tool.diff.is_empty() {
+                                out.push(",\"diff\":${json_str(tool.diff)}")
+                            }
+                            if !tool.parameters_json.is_empty() {
+                                out.push(",\"parameters\":${tool.parameters_json}")
+                            }
+                            out.push("}")
+                        }
+                    }
+                }
+            }
+        }
+        out
+    })
+    if body.is_empty() {
+        return reply_error(404, "Tool call not found")
+    }
+    reply(200, body)
+}
+
+// --- Pull flights (SSE stream / chat JSON / events long-poll) ---
+
+fn chat_result_json(state: std.sync.Shared<std.sync.Mutex<State>>, flight: Flight) -> str {
+    std.sync.Shared.with_mutex(state, { st =>
+        let reply_text = ""
+        let provider = "offline"
+        let tools = "["
+        let first = true
+        if session_index(st, flight.session_id) is .Some(idx) {
+            for turn in st.sessions[idx].turns {
+                if turn.id == flight.turn_id {
+                    if turn.status == "error" {
+                        reply_text = "No agent provider is connected yet (${turn.error}). Install agy or add a provider key, then try again. Your message was recorded in this session."
+                    } else {
+                        provider = "agy-acp"
+                        reply_text = turn.content.clone()
+                        if reply_text.is_empty() {
+                            reply_text = "(agent returned no text)"
+                        }
+                    }
+                    for tool in turn.tool_calls {
+                        if !first {
+                            tools.push(",")
+                        }
+                        first = false
+                        tools.push(tool_json(tool))
+                    }
+                }
+            }
+        }
+        tools.push("]")
+        "{\"reply\":${json_str(reply_text)},\"session_id\":${flight.session_id},\"sessionId\":\"${flight.session_id}\",\"turn_id\":${json_str(flight.turn_id)},\"provider\":${json_str(provider)},\"tool_calls\":$tools,\"toolCalls\":$tools}"
+    })
+}
+
+fn flight_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    acp_pump(state, 30000000)
+    ws_pump(state)
+    let flight = std.sync.Shared.with_mutex(state, { st =>
+        let found: Option<Flight> = .None
+        for item in st.flights {
+            if item.id == flight_id {
+                found = .Some(item.clone())
+            }
+        }
+        found
+    })
+    if flight is .None {
+        return http.PullStep.Done
+    }
+    let record = flight ?? return http.PullStep.Done
+    if record.kind == "chat" {
+        if !record.done {
+            return http.PullStep.Wait
+        }
+        out.push_str(chat_result_json(state, record))
+        remove_flight(state, flight_id)
+        return http.PullStep.Done
+    }
+    // stream / events: drain queued events past the cursor.
+    let drained = std.sync.Shared.with_mutex(state, { mut st =>
+        let items: Vec<EventRec> = []
+        let cursor = record.cursor
+        for event in st.events {
+            if event.seq > cursor && (record.session_id == 0 || event.session_id == record.session_id) {
+                items.push(event.clone())
+                cursor = event.seq
+            }
+        }
+        let i: u64 = 0
+        while i < st.flights.len() {
+            if st.flights[i].id == flight_id {
+                st.flights[i].cursor = cursor
+            }
+            i += 1
+        }
+        (items, cursor)
+    })
+    if record.kind == "stream" {
+        if drained.0.len() > 0 {
+            for event in drained.0 {
+                out.push_str(sse_frame(event.json))
+            }
+            if record.done {
+                remove_flight(state, flight_id)
+                return http.PullStep.Done
+            }
+            return http.PullStep.More
+        }
+        if record.done {
+            remove_flight(state, flight_id)
+            return http.PullStep.Done
+        }
+        return http.PullStep.Wait
+    }
+    // events long-poll
+    if drained.0.len() > 0 || now_ms() >= record.deadline_ms {
+        let list = "["
+        let first = true
+        for event in drained.0 {
+            if !first {
+                list.push(",")
+            }
+            first = false
+            list.push(event.json)
+        }
+        list.push("]")
+        out.push_str("{\"events\":$list,\"next\":${drained.1},\"session_id\":${record.session_id}}")
+        remove_flight(state, flight_id)
+        return http.PullStep.Done
+    }
+    http.PullStep.Wait
+}
+
+fn remove_flight(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<Flight> = []
+        for item in st.flights {
+            if item.id != flight_id {
+                kept.push(item.clone())
+            }
+        }
+        st.flights = kept
+    })
+}
+
+// --- Dispatch ---
+
+fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if http.unmatched_response(req) is .Some(answer) {
-        return answer
+        return http.Outcome.Reply(answer)
     }
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let rid = req.route_id()
     if rid == 0 {
-        return http.Response.text(200, index_html()).with_content_type("text/html; charset=utf-8")
+        return http.Outcome.Reply(http.Response.text(200, index_html()).with_content_type("text/html; charset=utf-8"))
     }
     if rid == 15 {
-        return json_response(200, "{\"name\":\"Graviton\",\"short_name\":\"Graviton\",\"display\":\"standalone\",\"start_url\":\"/\"}")
+        return reply(200, "{\"name\":\"Graviton\",\"short_name\":\"Graviton\",\"display\":\"standalone\",\"start_url\":\"/\"}")
     }
     if rid == 1 {
-        return json_response(200, "{\"ok\":true,\"service\":\"graviton-blood\",\"version\":\"0.1.0\"}")
+        return reply(200, "{\"ok\":true,\"service\":\"graviton-blood\",\"version\":\"0.1.0\"}")
     }
-    if !authorized(cfg, req) {
-        return error_response(401, "password required")
+    if rid == 31 || rid == 32 || rid == 33 {
+        return handle_auth(state, req, rid)
+    }
+    if !authorized(state, cfg, req) {
+        return reply_error(401, "password required")
     }
     match rid {
-        2 => handle_files(cfg, req),
-        3 => handle_read_file(cfg, req),
-        4 => handle_write_file(cfg, req),
-        5 => handle_notes(state, req),
-        6 => handle_notes(state, req),
+        2 => http.Outcome.Reply(handle_files(cfg, req)),
+        3 => http.Outcome.Reply(handle_read_file(cfg, req)),
+        4 => http.Outcome.Reply(handle_write_file(cfg, req)),
+        5 => http.Outcome.Reply(handle_notes(state, req)),
+        6 => http.Outcome.Reply(handle_notes(state, req)),
         7 => handle_sessions(state, req),
         8 => handle_sessions(state, req),
         9 => handle_chat(state, req),
-        10 => {
-            let probe = probe_agy(cfg)
-            json_response(200, "{\"available\":${probe.0},\"detail\":${json_str(probe.1)},\"agy_bin\":${json_str(cfg.agy_bin)}}")
+        10 => handle_acp_status(state),
+        11 => reply(200, "{\"host\":${json_str(cfg.host)},\"port\":${cfg.port},\"dir\":${json_str(cfg.dir)},\"password_required\":${!cfg.password.is_empty()}}"),
+        12 => http.Outcome.Reply(handle_terminal(cfg, req)),
+        13 => http.Outcome.Reply(handle_providers(state, req)),
+        14 => http.Outcome.Reply(handle_providers(state, req)),
+        16 => reply(200, "{\"quota\":null,\"detail\":\"quota profiles not ported yet\"}"),
+        17 => handle_session_item(state, req),
+        18 => handle_session_item(state, req),
+        19 => handle_session_item(state, req),
+        20 => handle_prompt(state, req),
+        21 => handle_cancel(state, parse_u64_or(req.param(0) ?? "", 0)),
+        22 => {
+            let ok = decide_permission(state, req.param(1) ?? "", body_field(req, "optionId"), body_field(req, "decision"))
+            if ok { reply(200, "{\"ok\":true}") } else { reply_error(404, "Permission not found") }
         },
-        11 => json_response(200, "{\"host\":${json_str(cfg.host)},\"port\":${cfg.port},\"dir\":${json_str(cfg.dir)},\"password_required\":${!cfg.password.is_empty()}}"),
-        12 => handle_terminal(cfg, req),
-        13 => handle_providers(state, req),
-        14 => handle_providers(state, req),
-        16 => json_response(200, "{\"quota\":null,\"detail\":\"quota profiles not ported yet\"}"),
-        _ => error_response(404, "not found"),
+        23 => {
+            let action = body_field(req, "action")
+            if action != "accept" && action != "decline" && action != "cancel" {
+                reply_error(400, "action must be accept, decline, or cancel")
+            } else {
+                let content = ""
+                if jobj(body_value(req), "content") is .Some(value) {
+                    content = value.encode()
+                }
+                let ok = resolve_elicitation(state, req.param(1) ?? "", action, content)
+                if ok { reply(200, "{\"ok\":true}") } else { reply_error(404, "Elicitation not found") }
+            }
+        },
+        24 => handle_chat_stream(state, req),
+        25 => handle_events(state, req),
+        26 => handle_cancel(state, body_field_u64(req, "session_id")),
+        27 => {
+            let ok = decide_permission(state, body_field(req, "id"), body_field(req, "option_id"), body_field(req, "decision"))
+            if ok { reply(200, "{\"ok\":true}") } else { reply_error(404, "Permission not found") }
+        },
+        28 => {
+            let action = body_field(req, "action")
+            if action != "accept" && action != "decline" && action != "cancel" {
+                reply_error(400, "action must be accept, decline, or cancel")
+            } else {
+                let content = ""
+                if jobj(body_value(req), "content") is .Some(value) {
+                    content = value.encode()
+                }
+                let ok = resolve_elicitation(state, body_field(req, "id"), action, content)
+                if ok { reply(200, "{\"ok\":true}") } else { reply_error(404, "Elicitation not found") }
+            }
+        },
+        29 => handle_ws_upgrade(state, req),
+        30 => reply(200, runtime_json(state)),
+        34 => reply(200, "[{\"id\":\"default\",\"name\":${json_str(leaf_of(cfg.dir))},\"path\":${json_str(cfg.dir)},\"addedAt\":0}]"),
+        35 => handle_prompt(state, req),
+        36 => handle_prompt(state, req),
+        37 => handle_tool_details(state, req),
+        _ => reply_error(404, "not found"),
     }
+}
+
+fn add_head_header(move head: http.ResponseHead, name: str, value: str) -> http.ResponseHead {
+    let result = try head.with_header(name, value)
+    result.ok() ?? http.ResponseHead.new(101)
+}
+
+fn handle_ws_upgrade(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome {
+    let key = req.header("sec-websocket-key") ?? ""
+    if key.is_empty() {
+        return reply_error(400, "sec-websocket-key required")
+    }
+    let accept = http.websocket_accept_key(key)
+    let head = http.ResponseHead.new(101)
+    head = add_head_header(move head, "Upgrade", "websocket")
+    head = add_head_header(move head, "Connection", "Upgrade")
+    head = add_head_header(move head, "Sec-WebSocket-Accept", accept)
+    let flight_id = new_flight(state, 0, "", "ws", 0)
+    http.Outcome.Upgrade { head: move head, flight: http.FlightId.new(flight_id) }
+}
+
+fn new_signal_box(move signals: std.sys.SignalWatcher) -> std.sync.Shared<std.sync.Mutex<Option<std.sys.SignalWatcher>>> {
+    std.sync.Shared.new_mutex<Option<std.sys.SignalWatcher>>(.Some(move signals))
+}
+
+fn shutdown_layer(move state: std.sync.Shared<std.sync.Mutex<State>>, move signal_box: std.sync.Shared<std.sync.Mutex<Option<std.sys.SignalWatcher>>>) needs { std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Signals } {
+    acp_shutdown(state)
+    std.sync.Shared.release_mutex_with(move signal_box, { move box =>
+        match move box {
+            .Some(watcher) => watcher.close() ?? (),
+            .None => (),
+        }
+    })
+    std.sync.Shared.release_mutex_with(move state, { move st =>
+        match move st.acp.child {
+            .Some(child) => std.sys.IoChild.abort(move child),
+            .None => (),
+        }
+        for conn in move st.ws {
+            match move conn.fd {
+                .Some(fd) => std.sys.Net.close(move fd) ?? (),
+                .None => (),
+            }
+        }
+    })
 }
 
 fn new_state(cfg: Config) -> std.sync.Shared<std.sync.Mutex<State>> {
     std.sync.Shared.new_mutex<State>(State { cfg: cfg.clone() })
 }
 
-pub layer App.Live(move cfg: Config): http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+// The app layer: Exchange for HTTP/WS/SSE plus Ticker as the cooperative
+// pump (ACP child, WS sockets, deadlines, signal shutdown). main provides
+// it with a 25ms tick via serve_exchange_on.
+pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.Exchange, http.Ticker needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Signals } {
     let state: std.sync.Shared<std.sync.Mutex<State>> = new_state(cfg)
+    let signal_box: std.sync.Shared<std.sync.Mutex<Option<std.sys.SignalWatcher>>> = new_signal_box(signals)
+    defer shutdown_layer(move state, move signal_box)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
@@ -629,9 +3132,76 @@ pub layer App.Live(move cfg: Config): http.App needs { std.sys.Fs, std.sys.Proce
         b.add(.Post, "/api/providers/key", 14)?
         b.add(.Get, "/manifest.webmanifest", 15)?
         b.add(.Get, "/api/quota", 16)?
+        b.add(.Get, "/api/sessions/{id}", 17)?
+        b.add(.Patch, "/api/sessions/{id}", 18)?
+        b.add(.Delete, "/api/sessions/{id}", 19)?
+        b.add(.Post, "/api/sessions/{id}/prompt", 20)?
+        b.add(.Post, "/api/sessions/{id}/cancel", 21)?
+        b.add(.Post, "/api/sessions/{id}/permissions/{pid}", 22)?
+        b.add(.Post, "/api/sessions/{id}/elicitations/{eid}", 23)?
+        b.add_stream(.Post, "/api/chat/stream", 24)?
+        b.add_stream(.Get, "/api/events", 25)?
+        b.add(.Post, "/api/chat/cancel", 26)?
+        b.add(.Post, "/api/permissions/decide", 27)?
+        b.add(.Post, "/api/elicitations/decide", 28)?
+        b.add(.Get, "/ws", 29, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+        b.add(.Get, "/api/runtime", 30)?
+        b.add(.Get, "/api/auth/status", 31)?
+        b.add(.Post, "/api/auth/login", 32)?
+        b.add(.Post, "/api/auth/logout", 33)?
+        b.add(.Get, "/api/workspaces", 34)?
+        b.add(.Post, "/api/sessions/{id}/queue", 35)?
+        b.add(.Post, "/api/sessions/{id}/steer", 36)?
+        b.add(.Get, "/api/sessions/{id}/turns/{tid}/tools/{toolid}", 37)?
     }
 
-    fn handle(mut req: http.Request) -> http.Response {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         dispatch(state, mut req)
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        flight_pull(state, flight.raw(), mut out)
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        remove_flight(state, flight.raw())
+        let pair = http.DetachedConn.into_fd(move detached)
+        let conn_id = std.sync.Shared.with_mutex(state, { mut st =>
+            let id = st.next_ws
+            st.next_ws += 1
+            let rx: Vec<u8> = []
+            for b in pair.1.view_of() {
+                rx.push(b)
+            }
+            st.ws.push(WsConn { id, fd: .Some(move pair.0), rx, out: [], dead: false })
+            id
+        })
+        ws_send_json(state, conn_id, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
+        ws_pump(state)
+        .None
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        // Flights clean themselves up on Done; a disconnected stream leaves
+        // its flight record, which the tick prunes once the turn is done.
+    }
+
+    fn on_tick(now: u64) -> http.TickAction {
+        let signalled = std.sync.Shared.with_mutex(signal_box, { mut box =>
+            let got = false
+            if box is .Some(watcher) {
+                if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(_signal) {
+                    got = true
+                }
+            }
+            got
+        })
+        if signalled {
+            acp_shutdown(state)
+            return http.TickAction.Stop
+        }
+        acp_pump(state, 0)
+        ws_pump(state)
+        http.TickAction.Continue
     }
 }

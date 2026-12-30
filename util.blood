@@ -178,6 +178,293 @@ test "safe_relative rejects escapes" {
     assert join_workspace("/ws", "../x").is_none()
 }
 
+// --- Chat event encoding (invented SSE contract + frontend aliases) ---
+
+// One SSE frame carrying a single-line JSON event.
+pub fn sse_frame(json: str) -> str {
+    "data: $json\n\n"
+}
+
+pub fn event_delta(session_id: u64, turn_id: str, text: str) -> str {
+    "{\"type\":\"delta\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"text\":${json_str(text)},\"textDelta\":${json_str(text)}}"
+}
+
+pub fn event_thought(session_id: u64, turn_id: str, text: str) -> str {
+    "{\"type\":\"thought\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"text\":${json_str(text)},\"thinkingDelta\":${json_str(text)}}"
+}
+
+pub fn event_done(session_id: u64, turn_id: str, reply: str, stop_reason: str) -> str {
+    "{\"type\":\"done\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"reply\":${json_str(reply)},\"stop_reason\":${json_str(stop_reason)},\"stopReason\":${json_str(stop_reason)}}"
+}
+
+pub fn event_error(session_id: u64, turn_id: str, message: str) -> str {
+    "{\"type\":\"error\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"error\":${json_str(message)},\"message\":${json_str(message)}}"
+}
+
+// --- Permission decision mapping ---
+
+// options are (optionId, kind) pairs as advertised by the agent. A coarse
+// decision maps to the best matching option: allow_session prefers
+// allow_always, reject prefers reject_once then reject_always. Returns
+// .None when nothing matches (caller answers ACP `cancelled`).
+pub fn choose_permission_option(options: Vec<(str, str)>, decision: str) -> Option<str> {
+    let wants: Vec<str> = match decision {
+        "allow_once" => ["allow_once", "allow_always"],
+        "allow_session" | "allow_always" => ["allow_always", "allow_once"],
+        "reject" | "reject_once" => ["reject_once", "reject_always"],
+        "reject_always" => ["reject_always", "reject_once"],
+        _ => [],
+    }
+    for want in wants {
+        for opt in options {
+            if opt.1 == want {
+                return .Some(opt.0.clone())
+            }
+        }
+    }
+    // An exact optionId passed as the decision selects itself.
+    for opt in options {
+        if opt.0 == decision {
+            return .Some(opt.0.clone())
+        }
+    }
+    .None
+}
+
+// --- Graviton session -> ACP session map (small Vec, linear scan) ---
+
+pub fn session_map_get(map: Vec<(u64, str)>, session_id: u64) -> Option<str> {
+    for pair in map {
+        if pair.0 == session_id {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn session_map_put(map: Vec<(u64, str)>, session_id: u64, acp_session: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for pair in map {
+        if pair.0 != session_id {
+            out.push(pair.clone())
+        }
+    }
+    out.push((session_id, acp_session.clone()))
+    out
+}
+
+pub fn session_map_remove(map: Vec<(u64, str)>, session_id: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for pair in map {
+        if pair.0 != session_id {
+            out.push(pair.clone())
+        }
+    }
+    out
+}
+
+// --- ACP update mapping (mirrors the original acp-driver) ---
+
+// ACP tool status -> frontend ToolCallStatus.
+pub fn map_tool_status(status: str) -> str {
+    match status {
+        "completed" | "done" => "done",
+        "failed" | "error" => "error",
+        "denied" | "rejected" | "cancelled" | "canceled" => "denied",
+        "pending" | "waiting_permission" => "waiting_permission",
+        _ => "running",
+    }
+}
+
+// ACP tool kind/name hint -> frontend ToolCallItem.kind.
+pub fn infer_tool_kind(hint: str) -> str {
+    let h = std.text.ascii_lower_str(hint)
+    if h.contains("edit") || h.contains("write") || h.contains("patch") {
+        return "edit"
+    }
+    if h.contains("read") || h.contains("view") || h.contains("fetch") {
+        return "read"
+    }
+    if h.contains("search") || h.contains("grep") || h.contains("find") {
+        return "search"
+    }
+    if h.contains("execute") || h.contains("command") || h.contains("shell") || h.contains("bash") || h.contains("terminal") {
+        return "command"
+    }
+    if h.contains("subagent") || h.contains("swarm") {
+        return "subagent"
+    }
+    if h.contains("mcp") {
+        return "mcp"
+    }
+    "other"
+}
+
+pub fn map_plan_status(status: str) -> str {
+    match status {
+        "completed" => "completed",
+        "in_progress" => "in_progress",
+        _ => "pending",
+    }
+}
+
+// Text of an ACP content value: {type:"text",text} or a list of blocks
+// ({type:"content",content:{...}} wrappers included). Diff blocks are
+// skipped here; see acp_content_diff.
+pub fn acp_content_text(content: std.json.Value) -> str {
+    if content.is_str() {
+        return content.as_str() ?? ""
+    }
+    if content.is_array() {
+        let out = ""
+        let i: u64 = 0
+        while i < content.len() {
+            if content.at_view(i) is .Some(item) {
+                out.push(acp_content_text(item.clone()))
+            }
+            i += 1
+        }
+        return out
+    }
+    if content.is_object() {
+        if content.get_view("type") is .Some(t) {
+            if (t.as_str() ?? "") == "diff" {
+                return ""
+            }
+        }
+        if content.get_view("text") is .Some(t) {
+            return t.as_str() ?? ""
+        }
+        if content.get_view("content") is .Some(inner) {
+            return acp_content_text(inner.clone())
+        }
+    }
+    ""
+}
+
+// Unified-diff-ish rendering of ACP diff blocks ({type:"diff",path,
+// oldText,newText}); "" when the content carries no diff.
+pub fn acp_content_diff(content: std.json.Value) -> str {
+    if content.is_array() {
+        let out = ""
+        let i: u64 = 0
+        while i < content.len() {
+            if content.at_view(i) is .Some(item) {
+                out.push(acp_content_diff(item.clone()))
+            }
+            i += 1
+        }
+        return out
+    }
+    if content.is_object() {
+        let kind = ""
+        if content.get_view("type") is .Some(t) {
+            kind = t.as_str() ?? ""
+        }
+        if kind == "diff" {
+            let path = ""
+            if content.get_view("path") is .Some(p) {
+                path = p.as_str() ?? ""
+            }
+            let old_text = ""
+            if content.get_view("oldText") is .Some(p) {
+                old_text = p.as_str() ?? ""
+            }
+            let new_text = ""
+            if content.get_view("newText") is .Some(p) {
+                new_text = p.as_str() ?? ""
+            }
+            let out = "--- $path\n+++ $path\n"
+            for line in old_text.lines() {
+                out.push("-$line\n")
+            }
+            for line in new_text.lines() {
+                out.push("+$line\n")
+            }
+            return out
+        }
+        if content.get_view("content") is .Some(inner) {
+            return acp_content_diff(inner.clone())
+        }
+    }
+    ""
+}
+
+// Value of one cookie in a Cookie header, or "".
+pub fn cookie_value(header: str, name: str) -> str {
+    for part in header.split(";") {
+        let pair = part.trim()
+        let eq = find_char(pair, 61)
+        if eq is .Some(at) {
+            if pair[0..at].trim() == name {
+                return pair[at + 1..pair.len()].trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+pub fn parse_u64_or(text: str, fallback: u64) -> u64 {
+    std.num.parse_u64(text.trim()) ?? fallback
+}
+
+test "chat event encoding" {
+    let d = event_delta(3, "turn-1", "hi \"there\"\n")
+    let v = std.json.Value.parse(d) ?? fail std.NotFound {}
+    assert (v.get("type")?.as_str() ?? "") == "delta"
+    assert (v.get("session_id")?.as_u64() ?? 0) == 3
+    assert (v.get("textDelta")?.as_str() ?? "") == "hi \"there\"\n"
+    assert sse_frame(d).starts_with("data: {")
+    assert sse_frame(d).ends_with("}\n\n")
+    let done = std.json.Value.parse(event_done(3, "t", "ok", "end_turn")) ?? fail std.NotFound {}
+    assert (done.get("type")?.as_str() ?? "") == "done"
+    let err = std.json.Value.parse(event_error(3, "t", "boom")) ?? fail std.NotFound {}
+    assert (err.get("error")?.as_str() ?? "") == "boom"
+}
+
+test "permission decision mapping" {
+    let options: Vec<(str, str)> = [("a1", "allow_once"), ("a2", "allow_always"), ("r1", "reject_once")]
+    assert (choose_permission_option(options, "allow_once") ?? "?") == "a1"
+    assert (choose_permission_option(options, "allow_session") ?? "?") == "a2"
+    assert (choose_permission_option(options, "reject") ?? "?") == "r1"
+    assert (choose_permission_option(options, "a2") ?? "?") == "a2"
+    assert choose_permission_option(options, "bogus").is_none()
+    let only_allow: Vec<(str, str)> = [("x", "allow_once")]
+    assert (choose_permission_option(only_allow, "allow_session") ?? "?") == "x"
+    assert choose_permission_option(only_allow, "reject").is_none()
+}
+
+test "session map" {
+    let map: Vec<(u64, str)> = []
+    map = session_map_put(map, 1, "acp-1")
+    map = session_map_put(map, 2, "acp-2")
+    map = session_map_put(map, 1, "acp-1b")
+    assert map.len() == 2
+    assert (session_map_get(map, 1) ?? "?") == "acp-1b"
+    assert session_map_get(map, 9).is_none()
+    map = session_map_remove(map, 1)
+    assert session_map_get(map, 1).is_none()
+    assert (session_map_get(map, 2) ?? "?") == "acp-2"
+}
+
+test "acp update mapping" {
+    assert map_tool_status("completed") == "done"
+    assert map_tool_status("in_progress") == "running"
+    assert map_tool_status("pending") == "waiting_permission"
+    assert map_tool_status("failed") == "error"
+    assert infer_tool_kind("execute") == "command"
+    assert infer_tool_kind("edit") == "edit"
+    assert infer_tool_kind("read") == "read"
+    assert map_plan_status("in_progress") == "in_progress"
+    assert map_plan_status("weird") == "pending"
+    let content = std.json.Value.parse("[{\"type\":\"diff\",\"path\":\"a.txt\",\"oldText\":\"x\",\"newText\":\"y\"},{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"done\"}}]") ?? fail std.NotFound {}
+    assert acp_content_text(content) == "done"
+    assert acp_content_diff(content).contains("-x")
+    assert acp_content_diff(content).contains("+y")
+    assert cookie_value("a=1; graviton_auth=tok123; b=2", "graviton_auth") == "tok123"
+    assert cookie_value("a=1", "graviton_auth") == ""
+}
+
 test "query_param decodes" {
     assert (query_param("path=src%2Fmain.ts&x=1", "path") ?? "?") == "src/main.ts"
     assert (query_param("q=hello+world", "q") ?? "?") == "hello world"
