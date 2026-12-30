@@ -298,7 +298,8 @@ def main():
         status, runtime = jreq("GET", "/api/runtime", headers=PW)
         models = runtime.get("availableModels", [])
         check("runtime models discovered", status == 200
-              and [m["id"] for m in models] == ["mock-model", "mock-model-fast"]
+              and [m["id"] for m in models] == ["mock-model", "mock-model-fast",
+                  "claude:sonnet", "claude:opus", "claude:haiku"]
               and runtime.get("defaultModelId") == "mock-model"
               and runtime.get("modelsSource") == "account"
               and "plan" in runtime.get("availableModes", []), str(runtime)[:400])

@@ -4,6 +4,7 @@
 # marker file inside $CLAUDE_CONFIG_DIR (or $HOME/.claude), like the real
 # CLI keeping credentials in its config dir. Never prints env values.
 config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+if [ -n "$MOCK_CLAUDE_LOG" ]; then echo "$*" >> "$MOCK_CLAUDE_LOG"; fi
 case "$1" in
   --version)
     echo "2.1.327 (Claude Code)"

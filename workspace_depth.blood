@@ -909,9 +909,8 @@ fn search_walk(cfg: Config, rel: str, q: str, depth: u64, input: Vec<str>) -> Ve
 
 // GET /api/files/search?cwd=&q= -> string[] (@-mention file search).
 // ripgrep-backed when rg is on PATH (rg --files respects .gitignore, like
-// the original ripgrep-service), Blood walk fallback otherwise. No HTTP
-// route exists for web search / text grep in the contract (those are
-// builtin-MCP internals in the original), so none is invented here.
+// the original ripgrep-service), Blood walk fallback otherwise. Text
+// grep for the agent is the graviton-search MCP tool (mcp.blood).
 fn ws_files_search(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if !cwd_ok(cfg, qparam(req, "cwd")) {
         return error_response(403, "cwd is not the configured workspace")

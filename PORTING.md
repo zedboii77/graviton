@@ -58,6 +58,8 @@ Layout: `server.blood` (HTTP app, ACP client, WS, auth),
 `workspace_depth.blood` (session persistence, file manager, git,
 terminal shells, providers/profiles/sign-in, quota, skills/MCP),
 `css.blood` (Claude accounts/sign-in/chat, SSH hosts, secrets),
+`swarm.blood` (subagents/swarm, updates, telemetry, resources),
+`mcp.blood` (builtin MCP HTTP endpoint + ACP/Claude wiring),
 `integration.blood` (static serving, boot routes, workspaces, notes,
 settings, stats, WS terminal binding), `acp_depth.blood` (model/mode
     discovery, compact projection, image/attachment blocks, queue/steer,
@@ -69,9 +71,9 @@ settings, stats, WS terminal binding), `acp_depth.blood` (model/mode
 | Area | Implemented | Shape/empty stub | 501/404 stub |
 | --- | ---: | ---: | ---: |
 | Auth (status/login/logout, cookie) | 3 | 0 | 0 |
-| Boot/runtime/settings (6.1) | 17 | 0 | 1 (updates/apply) |
+| Boot/runtime/settings (6.1) | 16 | 0 | 1 (updates/apply) |
 | Workspaces (6.2) | 5 | 0 | 0 |
-| Sessions & chat (6.3) | 19 | 0 | 0 |
+| Sessions & chat (6.3) | 20 | 0 | 0 |
 | Files (6.4, both generations) | 19 | 0 | 0 |
 | Notes/stats/extensions (6.5) | 5 | 0 | 0 |
 | Providers/profiles/sign-in (6.6) | 27 | 0 | 1 (claude install: honest 501, no ~330 MB download) |
@@ -256,9 +258,9 @@ the server and refresh).
 - **Secrets**: pending/answer/forget-saved with `secret:requested/
   updated/resolved` WS events; requester API for MCP-shim compatibility
   (`POST /api/secrets/request` or `/api/secrets/bridge/{run,request,
-  forget}`, poll `GET /api/secrets/requests/:id` one-shot result) —
-  the builtin-MCP HTTP endpoint/stdio shim and ACP `mcpServers` wiring
-  are not ported yet. Kinds request (value → 0600 temp file, path only
+  forget}`, poll `GET /api/secrets/requests/:id` one-shot result);
+  agent-facing access is the builtin-MCP `graviton-secrets` tools
+  (below). Kinds request (value → 0600 temp file, path only
   returned), run (argv spawn, secrets only in child env, output
   redacted `[secret:NAME]`, leased/saved reuse, remember 10 min /
   rememberSession / save project / saveGlobally, saved-confirmation
@@ -281,8 +283,8 @@ the server and refresh).
   transcript, `subagent:update|board` + `swarm:updated` WS events;
   persisted to `<data-dir>/swarm.json` (running restores as `stopped`).
   `GET|PUT /api/runtime/subagents` persisted, maxConcurrent clamped
-  1-8 and enforced, presets/defaultModel honored. No MCP coordinator
-  shim, no native board.jsonl ingestion, no worktree isolation
+  1-8 and enforced, presets/defaultModel honored. No native
+  board.jsonl ingestion, no worktree isolation
   (non-inherit modes run in parent cwd; action note says so).
 - **Updates**: settings persisted; check fetches `GRAVITON_UPDATE_URL`
   (GitHub-releases-style `{tag_name}` or `{version}` JSON), unset =
@@ -295,16 +297,35 @@ the server and refresh).
   (`disabledByEnv`). Payload exactly `{installId,version,os,arch,node}`
   (node `""`, arch `"unknown"`) — never workspace/user data.
 - **File search**: `GET /api/files/search` ripgrep-backed
-  (`rg --files`) when rg present, Blood walk fallback. Web search /
-  text grep have no contract HTTP route (builtin-MCP internals), so
-  none invented.
-- **Tests**: Blood unit tests (incl. ACP depth, ssh-config parse,
+  (`rg --files`) when rg present, Blood walk fallback.
+- **Builtin MCP** (`mcp.blood`): Streamable HTTP endpoint
+  `POST /mcp/{server}/s-{sessionId}` on the main port, per-process
+  bearer token (`/dev/urandom`, handed only to the agent subprocess).
+  ACP `session/new` carries `mcpServers` specs for
+  `graviton-search` (rg_search/rg_files, cwd-contained),
+  `graviton-ssh` (list/exec/upload/download/test, redacted),
+  `graviton-secrets` (run/request/forget; blocking card waits ride
+  Pull flights) and `graviton-subagents`
+  (spawn+tasks/wait/inspect/message/board/kill) — only when agy
+  advertises `mcpCapabilities.http` (1.6+), like the original; older
+  agy got Node stdio shims there, not ported (`mcpServers: []`).
+  Workers get search+ssh only (recursion guard, also enforced
+  server-side). Claude turns get a 0600 `--mcp-config` with
+  ssh/secrets/subagents (no search, like the original). Deviations:
+  session-scoped URLs on the main port vs the original's separate
+  loopback ephemeral listener + cwd-scoped search/ssh, search paths
+  contained to session cwd, secret-run 30 s cap, wait chunked 110 s.
+- **Tests**: 38 Blood unit tests (incl. ACP depth, ssh-config parse,
   host/env validation, redaction, secret/SSH public-shape non-leak,
-  gzip stored-block structure); `tests/smoke.py` 76 end-to-end checks
-  (ACP/streaming + wave-2 depth, port 3461), `tests/smoke-css.py` 58
-  checks (Claude/SSH/secrets vs mock Claude, port 3466, password) and
-  `tests/smoke_swarm.py` (swarm/updates/telemetry/gzip, port 3467)
-  passing;
+  gzip stored-block structure, MCP catalog/rpc shapes);
+  `tests/smoke.py` 76 end-to-end checks (ACP/streaming + wave-2
+  depth, port 3461), `tests/smoke-css.py` 58 checks (Claude/SSH/
+  secrets vs mock Claude, port 3466, password),
+  `tests/smoke_swarm.py` 36 checks (swarm/updates/telemetry/gzip,
+  port 3467) and `tests/smoke_mcp.py` 44 checks (mcpServers specs,
+  bearer auth, all four MCP servers' tools incl. blocking secret
+  cards + subagent wait, worker guard, Claude --mcp-config, port
+  3468) passing;
   integration verification on port 3464 (60 checks: static/ETag/HEAD/
   SPA/traversal, cookie auth + lockout message + cross-origin 403,
   boot routes, WS prompt events, files/notes/git/skills/profiles with
@@ -320,11 +341,9 @@ the server and refresh).
   Steer during a permission wait queues instead of flushing on resolve.
   Model descriptors use family-estimated context windows (no observed
   window learning, no effort-variant grouping of suffixed model ids).
-- **Builtin-MCP wiring**: secrets/SSH/subagent/search tools
-  (`graviton-secrets`/`graviton-ssh`/coordinator over builtin-MCP)
-  not yet wired into ACP sessions via `mcpServers`; the internal
-  secrets requester API and swarm HTTP routes exist. Swarm worktree
-  isolation + native board.jsonl ingestion not ported.
+- **Builtin-MCP**: stdio shims for pre-1.6 agy not ported; swarm
+  worktree isolation + native board.jsonl ingestion not ported;
+  subagent inspect has no changed-files diff.
 - **Claude** install (501, ~330 MB download), SDK model/quota
   discovery, interactive tool permissions; **self-update apply**
   (501 by design); **telemetry** opt-in only, endpoint unconfigured
@@ -340,8 +359,8 @@ the server and refresh).
 1. Real-`agy` verification (sign-in, quota, permissions, model/config
    discovery, steer, native compaction) and real-Claude verification
    once the CLIs are available in an environment.
-2. Builtin-MCP HTTP endpoint + ACP `mcpServers` wiring for
-   secrets/SSH/subagent/search tools; swarm worktree isolation.
+2. Swarm worktree isolation; stdio MCP shims for pre-1.6 agy (only
+   if an old agy must be supported).
 3. Compaction fallback tiers + overflow recovery; pre-turn guard.
 4. Interactive PTY terminal (needs FFI approval), real gzip encoder
    or precompressed dist, Claude install download, self-update apply
@@ -352,12 +371,16 @@ the server and refresh).
 
 ## Coverage estimate
 
-Blood backend: see recount below (plus 1,000-line embedded fallback
-UI) against the original's ~116,500 lines of TypeScript, of which the
-kept frontend is no longer ported at all. By contract surface:
-117/119 routes implemented, 0 shape stubs, 2 honest 501 stubs
-(updates/apply, claude/install); core boot + chat + files + terminal
-+ swarm loop works end-to-end against the mock agent, Claude chat
+Blood backend: 15,615 lines (`server` 4,285 + `css` 3,220 +
+`workspace_depth` 2,544 + `swarm` 1,329 + `acp_depth` 1,133 +
+`integration` 1,027 + `util` 994 + `mcp` 806 + `config` 215 +
+`main` 62; plus 1,000-line embedded fallback UI and the vendored
+`web-dist/` frontend, 30 files / 1.4 MB) against the original's
+~116,500 lines of TypeScript, of which the kept frontend is no
+longer ported at all. By contract surface: 117/119 routes
+implemented, 0 shape stubs, 2 honest 501 stubs (updates/apply,
+claude/install); core boot + chat + files + terminal + swarm + MCP
+tool loop works end-to-end against the mock agent, Claude chat
 against the mock Claude CLI.
 
 ## Build / run / test
@@ -376,6 +399,8 @@ python3 tests/smoke.py
 python3 tests/smoke-css.py
 # Swarm/updates/telemetry/gzip smoke (port 3467):
 python3 tests/smoke_swarm.py
+# Builtin-MCP smoke (port 3468):
+python3 tests/smoke_mcp.py
 # Rebuild the vendored frontend from the read-only original:
 scripts/build-web.sh ~/workspace/graviton ~/workspace/.tmp-ui-build ./web-dist
 ```

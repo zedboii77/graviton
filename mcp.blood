@@ -1,0 +1,806 @@
+namespace graviton_blood
+
+// Builtin MCP over Streamable HTTP (original builtin-mcp-http.ts):
+// graviton-search / graviton-ssh / graviton-secrets / graviton-subagents
+// served by this same process at POST /mcp/{server}/s-{sessionId},
+// bearer-token authenticated (per-process token, handed only to the
+// agent subprocess via ACP session/new mcpServers or Claude
+// --mcp-config). ACP specs are only sent when agy advertises
+// agentCapabilities.mcpCapabilities.http (agy 1.6+), exactly like the
+// original; older agy got Node stdio shims there, which are not ported
+// (mcpServers stays [] and the agent uses its native tools).
+//
+// Deviations from the original, honestly: one session-scoped URL shape
+// for all four servers (original: cwd-scoped search/ssh on a separate
+// loopback-only ephemeral listener; here the endpoint shares the main
+// port and relies on the bearer token), search paths are contained to
+// the session cwd, secret run timeout keeps the existing 30 s cap, and
+// subagent_wait chunks at 110 s like the original. Blocking tool calls
+// (secret cards, subagent wait/spawn-wait/message-wait) ride Pull
+// flights so the reactor keeps serving the WebUI meanwhile.
+
+@derive(Eq, Show)
+pub struct McpWaitRec {
+    flight_id: u64 = 0
+    rpc_id_json: str = "null"
+    // secret | workers
+    kind: str = ""
+    secret_id: str = ""
+    parent: u64 = 0
+    names: Vec<str> = []
+    mode: str = "all"
+    deadline_ms: u64 = 0
+}
+
+fn mcp_token(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let existing = std.sync.Shared.with_mutex(state, { st => st.mcp_token.clone() })
+    if !existing.is_empty() {
+        return existing
+    }
+    // Real entropy from /dev/urandom via od; splitmix fallback.
+    let made = ""
+    let run = run_capture("od", ["-An", "-tx1", "-N32", "/dev/urandom"], "", 5, [])
+    if run.ok && run.code == 0 {
+        for part in run.stdout.split(" ") {
+            let clean = part.trim()
+            if clean.len() == 2 {
+                made.push(clean)
+            }
+        }
+    }
+    if made.len() < 64 {
+        let seed = std.rand.splitmix_mix(now_ms() ^ 0x6d6370746f6b656e)
+        made = "${hex_u64(std.rand.splitmix_mix(seed))}${hex_u64(std.rand.splitmix_mix(seed + 1))}${hex_u64(std.rand.splitmix_mix(seed + 2))}${hex_u64(std.rand.splitmix_mix(seed + 3))}"
+    }
+    std.sync.Shared.with_mutex(state, { mut st => {
+        if st.mcp_token.is_empty() {
+            st.mcp_token = made.clone()
+        }
+        st.mcp_token.clone()
+    } })
+}
+
+fn mcp_is_worker(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> bool needs { std.sys.Fs } {
+    load_swarm(state)
+    std.sync.Shared.with_mutex(state, { st => {
+        let found = false
+        for worker in st.swarm_workers {
+            if worker.child_session == session_id {
+                found = true
+            }
+        }
+        found
+    } })
+}
+
+fn mcp_server_names(worker: bool) -> Vec<str> {
+    if worker {
+        // Recursion guard: workers never get secrets/subagents tools.
+        return ["graviton-search", "graviton-ssh"]
+    }
+    ["graviton-search", "graviton-ssh", "graviton-secrets", "graviton-subagents"]
+}
+
+fn mcp_url(cfg: Config, server: str, session_id: u64) -> str {
+    "http://127.0.0.1:${cfg.port}/mcp/$server/s-$session_id"
+}
+
+// ACP session/new mcpServers specs; [] unless agy advertised HTTP MCP.
+fn mcp_specs_json(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.acp.mcp_http) })
+    if !snapshot.1 {
+        return "[]"
+    }
+    let token = mcp_token(state)
+    let worker = mcp_is_worker(state, session_id)
+    let out = "["
+    let first = true
+    for server in mcp_server_names(worker) {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"type\":\"http\",\"name\":${json_str(server)},\"url\":${json_str(mcp_url(snapshot.0, server, session_id))},\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer $token\"}]}")
+    }
+    out.push("]")
+    out
+}
+
+// Claude --mcp-config file body (original: same specs minus search,
+// Claude has its own ripgrep).
+fn mcp_claude_config_json(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let token = mcp_token(state)
+    let worker = mcp_is_worker(state, session_id)
+    let out = "{\"mcpServers\":{"
+    let first = true
+    for server in mcp_server_names(worker) {
+        if server == "graviton-search" {
+            continue
+        }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("${json_str(server)}:{\"type\":\"http\",\"url\":${json_str(mcp_url(cfg, server, session_id))},\"headers\":{\"Authorization\":\"Bearer $token\"}}")
+    }
+    out.push("}}")
+    out
+}
+
+pub fn mcp_tool_names(server: str) -> Vec<str> {
+    if server == "graviton-search" {
+        return ["rg_search", "rg_files"]
+    }
+    if server == "graviton-ssh" {
+        return ["ssh_list_hosts", "ssh_exec", "ssh_upload", "ssh_download", "ssh_test"]
+    }
+    if server == "graviton-secrets" {
+        return ["graviton_secret_run", "graviton_secret_request", "graviton_secret_forget"]
+    }
+    if server == "graviton-subagents" {
+        return ["subagent_spawn", "subagent_wait", "subagent_inspect", "subagent_message", "subagent_board", "subagent_kill"]
+    }
+    []
+}
+
+fn mcp_tools_json(server: str) -> str {
+    if server == "graviton-search" {
+        return "[{\"name\":\"rg_search\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Primary fast text/regex content search powered by ripgrep (rg). Respects .gitignore by default, skips binary files and .git, returns path:line: content matches (or matching file paths when filesOnly is true). Paths are contained to the session workspace.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"fixedStrings\":{\"type\":\"boolean\"},\"caseSensitive\":{\"type\":\"boolean\"},\"ignoreCase\":{\"type\":\"boolean\"},\"hidden\":{\"type\":\"boolean\"},\"noIgnore\":{\"type\":\"boolean\"},\"contextLines\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10},\"filesOnly\":{\"type\":\"boolean\"},\"maxResults\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500}},\"required\":[\"pattern\"],\"additionalProperties\":false}},{\"name\":\"rg_files\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Primary fast file discovery powered by ripgrep (rg --files). Respects .gitignore by default, skips .git, supports substring path filtering and glob patterns.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"glob\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"path\":{\"type\":\"string\"},\"hidden\":{\"type\":\"boolean\"},\"noIgnore\":{\"type\":\"boolean\"},\"maxResults\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500}},\"additionalProperties\":false}}]"
+    }
+    if server == "graviton-ssh" {
+        return "[{\"name\":\"ssh_list_hosts\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"List saved VM SSH hosts (names, hostnames/IPs, ports, usernames, auth types, default directories, tags, notes, last test status — never raw keys or passwords).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}},{\"name\":\"ssh_exec\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Run a shell command on a saved VM SSH host by name using its stored credentials securely on the server. Stored secrets are redacted from stdout and stderr.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":1000,\"maximum\":300000}},\"required\":[\"host\",\"command\"],\"additionalProperties\":false}},{\"name\":\"ssh_upload\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Upload a local file or directory to a saved VM SSH host via scp using its stored credentials.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"localPath\":{\"type\":\"string\"},\"remotePath\":{\"type\":\"string\"},\"recursive\":{\"type\":\"boolean\"},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":1000,\"maximum\":300000}},\"required\":[\"host\",\"localPath\",\"remotePath\"],\"additionalProperties\":false}},{\"name\":\"ssh_download\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Download a file or directory from a saved VM SSH host to the local workspace via scp using its stored credentials.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"remotePath\":{\"type\":\"string\"},\"localPath\":{\"type\":\"string\"},\"recursive\":{\"type\":\"boolean\"},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":1000,\"maximum\":300000}},\"required\":[\"host\",\"remotePath\",\"localPath\"],\"additionalProperties\":false}},{\"name\":\"ssh_test\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Test SSH connectivity to a saved VM host, measure latency, and update its saved connection status.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"}},\"required\":[\"host\"],\"additionalProperties\":false}}]"
+    }
+    if server == "graviton-secrets" {
+        return "[{\"name\":\"graviton_secret_run\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Ask the user for secrets on a private card in the WebUI and run a command once with those secrets injected into its environment. NEVER ask the user to paste secrets into chat. Stdout/stderr have secret values replaced with [secret:NAME]. Runs without a shell (use program sh/bash with args [-c, script] for shell). The user may remember a field for 10 minutes/session or save it for project/globally.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"program\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"reason\":{\"type\":\"string\"},\"inputs\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":\"object\",\"properties\":{\"env\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"placeholder\":{\"type\":\"string\"}},\"required\":[\"env\",\"label\"],\"additionalProperties\":false}},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":600000}},\"required\":[\"program\",\"reason\",\"inputs\"],\"additionalProperties\":false}},{\"name\":\"graviton_secret_request\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Ask the user for a single secret via a private card. It is written to a private 0600 file and only the file path is returned; never print or copy it into the project.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"placeholder\":{\"type\":\"string\"}},\"required\":[\"label\",\"reason\"],\"additionalProperties\":false}},{\"name\":\"graviton_secret_forget\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Forget secrets remembered for this chat session. Set saved: true only when the user explicitly asks to forget saved project/global secrets too (confirmation card).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"saved\":{\"type\":\"boolean\"}},\"additionalProperties\":false}}]"
+    }
+    if server == "graviton-subagents" {
+        return "[{\"name\":\"subagent_spawn\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Spawn one or a parallel batch of persistent subagent workers (ACP sessions) configured in Graviton Subagent Settings. Optional sharding via tasks[] under a base name (<name>-1..k). Pass a configured preset ID or omit preset for the default model. Workers run in the parent cwd (no worktree isolation in this backend).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workers\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"preset\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"brief\":{\"type\":\"string\"},\"workspace\":{\"type\":\"string\",\"enum\":[\"inherit\",\"worktree\"]},\"tasks\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":\"string\"}}},\"required\":[\"name\",\"brief\"],\"additionalProperties\":false}},\"wait\":{\"type\":\"boolean\"},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":5000,\"maximum\":1800000}},\"required\":[\"workers\"],\"additionalProperties\":false}},{\"name\":\"subagent_wait\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Wait until any (mode any) or all (mode all) target workers complete their active turn. Single calls chunk at <=110s and return stillRunning names alongside finished workers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"mode\":{\"type\":\"string\",\"enum\":[\"all\",\"any\"]},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":5000,\"maximum\":1800000}},\"additionalProperties\":false}},{\"name\":\"subagent_inspect\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Peek into a running or settled worker: status, summary, token usage, transcript turns.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"maxTools\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":20}},\"required\":[\"name\"],\"additionalProperties\":false}},{\"name\":\"subagent_message\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Send a follow-up prompt to an existing worker, preserving its conversation. steer delivers guidance to a running worker; interrupt with steer hard-cancels first. Waits for the follow-up turn by default.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"steer\":{\"type\":\"boolean\"},\"interrupt\":{\"type\":\"boolean\"},\"wait\":{\"type\":\"boolean\"},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":5000,\"maximum\":1800000}},\"required\":[\"name\",\"message\"],\"additionalProperties\":false}},{\"name\":\"subagent_board\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Shared swarm coordination board and live roster. action: status | read | post | title.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"read\",\"post\",\"title\"]},\"title\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"action\"],\"additionalProperties\":false}},{\"name\":\"subagent_kill\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Terminate one worker or all (ACP cancel; no worktree cleanup in this backend).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"removeWorktree\":{\"type\":\"boolean\"},\"deleteBranch\":{\"type\":\"boolean\"}},\"required\":[\"name\"],\"additionalProperties\":false}}]"
+    }
+    "[]"
+}
+
+pub fn mcp_rpc_id_json(value: std.json.Value) -> str {
+    if value.get_view("id") is .Some(field) {
+        if field.as_u64() is .Some(n) {
+            return "$n"
+        }
+        if field.as_str() is .Some(text) {
+            return json_str(text)
+        }
+    }
+    "null"
+}
+
+fn mcp_result(rpc_id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_json,\"result\":$result_json}"
+}
+
+fn mcp_text_result(rpc_id_json: str, text: str, is_error: bool) -> str {
+    mcp_result(rpc_id_json, "{\"content\":[{\"type\":\"text\",\"text\":${json_str(text)}}],\"isError\":$is_error}")
+}
+
+fn mcp_error_result(rpc_id_json: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_json,\"error\":{\"code\":$code,\"message\":${json_str(message)}}}"
+}
+
+fn arg_str(args: std.json.Value, key: str) -> str {
+    jstr(args, key)
+}
+
+fn arg_bool(args: std.json.Value, key: str) -> bool {
+    jbool(args, key)
+}
+
+fn arg_u64(args: std.json.Value, key: str) -> u64 {
+    ju64(args, key)
+}
+
+fn arg_str_list(args: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if jobj(args, key) is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(entry) {
+                if entry.as_str() is .Some(text) {
+                    out.push(text)
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+// Resolve a search/transfer path inside the session cwd (symlinks
+// resolved, escapes rejected). Empty path = cwd itself.
+fn mcp_contained(cwd: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let root = std.sys.Fs.resolve(cwd) ?? return .None
+    if path.is_empty() || path == "." {
+        return .Some(root)
+    }
+    let joined = if path.starts_with("/") { path.clone() } else { "$root/$path" }
+    let target = std.sys.Fs.resolve(joined) ?? return .None
+    if target == root || target.starts_with("$root/") {
+        return .Some(target)
+    }
+    .None
+}
+
+fn mcp_rel(root: str, path: str) -> str {
+    if path.starts_with("$root/") {
+        return path[root.len() + 1..path.len()].clone()
+    }
+    path.clone()
+}
+
+fn mcp_cap_lines(text: str, max_results: u64, root: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for line in text.lines() {
+        if count >= max_results {
+            break
+        }
+        if !line.trim().is_empty() {
+            out.push(mcp_rel(root, line.trim()))
+            out.push("\n")
+            count += 1
+        }
+    }
+    if out.is_empty() {
+        return "(no matches)"
+    }
+    cap_text(out.trim(), 32000)
+}
+
+fn mcp_search_tool(cwd: str, name: str, args: std.json.Value) -> (str, bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let root = std.sys.Fs.resolve(cwd) ?? cwd.clone()
+    let target = mcp_contained(cwd, arg_str(args, "path")) ?? return ("path escapes the session workspace or does not exist", true)
+    let max_results = arg_u64(args, "maxResults")
+    if max_results == 0 || max_results > 500 {
+        max_results = 100
+    }
+    let argv: Vec<str> = []
+    if name == "rg_files" {
+        argv.push("--files")
+        if arg_bool(args, "hidden") {
+            argv.push("--hidden")
+        }
+        if arg_bool(args, "noIgnore") {
+            argv.push("--no-ignore")
+        }
+        argv.push("-g")
+        argv.push("!.git")
+        for glob in arg_str_list(args, "glob") {
+            argv.push("-g")
+            argv.push(glob.clone())
+        }
+        argv.push(target.clone())
+        let run = run_capture("rg", argv, root, 20, [])
+        if !run.ok {
+            return ("ripgrep (rg) is not available on this server", true)
+        }
+        let query = arg_str(args, "query")
+        let out = ""
+        let count: u64 = 0
+        for line in run.stdout.lines() {
+            if count >= max_results {
+                break
+            }
+            let rel = mcp_rel(root, line.trim())
+            if !rel.is_empty() && contains_ci(rel, query) {
+                out.push(rel)
+                out.push("\n")
+                count += 1
+            }
+        }
+        if out.is_empty() {
+            return ("(no files)", false)
+        }
+        return (cap_text(out.trim(), 32000), false)
+    }
+    // rg_search
+    let pattern = arg_str(args, "pattern")
+    if pattern.is_empty() {
+        return ("pattern is required", true)
+    }
+    argv.push("--line-number")
+    argv.push("--no-heading")
+    argv.push("--color")
+    argv.push("never")
+    if arg_bool(args, "filesOnly") {
+        argv.push("--files-with-matches")
+    }
+    if arg_bool(args, "fixedStrings") {
+        argv.push("-F")
+    }
+    if arg_bool(args, "ignoreCase") {
+        argv.push("-i")
+    } else if arg_bool(args, "caseSensitive") {
+        argv.push("-s")
+    } else {
+        argv.push("-S")
+    }
+    if arg_bool(args, "hidden") {
+        argv.push("--hidden")
+    }
+    if arg_bool(args, "noIgnore") {
+        argv.push("--no-ignore")
+    }
+    let context = arg_u64(args, "contextLines")
+    if context > 0 {
+        if context > 10 {
+            context = 10
+        }
+        argv.push("-C")
+        argv.push("$context")
+    }
+    argv.push("-g")
+    argv.push("!.git")
+    for glob in arg_str_list(args, "glob") {
+        argv.push("-g")
+        argv.push(glob.clone())
+    }
+    argv.push("--")
+    argv.push(pattern)
+    argv.push(target.clone())
+    let run = run_capture("rg", argv, root, 20, [])
+    if !run.ok {
+        return ("ripgrep (rg) is not available on this server", true)
+    }
+    if run.code != 0 && run.stdout.trim().is_empty() {
+        let detail = run.stderr.trim()
+        if detail.is_empty() {
+            return ("(no matches)", false)
+        }
+        return (cap_text(detail, 2000), true)
+    }
+    (mcp_cap_lines(run.stdout, max_results, root), false)
+}
+
+fn mcp_ssh_tool(state: std.sync.Shared<std.sync.Mutex<State>>, cwd: str, name: str, args: std.json.Value) -> (str, bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_ssh(state)
+    if name == "ssh_list_hosts" {
+        return (ssh_list_json(state), false)
+    }
+    let host = ssh_find_host(state, arg_str(args, "host")) ?? return ("SSH host not found: ${arg_str(args, "host")}", true)
+    if !ssh_host_valid(host) {
+        return ("Stored SSH host is invalid.", true)
+    }
+    if name == "ssh_test" {
+        let result = ssh_test_host(state, host)
+        return (result.1, result.0 != 200)
+    }
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let timeout_ms = arg_u64(args, "timeoutMs")
+    let timeout_s = if timeout_ms == 0 { 60 } else if timeout_ms / 1000 > 300 { 300 } else if timeout_ms / 1000 == 0 { 1 } else { timeout_ms / 1000 }
+    let redact_pairs = ssh_redact_pairs(host)
+    if name == "ssh_exec" {
+        let command = arg_str(args, "command")
+        if command.trim().is_empty() {
+            return ("command is required", true)
+        }
+        let remote_cwd = arg_str(args, "cwd")
+        if remote_cwd.is_empty() {
+            remote_cwd = host.default_dir.clone()
+        }
+        if !remote_cwd.is_empty() {
+            if remote_cwd.contains("'") || remote_cwd.contains("\n") {
+                return ("cwd contains unsupported characters", true)
+            }
+            command = "cd '$remote_cwd' && $command"
+        }
+        let conn = ssh_connection_args(cfg, host)
+        let argv = conn.0
+        argv.push("-p")
+        argv.push("${host.port}")
+        argv.push("${host.username}@${host.host}")
+        argv.push(command)
+        let run = css_run("ssh", argv, cwd, timeout_s, conn.1)
+        let body = "{\"ok\":${run.ok && run.code == 0},\"exitCode\":${run.code},\"stdout\":${json_str(cap_text(redact_secret_values(run.stdout, redact_pairs), 32000))},\"stderr\":${json_str(cap_text(redact_secret_values(run.stderr, redact_pairs), 8000))}}"
+        return (body, !run.ok)
+    }
+    // ssh_upload / ssh_download via scp
+    let local_arg = arg_str(args, "localPath")
+    let remote_path = arg_str(args, "remotePath")
+    if local_arg.is_empty() || remote_path.is_empty() || remote_path.contains("\n") {
+        return ("localPath and remotePath are required", true)
+    }
+    let local = ""
+    if name == "ssh_upload" {
+        local = mcp_contained(cwd, local_arg) ?? return ("localPath escapes the session workspace or does not exist", true)
+    } else {
+        // Download destination may not exist yet: contain its parent.
+        let parent = parent_of(local_arg)
+        let leaf = local_arg.clone()
+        if !parent.is_empty() {
+            leaf = local_arg[parent.len() + 1..local_arg.len()].clone()
+        }
+        if leaf.is_empty() || leaf.contains("/") || leaf == ".." {
+            return ("localPath is invalid", true)
+        }
+        let parent_abs = mcp_contained(cwd, parent) ?? return ("localPath escapes the session workspace", true)
+        local = "$parent_abs/$leaf"
+    }
+    let conn = ssh_connection_args(cfg, host)
+    let argv = conn.0
+    if arg_bool(args, "recursive") {
+        argv.push("-r")
+    }
+    argv.push("-P")
+    argv.push("${host.port}")
+    let remote = "${host.username}@${host.host}:$remote_path"
+    if name == "ssh_upload" {
+        argv.push(local.clone())
+        argv.push(remote)
+    } else {
+        argv.push(remote)
+        argv.push(local.clone())
+    }
+    let run = css_run("scp", argv, cwd, timeout_s, conn.1)
+    let body = "{\"ok\":${run.ok && run.code == 0},\"exitCode\":${run.code},\"stdout\":${json_str(cap_text(redact_secret_values(run.stdout, redact_pairs), 4000))},\"stderr\":${json_str(cap_text(redact_secret_values(run.stderr, redact_pairs), 4000))}}"
+    (body, !run.ok)
+}
+
+// --- blocking waits (Pull flights) ---
+
+fn mcp_wait_outcome(state: std.sync.Shared<std.sync.Mutex<State>>, wait: McpWaitRec) -> http.Outcome {
+    let flight_id = new_flight(state, wait.parent, "", "mcp", wait.deadline_ms)
+    let stored = wait.clone()
+    stored.flight_id = flight_id
+    std.sync.Shared.with_mutex(state, { mut st => st.mcp_waits.push(stored.clone()) })
+    http.Outcome.Pull { head: pull_head("application/json"), flight: http.FlightId.new(flight_id) }
+}
+
+fn mcp_workers_json(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, names: Vec<str>) -> (str, Vec<str>) needs { std.sys.Fs } {
+    load_swarm(state)
+    let workers = std.sync.Shared.with_mutex(state, { st => st.swarm_workers.clone() })
+    let out = "["
+    let first = true
+    let still: Vec<str> = []
+    for worker in workers {
+        if worker.parent_session != parent {
+            continue
+        }
+        if names.len() > 0 && !str_list_contains(names, worker.name) && !str_list_contains(names, worker.id) {
+            continue
+        }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(swarm_worker_json(state, worker))
+        if worker_live_status(state, worker) == "running" {
+            still.push(worker.name.clone())
+        }
+    }
+    out.push("]")
+    (out, still)
+}
+
+fn mcp_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let wait = std.sync.Shared.with_mutex(state, { st => {
+        let found: Option<McpWaitRec> = .None
+        for item in st.mcp_waits {
+            if item.flight_id == flight_id {
+                found = .Some(item.clone())
+            }
+        }
+        found
+    } })
+    if wait is .None {
+        remove_flight(state, flight_id)
+        return http.PullStep.Done
+    }
+    let record = wait ?? return http.PullStep.Done
+    let now = now_ms()
+    let text = ""
+    let is_error = false
+    let done = false
+    if record.kind == "secret" {
+        secret_expire(state)
+        let item = secret_find(state, record.secret_id)
+        if item is .Some(found) {
+            if found.resolved {
+                // One-shot delivery, same as the requester API.
+                std.sync.Shared.with_mutex(state, { mut st => {
+                    let kept: Vec<SecretPending> = []
+                    for other in st.secret_pending {
+                        if other.id != record.secret_id {
+                            kept.push(other.clone())
+                        }
+                    }
+                    st.secret_pending = kept
+                } })
+                text = found.result_json.clone()
+                is_error = found.result_status == "declined"
+                done = true
+            }
+        } else {
+            text = "{\"status\":\"declined\",\"note\":\"The secret request is no longer pending.\"}"
+            is_error = true
+            done = true
+        }
+        if !done && now >= record.deadline_ms {
+            text = "{\"status\":\"declined\",\"note\":\"The secret request timed out.\"}"
+            is_error = true
+            done = true
+        }
+    } else {
+        // workers wait
+        let snapshot = mcp_workers_json(state, record.parent, record.names)
+        let total = snapshot.1.len()
+        let finished_any = false
+        if record.names.len() > 0 {
+            finished_any = total < record.names.len()
+        }
+        let complete = if record.mode == "any" { finished_any || total == 0 } else { total == 0 }
+        if complete || now >= record.deadline_ms {
+            text = "{\"workers\":${snapshot.0},\"stillRunning\":${std.json.encode(snapshot.1)},\"timedOut\":${!complete}}"
+            done = true
+        }
+    }
+    if !done {
+        return http.PullStep.Wait
+    }
+    out.push_str(mcp_text_result(record.rpc_id_json, text, is_error))
+    std.sync.Shared.with_mutex(state, { mut st => {
+        let kept: Vec<McpWaitRec> = []
+        for item in st.mcp_waits {
+            if item.flight_id != flight_id {
+                kept.push(item.clone())
+            }
+        }
+        st.mcp_waits = kept
+    } })
+    remove_flight(state, flight_id)
+    http.PullStep.Done
+}
+
+fn mcp_wait_deadline(args: std.json.Value, default_ms: u64) -> u64 needs { std.sys.Clock } {
+    let timeout = arg_u64(args, "timeoutMs")
+    if timeout == 0 {
+        timeout = default_ms
+    }
+    if timeout > 110000 {
+        timeout = 110000
+    }
+    if timeout < 1000 {
+        timeout = 1000
+    }
+    now_ms() + timeout
+}
+
+// --- subagent tools ---
+
+fn mcp_subagent_tool(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, name: str, args: std.json.Value, rpc_id_json: str) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    if name == "subagent_spawn" {
+        let spawned: Vec<str> = []
+        let errors: Vec<str> = []
+        if jobj(args, "workers") is .Some(list) {
+            let i: u64 = 0
+            while i < list.len() {
+                if list.at_view(i) is .Some(entry) {
+                    let spec = entry.to_owned()
+                    let base_name = arg_str(spec, "name")
+                    let brief = arg_str(spec, "brief")
+                    let tasks = arg_str_list(spec, "tasks")
+                    if tasks.len() == 0 {
+                        let result = spawn_worker(state, parent, base_name, brief, arg_str(spec, "preset"), arg_str(spec, "role"), "", arg_str(spec, "workspace"))
+                        if result.0 == 200 {
+                            spawned.push(base_name.clone())
+                        } else {
+                            errors.push("$base_name: ${result.1}")
+                        }
+                    } else {
+                        let t: u64 = 0
+                        while t < tasks.len() {
+                            let shard_name = "$base_name-${t + 1}"
+                            let result = spawn_worker(state, parent, shard_name, "$brief\n\nSlice: ${tasks[t]}", arg_str(spec, "preset"), arg_str(spec, "role"), "", arg_str(spec, "workspace"))
+                            if result.0 == 200 {
+                                spawned.push(shard_name.clone())
+                            } else {
+                                errors.push("$shard_name: ${result.1}")
+                            }
+                            t += 1
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+        if spawned.len() == 0 {
+            return reply(200, mcp_text_result(rpc_id_json, "no workers spawned: ${std.json.encode(errors)}", true))
+        }
+        if arg_bool(args, "wait") {
+            return mcp_wait_outcome(state, McpWaitRec { rpc_id_json: rpc_id_json.clone(), kind: "workers", parent, names: spawned, mode: "all", deadline_ms: mcp_wait_deadline(args, 110000) })
+        }
+        let snapshot = mcp_workers_json(state, parent, spawned)
+        return reply(200, mcp_text_result(rpc_id_json, "{\"spawned\":${std.json.encode(spawned)},\"errors\":${std.json.encode(errors)},\"workers\":${snapshot.0}}", errors.len() > 0))
+    }
+    if name == "subagent_wait" {
+        let mode = arg_str(args, "mode")
+        return mcp_wait_outcome(state, McpWaitRec { rpc_id_json: rpc_id_json.clone(), kind: "workers", parent, names: arg_str_list(args, "names"), mode: if mode == "any" { "any" } else { "all" }, deadline_ms: mcp_wait_deadline(args, 110000) })
+    }
+    if name == "subagent_inspect" {
+        let worker = find_worker(state, parent, arg_str(args, "name")) ?? return reply(200, mcp_text_result(rpc_id_json, "worker not found: ${arg_str(args, "name")}", true))
+        return reply(200, mcp_text_result(rpc_id_json, "{\"worker\":${swarm_worker_json(state, worker)},\"turns\":${worker_turns_json(state, worker)}}", false))
+    }
+    if name == "subagent_message" {
+        let worker = find_worker(state, parent, arg_str(args, "name")) ?? return reply(200, mcp_text_result(rpc_id_json, "worker not found: ${arg_str(args, "name")}", true))
+        let message = arg_str(args, "message").trim()
+        if message.is_empty() {
+            return reply(200, mcp_text_result(rpc_id_json, "message is required", true))
+        }
+        if arg_bool(args, "interrupt") && worker_live_status(state, worker) == "running" {
+            cancel_turn(state, worker.child_session)
+        }
+        let updated = message_worker(state, worker, message)
+        let wait = true
+        if jobj(args, "wait") is .Some(field) {
+            wait = field.as_bool() ?? true
+        }
+        if wait {
+            return mcp_wait_outcome(state, McpWaitRec { rpc_id_json: rpc_id_json.clone(), kind: "workers", parent, names: [updated.name.clone()], mode: "all", deadline_ms: mcp_wait_deadline(args, 110000) })
+        }
+        return reply(200, mcp_text_result(rpc_id_json, swarm_action_result(state, parent, .Some(updated), "prompted", ""), false))
+    }
+    if name == "subagent_board" {
+        let action = arg_str(args, "action")
+        if action == "post" {
+            let message = arg_str(args, "message").trim()
+            if message.is_empty() {
+                return reply(200, mcp_text_result(rpc_id_json, "message is required for post", true))
+            }
+            post_board(state, parent, "coordinator", message, "post")
+            broadcast_swarm(state, parent)
+        } else if action == "title" {
+            let title = arg_str(args, "title").trim()
+            if !title.is_empty() {
+                post_board(state, parent, "coordinator", "Swarm title: $title", "title")
+                broadcast_swarm(state, parent)
+            }
+        } else if action != "status" && action != "read" {
+            return reply(200, mcp_text_result(rpc_id_json, "action must be status, read, post, or title", true))
+        }
+        return reply(200, mcp_text_result(rpc_id_json, "{\"snapshot\":${swarm_snapshot(state, parent)},\"entries\":${board_entries_json(state, parent)}}", false))
+    }
+    if name == "subagent_kill" {
+        let target = arg_str(args, "name")
+        if target == "all" {
+            let workers = std.sync.Shared.with_mutex(state, { st => st.swarm_workers.clone() })
+            let killed: Vec<str> = []
+            for worker in workers {
+                if worker.parent_session == parent && worker_live_status(state, worker) == "running" {
+                    kill_worker(state, worker)
+                    killed.push(worker.name.clone())
+                }
+            }
+            return reply(200, mcp_text_result(rpc_id_json, "{\"killed\":${std.json.encode(killed)}}", false))
+        }
+        let worker = find_worker(state, parent, target) ?? return reply(200, mcp_text_result(rpc_id_json, "worker not found: $target", true))
+        let killed = kill_worker(state, worker)
+        return reply(200, mcp_text_result(rpc_id_json, swarm_action_result(state, parent, .Some(killed), "direct", ""), false))
+    }
+    reply(200, mcp_text_result(rpc_id_json, "Unknown tool: $name", true))
+}
+
+// --- endpoint ---
+
+fn handle_mcp(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, rid: u32) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let server = req.param(0) ?? ""
+    let scope = req.param(1) ?? ""
+    if mcp_tool_names(server).len() == 0 {
+        return reply_error(404, "Unknown MCP server: $server")
+    }
+    let auth = req.header("authorization") ?? ""
+    let token = mcp_token(state)
+    if !auth.starts_with("Bearer ") || !secret_eq(auth[7..auth.len()].clone(), token) {
+        return reply_error(401, "MCP bearer token required")
+    }
+    if rid == 271 {
+        // Streamable HTTP server-initiated stream: not offered.
+        return reply_error(405, "GET stream not offered; POST JSON-RPC")
+    }
+    if rid == 272 {
+        return reply(200, "{}")
+    }
+    if !scope.starts_with("s-") {
+        return reply_error(404, "Unknown MCP scope")
+    }
+    let session_id = parse_u64_or(scope[2..scope.len()], 0)
+    load_sessions(state)
+    let session = find_session(state, session_id) ?? return reply_error(404, "MCP session not found")
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let cwd = if session.cwd.is_empty() { cfg.dir.clone() } else { session.cwd.clone() }
+    let body = body_value(req)
+    let method = jstr(body.clone(), "method")
+    let rpc_id_json = mcp_rpc_id_json(body.clone())
+    if method.starts_with("notifications/") || rpc_id_json == "null" && method != "initialize" {
+        // Notification: accepted, no response body (202).
+        return http.Outcome.Reply(http.Response.bytes(202, []))
+    }
+    if method == "initialize" || method == "server/discover" {
+        let params = jobj(body.clone(), "params") ?? std.json.Value.Null
+        let protocol = jstr(params, "protocolVersion")
+        if protocol.is_empty() {
+            protocol = "2025-11-25"
+        }
+        return reply(200, mcp_result(rpc_id_json, "{\"protocolVersion\":${json_str(protocol)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":${json_str(server)},\"version\":\"0.1.0\"}}"))
+    }
+    if method == "ping" {
+        return reply(200, mcp_result(rpc_id_json, "{}"))
+    }
+    if method == "tools/list" {
+        return reply(200, mcp_result(rpc_id_json, "{\"tools\":${mcp_tools_json(server)}}"))
+    }
+    if method != "tools/call" {
+        return reply(200, mcp_error_result(rpc_id_json, -32601, "Method not found: $method"))
+    }
+    let params = jobj(body.clone(), "params") ?? std.json.Value.Null
+    let tool = jstr(params.clone(), "name")
+    let args = jobj(params, "arguments") ?? std.json.Value.Null
+    if !str_list_contains(mcp_tool_names(server), tool) {
+        return reply(200, mcp_text_result(rpc_id_json, "Unknown tool: $tool", true))
+    }
+    // Recursion guard also enforced server-side, not just by spec list.
+    if (server == "graviton-secrets" || server == "graviton-subagents") && mcp_is_worker(state, session_id) {
+        return reply(200, mcp_text_result(rpc_id_json, "This tool is not available to subagent workers.", true))
+    }
+    if server == "graviton-search" {
+        let result = mcp_search_tool(cwd, tool, args)
+        return reply(200, mcp_text_result(rpc_id_json, result.0, result.1))
+    }
+    if server == "graviton-ssh" {
+        let result = mcp_ssh_tool(state, cwd, tool, args)
+        return reply(200, mcp_text_result(rpc_id_json, result.0, result.1))
+    }
+    if server == "graviton-subagents" {
+        return mcp_subagent_tool(state, session_id, tool, args, rpc_id_json)
+    }
+    // graviton-secrets
+    let kind = if tool == "graviton_secret_run" { "run" } else if tool == "graviton_secret_request" { "request" } else { "forget" }
+    let project_id = if session.workspace_id == "default" { "" } else { session.workspace_id.clone() }
+    let created = secret_create_from(state, kind, "$session_id", project_id, cwd, args)
+    if created.0 == 201 {
+        let doc = std.json.Value.parse(created.1) ?? std.json.Value.Null
+        let secret_id = jstr(doc, "id")
+        // Card deadline is 10 minutes in secret_create_from.
+        return mcp_wait_outcome(state, McpWaitRec { rpc_id_json: rpc_id_json.clone(), kind: "secret", secret_id, parent: session_id, deadline_ms: now_ms() + 600000 })
+    }
+    if created.0 == 200 {
+        let doc = std.json.Value.parse(created.1) ?? std.json.Value.Null
+        if jobj(doc.clone(), "result") is .Some(result) {
+            return reply(200, mcp_text_result(rpc_id_json, std.json.encode(result), false))
+        }
+        return reply(200, mcp_text_result(rpc_id_json, created.1, false))
+    }
+    reply(200, mcp_text_result(rpc_id_json, created.1, true))
+}
+
+test "mcp tool catalog" {
+    assert mcp_tool_names("graviton-search").len() == 2
+    assert mcp_tool_names("graviton-ssh").len() == 5
+    assert mcp_tool_names("graviton-secrets").len() == 3
+    assert mcp_tool_names("graviton-subagents").len() == 6
+    assert mcp_tool_names("nope").len() == 0
+    for server in ["graviton-search", "graviton-ssh", "graviton-secrets", "graviton-subagents"] {
+        let doc = std.json.Value.parse(mcp_tools_json(server)) ?? fail std.NotFound {}
+        assert doc.len() == mcp_tool_names(server).len()
+    }
+    assert mcp_server_names(true).len() == 2
+    assert mcp_server_names(false).len() == 4
+}
+
+test "mcp rpc id and result shapes" {
+    let doc = std.json.Value.parse("{\"id\":7,\"method\":\"ping\"}") ?? fail std.NotFound {}
+    assert mcp_rpc_id_json(doc) == "7"
+    let doc2 = std.json.Value.parse("{\"id\":\"abc\"}") ?? fail std.NotFound {}
+    assert mcp_rpc_id_json(doc2) == "\"abc\""
+    let doc3 = std.json.Value.parse("{\"method\":\"notifications/initialized\"}") ?? fail std.NotFound {}
+    assert mcp_rpc_id_json(doc3) == "null"
+    let result = std.json.Value.parse(mcp_text_result("7", "hi \"there\"", false)) ?? fail std.NotFound {}
+    assert jstr(result.clone(), "jsonrpc") == "2.0"
+    assert ju64(result, "id") == 7
+}

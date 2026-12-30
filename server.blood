@@ -294,6 +294,8 @@ pub struct AcpState {
     config_options_json: str = "[]"
     models_source: str = ""
     capabilities_json: str = ""
+    // agy advertised agentCapabilities.mcpCapabilities.http (1.6+).
+    mcp_http: bool = false
 }
 
 pub struct State {
@@ -378,6 +380,9 @@ pub struct State {
     cpu_prev_idle: u64 = 0
     resources_last_ms: u64 = 0
     auth_attempts: Vec<(str, u64, u64)> = []
+    // Builtin MCP (mcp.blood): per-process bearer token + blocking waits.
+    mcp_token: str = ""
+    mcp_waits: Vec<McpWaitRec> = []
 }
 
 fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -1881,7 +1886,8 @@ fn activate_pending(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
                 }
                 st.acp.session_new_rpc.push((rpc, pending.session_id))
             })
-            let params = "{\"cwd\":${json_str(cwd)},\"mcpServers\":[]}"
+            let specs = mcp_specs_json(state, pending.session_id)
+            let params = "{\"cwd\":${json_str(cwd)},\"mcpServers\":$specs}"
             acp_write(state, acp_request(rpc, "session/new", params))
         }
     }
@@ -2866,7 +2872,16 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
                         embedded = field.as_bool() ?? false
                     }
                 }
-                capabilities = "{\"load\":$load,\"embeddedContext\":$embedded}"
+                let mcp_http = false
+                for key in ["mcpCapabilities", "mcp_capabilities"] {
+                    if jobj(caps.clone(), key) is .Some(mcp_caps) {
+                        if mcp_caps.get_view("http") is .Some(field) {
+                            mcp_http = field.as_bool() ?? false
+                        }
+                    }
+                }
+                std.sync.Shared.with_mutex(state, { mut st => st.acp.mcp_http = mcp_http })
+                capabilities = "{\"load\":$load,\"embeddedContext\":$embedded,\"mcpHttp\":$mcp_http}"
             }
         }
         std.sync.Shared.with_mutex(state, { mut st =>
@@ -3650,6 +3665,9 @@ fn flight_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, mu
         return http.PullStep.Done
     }
     let record = flight ?? return http.PullStep.Done
+    if record.kind == "mcp" {
+        return mcp_pull(state, flight_id, mut out)
+    }
     if record.kind == "chat" {
         if !record.done {
             return http.PullStep.Wait
@@ -3756,6 +3774,10 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
             return handle_static(cfg, req, path)
         }
         return http.Outcome.Reply(answer)
+    }
+    if rid >= 270 && rid <= 272 {
+        // Builtin MCP: bearer-token auth inside handle_mcp.
+        return handle_mcp(state, req, rid)
     }
     if is_mutating(req) && !origin_allowed(req.header("origin") ?? "", req.header("referer") ?? "", req.header("host") ?? "") {
         return reply_error(403, "Cross-origin request rejected")
@@ -4200,6 +4222,9 @@ pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.
         b.add(.Get, "/api/secrets/requests/{rid}", 261)?
         b.add(.Post, "/api/secrets/bridge/{action}", 262)?
         b.add(.Head, "/", 252)?
+        b.add_stream(.Post, "/mcp/{server}/{scope}", 270)?
+        b.add(.Get, "/mcp/{server}/{scope}", 271)?
+        b.add(.Delete, "/mcp/{server}/{scope}", 272)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {

@@ -83,7 +83,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       send({ id: msg.id, result: {
         protocolVersion: 1,
         agentInfo: { name: 'Mock Antigravity ACP', version: '0.0.0-mock' },
-        agentCapabilities: { loadSession: false },
+        agentCapabilities: { loadSession: false, mcpCapabilities: { http: true, sse: false } },
         authMethods: [{ id: 'oauth-personal', name: 'Google' }],
       } });
       break;

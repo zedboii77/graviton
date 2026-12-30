@@ -1527,13 +1527,18 @@ fn claude_start_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: 
     css_chmod(err_log, "600")
     let model = claude_model_arg(session.model)
     let cwd = if session.cwd.is_empty() { cfg.dir.clone() } else { session.cwd.clone() }
-    // Args: $1 binary $2 prompt $3 log $4 err $5 model $6 mode $7 resume $8 effort
-    let script = "setsid sh -c 'p=\"$2\"; l=\"$3\"; e=\"$4\"; m=\"$5\"; mode=\"$6\"; r=\"$7\"; set -- \"$1\" -p --output-format stream-json --verbose --permission-mode \"$$mode\"; if [ -n \"$$m\" ] && [ \"$$m\" != default ]; then set -- \"$@\" --model \"$$m\"; fi; if [ -n \"$$r\" ]; then set -- \"$@\" --resume \"$$r\"; fi; exec \"$@\" <\"$$p\" >>\"$$l\" 2>>\"$$e\"' sh \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" \"$7\" >/dev/null 2>&1 & echo $!"
+    // Builtin MCP tools for Claude (ssh/secrets/subagents; no search).
+    let mcp_config = "$run_dir/mcp.json"
+    if !css_write_secret_file(mcp_config, mcp_claude_config_json(state, session_id)) {
+        mcp_config = ""
+    }
+    // Args: $1 binary $2 prompt $3 log $4 err $5 model $6 mode $7 resume $8 mcp-config
+    let script = "setsid sh -c 'p=\"$2\"; l=\"$3\"; e=\"$4\"; m=\"$5\"; mode=\"$6\"; r=\"$7\"; mc=\"$8\"; set -- \"$1\" -p --output-format stream-json --verbose --permission-mode \"$$mode\"; if [ -n \"$$m\" ] && [ \"$$m\" != default ]; then set -- \"$@\" --model \"$$m\"; fi; if [ -n \"$$r\" ]; then set -- \"$@\" --resume \"$$r\"; fi; if [ -n \"$$mc\" ]; then set -- \"$@\" --mcp-config \"$$mc\"; fi; exec \"$@\" <\"$$p\" >>\"$$l\" 2>>\"$$e\"' sh \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" \"$7\" \"$8\" >/dev/null 2>&1 & echo $!"
     let overrides = claude_spawn_env(state, cfg, account_id)
     if snapshot.4 {
         overrides.push(("CLAUDE_CODE_FAST_MODE", "1"))
     }
-    let pid = css_spawn_detached(script, [binary.clone(), prompt_file.clone(), log.clone(), err_log.clone(), model.clone(), claude_permission_mode(session.mode), session.claude_session_id.clone()], cwd, overrides)
+    let pid = css_spawn_detached(script, [binary.clone(), prompt_file.clone(), log.clone(), err_log.clone(), model.clone(), claude_permission_mode(session.mode), session.claude_session_id.clone(), mcp_config.clone()], cwd, overrides)
     if pid == 0 {
         finish_turn(state, TurnFinish { turn_id: turn_id.clone(), status: "error", stop_reason: "", error_message: "Could not start the Claude CLI." })
         return
@@ -2236,22 +2241,37 @@ fn css_ssh_discover(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Respo
     json_response(200, out)
 }
 
-fn css_ssh_test(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+fn ssh_find_host(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> Option<SshHostRec> needs { std.sys.Fs } {
     load_ssh(state)
-    let id = req.param(0) ?? ""
-    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.ssh_hosts.clone()) })
+    let clean = if id.starts_with("@vm:") { id[4..id.len()].clone() } else { id.clone() }
+    let hosts = std.sync.Shared.with_mutex(state, { st => st.ssh_hosts.clone() })
     let found: Option<SshHostRec> = .None
-    for host in snapshot.1 {
-        if host.id == id || std.text.ascii_lower_str(host.name) == std.text.ascii_lower_str(id) {
+    for host in hosts {
+        if host.id == clean || std.text.ascii_lower_str(host.name) == std.text.ascii_lower_str(clean) {
             found = .Some(host.clone())
         }
     }
-    let host = found ?? return error_response(404, "SSH host not found.")
-    // Re-validate stored fields before they reach argv (registry file
-    // could have been hand-edited).
-    if !valid_ssh_token(host.host, true) || !valid_ssh_token(host.username, false) || host.port == 0 || host.port > 65535 {
-        return error_response(400, "Stored SSH host is invalid.")
+    found
+}
+
+fn ssh_host_valid(host: SshHostRec) -> bool {
+    valid_ssh_token(host.host, true) && valid_ssh_token(host.username, false) && host.port > 0 && host.port <= 65535
+}
+
+fn ssh_redact_pairs(host: SshHostRec) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    if !host.password.is_empty() {
+        pairs.push(("SSH_PASSWORD", host.password.clone()))
     }
+    if !host.passphrase.is_empty() {
+        pairs.push(("SSH_PASSPHRASE", host.passphrase.clone()))
+    }
+    pairs
+}
+
+// Shared ssh/scp argv prefix (options only; caller appends port flag,
+// destination and command/paths). Secrets travel via askpass env only.
+fn ssh_connection_args(cfg: Config, host: SshHostRec) -> (Vec<str>, Vec<(str, str)>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let args: Vec<str> = ["-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=${host.strict}", "-o", "NumberOfPasswordPrompts=1"]
     let overrides: Vec<(str, str)> = []
     let secret = if !host.password.is_empty() { host.password.clone() } else { host.passphrase.clone() }
@@ -2259,10 +2279,8 @@ fn css_ssh_test(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request
         args.push("-o")
         args.push("BatchMode=yes")
     } else {
-        // Password/passphrase via askpass: secret travels in the child
-        // environment only, the script file contains no secret.
-        let askpass = "${css_data_dir(snapshot.0)}/ssh-askpass.sh"
-        std.sys.Fs.make_dir_all(css_data_dir(snapshot.0)) ?? ()
+        let askpass = "${css_data_dir(cfg)}/ssh-askpass.sh"
+        std.sys.Fs.make_dir_all(css_data_dir(cfg)) ?? ()
         write_atomic_text(askpass, "#!/bin/sh\nprintf %s \"$$GRAVITON_SSH_SECRET\"\n")
         css_chmod(askpass, "700")
         overrides.push(("SSH_ASKPASS", askpass.clone()))
@@ -2278,7 +2296,7 @@ fn css_ssh_test(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request
     }
     if host.auth_type == "key" {
         args.push("-i")
-        args.push(ssh_key_file(snapshot.0, host.id))
+        args.push(ssh_key_file(cfg, host.id))
         args.push("-o")
         args.push("IdentitiesOnly=yes")
     } else if host.auth_type == "key_path" && !host.key_path.is_empty() {
@@ -2296,28 +2314,37 @@ fn css_ssh_test(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request
         args.push("-J")
         args.push(host.jump_host.clone())
     }
+    (args, overrides)
+}
+
+// Test one host and persist last-test fields; (status, JSON body).
+// Shared by POST /api/ssh-hosts/:id/test and the MCP ssh_test tool.
+fn ssh_test_host(state: std.sync.Shared<std.sync.Mutex<State>>, given: SshHostRec) -> (u16, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let host = given.clone()
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    // Re-validate stored fields before they reach argv (registry file
+    // could have been hand-edited).
+    if !ssh_host_valid(host) {
+        return (400, "{\"error\":\"Stored SSH host is invalid.\"}")
+    }
+    let conn = ssh_connection_args(cfg, host)
+    let args = conn.0
     args.push("-p")
     args.push("${host.port}")
     args.push("${host.username}@${host.host}")
     args.push("true")
     let started = now_ms()
-    let run = css_run("ssh", args, snapshot.0.dir, 15, overrides)
+    let run = css_run("ssh", args, cfg.dir, 15, conn.1)
     let latency = now_ms() - started
     let ok = run.ok && run.code == 0
-    let redact_pairs: Vec<(str, str)> = []
-    if !host.password.is_empty() {
-        redact_pairs.push(("SSH_PASSWORD", host.password.clone()))
-    }
-    if !host.passphrase.is_empty() {
-        redact_pairs.push(("SSH_PASSPHRASE", host.passphrase.clone()))
-    }
+    let redact_pairs = ssh_redact_pairs(host)
     let output = cap_text(redact_secret_values(run.stdout.trim(), redact_pairs), 2000)
     let error = ""
     if !ok {
         error = cap_text(redact_secret_values(if run.stderr.trim().is_empty() { if run.ok { "SSH exited with code ${run.code}." } else { "ssh could not be started." } } else { run.stderr.trim() }, redact_pairs), 400)
     }
     let tested_at = started
-    std.sync.Shared.with_mutex(state, { mut st =>
+    std.sync.Shared.with_mutex(state, { mut st => {
         let i: u64 = 0
         while i < st.ssh_hosts.len() {
             if st.ssh_hosts[i].id == host.id {
@@ -2330,7 +2357,7 @@ fn css_ssh_test(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request
             }
             i += 1
         }
-    })
+    } })
     save_ssh(state)
     ssh_broadcast(state)
     let out = "{\"ok\":$ok,\"latencyMs\":$latency"
@@ -2341,16 +2368,22 @@ fn css_ssh_test(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request
         out.push(",\"error\":${json_str(error)}")
     }
     out.push(",\"testedAt\":$tested_at,\"host\":${ssh_public_json(host)}}")
-    json_response(200, out)
+    (200, out)
+}
+
+fn css_ssh_test(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let host = ssh_find_host(state, req.param(0) ?? "") ?? return error_response(404, "SSH host not found.")
+    let result = ssh_test_host(state, host)
+    json_response(result.0, result.1)
 }
 
 // --- Secrets (original secret-service.ts) ---
 // Requester side (MCP shim compatible): POST /api/secrets/request
 // {kind:"request"|"run"|"forget", sessionId, ...} or the bridge alias
 // POST /api/secrets/bridge/{run|request|forget}; then poll
-// GET /api/secrets/requests/{id} for the one-shot result. The builtin
-// MCP HTTP endpoint / stdio shim themselves are not ported (no ACP
-// mcpServers wiring yet); this internal API is what they would call.
+// GET /api/secrets/requests/{id} for the one-shot result. The
+// agent-facing graviton-secrets MCP tools (mcp.blood) share the same
+// secret_create_from core.
 // User side: GET /api/secrets/pending, POST /api/secrets/{id}/answer,
 // POST /api/secrets/{id}/forget-saved + secret:* WS events.
 
@@ -2579,34 +2612,54 @@ pub fn format_command_preview(program: str, args: Vec<str>) -> str {
 }
 
 fn css_secret_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
-    load_secrets(state)
+    let payload = body_value(req)
     let kind = body_field(req, "kind")
     if kind.is_empty() {
         kind = req.param(0) ?? ""
     }
-    if kind != "request" && kind != "run" && kind != "forget" {
-        return error_response(400, "kind must be \"request\", \"run\", or \"forget\".")
+    let result = secret_create_from(state, kind, body_field(req, "sessionId"), body_field(req, "projectId"), body_field(req, "cwd"), payload)
+    json_response(result.0, result.1)
+}
+
+fn jbool(value: std.json.Value, key: str) -> bool {
+    if value.get_view(key) is .Some(field) {
+        return field.as_bool() ?? false
     }
-    let session_id = body_field(req, "sessionId")
+    false
+}
+
+fn error_json(message: str) -> str {
+    "{\"error\":${json_str(message)}}"
+}
+
+// Shared by the internal secrets requester API and the graviton-secrets
+// MCP tools. Returns (status, JSON body); 201 = card pending (caller
+// waits/polls), 200 = completed immediately, else {error}.
+fn secret_create_from(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str, given_session: str, project_id: str, cwd: str, payload: std.json.Value) -> (u16, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_secrets(state)
+    if kind != "request" && kind != "run" && kind != "forget" {
+        return (400, error_json("kind must be \"request\", \"run\", or \"forget\"."))
+    }
+    let session_id = given_session.clone()
     if session_id.is_empty() {
         session_id = "default"
     }
     let now = now_ms()
     let id = "sec-${css_hex(state, 16)}"
     if kind == "request" {
-        let label = body_field(req, "label").trim()
-        let reason = body_field(req, "reason").trim()
-        let placeholder = body_field(req, "placeholder").trim()
+        let label = jstr(payload, "label").trim()
+        let reason = jstr(payload, "reason").trim()
+        let placeholder = jstr(payload, "placeholder").trim()
         if label.is_empty() || reason.is_empty() {
-            return error_response(400, "label and reason are required.")
+            return (400, error_json("label and reason are required."))
         }
         if label.len() > 120 || reason.len() > 1000 || placeholder.len() > 80 {
-            return error_response(400, "label/reason/placeholder too long.")
+            return (400, error_json("label/reason/placeholder too long."))
         }
-        let item = SecretPending { id: id.clone(), session_id, kind, title: label, reason, placeholder, created_at: now, deadline_ms: now + 600000 }
+        let item = SecretPending { id: id.clone(), session_id, kind: kind.clone(), title: label, reason, placeholder, created_at: now, deadline_ms: now + 600000 }
         secret_store(state, item)
         broadcast_ws(state, "{\"type\":\"secret:requested\",\"request\":${secret_pending_json(item)}}")
-        return json_response(201, "{\"id\":${json_str(id)},\"status\":\"pending\",\"request\":${secret_pending_json(item)}}")
+        return (201, "{\"id\":${json_str(id)},\"status\":\"pending\",\"request\":${secret_pending_json(item)}}")
     }
     if kind == "forget" {
         let forgotten = std.sync.Shared.with_mutex(state, { mut st =>
@@ -2622,10 +2675,9 @@ fn css_secret_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
             st.secret_leases = kept
             n
         })
-        if !body_bool(req, "saved") {
-            return json_response(200, "{\"status\":\"forgotten\",\"forgotten\":$forgotten}")
+        if !jbool(payload, "saved") {
+            return (200, "{\"status\":\"forgotten\",\"forgotten\":$forgotten}")
         }
-        let project_id = body_field(req, "projectId")
         let saved = std.sync.Shared.with_mutex(state, { st => st.secret_saved.clone() })
         let names: Vec<str> = []
         let global_names: Vec<str> = []
@@ -2642,36 +2694,36 @@ fn css_secret_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
             }
         }
         if names.len() == 0 {
-            return json_response(200, "{\"status\":\"forgotten\",\"forgotten\":$forgotten,\"forgottenSaved\":[]}")
+            return (200, "{\"status\":\"forgotten\",\"forgotten\":$forgotten,\"forgottenSaved\":[]}")
         }
-        let item = SecretPending { id: id.clone(), session_id, kind, title: "Forget saved secrets?", reason: "Confirm removing these saved secrets from Graviton storage.", saved_names: names, saved_global: global_names, project_id, created_at: now, deadline_ms: now + 600000 }
+        let item = SecretPending { id: id.clone(), session_id, kind: kind.clone(), title: "Forget saved secrets?", reason: "Confirm removing these saved secrets from Graviton storage.", saved_names: names, saved_global: global_names, project_id: project_id.clone(), created_at: now, deadline_ms: now + 600000 }
         secret_store(state, item)
         broadcast_ws(state, "{\"type\":\"secret:requested\",\"request\":${secret_pending_json(item)}}")
-        return json_response(201, "{\"id\":${json_str(id)},\"status\":\"pending\",\"forgotten\":$forgotten,\"request\":${secret_pending_json(item)}}")
+        return (201, "{\"id\":${json_str(id)},\"status\":\"pending\",\"forgotten\":$forgotten,\"request\":${secret_pending_json(item)}}")
     }
     // kind == "run"
-    let program = body_field(req, "program").trim()
+    let program = jstr(payload, "program").trim()
     if program.is_empty() || program.contains(" ") || program.contains("\n") {
-        return error_response(400, "program is required: executable name on PATH or absolute path (no shell).")
+        return (400, error_json("program is required: executable name on PATH or absolute path (no shell)."))
     }
-    let reason = body_field(req, "reason").trim()
+    let reason = jstr(payload, "reason").trim()
     if reason.is_empty() || reason.len() > 1000 {
-        return error_response(400, "reason is required and must be at most 1000 characters.")
+        return (400, error_json("reason is required and must be at most 1000 characters."))
     }
-    let value = std.json.Value.parse(body_text(req)) ?? std.json.Value.Null
+    let value = payload.clone()
     let args: Vec<str> = []
     if jobj(value, "args") is .Some(list) {
         let i: u64 = 0
         while i < list.len() {
             if list.at_view(i) is .Some(entry) {
-                let arg = entry.as_str() ?? return error_response(400, "args must be an array of strings.")
+                let arg = entry.as_str() ?? return (400, error_json("args must be an array of strings."))
                 args.push(arg)
             }
             i += 1
         }
     }
     if args.len() > 64 {
-        return error_response(400, "args has ${args.len()} entries; the limit is 64.")
+        return (400, error_json("args has ${args.len()} entries; the limit is 64."))
     }
     let inputs: Vec<SecretInput> = []
     if jobj(value, "inputs") is .Some(list) {
@@ -2682,18 +2734,18 @@ fn css_secret_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
                 let label = jstr(entry.clone(), "label").trim()
                 let placeholder = jstr(entry.clone(), "placeholder").trim()
                 if !valid_env_name(env) {
-                    return error_response(400, "inputs[$i].env must be a valid env var name.")
+                    return (400, error_json("inputs[$i].env must be a valid env var name."))
                 }
                 for prior in inputs {
                     if prior.env == env {
-                        return error_response(400, "inputs[$i].env '$env' appears twice.")
+                        return (400, error_json("inputs[$i].env '$env' appears twice."))
                     }
                 }
                 if label.is_empty() || label.len() > 120 {
-                    return error_response(400, "inputs[$i].label is required (max 120 chars).")
+                    return (400, error_json("inputs[$i].label is required (max 120 chars)."))
                 }
                 if placeholder.len() > 80 {
-                    return error_response(400, "inputs[$i].placeholder exceeds 80 chars.")
+                    return (400, error_json("inputs[$i].placeholder exceeds 80 chars."))
                 }
                 inputs.push(SecretInput { env, label, placeholder })
             }
@@ -2701,15 +2753,13 @@ fn css_secret_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
         }
     }
     if inputs.is_empty() || inputs.len() > 8 {
-        return error_response(400, "inputs is required: 1-8 { env, label } entries.")
+        return (400, error_json("inputs is required: 1-8 { env, label } entries."))
     }
-    let timeout_ms = body_field_u64(req, "timeoutMs")
+    let timeout_ms = ju64(payload, "timeoutMs")
     if timeout_ms > 600000 {
-        return error_response(400, "timeoutMs must be an integer between 1 and 600000.")
+        return (400, error_json("timeoutMs must be an integer between 1 and 600000."))
     }
     let timeout_s = if timeout_ms == 0 { 30 } else if timeout_ms / 1000 > 30 { 30 } else if timeout_ms / 1000 == 0 { 1 } else { timeout_ms / 1000 }
-    let project_id = body_field(req, "projectId")
-    let cwd = body_field(req, "cwd")
     let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.secret_saved.clone(), st.secret_leases.clone()) })
     let missing: Vec<str> = []
     let reused: Vec<str> = []
@@ -2760,7 +2810,7 @@ fn css_secret_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
     let item = SecretPending {
         id: id.clone(),
         session_id: session_id.clone(),
-        kind,
+        kind: kind.clone(),
         title: "Secret required for $program",
         reason,
         program: program.clone(),
@@ -2773,7 +2823,7 @@ fn css_secret_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
         saved_names: saved_names.clone(),
         saved_global,
         can_save_project: !project_id.is_empty(),
-        project_id,
+        project_id: project_id.clone(),
         created_at: now,
         deadline_ms: now + 600000,
         timeout_s,
@@ -2788,11 +2838,11 @@ fn css_secret_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
         secret_store(state, item)
         secret_run_execute(state, item)
         let done = secret_find(state, id) ?? item
-        return json_response(200, "{\"id\":${json_str(id)},\"status\":${json_str(done.result_status)},\"result\":${done.result_json}}")
+        return (200, "{\"id\":${json_str(id)},\"status\":${json_str(done.result_status)},\"result\":${done.result_json}}")
     }
     secret_store(state, item)
     broadcast_ws(state, "{\"type\":\"secret:requested\",\"request\":${secret_pending_json(item)}}")
-    json_response(201, "{\"id\":${json_str(id)},\"status\":\"pending\",\"request\":${secret_pending_json(item)}}")
+    (201, "{\"id\":${json_str(id)},\"status\":\"pending\",\"request\":${secret_pending_json(item)}}")
 }
 
 fn secret_validate_value(value: str, label: str) -> str {

@@ -10,7 +10,8 @@ namespace graviton_blood
 // <data-dir>/runtime-settings.json.
 //
 // Honest subsets vs the original (subagent-bridge.ts 4.3k lines,
-// native-swarm-service.ts): no MCP shim/coordinator tools, no git worktree
+// native-swarm-service.ts): MCP coordinator tools live in mcp.blood;
+// no git worktree
 // isolation (workspace modes other than inherit run in the parent cwd and
 // say so in the action note), no native /swarm board.jsonl ingestion.
 // Workers are source "swarm" and also listed as subagents.
@@ -685,12 +686,21 @@ fn message_worker(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWo
 }
 
 fn handle_swarm_spawn(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    load_swarm(state)
     let parent = parse_u64_or(req.param(0) ?? "", 0)
-    let parent_session = find_session(state, parent) ?? return reply_error(404, "Session not found")
-    let brief = body_field(req, "brief").trim()
+    let result = spawn_worker(state, parent, body_field(req, "name").trim(), body_field(req, "brief").trim(), body_field(req, "preset"), body_field(req, "role"), body_field(req, "model"), body_field(req, "workspace"))
+    if result.0 == 200 {
+        return reply(200, result.1)
+    }
+    reply_error(result.0, result.1)
+}
+
+// Shared by the swarm HTTP route and the graviton-subagents MCP tool.
+// Returns (status, body): 200 + SwarmActionResult JSON, else error text.
+fn spawn_worker(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, given_name: str, brief: str, preset: str, role: str, given_model: str, given_workspace: str) -> (u16, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let parent_session = find_session(state, parent) ?? return (404, "Session not found")
     if brief.is_empty() {
-        return reply_error(400, "brief is required")
+        return (400, "brief is required")
     }
     let running: u64 = 0
     let workers = std.sync.Shared.with_mutex(state, { st => st.swarm_workers.clone() })
@@ -700,26 +710,24 @@ fn handle_swarm_spawn(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.R
         }
     }
     if running >= config_max_concurrent(state) {
-        return reply_error(409, "maxConcurrent workers already running for this session")
+        return (409, "maxConcurrent workers already running for this session")
     }
-    let preset = body_field(req, "preset")
     let preset_info = config_preset_model(state, preset)
-    let model = body_field(req, "model")
+    let model = given_model.clone()
     if model.is_empty() {
         model = preset_info.0.clone()
     }
-    let role = body_field(req, "role")
-    let workspace_mode = body_field(req, "workspace")
+    let workspace_mode = given_workspace.clone()
     if workspace_mode.is_empty() {
         workspace_mode = "inherit"
     }
-    let name = body_field(req, "name").trim()
+    let name = given_name.clone()
     let now = now_ms()
-    let worker_id = std.sync.Shared.with_mutex(state, { mut st =>
+    let worker_id = std.sync.Shared.with_mutex(state, { mut st => {
         let id = "worker-${st.next_worker}"
         st.next_worker += 1
         id
-    })
+    } })
     if name.is_empty() {
         name = worker_id.clone()
     }
@@ -754,7 +762,7 @@ fn handle_swarm_spawn(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.R
     broadcast_worker(state, worker)
     broadcast_swarm(state, parent)
     let note = if workspace_mode == "inherit" || workspace_mode == "share" { "" } else { "workspace mode '$workspace_mode' not isolated in Blood port; worker runs in parent cwd" }
-    reply(200, swarm_action_result(state, parent, .Some(worker), "prompted", note))
+    (200, swarm_action_result(state, parent, .Some(worker), "prompted", note))
 }
 
 fn handle_swarm_message(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
