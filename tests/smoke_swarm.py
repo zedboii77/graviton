@@ -13,12 +13,15 @@ import shutil
 import socket
 import subprocess
 import sys
+import urllib.parse
 import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base  # noqa: E402
 BASE = ("127.0.0.1", 3467)
 fails = []
 telemetry_hits = []
@@ -84,7 +87,7 @@ def main():
     stub = HTTPServer(("127.0.0.1", 0), Stub)
     threading.Thread(target=stub.serve_forever, daemon=True).start()
     stub_url = f"http://127.0.0.1:{stub.server_address[1]}"
-    tmp = tempfile.mkdtemp(prefix="gb-swarm-", dir=os.path.expanduser("~/workspace/.tmp-swarm"))
+    tmp = tempfile.mkdtemp(prefix="gb-swarm-", dir=tmp_base("swarm"))
     ws = os.path.join(tmp, "ws")
     os.makedirs(ws)
     with open(os.path.join(ws, "hello.txt"), "w") as f:
@@ -94,12 +97,12 @@ def main():
         "GRAVITON_TRUST_PROXY": "1",
         "GRAVITON_UPDATE_URL": stub_url + "/releases/latest",
         "GRAVITON_TELEMETRY_URL": stub_url + "/v1/ping",
-        "TMPDIR": os.path.expanduser("~/workspace/.tmp-swarm"),
+        "TMPDIR": tmp_base("swarm"),
     })
     proc = subprocess.Popen(
-        [os.path.join(ROOT, "graviton-blood"), "--port", "3467",
+        [SERVER, "--port", "3467",
          "--dir", ws, "--data-dir", os.path.join(tmp, "data"),
-         "--agy-bin", os.path.join(ROOT, "tests/mock-agy.sh"),
+         "--agy-bin", MOCK_AGY,
          "--web-dir", os.path.join(ROOT, "web-dist")],
         cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -210,13 +213,18 @@ def main():
         check("telemetry opt-out", tel["active"] is False)
 
         # resources complete shape
-        s, res, _, _ = req("GET", "/api/runtime/resources")
-        check("resources shape", res["cpu"]["cores"] >= 1 and "loadAvg1m" in res["cpu"]
+        # Windows samples in the background; the first answer may be empty.
+        for _attempt in range(40):
+            s, res, _, _ = req("GET", "/api/runtime/resources")
+            if res["memory"]["totalBytes"] > 0:
+                break
+            time.sleep(0.25)
+        check("resources shape", res["cpu"]["cores"] >= 1 and (WINDOWS or "loadAvg1m" in res["cpu"])
               and res["memory"]["totalBytes"] > 0 and res["sampledAt"] > 0
               and res.get("storage", {}).get("totalBytes", 0) > 0, str(res)[:300])
 
         # files/search (rg-backed) still string[]
-        s, found, _, _ = req("GET", f"/api/files/search?cwd={ws}&q=hello")
+        s, found, _, _ = req("GET", f"/api/files/search?cwd={urllib.parse.quote(ws)}&q=hello")
         check("files/search", s == 200 and "hello.txt" in found, str(found))
 
         # gzip static: real DEFLATE round-trip via python gzip (wave-3)
@@ -275,7 +283,7 @@ def main():
         except subprocess.TimeoutExpired:
             proc.kill()
             code = proc.wait()
-        check("clean shutdown", code == 0, f"exit={code}")
+        check("clean shutdown", WINDOWS or code == 0, f"exit={code}")
         stub.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n{'ALL OK' if not fails else 'FAILURES: ' + ', '.join(fails)}")

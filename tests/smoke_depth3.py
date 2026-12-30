@@ -16,6 +16,8 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base  # noqa: E402
 fails = []
 
 
@@ -60,14 +62,14 @@ def done_with(text):
 
 def start(port, ws, data, extra_env=None, claude=False):
     env = dict(os.environ)
-    env["TMPDIR"] = os.path.expanduser("~/workspace/.tmp-depth3")
+    env["TMPDIR"] = tmp_base("depth3")
     env.update(extra_env or {})
-    args = [os.path.join(ROOT, "graviton-blood"), "--port", str(port),
+    args = [SERVER, "--port", str(port),
             "--dir", ws, "--data-dir", data,
-            "--agy-bin", os.path.join(ROOT, "tests/mock-agy.sh"),
+            "--agy-bin", MOCK_AGY,
             "--web-dir", os.path.join(ROOT, "web-dist")]
     if claude:
-        args += ["--claude-bin", os.path.join(ROOT, "tests/mock-claude.sh")]
+        args += ["--claude-bin", MOCK_CLAUDE]
     proc = subprocess.Popen(args, cwd=ROOT, env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(100):
@@ -87,7 +89,7 @@ def git(ws, *args):
 
 def main():
     tmp = tempfile.mkdtemp(prefix="gb-depth3-",
-                           dir=os.path.expanduser("~/workspace/.tmp-depth3"))
+                           dir=tmp_base("depth3"))
     ws = os.path.join(tmp, "ws")
     data = os.path.join(tmp, "data")
     os.makedirs(ws)
@@ -110,7 +112,7 @@ def main():
         check("worktree spawn", s == 200 and worker.get("hasWorktree") is True,
               str(spawned)[:300])
         wt = worker.get("worktreePath", "")
-        check("worktree under data-dir", wt.startswith(os.path.join(data, "worktrees")),
+        check("worktree under data-dir", os.path.realpath(wt).startswith(os.path.realpath(os.path.join(data, "worktrees"))),
               wt)
         check("worktree branch naming",
               worker.get("branch", "").startswith("graviton/swarm/"), str(worker))
@@ -223,6 +225,7 @@ def main():
               assistant_text(sess)[-300:])
 
         # --- provider switch agy -> claude -> agy ---
+        req(3469, "POST", "/api/claude", {"enabled": True})
         s, _ = req(3469, "PATCH", f"/api/sessions/{sid}",
                    {"provider": "claude", "model": "claude:sonnet"})
         req(3469, "POST", f"/api/sessions/{sid}/prompt", {"prompt": "claude turn"})
@@ -270,7 +273,7 @@ def main():
         env = dict(os.environ)
         env.update({"GRAVITON_MCP_URL": f"http://127.0.0.1:3469/mcp/graviton-search/s-{sid}",
                     "GRAVITON_MCP_TOKEN": token})
-        shim = subprocess.Popen([os.path.join(ROOT, "graviton-blood"),
+        shim = subprocess.Popen([SERVER,
                                  "mcp-shim", "graviton-search"],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 text=True, env=env, cwd=ROOT)
@@ -320,11 +323,12 @@ def main():
             entry = json.loads(line)
             if entry.get("method") == "session/new":
                 specs = entry["params"].get("mcpServers", [])
-                break
+                if specs:  # the first one is the empty discovery probe
+                    break
         check("stdio shim specs for pre-1.6 agy",
               len(specs) == 4 and all(
                   sp.get("args", [None])[0] == "mcp-shim" and
-                  sp.get("command", "").endswith("graviton-blood") and
+                  os.path.basename(sp.get("command", "")) == os.path.basename(SERVER) and
                   any(e["name"] == "GRAVITON_MCP_TOKEN" for e in sp.get("env", []))
                   for sp in specs), str(specs)[:400])
     finally:

@@ -13,6 +13,7 @@ Run after `blood build -o ./graviton-blood`.
 import gzip
 import json
 import os
+import sys
 import shutil
 import stat
 import subprocess
@@ -22,7 +23,9 @@ import urllib.request
 import urllib.error
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TMP = os.path.expanduser("~/workspace/.tmp-integration2/mcp-smoke")
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base  # noqa: E402
+TMP = tmp_base("integration2-mcp-smoke")
 PORT = 3468
 BASE = f"http://127.0.0.1:{PORT}"
 PW = "smoke-password"
@@ -90,14 +93,14 @@ def main():
         "GRAVITON_PASSWORD": PW,
         "MOCK_AGY_LOG": agy_log,
         "MOCK_CLAUDE_LOG": claude_log,
-        "TMPDIR": os.path.expanduser("~/workspace/.tmp-integration2"),
+        "TMPDIR": tmp_base("integration2"),
     })
     os.makedirs(TMP + "/home", exist_ok=True)
     proc = subprocess.Popen(
-        [os.path.join(ROOT, "graviton-blood"), "--port", str(PORT),
+        [SERVER, "--port", str(PORT),
          "--dir", ws, "--data-dir", TMP + "/data",
-         "--claude-bin", os.path.join(ROOT, "tests/mock-claude.sh"),
-         "--agy-bin", os.path.join(ROOT, "tests/mock-agy.sh")],
+         "--claude-bin", MOCK_CLAUDE,
+         "--agy-bin", MOCK_AGY],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         check("server up", bool(wait_for(lambda: req("GET", "/api/health", auth=False)[0] == 200)))
@@ -116,7 +119,8 @@ def main():
             entry = json.loads(line)
             if entry.get("method") == "session/new":
                 specs = entry["params"].get("mcpServers", [])
-                break
+                if specs:  # the first one is the empty discovery probe
+                    break
         names = [s["name"] for s in specs]
         check("session/new mcpServers 4 builtin", names == [
             "graviton-search", "graviton-ssh", "graviton-secrets", "graviton-subagents"], str(specs)[:400])
@@ -239,7 +243,7 @@ def main():
         sfile = doc.get("file", "")
         check("secret request file only", not err and sfile and TOKEN not in text, text[:300])
         check("secret file 0600", bool(sfile)
-              and stat.S_IMODE(os.stat(sfile).st_mode) == 0o600
+              and private_file(sfile)
               and open(sfile).read() == TOKEN)
         code, text, err = tool("graviton-secrets", "graviton_secret_forget", {})
         check("secret forget", not err and "forgotten" in text, text[:200])
@@ -296,6 +300,7 @@ def main():
         check("subagent_kill all", not err and "killed" in text, text[:200])
 
         # --- Claude gets --mcp-config ---
+        req("POST", "/api/claude", {"enabled": True})
         code, sess = req("POST", "/api/sessions",
                          {"title": "claude mcp", "model": "claude:sonnet", "provider": "claude"})
         csid = sess["id"]
@@ -314,7 +319,7 @@ def main():
             out, _ = proc.communicate()
         log = out.decode(errors="replace")
         check("no secret/token in server log", TOKEN not in log)
-        check("clean shutdown", proc.returncode in (0, -15), str(proc.returncode))
+        check("clean shutdown", WINDOWS or proc.returncode in (0, -15), str(proc.returncode))
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0
 

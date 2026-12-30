@@ -155,22 +155,7 @@ fn auth_token_valid(state: std.sync.Shared<std.sync.Mutex<State>>, token: str) -
 
 fn auth_issue_token(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     load_auth(state)
-    // Real entropy from /dev/urandom via od (same as mcp_token);
-    // splitmix-of-clock fallback only if od is unavailable.
-    let made = ""
-    let run = run_capture("od", ["-An", "-tx1", "-N32", "/dev/urandom"], "", 5, [])
-    if run.ok && run.code == 0 {
-        for part in run.stdout.split(" ") {
-            let clean = part.trim()
-            if clean.len() == 2 {
-                made.push(clean)
-            }
-        }
-    }
-    if made.len() < 64 {
-        let seed = std.rand.splitmix_mix(now_ms() ^ 0x617574685f746f6b)
-        made = "${hex_u64(std.rand.splitmix_mix(seed))}${hex_u64(std.rand.splitmix_mix(seed + 1))}${hex_u64(std.rand.splitmix_mix(seed + 2))}${hex_u64(std.rand.splitmix_mix(seed + 3))}"
-    }
+    let made = fresh_token(state, "auth")
     let now = now_ms()
     std.sync.Shared.with_mutex(state, { mut st =>
         let kept: Vec<AuthSessionRec> = []

@@ -8,6 +8,14 @@ namespace graviton_blood
 // NUL bytes. "." and "" normalize to "" (the workspace root).
 pub fn safe_relative(path: str) -> Option<str> {
     if path.contains("\\") {
+        // The kept UI sends `/`; Windows callers may use either.
+        if on_windows() {
+            return safe_relative(path.replace("\\", "/"))
+        }
+        return .None
+    }
+    // Drive letters and NTFS alternate streams.
+    if on_windows() && path.contains(":") {
         return .None
     }
     if path.starts_with("/") {
@@ -170,7 +178,7 @@ test "safe_relative rejects escapes" {
     assert safe_relative("../etc/passwd").is_none()
     assert safe_relative("a/../../b").is_none()
     assert safe_relative("/etc/passwd").is_none()
-    assert safe_relative("a\\b").is_none()
+    assert on_windows() || safe_relative("a\\b").is_none()
     assert (safe_relative("src/main.ts") ?? "?") == "src/main.ts"
     assert (safe_relative("./src//main.ts") ?? "?") == "src/main.ts"
     assert (safe_relative(".") ?? "?") == ""
@@ -621,53 +629,6 @@ pub fn origin_allowed(origin: str, referer: str, host: str) -> bool {
     authority == host
 }
 
-// Find the WS-terminal exit marker `__GB_EXIT_<code>__` in shell output.
-// Returns (output_end, code, consumed_end): output is text[0..output_end]
-// (one trailing newline stripped), consumed is past the marker line.
-pub fn find_exit_marker(text: str) -> Option<(u64, i64, u64)> {
-    let needle = "__GB_EXIT_"
-    let start: u64 = 0
-    let found_at = false
-    let scan: u64 = 0
-    while scan + needle.len() <= text.len() {
-        if text[scan..scan + needle.len()] == needle {
-            start = scan
-            found_at = true
-            break
-        }
-        scan += 1
-    }
-    if !found_at {
-        return .None
-    }
-    let i = start + needle.len()
-    let negative = false
-    if i < text.len() && text.byte(i) == 45 {
-        negative = true
-        i += 1
-    }
-    let digits_start = i
-    let code: i64 = 0
-    while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 {
-        code = code * 10 + (text.byte(i) - 48).to_i64()
-        i += 1
-    }
-    if i == digits_start {
-        return .None
-    }
-    if i + 2 > text.len() || text[i..i + 2] != "__" {
-        return .None
-    }
-    let consumed = i + 2
-    if consumed < text.len() && text.byte(consumed) == 10 {
-        consumed += 1
-    }
-    let output_end = start
-    if output_end > 0 && text.byte(output_end - 1) == 10 {
-        output_end -= 1
-    }
-    .Some((output_end, if negative { -code } else { code }, consumed))
-}
 
 test "static serving helpers" {
     assert is_asset_like("/assets/index-abc.js")
@@ -691,17 +652,6 @@ test "same-origin check" {
     assert !origin_allowed("http://evil.example", "", "127.0.0.1:3464")
     assert origin_allowed("", "http://localhost:3456/sessions", "localhost:3456")
     assert !origin_allowed("https://evil.example/x", "", "localhost:3456")
-}
-
-test "terminal exit marker" {
-    let found = find_exit_marker("hello\n__GB_EXIT_0__\n") ?? (0, -99, 0)
-    assert found.0 == 5
-    assert found.1 == 0
-    assert found.2 == 20
-    let failed = find_exit_marker("oops__GB_EXIT_127__\nrest") ?? (0, -99, 0)
-    assert failed.1 == 127
-    assert find_exit_marker("no marker here").is_none()
-    assert find_exit_marker("__GB_EXIT___\n").is_none()
 }
 
 // --- ACP depth helpers (models, compact projection, images, compaction) ---
@@ -991,3 +941,7 @@ test "gzip stored round-trip structure" {
     assert !gzip_worth_it("image/png", 99999)
     assert !gzip_worth_it("text/css", 100)
 }
+
+// Shown until the account's own models are known (original
+// DEFAULT_MODELS in shared/src/catalog.ts).
+const FALLBACK_MODELS: str = "[{\"id\":\"gemini-4-neon-medium\",\"label\":\"Gemini 4 Neon\",\"family\":\"Gemini 4\",\"contextWindow\":1000000,\"efforts\":[\"low\",\"medium\",\"high\",\"xhigh\"],\"defaultEffort\":\"medium\",\"description\":\"Frontier reasoning and coding model — balanced default for deep tasks\",\"badge\":\"Default\",\"provider\":\"antigravity\"},{\"id\":\"gemini-4-neon-xhigh\",\"label\":\"Gemini 4 Neon (XHigh)\",\"family\":\"Gemini 4\",\"contextWindow\":1000000,\"efforts\":[\"low\",\"medium\",\"high\",\"xhigh\"],\"defaultEffort\":\"xhigh\",\"description\":\"Maximum reasoning depth for architecture, refactors, and tricky bugs\",\"badge\":\"Deep\",\"provider\":\"antigravity\"},{\"id\":\"gemini-helium-high\",\"label\":\"Gemini Helium\",\"family\":\"Gemini 4\",\"contextWindow\":1000000,\"efforts\":[\"low\",\"medium\",\"high\",\"xhigh\"],\"defaultEffort\":\"high\",\"description\":\"Best-in-class intelligence with speed — built for high-frequency loops and parallel subagents\",\"badge\":\"New\",\"provider\":\"antigravity\"},{\"id\":\"gemini-4-hydrogen-medium\",\"label\":\"Gemini 4 Hydrogen\",\"family\":\"Gemini 4\",\"contextWindow\":1000000,\"efforts\":[\"low\",\"medium\",\"high\",\"xhigh\"],\"defaultEffort\":\"medium\",\"description\":\"Fast, cost-efficient agentic worker model — ideal for subagents & rapid loops\",\"badge\":\"Fast\",\"provider\":\"antigravity\"},{\"id\":\"gemini-4-hydrogen-high\",\"label\":\"Gemini 4 Hydrogen (High)\",\"family\":\"Gemini 4\",\"contextWindow\":1000000,\"efforts\":[\"low\",\"medium\",\"high\",\"xhigh\"],\"defaultEffort\":\"high\",\"description\":\"High-effort Hydrogen for fast multi-file edits and verification\",\"provider\":\"antigravity\"},{\"id\":\"gemini-4-carbon-high\",\"label\":\"Gemini 4 Carbon\",\"family\":\"Gemini 4\",\"contextWindow\":1000000,\"efforts\":[\"low\",\"medium\",\"high\"],\"defaultEffort\":\"high\",\"description\":\"High-precision reasoning for complex planning and code audits\",\"provider\":\"antigravity\"},{\"id\":\"gemini-4-argon-high\",\"label\":\"Gemini 4 Argon\",\"family\":\"Gemini 4\",\"contextWindow\":1000000,\"efforts\":[\"low\",\"medium\",\"high\"],\"defaultEffort\":\"high\",\"description\":\"1M-context workhorse for large repositories (Gemini Enterprise only; deprecated in the Gemini API)\",\"provider\":\"antigravity\"},{\"id\":\"gemini-pro-orchestrator-neon\",\"label\":\"Orchestrator (Neon + Hydrogen)\",\"family\":\"Orchestrator\",\"contextWindow\":1000000,\"efforts\":[\"medium\",\"high\"],\"defaultEffort\":\"high\",\"description\":\"Plans with Gemini 4 Neon and delegates execution to Gemini 4 Hydrogen\",\"badge\":\"Multi-Model\",\"provider\":\"antigravity\"},{\"id\":\"gemini-pro-orchestrator\",\"label\":\"Orchestrator (Carbon + Hydrogen)\",\"family\":\"Orchestrator\",\"contextWindow\":1000000,\"efforts\":[\"medium\",\"high\"],\"defaultEffort\":\"high\",\"description\":\"Pairs Gemini 4 Carbon planner with Gemini 4 Hydrogen executor\",\"provider\":\"antigravity\"},{\"id\":\"gemini-3.8-flash-medium\",\"label\":\"Gemini 3.8 Flash\",\"family\":\"Gemini 3\",\"contextWindow\":1000000,\"efforts\":[\"medium\",\"high\"],\"defaultEffort\":\"medium\",\"description\":\"Lightweight legacy fast model for quick questions and scripting (Gemini Enterprise only)\",\"provider\":\"antigravity\"}]"

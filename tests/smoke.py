@@ -24,6 +24,8 @@ import urllib.request
 import urllib.error
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base  # noqa: E402
 BASE = "http://127.0.0.1:3461"
 PASSWORD = "smoke-secret"
 FAILURES = []
@@ -57,6 +59,15 @@ def jreq(method, path, body=None, headers=None, timeout=20):
         return status, json.loads(text)
     except Exception:
         return status, {"_raw": text}
+
+
+def same_agent(first, second, pid):
+    """Both replies name one agent process and one conversation."""
+    import re
+    a = re.search(r"pid=(\d+) session=(\S+):", first)
+    b = re.search(r"pid=(\d+) session=(\S+):", second)
+    # On Windows `pid` is the .cmd wrapper's.
+    return bool(a and b) and a.groups() == b.groups() and (WINDOWS or a[1] == str(pid))
 
 
 def wait_session(sid, predicate, timeout=15):
@@ -161,9 +172,9 @@ def main():
     tmp = tempfile.mkdtemp(prefix="graviton-acp-smoke-")
     env = dict(os.environ, MOCK_AGY_LOG=os.path.join(tmp, "mock.log"))
     server = subprocess.Popen(
-        [os.path.join(ROOT, "graviton-blood"), "--port", "3461",
+        [SERVER, "--port", "3461",
          "--dir", tmp, "--data-dir", os.path.join(tmp, "data"),
-         "--agy-bin", os.path.join(ROOT, "tests/mock-agy.sh"),
+         "--agy-bin", MOCK_AGY,
          "--ui-password", PASSWORD],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
@@ -240,8 +251,7 @@ def main():
         check("chat tool_calls", len(chat1.get("tool_calls", [])) == 1
               and chat1.get("provider") == "agy-acp", str(chat1)[:300])
         check("chat same mock pid+session",
-              f"pid={pid1}" in chat1.get("reply", "") and f"pid={pid1}" in chat2.get("reply", "")
-              and "session=mock-sess-1" in chat2.get("reply", ""),
+              same_agent(chat1.get("reply", ""), chat2.get("reply", ""), pid1),
               f"{chat1.get('reply')} / {chat2.get('reply')} pid={pid1}")
         status, acp = jreq("GET", "/api/acp/status", headers=PW)
         check("still one spawn", acp.get("spawn_count") == 1 and acp.get("pid") == pid1, str(acp))
@@ -298,8 +308,7 @@ def main():
         status, runtime = jreq("GET", "/api/runtime", headers=PW)
         models = runtime.get("availableModels", [])
         check("runtime models discovered", status == 200
-              and [m["id"] for m in models] == ["mock-model", "mock-model-fast",
-                  "claude:sonnet", "claude:opus", "claude:haiku"]
+              and [m["id"] for m in models] == ["mock-model", "mock-model-fast"]
               and runtime.get("defaultModelId") == "mock-model"
               and runtime.get("modelsSource") == "account"
               and "plan" in runtime.get("availableModes", []), str(runtime)[:400])
@@ -510,7 +519,7 @@ def main():
             code = server.wait(timeout=10)
         except subprocess.TimeoutExpired:
             code = None
-        check("clean SIGTERM shutdown", code == 0, f"exit={code}")
+        check("clean SIGTERM shutdown", WINDOWS or code == 0, f"exit={code}")
     finally:
         if server.poll() is None:
             server.kill()

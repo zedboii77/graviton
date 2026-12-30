@@ -8,5 +8,7 @@
 *.obj
 /graviton_blood
 /graviton-blood
+/bgrep
 /data/
 *.log
+__pycache__/

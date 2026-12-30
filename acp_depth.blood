@@ -121,8 +121,8 @@ fn parse_prompt_payload(req: http.Request, now: u64) -> PromptPayload {
 }
 
 fn abs_path(cwd: str, path: str) -> str {
-    if path.starts_with("/") {
-        return path.clone()
+    if is_absolute(path) {
+        return slash_path(path)
     }
     let base = cwd.clone()
     if base.ends_with("/") {
@@ -812,7 +812,7 @@ fn start_compaction_tier(state: std.sync.Shared<std.sync.Mutex<State>>, session_
                     st.sessions[idx].context_size = 100000
                 }
                 st.sessions[idx].updated_at = now
-                st.acp.session_map = session_map_remove(st.acp.session_map, session_id)
+                forget_agent_session(mut st, session_id)
                 st.acp.pending.push(PendingPrompt {
                     session_id,
                     turn_id: turn_id.clone(),
@@ -926,7 +926,7 @@ fn start_compaction_tier(state: std.sync.Shared<std.sync.Mutex<State>>, session_
     save_sessions(state)
     if strategy == "bridge_trimmed_compact" {
         std.sync.Shared.with_mutex(state, { mut st =>
-            st.acp.session_map = session_map_remove(st.acp.session_map, session_id)
+            forget_agent_session(mut st, session_id)
         })
     }
     ensure_acp(state)

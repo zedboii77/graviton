@@ -22,14 +22,16 @@ pub struct WsNote {
     updated_at: u64 = 0
 }
 
-// Binding from the frontend's terminalId to a persistent FIFO shell slot.
+// One command running for the frontend's terminalId (pid 0 = none), plus
+// the folder the previous command ended in.
+@derive(Eq, Show)
 pub struct WsTerm {
     terminal_id: str
-    slot_id: u64 = 0
     conn_id: u64 = 0
-    offset: u64 = 0
-    pending: u64 = 0
+    pid: u64 = 0
     cwd: str = ""
+    // stdout not sent yet because it may be part of the cwd line.
+    hold: str = ""
 }
 
 fn request_path(req: http.Request) -> str {
@@ -60,9 +62,9 @@ fn serve_static_file(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config,
     if safe.is_empty() {
         return .None
     }
-    let root = std.sys.Fs.resolve(cfg.web_dir) ?? return .None
-    let target = std.sys.Fs.resolve("$root/$safe") ?? return .None
-    if target != root && !target.starts_with("$root/") {
+    let root = resolve_path(cfg.web_dir) ?? return .None
+    let target = resolve_path("$root/$safe") ?? return .None
+    if !path_within(root, target) {
         return .None
     }
     let stat = std.sys.Fs.stat(target) ?? return .None
@@ -184,7 +186,7 @@ fn load_workspaces(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sy
         let text = std.sys.Fs.read_text(path) ?? ""
         loaded = std.json.decode<Vec<WorkspaceRec>>(text) ?? []
     }
-    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let root = resolve_path(cfg.dir) ?? cfg.dir.clone()
     std.sync.Shared.with_mutex(state, { mut st =>
         if !st.workspaces_loaded {
             let has_default = false
@@ -228,7 +230,7 @@ fn handle_workspaces(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
         if given.is_empty() {
             return reply_error(400, "path is required")
         }
-        let resolved = std.sys.Fs.resolve(given) ?? return reply_error(400, "path does not exist")
+        let resolved = resolve_path(given) ?? return reply_error(400, "path does not exist")
         let stat = std.sys.Fs.stat(resolved) ?? return reply_error(400, "path does not exist")
         if stat.kind != std.sys.FileKind.Dir {
             return reply_error(400, "path is not a directory")
@@ -299,7 +301,7 @@ fn handle_workspaces_browse(state: std.sync.Shared<std.sync.Mutex<State>>, req: 
     let given = qparam(req, "path")
     let show_hidden = qparam(req, "showHidden") == "1" || qparam(req, "showHidden") == "true"
     let target = if given.is_empty() { cfg.dir.clone() } else { given.clone() }
-    let resolved = std.sys.Fs.resolve(target) ?? return reply_error(404, "path does not exist")
+    let resolved = resolve_path(target) ?? return reply_error(404, "path does not exist")
     let stat = std.sys.Fs.stat(resolved) ?? return reply_error(404, "path does not exist")
     if stat.kind != std.sys.FileKind.Dir {
         return reply_error(400, "path is not a directory")
@@ -319,7 +321,7 @@ fn handle_workspaces_browse(state: std.sync.Shared<std.sync.Mutex<State>>, req: 
     } else {
         out.push(json_str(parent))
     }
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = home_dir()
     out.push(",\"roots\":[{\"label\":\"Workspace\",\"path\":${json_str(cfg.dir)}}")
     if !home.is_empty() {
         out.push(",{\"label\":\"Home\",\"path\":${json_str(home)}}")
@@ -356,7 +358,7 @@ fn handle_workspaces_mkdir(state: std.sync.Shared<std.sync.Mutex<State>>, req: h
     if parent_given.is_empty() || name.is_empty() || name.contains("/") || name == "." || name == ".." {
         return reply_error(400, "parentPath and a plain name are required")
     }
-    let parent = std.sys.Fs.resolve(parent_given) ?? return reply_error(400, "parentPath does not exist")
+    let parent = resolve_path(parent_given) ?? return reply_error(400, "parentPath does not exist")
     let target = "$parent/$name"
     if std.sys.Fs.exists(target) ?? false {
         return reply_error(409, "already exists")
@@ -376,7 +378,7 @@ fn effective_cfg(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, req
     if cwd.is_empty() {
         return cfg.clone()
     }
-    let resolved = std.sys.Fs.resolve(cwd) ?? return cfg.clone()
+    let resolved = resolve_path(cwd) ?? return cfg.clone()
     let items = std.sync.Shared.with_mutex(state, { st => st.workspaces.clone() })
     for item in items {
         if item.path == resolved {
@@ -501,6 +503,60 @@ fn handle_notes_contract(state: std.sync.Shared<std.sync.Mutex<State>>, req: htt
 
 // --- Runtime probe + boot routes ---
 
+// Full path of a program: as given, or the first match on PATH.
+fn find_program(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let exts: Vec<str> = if on_windows() { ["", ".exe", ".cmd", ".bat"] } else { [""] }
+    let slashed = slash_path(name)
+    let dirs: Vec<str> = if slashed.contains("/") { [""] } else { (std.sys.Env.var("PATH") ?? "").split(if on_windows() { ";" } else { ":" }) }
+    for dir in dirs {
+        if dir.is_empty() && !slashed.contains("/") {
+            continue
+        }
+        for ext in exts {
+            let file = if dir.is_empty() { "$slashed$ext" } else { "${slash_path(dir)}/$slashed$ext" }
+            let stat = std.sys.Fs.stat(file) ?? continue
+            if stat.kind == std.sys.FileKind.File {
+                return file
+            }
+        }
+    }
+    ""
+}
+
+// The search tool: Blood's own bgrep, which takes ripgrep's flags and
+// prints the same output, else ripgrep. A release puts bgrep beside this
+// program; scripts/build-search.sh does the same for a checkout.
+fn search_program(own: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let given = std.sys.Env.var("GRAVITON_RG_BIN") ?? ""
+    if !given.is_empty() {
+        return find_program(given)
+    }
+    for name in ["bgrep", "rg"] {
+        if own.contains("/") {
+            let beside = find_program("${parent_of(own)}/$name")
+            if !beside.is_empty() {
+                return beside
+            }
+        }
+        let found = find_program(name)
+        if !found.is_empty() {
+            return found
+        }
+    }
+    ""
+}
+
+// Windows finds `x.exe` for a bare name by itself, but not `x.cmd`.
+fn launchable(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if on_windows() {
+        let found = find_program(name)
+        if is_batch_file(found) {
+            return found
+        }
+    }
+    name.clone()
+}
+
 // Existence probe only: never executes agy (a --version exec would be a
 // side effect; version comes from the ACP initialize agentInfo instead).
 fn probe_agy_installed(state: std.sync.Shared<std.sync.Mutex<State>>, force: bool) needs { std.sys.Fs, std.sys.Env } {
@@ -511,16 +567,7 @@ fn probe_agy_installed(state: std.sync.Shared<std.sync.Mutex<State>>, force: boo
     let bin = snapshot.0.agy_bin
     let installed = snapshot.2 > 0
     if !installed {
-        if bin.contains("/") {
-            installed = std.sys.Fs.exists(bin) ?? false
-        } else {
-            let path_var = std.sys.Env.var("PATH") ?? ""
-            for dir in path_var.split(":") {
-                if !dir.is_empty() && (std.sys.Fs.exists("$dir/$bin") ?? false) {
-                    installed = true
-                }
-            }
-        }
+        installed = !find_program(bin).is_empty()
     }
     std.sync.Shared.with_mutex(state, { mut st =>
         st.agy_installed = installed
@@ -528,18 +575,22 @@ fn probe_agy_installed(state: std.sync.Shared<std.sync.Mutex<State>>, force: boo
     })
 }
 
-fn handle_runtime(state: std.sync.Shared<std.sync.Mutex<State>>, refresh: bool) -> http.Outcome needs { std.sys.Fs, std.sys.Env } {
+fn handle_runtime(state: std.sync.Shared<std.sync.Mutex<State>>, refresh: bool) -> http.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     load_providers(state)
     load_workspaces(state)
     probe_agy_installed(state, refresh)
+    if refresh {
+        agent_restart(state)
+    }
     reply(200, runtime_json(state))
 }
 
-fn handle_runtime_agy(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Env } {
+fn handle_runtime_agy(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let bin = body_field(req, "agyBin").trim()
     if !bin.is_empty() {
+        let found = launchable(bin)
         std.sync.Shared.with_mutex(state, { mut st =>
-            st.cfg.agy_bin = bin.clone()
+            st.cfg.agy_bin = found.clone()
             st.agy_probed = false
         })
     }
@@ -547,12 +598,8 @@ fn handle_runtime_agy(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.R
 }
 
 // POST /api/runtime/env: workspace env write + runtime in the response.
-fn handle_runtime_env_post(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Env } {
-    ws_runtime_env(state, req)
-    let item = get_config(state, "gemini")
-    let has_key = !provider_key(state, ["gemini", "google"]).is_empty()
-    probe_agy_installed(state, false)
-    reply(200, "{\"hasGeminiApiKey\":$has_key,\"authMethod\":${json_str(item.auth_method)},\"gcpProject\":${json_str(item.project)},\"gcpLocation\":${json_str(item.location)},\"runtime\":${runtime_json(state)}}")
+fn handle_runtime_env_post(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    http.Outcome.Reply(ws_runtime_env(state, req))
 }
 
 fn parse_kb(text: str, key: str) -> u64 {
@@ -763,7 +810,7 @@ fn handle_files_preview(cfg: Config, req: http.Request) -> http.Response needs {
     if given.is_empty() {
         return error_response(400, "path is required")
     }
-    let target = std.sys.Fs.resolve(given) ?? return error_response(404, "not found")
+    let target = resolve_path(given) ?? return error_response(404, "not found")
     let stat = std.sys.Fs.stat(target) ?? return error_response(404, "not found")
     if stat.kind != std.sys.FileKind.File {
         return error_response(400, "not a file")
@@ -788,7 +835,7 @@ fn handle_files_preview_raw(cfg: Config, req: http.Request) -> http.Response nee
     if given.is_empty() {
         return error_response(400, "path is required")
     }
-    let target = std.sys.Fs.resolve(given) ?? return error_response(404, "not found")
+    let target = resolve_path(given) ?? return error_response(404, "not found")
     let stat = std.sys.Fs.stat(target) ?? return error_response(404, "not found")
     if stat.kind != std.sys.FileKind.File {
         return error_response(400, "not a file")
@@ -908,151 +955,207 @@ fn handle_session_rewind(state: std.sync.Shared<std.sync.Mutex<State>>, req: htt
     handle_session_snapshot(state, req)
 }
 
-// --- WS terminal over persistent FIFO shells ---
+// --- WS terminal (original terminal-service.ts) ---
+// Each command gets its own shell. An exit trap prints the folder the
+// command ended in, so the next one continues from there.
 
-fn ws_terminal_exec(state: std.sync.Shared<std.sync.Mutex<State>>, conn_id: u64, terminal_id: str, cwd: str, command: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    if command.trim().is_empty() {
-        ws_send_json(state, conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(terminal_id)},\"code\":0,\"cwd\":${json_str(cfg.dir)}}")
-        return
+const CWD_MARK: str = "\n__GC_CWD__"
+
+fn terminal_shell(command: str) -> (str, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let dollar = "$"
+    if on_windows() {
+        let bash = windows_bash()
+        if !bash.is_empty() {
+            let script = "trap '__gc_rc=${dollar}?; printf \"\\n__GC_CWD__%s\\n\" \"${dollar}(pwd -W)\"; exit ${dollar}__gc_rc' EXIT\n$command"
+            return (bash, ["-lc", script])
+        }
+        let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; ${dollar}LASTEXITCODE = 0\ntry {\n$command\nif (-not ${dollar}? -and ${dollar}LASTEXITCODE -eq 0) { ${dollar}LASTEXITCODE = 1 }\n} finally {\n[Console]::Out.Write(\"`n__GC_CWD__\" + (Get-Location).ProviderPath + \"`n\")\n}\nexit ${dollar}LASTEXITCODE"
+        return ("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script])
     }
-    let binding = std.sync.Shared.with_mutex(state, { st =>
+    let script = "trap '__gc_rc=${dollar}?; printf \"\\n__GC_CWD__%s\\n\" \"${dollar}PWD\"; exit ${dollar}__gc_rc' EXIT\n$command"
+    ("/bin/bash", ["-lc", script])
+}
+
+// Split shell output into (text to show, folder if the mark is complete,
+// text to hold back because it may be the start of the mark).
+pub fn split_cwd_mark(text: str, ended: bool) -> (str, str, str) {
+    let shown = ""
+    let cwd = ""
+    let rest = text.clone()
+    while true {
+        let at = rest.find(CWD_MARK) ?? break
+        let after = rest[at + CWD_MARK.len()..rest.len()].clone()
+        let line_end = after.find("\n") ?? {
+            if ended {
+                shown.push(rest[0..at])
+                return (shown, after.trim(), "")
+            }
+            shown.push(rest[0..at])
+            return (shown, cwd, rest[at..rest.len()].clone())
+        }
+        let found = after[0..line_end].trim()
+        if !found.is_empty() {
+            cwd = found
+        }
+        shown.push(rest[0..at])
+        rest = after[line_end + 1..after.len()].clone()
+    }
+    if !ended {
+        let keep = if rest.len() < CWD_MARK.len() { rest.len() } else { CWD_MARK.len() - 1 }
+        while keep > 0 {
+            let from = rest.len() - keep
+            if rest.is_char_boundary(from) && CWD_MARK.starts_with(rest[from..rest.len()]) {
+                shown.push(rest[0..from])
+                return (shown, cwd, rest[from..rest.len()].clone())
+            }
+            keep -= 1
+        }
+    }
+    shown.push(rest)
+    (shown, cwd, "")
+}
+
+fn terminal_send(state: std.sync.Shared<std.sync.Mutex<State>>, conn_id: u64, terminal_id: str, stream: str, data: str) {
+    if !data.is_empty() {
+        ws_send_json(state, conn_id, "{\"type\":\"terminal:output\",\"terminalId\":${json_str(terminal_id)},\"stream\":${json_str(stream)},\"data\":${json_str(data)}}")
+    }
+}
+
+fn terminal_binding(state: std.sync.Shared<std.sync.Mutex<State>>, conn_id: u64, terminal_id: str) -> Option<WsTerm> {
+    std.sync.Shared.with_mutex(state, { st =>
         let out: Option<WsTerm> = .None
         for item in st.ws_terms {
-            if item.terminal_id == terminal_id {
+            if item.terminal_id == terminal_id && item.conn_id == conn_id {
                 out = .Some(item.clone())
             }
         }
         out
     })
-    let slot_id: u64 = 0
-    if binding is .Some(found) {
-        if find_terminal(state, found.slot_id).is_some() {
-            slot_id = found.slot_id
-        }
-    }
-    if slot_id == 0 {
-        let slot = create_terminal_slot(state, cwd) ?? {
-            ws_send_json(state, conn_id, "{\"type\":\"terminal:output\",\"terminalId\":${json_str(terminal_id)},\"stream\":\"system\",\"data\":\"failed to start shell\\n\"}")
-            ws_send_json(state, conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(terminal_id)},\"code\":null,\"cwd\":${json_str(cfg.dir)}}")
-            return
-        }
-        slot_id = slot.id
-        std.sync.Shared.with_mutex(state, { mut st =>
-            let kept: Vec<WsTerm> = []
-            for item in st.ws_terms {
-                if item.terminal_id != terminal_id {
-                    kept.push(item.clone())
-                }
-            }
-            kept.push(WsTerm { terminal_id: terminal_id.clone(), slot_id, conn_id, offset: 0, pending: 0, cwd: cwd.clone() })
-            st.ws_terms = kept
-        })
-    }
-    let slot = find_terminal(state, slot_id) ?? return
-    let marker = "printf '\\n__GB_EXIT_%s__\\n' \"$?\"\n"
-    if !write_fifo("${slot.dir}/in", "$command\n$marker") {
-        ws_send_json(state, conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(terminal_id)},\"code\":null,\"cwd\":${json_str(cfg.dir)}}")
-        return
-    }
-    std.sync.Shared.with_mutex(state, { mut st =>
-        let i: u64 = 0
-        while i < st.ws_terms.len() {
-            if st.ws_terms[i].terminal_id == terminal_id {
-                st.ws_terms[i].conn_id = conn_id
-                st.ws_terms[i].pending += 1
-            }
-            i += 1
-        }
-    })
 }
 
-fn ws_terminal_kill(state: std.sync.Shared<std.sync.Mutex<State>>, conn_id: u64, terminal_id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let binding = std.sync.Shared.with_mutex(state, { mut st =>
-        let out: Option<WsTerm> = .None
+fn terminal_bind(state: std.sync.Shared<std.sync.Mutex<State>>, term: WsTerm) {
+    std.sync.Shared.with_mutex(state, { mut st =>
         let kept: Vec<WsTerm> = []
         for item in st.ws_terms {
-            if item.terminal_id == terminal_id {
-                out = .Some(item.clone())
-            } else {
+            if item.terminal_id != term.terminal_id || item.conn_id != term.conn_id {
                 kept.push(item.clone())
             }
         }
-        st.ws_terms = kept
-        out
-    })
-    if binding is .Some(found) {
-        kill_terminal_slot(state, found.slot_id)
-        ws_send_json(state, conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(terminal_id)},\"code\":null}")
-    }
-}
-
-// Pump shell logs to owning sockets; called from the reactor tick.
-fn terminal_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
-    let bindings = std.sync.Shared.with_mutex(state, { st => st.ws_terms.clone() })
-    for binding in bindings {
-        if binding.pending == 0 {
-            continue
-        }
-        let slot = find_terminal(state, binding.slot_id) ?? continue
-        let log = "${slot.dir}/log"
-        let bytes = std.sys.Fs.read(log) ?? []
-        let offset = binding.offset
-        if offset > bytes.len() {
-            offset = 0
-        }
-        if offset >= bytes.len() {
-            continue
-        }
-        let chunk = std.text.from_utf8(bytes.slice(offset, bytes.len())) ?? ""
-        if chunk.is_empty() {
-            continue
-        }
-        let pending = binding.pending
-        let rest = chunk.clone()
-        let consumed_total: u64 = 0
-        while pending > 0 {
-            if find_exit_marker(rest) is .Some(marker) {
-                let output = rest[0..marker.0].clone()
-                if !output.is_empty() {
-                    ws_send_json(state, binding.conn_id, "{\"type\":\"terminal:output\",\"terminalId\":${json_str(binding.terminal_id)},\"stream\":\"stdout\",\"data\":${json_str(output)}}")
-                }
-                ws_send_json(state, binding.conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(binding.terminal_id)},\"code\":${marker.1}}")
-                pending -= 1
-                consumed_total += marker.2
-                rest = rest[marker.2..rest.len()].clone()
-            } else {
+        // Remembered folders are bounded; idle terminals go first.
+        while kept.len() >= 64 {
+            let at: u64 = 0
+            while at < kept.len() - 1 && kept[at].pid != 0 {
+                at += 1
+            }
+            if kept[at].pid != 0 {
                 break
             }
-        }
-        if pending > 0 && !rest.is_empty() && !rest.contains("__GB_EXIT_") {
-            // Stream complete lines; hold the partial tail (it may be
-            // half of the exit marker) for the next pump.
-            let last_newline: u64 = 0
+            let fewer: Vec<WsTerm> = []
             let i: u64 = 0
-            while i < rest.len() {
-                if rest.byte(i) == 10 {
-                    last_newline = i + 1
+            while i < kept.len() {
+                if i != at {
+                    fewer.push(kept[i].clone())
                 }
                 i += 1
             }
-            if last_newline > 0 {
-                let output = rest[0..last_newline].clone()
-                ws_send_json(state, binding.conn_id, "{\"type\":\"terminal:output\",\"terminalId\":${json_str(binding.terminal_id)},\"stream\":\"stdout\",\"data\":${json_str(output)}}")
-                consumed_total += last_newline
+            kept = fewer
+        }
+        kept.push(term.clone())
+        st.ws_terms = kept
+    })
+}
+
+fn ws_terminal_exec(state: std.sync.Shared<std.sync.Mutex<State>>, conn_id: u64, terminal_id: str, cwd: str, command: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let term = terminal_binding(state, conn_id, terminal_id) ?? WsTerm { terminal_id: terminal_id.clone() }
+    proc_kill(state, term.pid)
+    let dir = if cwd.is_empty() { cfg.dir.clone() } else { cwd.clone() }
+    if !term.cwd.is_empty() && (std.sys.Fs.exists(term.cwd) ?? false) {
+        dir = term.cwd.clone()
+    }
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        terminal_send(state, conn_id, terminal_id, "system", "The folder $dir does not exist.\n")
+        ws_send_json(state, conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(terminal_id)},\"code\":1}")
+        return
+    }
+    let shell = terminal_shell(command)
+    let pid = proc_start(state, ProcSpec { program: shell.0, args: shell.1, cwd: dir, env: terminal_env(), close_stdin: true })
+    terminal_bind(state, WsTerm { terminal_id: terminal_id.clone(), conn_id, pid, cwd: term.cwd.clone() })
+    if pid == 0 {
+        terminal_send(state, conn_id, terminal_id, "system", "Process error: could not start the shell\n")
+        ws_send_json(state, conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(terminal_id)},\"code\":1}")
+    }
+}
+
+fn ws_terminal_kill(state: std.sync.Shared<std.sync.Mutex<State>>, conn_id: u64, terminal_id: str, close: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let term = terminal_binding(state, conn_id, terminal_id) ?? return
+    proc_kill(state, term.pid)
+    // Closing a tab also forgets its folder.
+    terminal_bind(state, WsTerm { terminal_id: terminal_id.clone(), conn_id, cwd: if close { "" } else { term.cwd.clone() } })
+    if term.pid == 0 {
+        return
+    }
+    ws_send_json(state, conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(terminal_id)},\"code\":null,\"cwd\":${json_str(term.cwd)}}")
+}
+
+// Send new output to the owning sockets; called from the reactor tick.
+fn terminal_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process } {
+    // A closed connection takes its terminals with it.
+    let orphans = std.sync.Shared.with_mutex(state, { mut st =>
+        let gone: Vec<u64> = []
+        let kept: Vec<WsTerm> = []
+        for term in st.ws_terms {
+            let open = false
+            for conn in st.ws {
+                if conn.id == term.conn_id && !conn.dead {
+                    open = true
+                }
+            }
+            if open {
+                kept.push(term.clone())
+            } else {
+                gone.push(term.pid)
             }
         }
-        if consumed_total > 0 || pending != binding.pending {
-            std.sync.Shared.with_mutex(state, { mut st =>
-                let i: u64 = 0
-                while i < st.ws_terms.len() {
-                    if st.ws_terms[i].terminal_id == binding.terminal_id && st.ws_terms[i].slot_id == binding.slot_id {
-                        st.ws_terms[i].offset = offset + consumed_total
-                        st.ws_terms[i].pending = pending
-                    }
-                    i += 1
-                }
-            })
+        st.ws_terms = kept
+        gone
+    })
+    for pid in orphans {
+        proc_kill(state, pid)
+    }
+    let bindings = std.sync.Shared.with_mutex(state, { st => st.ws_terms.clone() })
+    for term in bindings {
+        if term.pid == 0 {
+            continue
+        }
+        let alive = proc_alive(state, term.pid)
+        let taken = proc_take(state, term.pid)
+        let parts = split_cwd_mark("${term.hold}${taken.0}", !alive)
+        terminal_send(state, term.conn_id, term.terminal_id, "stdout", parts.0)
+        terminal_send(state, term.conn_id, term.terminal_id, "stderr", taken.1)
+        let next = term.clone()
+        next.hold = parts.2.clone()
+        if !parts.1.is_empty() {
+            next.cwd = slash_path(parts.1)
+        }
+        if !alive {
+            let code = proc_code(state, term.pid)
+            proc_kill(state, term.pid)
+            next.pid = 0
+            next.hold = ""
+            ws_send_json(state, term.conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(term.terminal_id)},\"code\":$code,\"cwd\":${json_str(next.cwd)}}")
+        }
+        if next != term {
+            terminal_bind(state, next)
         }
     }
+}
+
+test "terminal cwd mark" {
+    assert split_cwd_mark("hi\n", false) == ("hi", "", "\n")
+    assert split_cwd_mark("hi\n", true) == ("hi\n", "", "")
+    assert split_cwd_mark("hi\n__GC_CWD__C:/x\n", true) == ("hi", "C:/x", "")
+    assert split_cwd_mark("hi\n__GC_C", false) == ("hi", "", "\n__GC_C")
+    assert split_cwd_mark("hi\n__GC_CWD__/a/b", false) == ("hi", "", "\n__GC_CWD__/a/b")
+    assert split_cwd_mark("plain", false) == ("plain", "", "")
 }

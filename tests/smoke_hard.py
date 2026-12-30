@@ -15,10 +15,13 @@ import shutil
 import stat
 import subprocess
 import sys
+import urllib.parse
 import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base  # noqa: E402
 BASE = ("127.0.0.1", 3479)
 PASSWORD = "hardening-smoke-password"
 fails = []
@@ -49,12 +52,12 @@ def req(method, path, body=None, headers=None, raw=None):
 def start(data_dir, ws_dir):
     env = dict(os.environ)
     env["GRAVITON_TRUST_PROXY"] = "1"
-    env["TMPDIR"] = os.path.join(ROOT, "..", ".tmp-hard")
+    env["TMPDIR"] = tmp_base("hard")
     proc = subprocess.Popen(
-        [os.path.join(ROOT, "graviton-blood"), "--port", "3479",
+        [SERVER, "--port", "3479",
          "--dir", ws_dir, "--data-dir", data_dir,
          "--web-dir", os.path.join(ROOT, "web-dist"),
-         "--agy-bin", os.path.join(ROOT, "tests", "mock-agy.sh"),
+         "--agy-bin", MOCK_AGY,
          "--ui-password", PASSWORD],
         cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(100):
@@ -100,7 +103,7 @@ def median_ms(fn, n=20):
 
 
 def main():
-    tmp = tempfile.mkdtemp(prefix="gb-hard-", dir=os.path.join(ROOT, "..", ".tmp-hard"))
+    tmp = tempfile.mkdtemp(prefix="gb-hard-", dir=tmp_base("hard"))
     data_dir = os.path.join(tmp, "data")
     ws_dir = os.path.join(tmp, "ws")
     os.makedirs(data_dir)
@@ -204,14 +207,14 @@ def main():
         if os.path.exists(auth_file):
             mode = stat.S_IMODE(os.stat(auth_file).st_mode)
             text = open(auth_file).read()
-            check("auth file 0600", mode == 0o600, oct(mode))
+            check("auth file 0600", WINDOWS or mode == 0o600, oct(mode))
             check("auth file holds hash not token", token not in text and '"hash"' in text)
         _, body, _, _ = req("GET", "/api/auth/status", headers={"Cookie": cookie})
         check("status authenticated", body.get("authenticated") is True, str(body))
 
         # Download CSP sandbox must not be weakened by baseline headers.
         status, _, hdrs, data = req(
-            "GET", f"/api/files/download?cwd={ws_dir}&path=hello.txt",
+            "GET", f"/api/files/download?cwd={urllib.parse.quote(ws_dir)}&path=hello.txt",
             headers={"Cookie": cookie})
         check("download CSP sandbox preserved",
               status == 200 and "sandbox" in hdrs.get("content-security-policy", ""),

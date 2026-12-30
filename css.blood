@@ -44,7 +44,8 @@ pub struct ClaudeRun {
     turn_id: str = ""
     pid: u64 = 0
     dir: str = ""
-    offset: u64 = 0
+    // Output after the last complete line.
+    tail: str = ""
     deadline_ms: u64 = 0
     saw_result: bool = false
     result_error: str = ""
@@ -508,10 +509,12 @@ fn css_hex(state: std.sync.Shared<std.sync.Mutex<State>>, chars: u64) -> str nee
 // false when the mode could not be enforced; callers then remove the
 // file and keep values memory-only rather than leave secrets readable.
 fn css_chmod(path: str, mode: str) -> bool needs { std.sys.Process, std.sys.Env } {
-    if !shell_quote_ok(path) {
-        return false
+    // Windows has no modes: files inherit the ACL of the data folder,
+    // exactly as in the original.
+    if on_windows() {
+        return true
     }
-    let run = run_capture("chmod", [mode.clone(), path.clone()], "", 5, [])
+    let run = run_capture("chmod", [mode.clone(), "--", path.clone()], "", 5, [])
     run.ok && run.code == 0
 }
 
@@ -559,10 +562,7 @@ fn css_env(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
 }
 
 fn css_run(program: str, args: Vec<str>, cwd: str, timeout_s: u64, overrides: Vec<(str, str)>) -> RunResult needs { std.sys.Process, std.sys.Env } {
-    let cmd = std.sys.command(program)
-    for arg in args {
-        std.sys.arg(mut cmd, arg)
-    }
+    let cmd = program_command(program, args) ?? return RunResult {}
     if !cwd.is_empty() {
         std.sys.in_dir(mut cmd, cwd)
     }
@@ -582,35 +582,6 @@ fn css_run(program: str, args: Vec<str>, cwd: str, timeout_s: u64, overrides: Ve
     RunResult { ok: true, code, stdout: cap_text(out.stdout, 1048576), stderr: cap_text(out.stderr, 65536) }
 }
 
-// Spawn a detached (setsid) process with stdin/stdout/stderr redirected
-// to files, args passed positionally (no shell quoting of user data).
-// `script` uses $1..$n for `args`. Returns pid or 0.
-fn css_spawn_detached(script: str, args: Vec<str>, cwd: str, overrides: Vec<(str, str)>) -> u64 needs { std.sys.Process, std.sys.Env } {
-    let cmd = std.sys.command("sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, script)
-    std.sys.arg(mut cmd, "sh")
-    for arg in args {
-        std.sys.arg(mut cmd, arg)
-    }
-    if !cwd.is_empty() {
-        std.sys.in_dir(mut cmd, cwd)
-    }
-    cmd.env = .Some(css_env(overrides))
-    cmd.timeout_ns = 5000000000
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
-    let spawned = try std.sys.spawn_io(cmd, options)
-    let child = spawned.ok() ?? return 0
-    let finished = try std.sys.IoChild.close(move child)
-    let out = finished.ok() ?? return 0
-    parse_id_text(out.stdout)
-}
-
-fn css_kill_group(pid: u64) needs { std.sys.Process, std.sys.Env } {
-    if pid > 0 {
-        let _ = run_capture("kill", ["-TERM", "--", "-$pid"], "", 5, [])
-    }
-}
 
 // --- Claude: persistence ---
 
@@ -620,7 +591,7 @@ fn claude_config_dir(cfg: Config, account_id: str) -> str needs { std.sys.Env } 
         if !inherited.is_empty() {
             return inherited
         }
-        let home = std.sys.Env.var("HOME") ?? ""
+        let home = home_dir()
         return "$home/.claude"
     }
     "${css_data_dir(cfg)}/claude-accounts/$account_id"
@@ -1270,7 +1241,7 @@ fn claude_signin_store(state: std.sync.Shared<std.sync.Mutex<State>>, slot: Clau
 fn claude_signin_cancel_for(state: std.sync.Shared<std.sync.Mutex<State>>, account_id: str) needs { std.sys.Process, std.sys.Env } {
     let slot = claude_signin_slot(state)
     if slot.account_id == account_id && (slot.phase == "starting" || slot.phase == "awaiting-code" || slot.phase == "verifying") {
-        css_kill_group(slot.pid)
+        proc_kill(state, slot.pid)
         slot.phase = "canceled"
         slot.pid = 0
         claude_signin_store(state, slot)
@@ -1285,14 +1256,15 @@ fn claude_signin_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std
     }
     let now = now_ms()
     if slot.deadline_ms > 0 && now >= slot.deadline_ms {
-        css_kill_group(slot.pid)
+        proc_kill(state, slot.pid)
         slot.phase = "error"
         slot.error = "The Claude sign-in timed out. Start it again."
         slot.pid = 0
         claude_signin_store(state, slot)
         return
     }
-    let text = std.sys.Fs.read_text("${slot.dir}/log") ?? ""
+    let alive = proc_alive(state, slot.pid)
+    let text = proc_text(state, slot.pid)
     if slot.url.is_empty() {
         let url = extract_claude_url(text)
         if !url.is_empty() {
@@ -1303,14 +1275,14 @@ fn claude_signin_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std
         }
     }
     if slot.phase == "starting" && slot.started_at > 0 && now > slot.started_at + 45000 {
-        css_kill_group(slot.pid)
+        proc_kill(state, slot.pid)
         slot.phase = "error"
         slot.error = "Claude did not show a sign-in link in time. Check the server's network connection and try again."
         slot.pid = 0
         claude_signin_store(state, slot)
         return
     }
-    if slot.pid > 0 && !pid_alive(slot.pid) {
+    if slot.pid > 0 && !alive {
         // Success is exit + `auth status` reporting signed in (original).
         let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.claude_binary.clone()) })
         let binary = claude_binary(snapshot.0, snapshot.1)
@@ -1320,6 +1292,7 @@ fn claude_signin_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std
         if doc.get_view("loggedIn") is .Some(field) {
             logged_in = field.as_bool() ?? false
         }
+        proc_kill(state, slot.pid)
         slot.pid = 0
         if logged_in {
             slot.phase = "success"
@@ -1376,32 +1349,17 @@ fn css_claude_signin_start(state: std.sync.Shared<std.sync.Mutex<State>>, req: h
     if account_id != "default" {
         css_chmod(config_dir, "700")
     }
-    let base = "${css_data_dir(cfg)}/claude-signin"
-    if !shell_quote_ok(base) {
-        return error_response(500, "path cannot be used for sign-in")
-    }
-    std.sys.Fs.make_dir_all(base) ?? return error_response(500, "sign-in storage unavailable")
-    css_chmod(base, "700")
-    let fifo = "$base/in"
-    let log = "$base/log"
-    std.sys.Fs.remove(fifo) ?? ()
-    let mk = run_capture("mkfifo", [fifo.clone()], "", 5, [])
-    if !mk.ok || mk.code != 0 {
-        return error_response(500, "mkfifo failed")
-    }
-    std.sys.Fs.write(log, []) ?? ()
-    css_chmod(log, "600")
     // BROWSER=true: CLI prints the link instead of opening a browser.
     let overrides = claude_spawn_env(state, cfg, account_id)
     overrides.push(("BROWSER", "true"))
-    let home = std.sys.Env.var("HOME") ?? cfg.dir.clone()
-    let pid = css_spawn_detached("setsid sh -c 'exec 3<>\"$3\"; exec \"$1\" auth login \"--$2\" <\"$3\" >>\"$4\" 2>&1' sh \"$1\" \"$2\" \"$3\" \"$4\" >/dev/null 2>&1 & echo $!", [binary.clone(), method.clone(), fifo.clone(), log.clone()], home, overrides)
+    let home = (if home_dir().is_empty() { cfg.dir.clone() } else { home_dir() })
+    let pid = proc_start(state, ProcSpec { program: binary.clone(), args: ["auth", "login", "--$method"], cwd: home, env: css_env(overrides) })
     if pid == 0 {
         let slot = ClaudeSigninSlot { phase: "error", account_id: account_id.clone(), method: method.clone(), error: "Could not start the Claude sign-in.", started_at: now }
         claude_signin_store(state, slot)
         return json_response(502, claude_signin_json(slot))
     }
-    let slot = ClaudeSigninSlot { phase: "starting", account_id: account_id.clone(), method: method.clone(), pid, dir: base.clone(), started_at: now, deadline_ms: now + 600000 }
+    let slot = ClaudeSigninSlot { phase: "starting", account_id: account_id.clone(), method: method.clone(), pid, started_at: now, deadline_ms: now + 600000 }
     claude_signin_store(state, slot)
     // The link usually takes a second or two; waiting spares a poll.
     let rounds: u64 = 0
@@ -1429,10 +1387,10 @@ fn css_claude_signin_submit(state: std.sync.Shared<std.sync.Mutex<State>>, req: 
         return error_response(400, "That does not look like the code. Paste exactly what Claude's page shows.")
     }
     let slot = claude_signin_slot(state)
-    if slot.phase != "awaiting-code" || slot.pid == 0 || !pid_alive(slot.pid) {
+    if slot.phase != "awaiting-code" || slot.pid == 0 || !proc_alive(state, slot.pid) {
         return error_response(409, "No Claude sign-in is waiting for a code. Start it first.")
     }
-    if !write_fifo("${slot.dir}/in", "$code\n") {
+    if !proc_write(state, slot.pid, "$code\n") {
         return error_response(500, "failed to submit code")
     }
     slot.phase = "verifying"
@@ -1444,7 +1402,7 @@ fn css_claude_signin_cancel(state: std.sync.Shared<std.sync.Mutex<State>>) -> ht
     load_claude(state)
     let slot = claude_signin_slot(state)
     if slot.phase == "starting" || slot.phase == "awaiting-code" || slot.phase == "verifying" {
-        css_kill_group(slot.pid)
+        proc_kill(state, slot.pid)
         slot.phase = "canceled"
         slot.pid = 0
         claude_signin_store(state, slot)
@@ -1514,17 +1472,6 @@ fn claude_start_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: 
         return
     }
     css_chmod(run_dir, "700")
-    let prompt_file = "$run_dir/prompt"
-    if !css_write_secret_file(prompt_file, prompt) {
-        finish_turn(state, TurnFinish { turn_id: turn_id.clone(), status: "error", stop_reason: "", error_message: "Could not stage the prompt securely." })
-        return
-    }
-    let log = "$run_dir/log"
-    let err_log = "$run_dir/err"
-    std.sys.Fs.write(log, []) ?? ()
-    std.sys.Fs.write(err_log, []) ?? ()
-    css_chmod(log, "600")
-    css_chmod(err_log, "600")
     let model = claude_model_arg(session.model)
     let cwd = if session.cwd.is_empty() { cfg.dir.clone() } else { session.cwd.clone() }
     // Builtin MCP tools for Claude (ssh/secrets/subagents; no search).
@@ -1532,13 +1479,25 @@ fn claude_start_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: 
     if !css_write_secret_file(mcp_config, mcp_claude_config_json(state, session_id)) {
         mcp_config = ""
     }
-    // Args: $1 binary $2 prompt $3 log $4 err $5 model $6 mode $7 resume $8 mcp-config
-    let script = "setsid sh -c 'p=\"$2\"; l=\"$3\"; e=\"$4\"; m=\"$5\"; mode=\"$6\"; r=\"$7\"; mc=\"$8\"; set -- \"$1\" -p --output-format stream-json --verbose --permission-mode \"$$mode\"; if [ -n \"$$m\" ] && [ \"$$m\" != default ]; then set -- \"$@\" --model \"$$m\"; fi; if [ -n \"$$r\" ]; then set -- \"$@\" --resume \"$$r\"; fi; if [ -n \"$$mc\" ]; then set -- \"$@\" --mcp-config \"$$mc\"; fi; exec \"$@\" <\"$$p\" >>\"$$l\" 2>>\"$$e\"' sh \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" \"$7\" \"$8\" >/dev/null 2>&1 & echo $!"
     let overrides = claude_spawn_env(state, cfg, account_id)
     if snapshot.4 {
         overrides.push(("CLAUDE_CODE_FAST_MODE", "1"))
     }
-    let pid = css_spawn_detached(script, [binary.clone(), prompt_file.clone(), log.clone(), err_log.clone(), model.clone(), claude_permission_mode(session.mode), session.claude_session_id.clone(), mcp_config.clone()], cwd, overrides)
+    let args: Vec<str> = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", claude_permission_mode(session.mode)]
+    if !model.is_empty() && model != "default" {
+        args.push("--model")
+        args.push(model.clone())
+    }
+    if !session.claude_session_id.is_empty() {
+        args.push("--resume")
+        args.push(session.claude_session_id.clone())
+    }
+    if !mcp_config.is_empty() {
+        args.push("--mcp-config")
+        args.push(mcp_config.clone())
+    }
+    // The prompt goes in on stdin, never argv.
+    let pid = proc_start(state, ProcSpec { program: binary.clone(), args, cwd, env: css_env(overrides), input: prompt.clone(), close_stdin: true })
     if pid == 0 {
         finish_turn(state, TurnFinish { turn_id: turn_id.clone(), status: "error", stop_reason: "", error_message: "Could not start the Claude CLI." })
         return
@@ -1570,7 +1529,7 @@ fn claude_cancel_turn(state: std.sync.Shared<std.sync.Mutex<State>>, turn_id: st
         mine
     })
     for run in runs {
-        css_kill_group(run.pid)
+        proc_kill(state, run.pid)
         std.sys.Fs.remove_tree(run.dir) ?? ()
     }
 }
@@ -1800,17 +1759,9 @@ fn claude_process_line(state: std.sync.Shared<std.sync.Mutex<State>>, run: Claud
 fn claude_runs_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let runs = std.sync.Shared.with_mutex(state, { st => st.claude_runs.clone() })
     for run in runs {
-        let bytes = std.sys.Fs.read("${run.dir}/log") ?? []
-        let offset = run.offset
-        if offset > bytes.len() {
-            offset = 0
-        }
-        let chunk = ""
-        if bytes.len() > offset {
-            chunk = std.text.from_utf8(bytes.slice(offset, bytes.len())) ?? ""
-        }
+        let alive = proc_alive(state, run.pid)
+        let chunk = "${run.tail}${proc_take_out(state, run.pid)}"
         // Only consume complete lines unless the child has exited.
-        let alive = pid_alive(run.pid)
         let consumed = chunk.len()
         if alive {
             let last_nl: u64 = 0
@@ -1845,7 +1796,7 @@ fn claude_runs_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
         }
         let timed_out = run.deadline_ms > 0 && now_ms() >= run.deadline_ms
         if timed_out && alive {
-            css_kill_group(run.pid)
+            proc_kill(state, run.pid)
         }
         let finished = saw_result || !alive || timed_out
         std.sync.Shared.with_mutex(state, { mut st =>
@@ -1861,7 +1812,7 @@ fn claude_runs_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
                 let i: u64 = 0
                 while i < st.claude_runs.len() {
                     if st.claude_runs[i].turn_id == run.turn_id {
-                        st.claude_runs[i].offset = offset + consumed
+                        st.claude_runs[i].tail = chunk[consumed..chunk.len()].clone()
                         st.claude_runs[i].saw_result = saw_result
                         st.claude_runs[i].result_error = result_error.clone()
                         st.claude_runs[i].in_tokens = in_tokens
@@ -1872,10 +1823,8 @@ fn claude_runs_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
             }
         })
         if finished {
-            if alive && saw_result {
-                css_kill_group(run.pid)
-            }
-            let err_text = cap_text((std.sys.Fs.read_text("${run.dir}/err") ?? "").trim(), 2000)
+            let err_text = cap_text(proc_take(state, run.pid).1.trim(), 2000)
+            proc_kill(state, run.pid)
             std.sys.Fs.remove_tree(run.dir) ?? ()
             if timed_out && !saw_result {
                 finish_turn(state, TurnFinish { turn_id: run.turn_id.clone(), status: "error", stop_reason: "", error_message: "Claude turn timed out." })
@@ -2208,7 +2157,7 @@ fn css_ssh_discover(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Respo
     // GRAVITON_SSH_CONFIG overrides the config path (tests / nonstandard
     // homes); default is the read-only ~/.ssh/config.
     let override_path = (std.sys.Env.var("GRAVITON_SSH_CONFIG") ?? "").trim()
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = home_dir()
     let path = if override_path.is_empty() { "$home/.ssh/config" } else { override_path.clone() }
     let text = std.sys.Fs.read_text(path) ?? ""
     if text.is_empty() {
@@ -2302,7 +2251,7 @@ fn ssh_connection_args(cfg: Config, host: SshHostRec) -> (Vec<str>, Vec<(str, st
     } else if host.auth_type == "key_path" && !host.key_path.is_empty() {
         let key_path = host.key_path.clone()
         if key_path.starts_with("~/") {
-            let home = std.sys.Env.var("HOME") ?? ""
+            let home = home_dir()
             key_path = "$home/${key_path[2..key_path.len()]}"
         }
         args.push("-i")

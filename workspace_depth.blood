@@ -28,7 +28,8 @@ pub struct ProviderConfig {
 pub struct TermSlot {
     id: u64 = 0
     pid: u64 = 0
-    dir: str = ""
+    text: str = ""
+    dropped: u64 = 0
 }
 
 pub struct UploadSlot {
@@ -42,7 +43,6 @@ pub struct UploadSlot {
 
 pub struct SigninSlot {
     pid: u64 = 0
-    dir: str = ""
     profile: str = ""
     phase: str = "idle"
     url: str = ""
@@ -169,10 +169,7 @@ pub struct RunResult {
 }
 
 fn run_capture(program: str, args: Vec<str>, cwd: str, timeout_s: u64, extra_env: Vec<str>) -> RunResult needs { std.sys.Process, std.sys.Env } {
-    let cmd = std.sys.command(program)
-    for arg in args {
-        std.sys.arg(mut cmd, arg)
-    }
+    let cmd = program_command(program, args) ?? return RunResult {}
     if !cwd.is_empty() {
         std.sys.in_dir(mut cmd, cwd)
     }
@@ -524,8 +521,8 @@ fn cwd_ok(cfg: Config, cwd: str) -> bool needs { std.sys.Fs } {
     if cwd.is_empty() {
         return true
     }
-    let root = std.sys.Fs.resolve(cfg.dir) ?? return false
-    let given = std.sys.Fs.resolve(cwd) ?? return false
+    let root = resolve_path(cfg.dir) ?? return false
+    let given = resolve_path(cwd) ?? return false
     given == root
 }
 
@@ -756,7 +753,7 @@ fn ws_files_rename(cfg: Config, req: http.Request) -> http.Response needs { std.
     let from = body_field(req, "from")
     let to = body_field(req, "to")
     let source = resolve_under(cfg, from) ?? return error_response(404, "source not found or outside workspace")
-    let root = std.sys.Fs.resolve(cfg.dir) ?? return error_response(500, "workspace unavailable")
+    let root = resolve_path(cfg.dir) ?? return error_response(500, "workspace unavailable")
     if source == root {
         return error_response(400, "cannot rename workspace root")
     }
@@ -921,24 +918,51 @@ fn ws_files_search(cfg: Config, req: http.Request) -> http.Response needs { std.
     if q.is_empty() {
         return json_response(200, "[]")
     }
-    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
-    let run = run_capture("rg", ["--files", "--hidden", "-g", "!.git", root.clone()], root, 10, [])
+    let root = resolve_path(cfg.dir) ?? cfg.dir.clone()
+    let run = run_capture(search_program(cfg.self_path), ["--files", "--hidden", "-g", "!.git", root.clone()], root, 10, [])
     if run.ok && run.code == 0 {
-        let prefix = "$root/"
         let found: Vec<str> = []
         for line in run.stdout.lines() {
-            let rel = line.trim()
-            if rel.starts_with(prefix) {
-                rel = rel[prefix.len()..rel.len()].clone()
-            }
-            if !rel.is_empty() && contains_ci(rel, q) && found.len() < 200 {
-                found.push(rel)
-            }
+            found.push(mcp_rel(root, line.trim()))
         }
-        return json_response(200, std.json.encode(found))
+        return json_response(200, std.json.encode(rank_paths(found, q, 200)))
     }
     let found = search_walk(cfg, "", q, 0, [])
     json_response(200, std.json.encode(found))
+}
+
+// Best matches first: whole name, start of name, inside name, elsewhere in
+// the path; then shorter, then alphabetical.
+pub fn rank_paths(paths: Vec<str>, query: str, limit: u64) -> Vec<str> {
+    let needle = std.text.ascii_lower_str(query.trim())
+    let tiers: Vec<Vec<str>> = [[], [], [], []]
+    for path in paths {
+        let low = std.text.ascii_lower_str(path)
+        if path.is_empty() || !low.contains(needle) {
+            continue
+        }
+        let parts = low.split("/")
+        let base = parts[parts.len() - 1].clone()
+        let tier: u64 = if base == needle { 0 } else if base.starts_with(needle) { 1 } else if base.contains(needle) { 2 } else { 3 }
+        tiers[tier].push(path.clone())
+    }
+    let out: Vec<str> = []
+    for tier in tiers {
+        let list = tier.clone()
+        list.sort_by() { a, b =>
+            if a.len() == b.len() { a.cmp(b) } else { a.len().cmp(b.len()) }
+        }
+        for path in list {
+            if out.len() < limit {
+                out.push(path.clone())
+            }
+        }
+    }
+    out
+}
+
+test "file search ranking" {
+    assert rank_paths(["src/deep/main.rs", "x/domain.txt", "main", "main/z.c", "a/main.c"], "MAIN", 9) == ["main", "a/main.c", "src/deep/main.rs", "x/domain.txt", "main/z.c"]
 }
 
 // Chunked upload (original files-api.ts): init -> PUT chunk* -> finish.
@@ -1100,7 +1124,7 @@ pub fn parse_porcelain(text: str) -> Vec<(str, str)> {
 }
 
 fn ws_git_status(cfg: Config) -> http.Response needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let root = resolve_path(cfg.dir) ?? cfg.dir.clone()
     let branch_run = run_capture("git", ["-C", root.clone(), "rev-parse", "--abbrev-ref", "HEAD"], root, 10, [])
     if !branch_run.ok {
         return error_response(500, "git not available")
@@ -1124,7 +1148,7 @@ fn ws_git_status(cfg: Config) -> http.Response needs { std.sys.Process, std.sys.
 }
 
 fn ws_git_diff(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let root = resolve_path(cfg.dir) ?? cfg.dir.clone()
     let rel = qparam(req, "path")
     let args: Vec<str> = ["-C", root.clone(), "diff", "HEAD", "--"]
     if !rel.is_empty() {
@@ -1160,98 +1184,61 @@ fn term_base_dir(cfg: Config) -> str {
     "${cfg.data_dir}/terminals"
 }
 
-fn pid_alive(pid: u64) -> bool needs { std.sys.Process, std.sys.Env } {
-    if pid == 0 {
-        return false
-    }
-    let run = run_capture("kill", ["-0", "$pid"], "", 5, [])
-    run.ok && run.code == 0
-}
-
-// Fs.write replaces files atomically (rename), which would destroy a
-// FIFO. Write through a shell instead, input passed via environment so
-// no quoting of user input is needed.
-fn write_fifo(path: str, text: str) -> bool needs { std.sys.Process, std.sys.Env } {
-    if !shell_quote_ok(path) {
-        return false
-    }
-    let dollar = "$"
-    let script = "printf %s \"${dollar}WS_FIFO_INPUT\" > '$path'"
-    let cmd = std.sys.shell_command(script)
-    cmd.env = .Some(scrubbed_env(["WS_FIFO_INPUT=$text"]))
-    cmd.timeout_ns = 5000000000
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
-    let spawned = try std.sys.spawn_io(cmd, options)
-    let child = spawned.ok() ?? return false
-    let finished = try std.sys.IoChild.close(move child)
-    let out = finished.ok() ?? return false
-    match out.status {
-        std.sys.Exit.Code { code: c } => c == 0,
-        _ => false,
-    }
-}
-
-// Create a persistent FIFO shell in cwd (must resolve inside the
-// workspace or be the workspace itself). Shared by the HTTP terminal
-// routes and the kept UI's WS terminal:exec.
+// A persistent shell for the HTTP terminal routes.
 fn create_terminal_slot(state: std.sync.Shared<std.sync.Mutex<State>>, cwd: str) -> Option<TermSlot> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let root = resolve_path(cfg.dir) ?? cfg.dir.clone()
     let workdir = root.clone()
     if !cwd.is_empty() {
-        let resolved = std.sys.Fs.resolve(cwd) ?? ""
-        if resolved == root || resolved.starts_with("$root/") {
+        let resolved = resolve_path(cwd) ?? ""
+        if path_within(root, resolved) {
             workdir = resolved
         }
     }
-    let base = term_base_dir(cfg)
-    if !shell_quote_ok(base) || !shell_quote_ok(workdir) {
-        return .None
+    let shell = "sh"
+    let args: Vec<str> = []
+    if on_windows() {
+        shell = windows_bash()
+        if shell.is_empty() {
+            shell = "powershell.exe"
+            args = ["-NoLogo", "-NoProfile", "-Command", "-"]
+        }
     }
-    let slot = std.sync.Shared.with_mutex(state, { mut st =>
-        let made = TermSlot { id: st.next_terminal, pid: 0, dir: "$base/${st.next_terminal}" }
-        st.next_terminal += 1
-        st.terminals.push(made.clone())
-        made
-    })
-    std.sys.Fs.make_dir_all(slot.dir) ?? return .None
-    let fifo = "${slot.dir}/in"
-    let log = "${slot.dir}/log"
-    let mk = run_capture("mkfifo", [fifo.clone()], "", 5, [])
-    if !mk.ok || mk.code != 0 {
-        return .None
-    }
-    std.sys.Fs.write(log, []) ?? ()
-    let script = "setsid sh -c 'exec 3<>\"$1\"; cd \"$3\" || exit 1; exec sh <\"$1\" >>\"$2\" 2>&1' sh '$fifo' '$log' '$workdir' >/dev/null 2>&1 & echo $!"
-    let cmd = std.sys.shell_command(script)
-    cmd.env = .Some(scrubbed_env([]))
-    cmd.timeout_ns = 5000000000
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
-    let spawned = try std.sys.spawn_io(cmd, options)
-    let child = spawned.ok() ?? return .None
-    let finished = try std.sys.IoChild.close(move child)
-    let out = finished.ok() ?? return .None
-    let pid = parse_id_text(out.stdout)
+    let pid = proc_start(state, ProcSpec { program: shell, args, cwd: workdir, env: terminal_env() })
     if pid == 0 {
         return .None
     }
-    std.sync.Shared.with_mutex(state, { mut st =>
-        let i: u64 = 0
-        while i < st.terminals.len() {
-            if st.terminals[i].id == slot.id {
-                st.terminals[i].pid = pid
-            }
-            i += 1
+    .Some(std.sync.Shared.with_mutex(state, { mut st =>
+        let made = TermSlot { id: st.next_terminal, pid }
+        st.next_terminal += 1
+        st.terminals.push(made.clone())
+        made
+    }))
+}
+
+fn terminal_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let k = std.text.ascii_lower_str(pair.0)
+        if k == "graviton_password" || k == "graviton_password_file" || k == "force_color" || k == "clicolor_force" || k == "term" || k == "chere_invoking" || k == "msystem" {
+            continue
         }
-    })
-    .Some(TermSlot { id: slot.id, pid, dir: slot.dir.clone() })
+        env.push("${pair.0}=${pair.1}")
+    }
+    env.push("FORCE_COLOR=1")
+    env.push("CLICOLOR_FORCE=1")
+    env.push("TERM=xterm-256color")
+    // Keeps Git Bash in the given folder instead of moving to home.
+    env.push("CHERE_INVOKING=1")
+    if on_windows() {
+        env.push("MSYSTEM=MINGW64")
+    }
+    env
 }
 
 fn kill_terminal_slot(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let slot = find_terminal(state, id) ?? return
-    if slot.pid > 0 {
-        run_capture("kill", ["-TERM", "--", "-${slot.pid}"], "", 5, [])
-    }
+    proc_kill(state, slot.pid)
     std.sync.Shared.with_mutex(state, { mut st =>
         let kept: Vec<TermSlot> = []
         for item in st.terminals {
@@ -1261,12 +1248,11 @@ fn kill_terminal_slot(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) ne
         }
         st.terminals = kept
     })
-    std.sys.Fs.remove_tree(slot.dir) ?? ()
 }
 
 fn ws_terminal_create(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let root = resolve_path(cfg.dir) ?? cfg.dir.clone()
     let slot = create_terminal_slot(state, "") ?? return error_response(500, "failed to start shell")
     json_response(201, "{\"id\":${slot.id},\"pid\":${slot.pid},\"cwd\":${json_str(root)},\"pty\":false}")
 }
@@ -1290,10 +1276,10 @@ fn ws_terminal_input(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
         return error_response(413, "input too large (64 KiB cap)")
     }
     let slot = find_terminal(state, id) ?? return error_response(404, "terminal session not found")
-    if !pid_alive(slot.pid) {
+    if !proc_alive(state, slot.pid) {
         return error_response(410, "terminal shell has exited")
     }
-    if !write_fifo("${slot.dir}/in", input) {
+    if !proc_write(state, slot.pid, input) {
         return error_response(500, "terminal input failed")
     }
     json_response(200, "{\"ok\":true,\"id\":$id}")
@@ -1303,25 +1289,36 @@ fn ws_terminal_output(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.R
     let id = parse_id_text(qparam(req, "id"))
     let since = parse_id_text(qparam(req, "since"))
     let slot = find_terminal(state, id) ?? return error_response(404, "terminal session not found")
-    let log = "${slot.dir}/log"
-    let bytes = std.sys.Fs.read(log) ?? []
-    // Cap the buffer: rotate to the last 512 KiB once past 1 MiB.
-    if bytes.len() > 1048576 && shell_quote_ok(log) {
-        // Truncate in place (same inode) so the shell's append fd stays
-        // valid; an atomic rename would strand it on a deleted file.
-        run_capture("sh", ["-c", "tail -c 524288 '$log' > '$log.tmp' && cat '$log.tmp' > '$log' && rm -f '$log.tmp'"], "", 5, [])
-        bytes = std.sys.Fs.read(log) ?? []
-        if since > bytes.len() {
-            since = 0
+    let alive = proc_alive(state, slot.pid)
+    let taken = proc_take(state, slot.pid)
+    let view = std.sync.Shared.with_mutex(state, { mut st =>
+        let result = ("", 0u64)
+        let i: u64 = 0
+        while i < st.terminals.len() {
+            if st.terminals[i].id == id {
+                st.terminals[i].text.push(taken.0)
+                st.terminals[i].text.push(taken.1)
+                // `since`/`next` count from the start of the session; only
+                // the last 512 KiB stay in memory.
+                if st.terminals[i].text.len() > 1048576 {
+                    let drop = st.terminals[i].text.floor_char_boundary(st.terminals[i].text.len() - 524288)
+                    st.terminals[i].text = st.terminals[i].text[drop..st.terminals[i].text.len()].clone()
+                    st.terminals[i].dropped += drop
+                }
+                let from = if since > st.terminals[i].dropped { since - st.terminals[i].dropped } else { 0 }
+                let len = st.terminals[i].text.len()
+                if from > len {
+                    from = len
+                }
+                from = st.terminals[i].text.floor_char_boundary(from)
+                let end = if len - from > 262144 { st.terminals[i].text.floor_char_boundary(from + 262144) } else { len }
+                result = (st.terminals[i].text[from..end].clone(), st.terminals[i].dropped + end)
+            }
+            i += 1
         }
-    }
-    if since > bytes.len() {
-        since = bytes.len()
-    }
-    let end = if bytes.len() - since > 262144 { since + 262144 } else { bytes.len() }
-    let chunk = std.text.from_utf8(bytes.slice(since, end)) ?? std.bytes.Bytes.new().into_str_lossy()
-    let alive = pid_alive(slot.pid)
-    json_response(200, "{\"id\":$id,\"output\":${json_str(chunk)},\"next\":$end,\"alive\":$alive}")
+        result
+    })
+    json_response(200, "{\"id\":$id,\"output\":${json_str(view.0)},\"next\":${view.1},\"alive\":$alive}")
 }
 
 fn ws_terminal_close(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
@@ -1390,58 +1387,73 @@ fn providers_path(cfg: Config) -> str {
 }
 
 fn load_providers(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
-    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    let active = ""
-    let names: Vec<(str, str)> = []
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.providers_loaded) })
+    if snapshot.1 {
+        return
+    }
+    let cfg = snapshot.0
+    let file = ProfileFile {}
     let configs: Vec<ProviderConfig> = []
     if !cfg.data_dir.is_empty() {
-        active = (std.sys.Fs.read_text("${cfg.data_dir}/active-profile.txt") ?? "").trim()
-        let names_value = std.json.Value.parse(std.sys.Fs.read_text("${cfg.data_dir}/profile-names.json") ?? "") ?? std.json.Value.Null
-        let ni: u64 = 0
-        while ni < names_value.len() {
-            if names_value.at_view(ni) is .Some(pair) {
-                if pair.get_view("id") is .Some(idv) {
-                    if pair.get_view("name") is .Some(namev) {
-                        names.push((idv.as_str() ?? "", namev.as_str() ?? ""))
-                    }
-                }
-            }
-            ni += 1
-        }
+        let text = std.sys.Fs.read_text("${cfg.data_dir}/account-profiles.json") ?? ""
+        file = std.json.decode<ProfileFile>(text) ?? legacy_profiles(cfg)
         configs = std.json.decode<Vec<ProviderConfig>>(std.sys.Fs.read_text(providers_path(cfg)) ?? "") ?? []
     }
-    std.sync.Shared.with_mutex(state, { mut st =>
-        if !st.providers_loaded {
-            st.provider_configs = configs.clone()
-            st.profile_names = names.clone()
-            if valid_profile_id(active) || active == "default" {
-                st.active_profile = active.clone()
-            }
-            st.providers_loaded = true
+    let profiles: Vec<ProfileRec> = [ProfileRec { id: "default", name: "Primary" }]
+    let active = "default"
+    for rec in file.profiles {
+        if rec.id == "default" {
+            profiles[0] = rec.clone()
+        } else if valid_profile_id(rec.id) {
+            profiles.push(rec.clone())
         }
+        if rec.id == file.active {
+            active = rec.id.clone()
+        }
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.provider_configs = configs.clone()
+        st.profiles = profiles.clone()
+        st.active_profile = active.clone()
+        st.providers_loaded = true
     })
 }
 
+// Earlier builds kept a names file, an active marker and one folder per
+// profile.
+fn legacy_profiles(cfg: Config) -> ProfileFile needs { std.sys.Fs } {
+    let active = (std.sys.Fs.read_text("${cfg.data_dir}/active-profile.txt") ?? "").trim()
+    let names = std.json.decode<Vec<LegacyProfileName>>(std.sys.Fs.read_text("${cfg.data_dir}/profile-names.json") ?? "") ?? []
+    let out = ProfileFile { active: if active.is_empty() { "default" } else { active } }
+    for entry in std.sys.Fs.list(profiles_base(cfg)) ?? [] {
+        if entry.kind == std.sys.FileKind.Dir && valid_profile_id(entry.name) {
+            let name = entry.name.clone()
+            for item in names {
+                if item.id == entry.name {
+                    name = item.name.clone()
+                }
+            }
+            out.profiles.push(ProfileRec { id: entry.name.clone(), name })
+        }
+    }
+    out
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LegacyProfileName {
+    id: str = ""
+    name: str = ""
+}
+
 fn save_providers(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
-    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.provider_configs.clone(), st.active_profile.clone(), st.profile_names.clone()) })
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.provider_configs.clone(), st.active_profile.clone(), st.profiles.clone()) })
     if snapshot.0.data_dir.is_empty() {
         return
     }
     std.sys.Fs.make_dir_all(snapshot.0.data_dir) ?? ()
     // Non-secret config only; API keys never reach this file.
     write_atomic_text(providers_path(snapshot.0), std.json.encode(snapshot.1))
-    write_atomic_text("${snapshot.0.data_dir}/active-profile.txt", "${snapshot.2}\n")
-    let names_json = "["
-    let first_name = true
-    for pair in snapshot.3 {
-        if !first_name {
-            names_json.push(",")
-        }
-        first_name = false
-        names_json.push("{\"id\":${json_str(pair.0)},\"name\":${json_str(pair.1)}}")
-    }
-    names_json.push("]")
-    write_atomic_text("${snapshot.0.data_dir}/profile-names.json", names_json)
+    write_atomic_text("${snapshot.0.data_dir}/account-profiles.json", std.json.encode(ProfileFile { active: snapshot.2.clone(), profiles: snapshot.3.clone() }))
 }
 
 fn provider_key(state: std.sync.Shared<std.sync.Mutex<State>>, names: Vec<str>) -> str {
@@ -1583,32 +1595,59 @@ fn ws_providers_config(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
 }
 
 // Original /api/runtime/env (Gemini key / Vertex project+location).
-fn ws_runtime_env(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+fn runtime_env_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
+    let auth = agent_auth(state)
+    "\"hasGeminiApiKey\":${!auth.api_key.is_empty()},\"authMethod\":${json_str(auth.method)},\"gcpProject\":${json_str(auth.project)},\"gcpLocation\":${json_str(auth.location)}"
+}
+
+fn ws_runtime_env(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     load_providers(state)
-    if req.method() == http.Method.Post {
-        let key = body_field(req, "geminiApiKey")
-        if !key.is_empty() {
-            set_provider_key(state, "gemini", key)
+    if req.method() != http.Method.Post {
+        return json_response(200, "{${runtime_env_json(state)}}")
+    }
+    let before = agent_auth(state)
+    let next = before.clone()
+    if body_has(req, "authMethod") {
+        next.method = body_field(req, "authMethod")
+        if !valid_auth_method(next.method) {
+            return error_response(400, "Unknown sign-in method '${next.method}'")
         }
-        let item = get_config(state, "gemini")
-        let auth = body_field(req, "authMethod")
-        if !auth.is_empty() {
-            item.auth_method = auth
+    }
+    if body_has(req, "gcpProject") {
+        next.project = body_field(req, "gcpProject").trim()
+        if !next.project.is_empty() && !valid_gcp_project(next.project) {
+            return error_response(400, "GCP project must be a project ID such as my-project-123.")
         }
-        let project = body_field(req, "gcpProject")
-        if !project.is_empty() {
-            item.project = project
+    }
+    if body_has(req, "gcpLocation") {
+        next.location = body_field(req, "gcpLocation").trim()
+        if !next.location.is_empty() && !valid_gcp_location(next.location) {
+            return error_response(400, "GCP location must look like us-central1 or global.")
         }
-        let location = body_field(req, "gcpLocation")
-        if !location.is_empty() {
-            item.location = location
+    }
+    if body_has(req, "geminiApiKey") {
+        next.api_key = body_field(req, "geminiApiKey").trim()
+        if next.api_key.is_empty() {
+            if next.method == "gemini-api-key" {
+                next.method = "oauth-personal"
+            }
+        } else if next.method != "agent-platform" {
+            next.method = "gemini-api-key"
         }
-        upsert_config(state, item)
-        save_providers(state)
     }
     let item = get_config(state, "gemini")
-    let has_key = !provider_key(state, ["gemini", "google"]).is_empty()
-    json_response(200, "{\"hasGeminiApiKey\":$has_key,\"authMethod\":${json_str(item.auth_method)},\"gcpProject\":${json_str(item.project)},\"gcpLocation\":${json_str(item.location)}}")
+    item.auth_method = next.method.clone()
+    item.project = next.project.clone()
+    item.location = next.location.clone()
+    // The key stays in memory only.
+    set_provider_key(state, "gemini", next.api_key)
+    upsert_config(state, item)
+    save_providers(state)
+    if next != before {
+        agent_restart(state)
+    }
+    probe_agy_installed(state, false)
+    json_response(200, "{${runtime_env_json(state)},\"runtime\":${runtime_json(state)}}")
 }
 
 fn openai_public_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
@@ -1764,136 +1803,6 @@ fn profile_dir(cfg: Config, id: str) -> str {
     "${profiles_base(cfg)}/$id"
 }
 
-fn profile_name(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> str {
-    std.sync.Shared.with_mutex(state, { st =>
-        let found = id.clone()
-        for pair in st.profile_names {
-            if pair.0 == id {
-                found = pair.1.clone()
-            }
-        }
-        found
-    })
-}
-
-fn profiles_array_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs } {
-    let full = profiles_json(state)
-    let value = std.json.Value.parse(full) ?? return "[]"
-    if value.get_view("profiles") is .Some(list) {
-        return list.encode()
-    }
-    "[]"
-}
-
-fn profiles_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs } {
-    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.active_profile.clone()) })
-    let cfg = snapshot.0
-    let active = snapshot.1
-    let out = "{\"activeProfileId\":${json_str(active)},\"activeProfile\":${json_str(active)},\"profiles\":["
-    out.push("{\"id\":\"default\",\"name\":${json_str(profile_name(state, "default"))},\"isPrimary\":true,\"active\":${active == "default"},\"profilePath\":${json_str(profile_dir(cfg, "default"))},\"createdAt\":0}")
-    let entries = std.sys.Fs.list(profiles_base(cfg)) ?? []
-    for entry in entries {
-        if entry.kind != std.sys.FileKind.Dir || !valid_profile_id(entry.name) {
-            continue
-        }
-        out.push(",{\"id\":${json_str(entry.name)},\"name\":${json_str(profile_name(state, entry.name))},\"isPrimary\":false,\"active\":${active == entry.name},\"profilePath\":${json_str(profile_dir(cfg, entry.name))},\"createdAt\":0}")
-    }
-    out.push("]}")
-    out
-}
-
-fn ws_profiles_list(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs } {
-    load_providers(state)
-    json_response(200, profiles_json(state))
-}
-
-fn ws_profile_switch(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> http.Response needs { std.sys.Fs } {
-    load_providers(state)
-    if id != "default" && !valid_profile_id(id) {
-        return error_response(400, "invalid profile id")
-    }
-    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    if id != "default" && !(std.sys.Fs.exists(profile_dir(cfg, id)) ?? false) {
-        return error_response(404, "profile not found")
-    }
-    std.sync.Shared.with_mutex(state, { mut st => st.active_profile = id.clone() })
-    save_providers(state)
-    json_response(200, "{\"ok\":true,\"activeProfile\":${json_str(id)},\"activeProfileId\":${json_str(id)},\"profiles\":${profiles_array_json(state)},\"runtime\":${runtime_json(state)}}")
-}
-
-fn ws_profile_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
-    load_providers(state)
-    let name = body_field(req, "name")
-    let id = slugify(name)
-    if !valid_profile_id(id) || id == "default" {
-        return error_response(400, "invalid profile name")
-    }
-    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    let dir = profile_dir(cfg, id)
-    if std.sys.Fs.exists(dir) ?? false {
-        return error_response(409, "profile already exists")
-    }
-    std.sys.Fs.make_dir_all(dir) ?? return error_response(500, "profile create failed")
-    std.sync.Shared.with_mutex(state, { mut st =>
-        st.profile_names.push((id.clone(), name.clone()))
-        if body_bool(req, "activate") {
-            st.active_profile = id.clone()
-        }
-    })
-    save_providers(state)
-    json_response(201, "{\"profile\":{\"id\":${json_str(id)},\"name\":${json_str(name)},\"isPrimary\":false,\"active\":${body_bool(req, "activate")},\"profilePath\":${json_str(dir)},\"createdAt\":0},\"activeProfileId\":${json_str(std.sync.Shared.with_mutex(state, { st => st.active_profile.clone() }))},\"profiles\":${profiles_array_json(state)},\"runtime\":${runtime_json(state)}}")
-}
-
-fn ws_profile_rename(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, id: str) -> http.Response needs { std.sys.Fs } {
-    load_providers(state)
-    if id != "default" && !valid_profile_id(id) {
-        return error_response(400, "invalid profile id")
-    }
-    let name = body_field(req, "name")
-    if name.trim().is_empty() {
-        return error_response(400, "name is required")
-    }
-    std.sync.Shared.with_mutex(state, { mut st =>
-        let kept: Vec<(str, str)> = []
-        for pair in st.profile_names {
-            if pair.0 != id {
-                kept.push(pair.clone())
-            }
-        }
-        kept.push((id.clone(), name.clone()))
-        st.profile_names = kept
-    })
-    save_providers(state)
-    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    let active = std.sync.Shared.with_mutex(state, { st => st.active_profile.clone() })
-    json_response(200, "{\"profile\":{\"id\":${json_str(id)},\"name\":${json_str(name)},\"isPrimary\":${id == "default"},\"active\":${active == id},\"profilePath\":${json_str(profile_dir(cfg, id))},\"createdAt\":0},\"activeProfileId\":${json_str(active)},\"profiles\":${profiles_array_json(state)},\"runtime\":${runtime_json(state)}}")
-}
-
-fn ws_profile_delete(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> http.Response needs { std.sys.Fs } {
-    load_providers(state)
-    if id == "default" || !valid_profile_id(id) {
-        return error_response(400, "cannot delete the default profile")
-    }
-    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.active_profile.clone()) })
-    if snapshot.1 == id {
-        return error_response(409, "cannot delete the active profile")
-    }
-    let dir = profile_dir(snapshot.0, id)
-    let base = std.sys.Fs.resolve(profiles_base(snapshot.0)) ?? return error_response(404, "profile not found")
-    let target = std.sys.Fs.resolve(dir) ?? return error_response(404, "profile not found")
-    if !target.starts_with("$base/") {
-        return error_response(400, "profile path escapes profiles directory")
-    }
-    std.sys.Fs.remove_tree(target) ?? return error_response(500, "profile delete failed")
-    json_response(200, "{\"ok\":true,\"activeProfileId\":${json_str(snapshot.1)},\"profiles\":${profiles_array_json(state)},\"runtime\":${runtime_json(state)}}")
-}
-
-fn ws_profile_logout(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> http.Response needs { std.sys.Fs } {
-    load_providers(state)
-    let active = std.sync.Shared.with_mutex(state, { st => st.active_profile.clone() })
-    json_response(200, "{\"ok\":true,\"activeProfileId\":${json_str(active)},\"profiles\":${profiles_array_json(state)},\"runtime\":${runtime_json(state)}}")
-}
-
 // --- Google sign-in (agy acp --login, original google-signin.ts flow) ---
 
 pub fn extract_google_url(text: str) -> str {
@@ -1939,7 +1848,7 @@ fn ws_google_login(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
     let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.active_profile.clone(), st.signin.clone()) })
     let cfg = snapshot.0
     if snapshot.2.phase == "starting" || snapshot.2.phase == "awaiting-code" || snapshot.2.phase == "verifying" {
-        if pid_alive(snapshot.2.pid) {
+        if proc_alive(state, snapshot.2.pid) {
             return json_response(409, signin_status_json(snapshot.2))
         }
     }
@@ -1959,39 +1868,32 @@ fn ws_google_login(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
     }
     let dir = profile_dir(cfg, profile)
     std.sys.Fs.make_dir_all("$dir/antigravity-acp") ?? ()
-    let base = if cfg.data_dir.is_empty() { ".graviton-blood/signin" } else { "${cfg.data_dir}/signin" }
-    if !shell_quote_ok(base) || !shell_quote_ok(dir) || !shell_quote_ok(cfg.agy_bin) {
-        return error_response(500, "path cannot be used for sign-in")
+    // agy acp --login with a scrubbed environment and no DISPLAY, so it
+    // prints the Google link instead of opening a browser on the server.
+    let env: Vec<str> = []
+    for item in scrubbed_env([]) {
+        let k = std.text.ascii_lower_str(item)
+        if !k.starts_with("display=") && !k.starts_with("wayland_display=") && !k.starts_with("ssh_connection=") {
+            env.push(item.clone())
+        }
     }
-    std.sys.Fs.make_dir_all(base) ?? return error_response(500, "sign-in storage unavailable")
-    let fifo = "$base/in"
-    let log = "$base/log"
-    std.sys.Fs.remove(fifo) ?? ()
-    let mk = run_capture("mkfifo", [fifo.clone()], "", 5, [])
-    if !mk.ok || mk.code != 0 {
-        return error_response(500, "mkfifo failed")
+    env.push("GEMINI_HOME=$dir")
+    env.push("AGY_ACP_FORCE_FILE_STORAGE=1")
+    env.push("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+    env.push("PYTHONUNBUFFERED=1")
+    env.push("SSH_CONNECTION=127.0.0.1 0 127.0.0.1 0")
+    let pid = proc_start(state, ProcSpec { program: cfg.agy_bin.clone(), args: ["acp", "--gemini-dir", dir.clone(), "--app-data-dir", "antigravity-acp", "--login"], cwd: cfg.dir.clone(), env })
+    if pid == 0 {
+        return error_response(500, "failed to start sign-in")
     }
-    std.sys.Fs.write(log, []) ?? ()
-    // Original flow: agy acp --gemini-dir <profile> --app-data-dir
-    // antigravity-acp --login, scrubbed env, no DISPLAY so it prints the
-    // Google link instead of opening a browser on the server.
-    let script = "setsid env -u DISPLAY -u WAYLAND_DISPLAY -u GEMINI_API_KEY -u GOOGLE_API_KEY -u GOOGLE_APPLICATION_CREDENTIALS -u GOOGLE_CLOUD_PROJECT -u GOOGLE_CLOUD_LOCATION GEMINI_HOME='$dir' AGY_ACP_FORCE_FILE_STORAGE=1 AGY_CLI_DISABLE_AUTO_UPDATE=true sh -c 'exec 3<>\"$1\"; exec \"$4\" acp --gemini-dir \"$3\" --app-data-dir antigravity-acp --login <\"$1\" >>\"$2\" 2>&1' sh '$fifo' '$log' '$dir' '${cfg.agy_bin}' >/dev/null 2>&1 & echo $!"
-    let cmd = std.sys.shell_command(script)
-    cmd.env = .Some(scrubbed_env([]))
-    cmd.timeout_ns = 5000000000
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
-    let spawned = try std.sys.spawn_io(cmd, options)
-    let child = spawned.ok() ?? return error_response(500, "failed to start sign-in")
-    let finished = try std.sys.IoChild.close(move child)
-    let out = finished.ok() ?? return error_response(500, "failed to start sign-in")
-    let pid = parse_id_text(out.stdout)
-    let slot = SigninSlot { pid, dir: base.clone(), profile: profile.clone(), phase: "starting", started_at: now_ms() }
+    let slot = SigninSlot { pid, profile: profile.clone(), phase: "starting", started_at: now_ms() }
     std.sync.Shared.with_mutex(state, { mut st => st.signin = slot.clone() })
     // Poll the log for the sign-in URL (original waits up to 90s; the HTTP
     // handler caps at ~10s and status polling continues the flow).
     let rounds: u64 = 0
     while rounds < 50 {
-        let text = std.sys.Fs.read_text(log) ?? ""
+        let alive = proc_alive(state, pid)
+        let text = proc_text(state, pid)
         let url = extract_google_url(text)
         if !url.is_empty() {
             slot.url = url
@@ -1999,7 +1901,7 @@ fn ws_google_login(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
             std.sync.Shared.with_mutex(state, { mut st => st.signin = slot.clone() })
             return json_response(200, signin_status_json(slot))
         }
-        if !pid_alive(pid) {
+        if !alive {
             slot.phase = "error"
             slot.error = "agy exited before printing a Google sign-in link"
             std.sync.Shared.with_mutex(state, { mut st => st.signin = slot.clone() })
@@ -2011,19 +1913,22 @@ fn ws_google_login(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
     json_response(200, signin_status_json(slot))
 }
 
-fn ws_google_status(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn ws_google_status(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let slot = std.sync.Shared.with_mutex(state, { st => st.signin.clone() })
+    let signed_in = false
     if slot.phase == "starting" || slot.phase == "awaiting-code" || slot.phase == "verifying" {
-        let text = std.sys.Fs.read_text("${slot.dir}/log") ?? ""
+        let alive = proc_alive(state, slot.pid)
+        let text = proc_text(state, slot.pid)
         if slot.url.is_empty() {
             slot.url = extract_google_url(text)
             if !slot.url.is_empty() && slot.phase == "starting" {
                 slot.phase = "awaiting-code"
             }
         }
-        if !pid_alive(slot.pid) {
+        if !alive {
             if slot.phase == "verifying" && !contains_ci(text, "error") && !contains_ci(text, "failed") {
                 slot.phase = "success"
+                signed_in = true
             } else if slot.phase == "verifying" {
                 slot.phase = "error"
                 slot.error = "Antigravity could not finish Google sign-in. Start sign-in again."
@@ -2034,6 +1939,17 @@ fn ws_google_status(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Respo
         }
         std.sync.Shared.with_mutex(state, { mut st => st.signin = slot.clone() })
     }
+    if signed_in {
+        proc_kill(state, slot.pid)
+        if profile_find(state, slot.profile) is .Some(rec) {
+            rec.last_signed_in = now_ms()
+            profile_put(state, rec)
+            save_providers(state)
+        }
+        if std.sync.Shared.with_mutex(state, { st => st.active_profile == slot.profile }) {
+            agent_restart(state)
+        }
+    }
     json_response(200, signin_status_json(slot))
 }
 
@@ -2043,10 +1959,10 @@ fn ws_google_submit(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Req
         return error_response(400, "code is required")
     }
     let slot = std.sync.Shared.with_mutex(state, { st => st.signin.clone() })
-    if slot.phase != "awaiting-code" || !pid_alive(slot.pid) {
+    if slot.phase != "awaiting-code" || !proc_alive(state, slot.pid) {
         return json_response(409, signin_status_json(slot))
     }
-    if !write_fifo("${slot.dir}/in", "${code.trim()}\n") {
+    if !proc_write(state, slot.pid, "${code.trim()}\n") {
         return error_response(500, "failed to submit code")
     }
     slot.phase = "verifying"
@@ -2056,9 +1972,7 @@ fn ws_google_submit(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Req
 
 fn ws_google_cancel(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Process, std.sys.Env } {
     let slot = std.sync.Shared.with_mutex(state, { st => st.signin.clone() })
-    if slot.pid > 0 && pid_alive(slot.pid) {
-        run_capture("kill", ["-TERM", "--", "-${slot.pid}"], "", 5, [])
-    }
+    proc_kill(state, slot.pid)
     slot.phase = "canceled"
     slot.pid = 0
     std.sync.Shared.with_mutex(state, { mut st => st.signin = slot.clone() })
@@ -2324,7 +2238,7 @@ fn ws_skills(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response nee
     let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.ext_disabled_skills.clone()) })
     let cfg = snapshot.0
     let disabled = snapshot.1
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = home_dir()
     let found: Vec<str> = []
     let seen: Vec<str> = []
     if !home.is_empty() {
@@ -2338,7 +2252,7 @@ fn ws_skills(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response nee
         found = step3.0
         seen = step3.1
     }
-    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let root = resolve_path(cfg.dir) ?? cfg.dir.clone()
     let step4 = scan_skills_dir("$root/.gemini/skills", "workspace", found, seen, disabled)
     found = step4.0
     let out = "["
@@ -2405,7 +2319,7 @@ fn ws_mcp(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs 
     let disabled = std.sync.Shared.with_mutex(state, { st => st.ext_disabled_mcp.clone() })
     let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.active_profile.clone()) })
     let cfg = snapshot.0
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = home_dir()
     let found: Vec<str> = []
     let seen: Vec<str> = []
     let profile = profile_dir(cfg, snapshot.1)
@@ -2420,7 +2334,7 @@ fn ws_mcp(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs 
         found = step3.0
         seen = step3.1
     }
-    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let root = resolve_path(cfg.dir) ?? cfg.dir.clone()
     let step4 = mcp_from_file("$root/.gemini/settings.json", "legacy", found, seen, disabled)
     found = step4.0
     let step5 = mcp_from_file("$root/.mcp.json", "workspace", found, seen, disabled)

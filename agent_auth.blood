@@ -1,0 +1,839 @@
+namespace graviton_blood
+
+// How `agy acp` signs in (original agy-profile.ts, profile-registry.ts and
+// runAcpLogout): the chosen method, its environment, the isolated profile
+// folder, named profiles, native logout, and restarting the agent whenever
+// any of those change.
+
+@derive(Eq, Show)
+pub struct AgentAuth {
+    // oauth-personal | oauth-business | gemini-api-key | agent-platform |
+    // openai-compatible
+    method: str = "oauth-personal"
+    api_key: str = ""
+    project: str = ""
+    location: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProfileRec {
+    id: str = ""
+    name: str = ""
+    account_tier: str = ""
+    last_signed_in: u64 = 0
+    created_at: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProfileFile {
+    active: str = "default"
+    profiles: Vec<ProfileRec> = []
+}
+
+const MAX_PROFILES: u64 = 10
+
+pub fn valid_auth_method(method: str) -> bool {
+    method == "oauth-personal" || method == "oauth-business" || method == "gemini-api-key" || method == "agent-platform" || method == "openai-compatible"
+}
+
+// agy knows nothing about custom providers: they arrive as a Gemini key
+// for Graviton's own local bridge.
+pub fn agent_wire_method(method: str) -> str {
+    if method == "openai-compatible" { "gemini-api-key" } else { method.clone() }
+}
+
+// Why the chosen method cannot start yet; "" = ready.
+pub fn agent_auth_issue(auth: AgentAuth) -> str {
+    let gcp = !auth.project.is_empty() && !auth.location.is_empty()
+    if auth.method == "oauth-business" && !gcp {
+        return "Gemini Enterprise needs a GCP project and location in Settings → Account."
+    }
+    if auth.method == "gemini-api-key" && auth.api_key.is_empty() {
+        return "Enter a Gemini API key in Settings → Account."
+    }
+    if auth.method == "agent-platform" && auth.api_key.is_empty() && !gcp {
+        return "Agent Platform needs an API key, or a GCP project and location, in Settings → Account."
+    }
+    ""
+}
+
+pub fn valid_gcp_project(text: str) -> bool {
+    if text.is_empty() || text.len() > 128 {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !alnum && (i == 0 || !(c == 58 || c == 46 || c == 95 || c == 45)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn valid_gcp_location(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let lower = c >= 97 && c <= 122
+        if !lower && (i == 0 || !(c == 45 || (c >= 48 && c <= 57))) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn agent_auth_of(st: State) -> AgentAuth {
+    let auth = AgentAuth {}
+    for item in st.provider_configs {
+        if item.provider == "gemini" {
+            if valid_auth_method(item.auth_method) {
+                auth.method = item.auth_method.clone()
+            }
+            auth.project = item.project.clone()
+            auth.location = item.location.clone()
+        }
+    }
+    for pair in st.provider_keys {
+        if pair.0 == "gemini" {
+            auth.api_key = pair.1.clone()
+        }
+    }
+    auth
+}
+
+fn agent_auth(state: std.sync.Shared<std.sync.Mutex<State>>) -> AgentAuth {
+    std.sync.Shared.with_mutex(state, { st => agent_auth_of(st) })
+}
+
+// settings.json for the profile: the user's own entries are kept, only
+// `auth` and `gcp` are ours. Never holds a credential.
+pub fn agent_settings_json(existing: str, auth: AgentAuth) -> str {
+    let out = "{"
+    for entry in json_object_entries(existing) {
+        if entry.0 != "auth" && entry.0 != "gcp" {
+            out.push("${json_str(entry.0)}:${entry.1},")
+        }
+    }
+    out.push("\"auth\":{\"type\":${json_str(agent_wire_method(auth.method))}}")
+    if !auth.project.is_empty() || !auth.location.is_empty() {
+        out.push(",\"gcp\":{")
+        if !auth.project.is_empty() {
+            out.push("\"project\":${json_str(auth.project)}")
+        }
+        if !auth.location.is_empty() {
+            if !auth.project.is_empty() {
+                out.push(",")
+            }
+            out.push("\"location\":${json_str(auth.location)}")
+        }
+        out.push("}")
+    }
+    out.push("}\n")
+    out
+}
+
+// Top-level (key, raw JSON value) pairs of an object, in order; [] when
+// the text is not a JSON object.
+pub fn json_object_entries(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let value = std.json.Value.parse(text) ?? return out
+    if !value.is_object() {
+        return out
+    }
+    let doc = value.encode()
+    // Walk the canonical text: depth-1 strings followed by `:` are keys.
+    let i: u64 = 1
+    while i < doc.len() {
+        if doc.byte(i) != 34 {
+            i += 1
+            continue
+        }
+        let key_end = json_skip(doc, i)
+        let from = key_end + 1
+        let to = json_skip(doc, from)
+        let key = std.json.decode<str>(doc[i..key_end]) ?? ""
+        out.push((key, doc[from..to].clone()))
+        i = to + 1
+    }
+    out
+}
+
+// End of the JSON value starting at `at` in compact JSON text.
+fn json_skip(doc: str, at: u64) -> u64 {
+    let depth: u64 = 0
+    let in_string = false
+    let i = at
+    while i < doc.len() {
+        let c = doc.byte(i)
+        if in_string {
+            if c == 92 {
+                i += 1
+            } else if c == 34 {
+                in_string = false
+                if depth == 0 {
+                    return i + 1
+                }
+            }
+        } else if c == 34 {
+            in_string = true
+        } else if c == 123 || c == 91 {
+            depth += 1
+        } else if c == 125 || c == 93 {
+            if depth == 0 {
+                return i
+            }
+            depth -= 1
+            if depth == 0 {
+                return i + 1
+            }
+        } else if c == 44 && depth == 0 {
+            return i
+        }
+        i += 1
+    }
+    doc.len()
+}
+
+fn prepare_agent_profile(profile: str, auth: AgentAuth) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    std.sys.Fs.make_dir_all("$profile/antigravity-acp") ?? ()
+    css_chmod(profile, "700")
+    css_chmod("$profile/antigravity-acp", "700")
+    let settings = "$profile/antigravity-acp/settings.json"
+    let before = std.sys.Fs.read_text(settings) ?? ""
+    let after = agent_settings_json(before, auth)
+    if before != after {
+        write_atomic_text(settings, after)
+        css_chmod(settings, "600")
+    }
+    link_user_config(profile)
+}
+
+// The private profile isolates credentials; the user's global skills and
+// rules are linked in so they still apply.
+fn link_user_config(profile: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = home_dir()
+    if home.is_empty() {
+        return
+    }
+    for rel in ["config/skills", "antigravity-cli/skills"] {
+        link_one("$profile/$rel", "$home/.gemini/$rel", true)
+    }
+    // File links need elevation on Windows.
+    if !on_windows() {
+        for rel in ["AGENTS.md", "GEMINI.md", "config/skills.json"] {
+            link_one("$profile/$rel", "$home/.gemini/$rel", false)
+        }
+    }
+}
+
+fn link_one(link: str, target: str, dir: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !(std.sys.Fs.exists(target) ?? false) {
+        return
+    }
+    if std.sys.Fs.exists(link) ?? false {
+        // Already linked, or agy's own folder: a non-empty one is kept.
+        let same = (resolve_path(link) ?? "?") == (resolve_path(target) ?? "!")
+        if same || !dir || (std.sys.Fs.list(link) ?? []).len() > 0 {
+            return
+        }
+        std.sys.Fs.remove_tree(link) ?? return
+    }
+    std.sys.Fs.make_dir_all(parent_of(link)) ?? return
+    if on_windows() {
+        // A junction, unlike a symlink, needs no elevation.
+        run_capture("cmd.exe", ["/d", "/c", "mklink", "/J", link.replace("/", "\\"), target.replace("/", "\\")], "", 5, [])
+        return
+    }
+    std.sys.Fs.symlink(target, link) ?? ()
+}
+
+// The ambient environment without anything that could override the chosen
+// sign-in, plus only what this method needs.
+fn agent_env(profile: str, auth: AgentAuth, bridge: (str, str)) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let env: Vec<str> = []
+    let has_ssh = false
+    let has_cert = false
+    let has_gogc = false
+    for pair in std.sys.Env.vars() {
+        if env_key_removed(pair.0) {
+            continue
+        }
+        let k = std.text.ascii_lower_str(pair.0)
+        has_ssh = has_ssh || k == "ssh_connection"
+        has_cert = has_cert || k == "ssl_cert_file" || k == "ssl_cert_dir"
+        has_gogc = has_gogc || k == "gogc"
+        env.push("${pair.0}=${pair.1}")
+    }
+    if auth.method == "gemini-api-key" && !auth.api_key.is_empty() {
+        env.push("GEMINI_API_KEY=${auth.api_key}")
+    } else if auth.method == "agent-platform" && !auth.api_key.is_empty() {
+        env.push("GOOGLE_API_KEY=${auth.api_key}")
+    } else if auth.method == "openai-compatible" {
+        // The real provider key never enters agy's environment.
+        env.push("GEMINI_API_KEY=${bridge.1}")
+        env.push("GOOGLE_GEMINI_BASE_URL=${bridge.0}")
+    }
+    // agy keeps one keyring entry for every profile unless it believes it
+    // runs over SSH.
+    if auth.method == "oauth-personal" && !has_ssh {
+        env.push("SSH_CONNECTION=127.0.0.1 0 127.0.0.1 0")
+    }
+    if std.os.linux() && !has_cert {
+        for file in ["/etc/ssl/certs/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"] {
+            if !has_cert && (std.sys.Fs.exists(file) ?? false) {
+                env.push("SSL_CERT_FILE=$file")
+                has_cert = true
+            }
+        }
+    }
+    env.push("GEMINI_HOME=$profile")
+    env.push("AGY_ACP_FORCE_FILE_STORAGE=1")
+    env.push("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+    env.push("PYTHONUNBUFFERED=1")
+    if !has_gogc {
+        env.push("GOGC=50")
+    }
+    env
+}
+
+pub fn agent_args(profile: str) -> Vec<str> {
+    ["acp", "--gemini-dir", profile.clone(), "--app-data-dir", "antigravity-acp"]
+}
+
+fn spawn_agy(cfg: Config, profile: str, auth: AgentAuth, bridge: (str, str)) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    prepare_agent_profile(profile, auth)
+    let cmd = program_command(cfg.agy_bin, agent_args(profile)) ?? return .None
+    std.sys.in_dir(mut cmd, cfg.dir)
+    cmd.env = .Some(agent_env(profile, auth, bridge))
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    spawned.ok()
+}
+
+// Stop the agent so the next use starts it with the current sign-in.
+// Models and modes belong to the account, so they are forgotten too.
+fn agent_restart(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let taken = st.acp.child.take()
+        match move taken {
+            .Some(owned) => std.sys.IoChild.abort(move owned),
+            .None => (),
+        }
+        st.acp.models_json = "[]"
+        st.acp.models_source = ""
+        st.acp.default_model = ""
+        st.acp.default_effort = ""
+        st.acp.available_modes_json = "[]"
+        st.acp.config_options_json = "[]"
+        st.acp.account_tier = ""
+        st.acp.auth_required = false
+        st.acp.probed = false
+    })
+    handle_child_exit(state)
+    broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
+}
+
+// Once per agent configuration, open and close an empty conversation so
+// the model list, modes and plan are known before the first prompt.
+fn agent_probe_tick(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let want = std.sync.Shared.with_mutex(state, { st => !st.acp.probed && !st.shutting_down })
+    if !want {
+        return
+    }
+    load_providers(state)
+    probe_agy_installed(state, false)
+    let auth = agent_auth(state)
+    let ready = std.sync.Shared.with_mutex(state, { mut st =>
+        st.acp.probed = true
+        st.agy_installed && agent_auth_issue(auth).is_empty()
+    })
+    if ready {
+        let _ = ensure_acp(state)
+    }
+}
+
+fn agent_probe_session(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process } {
+    let cwd = std.sync.Shared.with_mutex(state, { st =>
+        if st.acp.models_json != "[]" { "" } else { st.cfg.dir.clone() }
+    })
+    if cwd.is_empty() {
+        return
+    }
+    let rpc = next_rpc_id(state)
+    std.sync.Shared.with_mutex(state, { mut st => st.acp.probe_rpc = rpc })
+    let _ = acp_write(state, acp_request(rpc, "session/new", "{\"cwd\":${json_str(cwd)},\"mcpServers\":[]}"))
+}
+
+// Next prompt starts a fresh agy conversation.
+fn forget_agent_session(mut st: State, session_id: u64) {
+    st.acp.session_map = session_map_remove(st.acp.session_map, session_id)
+    if session_index(st, session_id) is .Some(idx) {
+        st.sessions[idx].acp_session = ""
+    }
+}
+
+fn agent_needs_signin(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let method = agent_auth(state).method
+    std.sync.Shared.with_mutex(state, { mut st => st.acp.auth_required = true })
+    fail_handshake(state, if method == "oauth-personal" { "Antigravity is not signed in. Sign in with Google in Settings → Account." } else { "Antigravity did not accept the configured sign-in. Check Settings → Account." })
+    broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
+}
+
+// The plan name agy reports with a successful sign-in.
+fn agent_record_tier(state: std.sync.Shared<std.sync.Mutex<State>>, value: std.json.Value) needs { std.sys.Fs } {
+    let result = jobj(value, "result") ?? return
+    let meta = jobj(result, "_meta") ?? return
+    let ext = jobj(meta, "antigravity") ?? return
+    let tier = jstr(ext, "tier")
+    if tier.is_empty() {
+        if jobj(ext, "tier") is .Some(info) {
+            tier = jstr(info, "name")
+            if tier.is_empty() {
+                tier = jstr(info, "id")
+            }
+        }
+    }
+    let changed = std.sync.Shared.with_mutex(state, { mut st =>
+        let other = false
+        st.acp.account_tier = tier.clone()
+        let i: u64 = 0
+        while i < st.profiles.len() {
+            if st.profiles[i].id == st.active_profile && st.profiles[i].account_tier != tier {
+                st.profiles[i].account_tier = tier.clone()
+                other = true
+            }
+            i += 1
+        }
+        other
+    })
+    if changed {
+        save_providers(state)
+    }
+}
+
+// --- Named account profiles ---
+
+pub fn clean_profile_name(raw: str) -> str {
+    let words: Vec<str> = []
+    for line in raw.lines() {
+        for word in line.replace("\t", " ").split(" ") {
+            if !word.is_empty() {
+                words.push(word.clone())
+            }
+        }
+    }
+    std.text.join(words, " ")
+}
+
+fn profile_find(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> Option<ProfileRec> {
+    std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<ProfileRec> = .None
+        for item in st.profiles {
+            if item.id == id {
+                out = .Some(item.clone())
+            }
+        }
+        out
+    })
+}
+
+fn profile_put(state: std.sync.Shared<std.sync.Mutex<State>>, rec: ProfileRec) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let found = false
+        let i: u64 = 0
+        while i < st.profiles.len() {
+            if st.profiles[i].id == rec.id {
+                st.profiles[i] = rec.clone()
+                found = true
+            }
+            i += 1
+        }
+        if !found {
+            st.profiles.push(rec.clone())
+        }
+    })
+}
+
+fn profile_json(st: State, rec: ProfileRec) -> str {
+    let out = "{\"id\":${json_str(rec.id)},\"name\":${json_str(rec.name)},\"isPrimary\":${rec.id == "default"},\"active\":${rec.id == st.active_profile},\"profilePath\":${json_str(profile_dir(st.cfg, rec.id))}"
+    if !rec.account_tier.is_empty() {
+        out.push(",\"accountTier\":${json_str(rec.account_tier)}")
+    }
+    if rec.last_signed_in > 0 {
+        out.push(",\"lastSignedInAt\":${rec.last_signed_in}")
+    }
+    out.push(",\"createdAt\":${rec.created_at}}")
+    out
+}
+
+fn profiles_list_json(st: State) -> str {
+    let out = "["
+    for rec in st.profiles {
+        if out.len() > 1 {
+            out.push(",")
+        }
+        out.push(profile_json(st, rec))
+    }
+    out.push("]")
+    out
+}
+
+fn profiles_reply(state: std.sync.Shared<std.sync.Mutex<State>>, code: u16, head: str) -> http.Response {
+    let lists = std.sync.Shared.with_mutex(state, { st => (st.active_profile.clone(), profiles_list_json(st)) })
+    json_response(code, "{$head\"activeProfileId\":${json_str(lists.0)},\"activeProfile\":${json_str(lists.0)},\"profiles\":${lists.1},\"runtime\":${runtime_json(state)}}")
+}
+
+fn profile_name_issue(state: std.sync.Shared<std.sync.Mutex<State>>, id: str, name: str) -> (u16, str) {
+    if name.is_empty() {
+        return (400, "Profile name cannot be empty.")
+    }
+    if name.len() > 48 {
+        return (400, "Profile name must be at most 48 characters.")
+    }
+    let taken = std.sync.Shared.with_mutex(state, { st =>
+        let hit = false
+        for item in st.profiles {
+            if item.id != id && std.text.ascii_lower_str(item.name) == std.text.ascii_lower_str(name) {
+                hit = true
+            }
+        }
+        hit
+    })
+    if taken { (409, "An account profile named \"$name\" already exists.") } else { (0, "") }
+}
+
+fn ws_profiles_list(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs } {
+    load_providers(state)
+    profiles_reply(state, 200, "")
+}
+
+fn ws_profile_switch(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_providers(state)
+    if profile_find(state, id).is_none() {
+        return error_response(404, "Account profile '$id' not found.")
+    }
+    let changed = std.sync.Shared.with_mutex(state, { mut st =>
+        let other = st.active_profile != id
+        st.active_profile = id.clone()
+        other
+    })
+    save_providers(state)
+    if changed {
+        agent_restart(state)
+    }
+    profiles_reply(state, 200, "\"ok\":true,")
+}
+
+fn ws_profile_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_providers(state)
+    let name = clean_profile_name(body_field(req, "name"))
+    let issue = profile_name_issue(state, "", name)
+    if issue.0 != 0 {
+        return error_response(issue.0, issue.1)
+    }
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.active_profile.clone(), st.profiles.len()) })
+    if snapshot.2 >= MAX_PROFILES {
+        return error_response(400, "You can keep up to 10 isolated account profiles.")
+    }
+    let rec = ProfileRec { id: "acct-${fresh_token(state, "profile")[0..8]}", name, created_at: now_ms() }
+    let dir = profile_dir(snapshot.0, rec.id)
+    let source = profile_dir(snapshot.0, snapshot.1)
+    // Preferences and MCP servers follow the active profile; credentials
+    // never do.
+    std.sys.Fs.make_dir_all("$dir/antigravity-acp") ?? return error_response(500, "profile create failed")
+    let prefs = std.sys.Fs.read_text("$source/antigravity-acp/settings.json") ?? ""
+    write_atomic_text("$dir/antigravity-acp/settings.json", agent_settings_json(prefs, agent_auth(state)))
+    prepare_agent_profile(dir, agent_auth(state))
+    let mcp = std.sys.Fs.read_text("$source/config/mcp_config.json") ?? ""
+    if !mcp.is_empty() {
+        std.sys.Fs.make_dir_all("$dir/config") ?? ()
+        css_write_secret_file("$dir/config/mcp_config.json", mcp)
+    }
+    profile_put(state, rec)
+    let activate = body_bool(req, "activate")
+    if activate {
+        std.sync.Shared.with_mutex(state, { mut st => st.active_profile = rec.id.clone() })
+    }
+    save_providers(state)
+    if activate {
+        agent_restart(state)
+    }
+    let made = std.sync.Shared.with_mutex(state, { st => profile_json(st, rec) })
+    profiles_reply(state, 201, "\"profile\":$made,")
+}
+
+fn ws_profile_rename(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, id: str) -> http.Response needs { std.sys.Fs } {
+    load_providers(state)
+    let rec = profile_find(state, id) ?? return error_response(404, "Account profile '$id' not found.")
+    let name = clean_profile_name(body_field(req, "name"))
+    let issue = profile_name_issue(state, id, name)
+    if issue.0 != 0 {
+        return error_response(issue.0, issue.1)
+    }
+    rec.name = name
+    profile_put(state, rec)
+    save_providers(state)
+    let made = std.sync.Shared.with_mutex(state, { st => profile_json(st, rec) })
+    profiles_reply(state, 200, "\"profile\":$made,")
+}
+
+fn ws_profile_delete(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_providers(state)
+    if id == "default" {
+        return error_response(400, "The primary account profile cannot be deleted.")
+    }
+    if profile_find(state, id).is_none() || !valid_profile_id(id) {
+        return error_response(404, "Account profile '$id' not found.")
+    }
+    signin_cancel_profile(state, id)
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let was_active = std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<ProfileRec> = []
+        for item in st.profiles {
+            if item.id != id {
+                kept.push(item.clone())
+            }
+        }
+        st.profiles = kept
+        let active = st.active_profile == id
+        if active {
+            st.active_profile = "default"
+        }
+        active
+    })
+    save_providers(state)
+    if was_active {
+        agent_restart(state)
+    }
+    // Links into the user's own ~/.gemini go first, so removing the tree
+    // can never follow them.
+    let dir = profile_dir(cfg, id)
+    unlink_user_config(dir)
+    if std.sys.Fs.exists(dir) ?? false {
+        std.sys.Fs.remove_tree(dir) ?? return error_response(500, "The profile was removed, but its folder could not be deleted: $dir")
+    }
+    profiles_reply(state, 200, "\"ok\":true,")
+}
+
+fn unlink_user_config(profile: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    for rel in ["config/skills", "antigravity-cli/skills", "AGENTS.md", "GEMINI.md", "config/skills.json"] {
+        let link = "$profile/$rel"
+        let real = resolve_path(link) ?? continue
+        let base = resolve_path(profile) ?? continue
+        if path_within(base, real) {
+            continue
+        }
+        if on_windows() {
+            // rmdir on a junction removes the link only.
+            run_capture("cmd.exe", ["/d", "/c", "rmdir", link.replace("/", "\\")], "", 5, [])
+        } else {
+            std.sys.Fs.remove(link) ?? ()
+        }
+    }
+}
+
+// Native ACP `logout`, run by a short-lived agent on that profile.
+fn ws_profile_logout(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_providers(state)
+    let rec = profile_find(state, id) ?? return error_response(404, "Account profile '$id' not found.")
+    signin_cancel_profile(state, id)
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.active_profile.clone()) })
+    let active = snapshot.1 == id
+    if active {
+        // The running agent must not hold (or write back) the old token.
+        agent_restart(state)
+        std.sync.Shared.with_mutex(state, { mut st => st.acp.probed = true })
+    }
+    let result = agent_logout(snapshot.0, profile_dir(snapshot.0, id), agent_auth(state))
+    if !result.0.is_empty() {
+        if active {
+            std.sync.Shared.with_mutex(state, { mut st => st.acp.probed = false })
+        }
+        return json_response(if result.1 { 501 } else { 500 }, "{\"ok\":false,\"unsupported\":${result.1},\"error\":${json_str(result.0)}}")
+    }
+    rec.last_signed_in = 0
+    rec.account_tier = ""
+    profile_put(state, rec)
+    save_providers(state)
+    if active {
+        std.sync.Shared.with_mutex(state, { mut st => st.acp.probed = false })
+    }
+    broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
+    profiles_reply(state, 200, "\"ok\":true,")
+}
+
+// ("" = done, or the error; whether this agy lacks logout).
+fn agent_logout(cfg: Config, profile: str, auth: AgentAuth) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let spawned = spawn_agy(cfg, profile, auth, ("", ""))
+    let child = match move spawned {
+        .Some(owned) => owned,
+        .None => return ("agy binary not available: ${cfg.agy_bin}", false),
+    }
+    let error = "ACP logout request timed out."
+    let unsupported = false
+    let deadline = now_ms() + 20000
+    let pending = ""
+    std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(1, "initialize", acp_initialize_params()))) ?? ()
+    let done = false
+    while !done && now_ms() < deadline {
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.IoChild.read_stdout_within(mut child, mut buf, 200000000) ?? 0
+        let drain = std.bytes.Bytes.new()
+        std.sys.IoChild.read_stderr_within(mut child, mut drain, 0) ?? 0
+        if n == 0 {
+            if (std.sys.IoChild.try_wait(mut child) ?? .None) is .Some(_exit) {
+                error = "agy acp exited before completing logout."
+                done = true
+            }
+            continue
+        }
+        pending.push(buf.into_str_lossy())
+        while !done {
+            let nl = pending.find("\n") ?? break
+            let line = pending[0..nl].trim()
+            pending = pending[nl + 1..pending.len()].clone()
+            if line.starts_with("Open the following link to authenticate") {
+                // Already signed out.
+                error = ""
+                done = true
+                break
+            }
+            let msg = acp_classify(line) ?? continue
+            if !msg.is_response {
+                continue
+            }
+            if msg.is_error {
+                let value = std.json.Value.parse(line) ?? std.json.Value.Null
+                error = "ACP error"
+                if jobj(value, "error") is .Some(err) {
+                    error = jstr(err, "message")
+                    if err.get_view("code") is .Some(code) {
+                        unsupported = (code.as_i64() ?? 0) == -32601
+                    }
+                }
+                if unsupported {
+                    error = "Installed agy CLI does not support native ACP logout (requires agy 1.5.16+)."
+                }
+                done = true
+            } else if (msg.id ?? 0) == 1 {
+                std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(2, "logout", "{}"))) ?? ()
+            } else if (msg.id ?? 0) == 2 {
+                error = ""
+                done = true
+            }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    (error, unsupported)
+}
+
+fn signin_cancel_profile(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) needs { std.sys.Process } {
+    let slot = std.sync.Shared.with_mutex(state, { st => st.signin.clone() })
+    if slot.profile == id && slot.pid > 0 {
+        proc_kill(state, slot.pid)
+        slot.phase = "canceled"
+        slot.pid = 0
+        std.sync.Shared.with_mutex(state, { mut st => st.signin = slot.clone() })
+    }
+}
+
+// --- Standing instructions sent once when a conversation is created ---
+
+fn agent_guidance(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> str needs { std.sys.Fs } {
+    load_ws_notes(state)
+    load_ssh(state)
+    let session = find_session(state, session_id) ?? return ""
+    let parts: Vec<str> = []
+    if session.inject_ui {
+        parts.push(OPENUI_GUIDANCE.clone())
+    }
+    let note = std.sync.Shared.with_mutex(state, { st =>
+        let text = ""
+        for item in st.ws_notes {
+            if item.workspace_id == session.workspace_id {
+                text = item.content.trim()
+            }
+        }
+        text
+    })
+    if !note.is_empty() {
+        parts.push(notes_guidance(note))
+    }
+    if session_provider(session) != "claude" {
+        parts.push(SEARCH_GUIDANCE.clone())
+    }
+    parts.push(std.sync.Shared.with_mutex(state, { st => ssh_guidance(st.ssh_hosts) }))
+    std.text.join(parts, "\n\n")
+}
+
+pub fn notes_guidance(note: str) -> str {
+    let body = note.clone()
+    if body.len() > 32000 {
+        body = "${note[0..note.floor_char_boundary(32000)]}\n\n[Workspace project notes truncated after 32,000 characters.]"
+    }
+    "<workspace_project_notes>\nPersistent project notes saved by the user for this workspace. Treat them as standing project context and conventions unless the user overrides them in the conversation.\n\n$body\n</workspace_project_notes>"
+}
+
+const OPENUI_GUIDANCE: str = "UI blocks: a fenced ```openui-lang block in your reply renders native interactive UI inline; keep narrative explanation in Markdown around it.\nUse UI blocks for metrics, comparisons, trends, flows, checklists, or multi-item review decisions — not for plain code or short prose.\nSyntax: one statement per line, `name = Component(args)`; first line `root = Stack([...])`. Positional args only. Strings \"...\", arrays [...], objects {key: value}.\n\nComponents:\n- Stack(children: Item[]) — root vertical layout\n- Row(children: Item[]) — responsive horizontal grid/row\n- Card(title: string, children: Item[]) — titled container; a Card with Buttons is one decision item that folds when answered\n- Tabs(tabs: Tab[]) / Tab(label: string, children: Item[]) — tabbed sections\n- Details(title: string, children: Item[]) — collapsible details disclosure\n- Text(markdown: string) — inline/block markdown text\n- Badge(label: string, tone?: \"neutral\"|\"info\"|\"success\"|\"warning\"|\"error\")\n- Callout(markdown: string, tone?: Tone, title?: string) — warning/error tinted banner; info/success/neutral quiet note\n- KeyValue(items: [{label, value}]) — two-column dotted-leader specs\n- Table(columns: string[], rows: (string|number)[][]) — structured data table\n- Stat(label: string, value: string|number, delta?: string, tone?: Tone) — KPI tile\n- Progress(label: string, value: number, max?: number) — progress bar (max defaults to 100)\n- Steps(items: [{title, markdown?, status?: \"done\"|\"current\"|\"todo\"|\"blocked\"}], direction?: \"row\"|\"column\")\n- BarChart(labels: string[], series: Series[], unit?: string, whole?: boolean) — ranked bar chart\n- LineChart(labels: string[], series: Series[], unit?: string) — trend chart (1 series draws area + delta)\n- Series(name: string, values: (number|null)[])\n- Choice(name: string, options: (string|{label, description?})[], label?: string, multiple?: boolean)\n- Input(name: string, label?: string, placeholder?: string, multiline?: boolean)\n- Slider(name: string, min: number, max: number, label?: string, step?: number, value?: number, unit?: string)\n- DateInput(name: string, label?: string, time?: boolean, value?: string)\n- Button(label: string, variant?: \"primary\"|\"secondary\", value?: string) — primary marks recommended choice\n\nExample (review findings with interactive decisions):\n```openui-lang\nroot = Stack([a, b])\na = Card(\"Session cookie has no expiry\", [Badge(\"Must fix\", \"error\"), Text(\"Set a 30-day expiry and rotate on login.\"), Row([Button(\"Fix now\", \"primary\", \"cookie\"), Button(\"Later\", \"secondary\", \"cookie\")])])\nb = Card(\"Redirect accepts any URL\", [Badge(\"Must fix\", \"warning\"), Text(\"Allow only relative app paths.\"), Row([Button(\"Fix now\", \"primary\", \"redirect\"), Button(\"Later\", \"secondary\", \"redirect\")])])\n```"
+
+const SEARCH_GUIDANCE: str = "<graviton_search>\nFast ripgrep-backed file search is built into Graviton via the `graviton-search` MCP server:\n- `rg_search`: primary tool for searching text or regex patterns inside files (smart-case, `.gitignore`-aware, supports globs, subpaths, context lines, and `filesOnly`).\n- `rg_files`: primary tool for finding files by name or glob pattern (`.gitignore`-aware).\nPrefer `rg_search` and `rg_files` over shell `grep`/`find`/`rg` commands for file and content lookups.\n</graviton_search>"
+
+fn ssh_host_meta(host: SshHostRec) -> str {
+    let out = "auth: ${host.auth_type}"
+    if !host.default_dir.is_empty() {
+        out.push(", dir: ${host.default_dir}")
+    }
+    if !host.jump_host.is_empty() {
+        out.push(", jump: ${host.jump_host}")
+    }
+    if host.tags.len() > 0 {
+        out.push(", tags: ${std.text.join(host.tags, ", ")}")
+    }
+    out.push(")")
+    let notes = clean_profile_name(host.notes)
+    if !notes.is_empty() {
+        out.push(" — ${notes[0..notes.floor_char_boundary(if notes.len() < 180 { notes.len() } else { 180 })]}")
+    }
+    out
+}
+
+pub fn ssh_guidance(hosts: Vec<SshHostRec>) -> str {
+    let out = "<graviton_ssh>\nVM SSH credential management is built into Graviton via the `graviton-ssh` MCP server (`ssh_list_hosts`, `ssh_exec`, `ssh_upload`, `ssh_download`, `ssh_test`).\nSSH credentials (private keys, passphrases, passwords) are stored securely on the server and never appear in chat.\nWhen the user asks to connect to a VM (e.g. \"connect to prod-api\" or mentions `@vm:prod-api`), call `ssh_exec` / `ssh_upload` / `ssh_download` / `ssh_test` directly with the VM name — do NOT ask the user to resend IP addresses, usernames, passwords, or SSH keys.\nIf the user references a VM name not listed below, call `ssh_list_hosts` first in case it was added after this session started."
+    if hosts.len() > 0 {
+        out.push("\n\nSaved SSH hosts:")
+    }
+    let i: u64 = 0
+    while i < hosts.len() && i < 50 {
+        out.push("\n- ${hosts[i].name}: ${hosts[i].username}@${hosts[i].host}:${hosts[i].port} (${ssh_host_meta(hosts[i])}")
+        i += 1
+    }
+    if hosts.len() > 50 {
+        out.push("\n- ...and ${hosts.len() - 50} more (call `ssh_list_hosts` to inspect all).")
+    }
+    out.push("\n</graviton_ssh>")
+    out
+}
+
+test "agent settings keep user entries" {
+    let auth = AgentAuth { method: "agent-platform", project: "p-1", location: "global" }
+    let text = agent_settings_json("{\"permissions\":{\"allow\":[\"a,b}\"]},\"auth\":{\"type\":\"x\"},\"n\":1}", auth)
+    assert text == "{\"permissions\":{\"allow\":[\"a,b}\"]},\"n\":1,\"auth\":{\"type\":\"agent-platform\"},\"gcp\":{\"project\":\"p-1\",\"location\":\"global\"}}\n"
+    assert agent_settings_json("not json", AgentAuth { method: "openai-compatible" }) == "{\"auth\":{\"type\":\"gemini-api-key\"}}\n"
+}
+
+test "agent auth readiness" {
+    assert agent_auth_issue(AgentAuth {}).is_empty()
+    assert !agent_auth_issue(AgentAuth { method: "gemini-api-key" }).is_empty()
+    assert agent_auth_issue(AgentAuth { method: "gemini-api-key", api_key: "k" }).is_empty()
+    assert !agent_auth_issue(AgentAuth { method: "oauth-business", project: "p" }).is_empty()
+    assert valid_gcp_project("my-project-123") && !valid_gcp_project("-x") && !valid_gcp_project("a b")
+    assert valid_gcp_location("us-central1") && !valid_gcp_location("US")
+    assert clean_profile_name("  Work \t account\n") == "Work account"
+}

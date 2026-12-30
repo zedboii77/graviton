@@ -1227,7 +1227,75 @@ fn storage_json(cfg: Config) -> str needs { std.sys.Process, std.sys.Env } {
     ",\"storage\":{\"path\":${json_str(fields[5])},\"usedBytes\":$used,\"totalBytes\":$total,\"availableBytes\":$available,\"usagePercent\":$percent}"
 }
 
+// Windows has no /proc: one hidden PowerShell child prints a sample every
+// 5 s while someone is looking, so no request waits for a slow query.
+fn windows_sampler(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config) needs { std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let pid = std.sync.Shared.with_mutex(state, { st => st.sampler_pid })
+    if proc_alive(state, pid) {
+        let text = "${std.sync.Shared.with_mutex(state, { st => st.sampler_tail.clone() })}${proc_take_out(state, pid)}"
+        let lines = text.split("\n")
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.sampler_used_ms = now_ms()
+            st.sampler_tail = lines[lines.len() - 1].clone()
+            if lines.len() >= 2 {
+                st.sampler_line = lines[lines.len() - 2].trim()
+            }
+        })
+        return
+    }
+    proc_kill(state, pid)
+    let drive = if cfg.dir.len() >= 2 && cfg.dir.byte(1) == 58 { cfg.dir[0..2].clone() } else { "C:" }
+    let d = "$"
+    let script = "while(${d}true){${d}o=Get-CimInstance Win32_OperatingSystem;${d}c=(Get-CimInstance Win32_Processor|Measure-Object LoadPercentage -Average).Average;${d}v=Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='$drive'\";[Console]::Out.WriteLine(('{0} {1} {2:0} {3} {4}' -f ${d}o.TotalVisibleMemorySize,${d}o.FreePhysicalMemory,${d}c,${d}v.Size,${d}v.FreeSpace));Start-Sleep 5}"
+    let made = proc_start(state, ProcSpec { program: "powershell.exe", args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], env: scrubbed_env([]), close_stdin: true })
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.sampler_pid = made
+        st.sampler_tail = ""
+        st.sampler_used_ms = now_ms()
+    })
+}
+
+fn windows_sampler_idle(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Clock, std.sys.Process } {
+    let info = std.sync.Shared.with_mutex(state, { st => (st.sampler_pid, st.sampler_used_ms) })
+    if info.0 != 0 && now_ms() > info.1 + 60000 {
+        proc_kill(state, info.0)
+        std.sync.Shared.with_mutex(state, { mut st => st.sampler_pid = 0 })
+    }
+}
+
+pub fn windows_resources_json(line: str, drive: str, cores: u64, now: u64) -> str {
+    let n: Vec<u64> = []
+    for part in line.split(" ") {
+        n.push(parse_u64_or(part, 0))
+    }
+    while n.len() < 5 {
+        n.push(0)
+    }
+    let total = n[0] * 1024
+    let free = n[1] * 1024
+    let used = if total > free { total - free } else { 0 }
+    let percent = if total > 0 { (used * 100) / total } else { 0 }
+    let storage = ""
+    if n[3] > 0 {
+        let disk_used = if n[3] > n[4] { n[3] - n[4] } else { 0 }
+        storage = ",\"storage\":{\"path\":${json_str(drive)},\"usedBytes\":$disk_used,\"totalBytes\":${n[3]},\"availableBytes\":${n[4]},\"usagePercent\":${(disk_used * 100) / n[3]}}"
+    }
+    "{\"cpu\":{\"usagePercent\":${n[2]},\"cores\":$cores},\"memory\":{\"usedBytes\":$used,\"totalBytes\":$total,\"availableBytes\":$free,\"usagePercent\":$percent}$storage,\"sampledAt\":$now}"
+}
+
+test "windows resources line" {
+    let text = windows_resources_json("1000 250 7 4000 1000", "C:", 8, 5)
+    assert text.contains("\"usagePercent\":7,\"cores\":8") && text.contains("\"usedBytes\":768000,\"totalBytes\":1024000") && text.contains("\"usagePercent\":75},\"sampledAt\":5")
+}
+
 fn resources_snapshot(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if on_windows() {
+        let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+        windows_sampler(state, cfg)
+        let line = std.sync.Shared.with_mutex(state, { st => st.sampler_line.clone() })
+        let drive = if cfg.dir.len() >= 2 && cfg.dir.byte(1) == 58 { cfg.dir[0..2].clone() } else { "C:" }
+        return windows_resources_json(line, drive, parse_u64_or(std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "", 1), now_ms())
+    }
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let meminfo = std.sys.Fs.read_text("/proc/meminfo") ?? ""
     let total_mem = parse_kb(meminfo, "MemTotal:")
@@ -1275,6 +1343,7 @@ fn resources_tick(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys
         }
         (attached, st.resources_last_ms)
     })
+    windows_sampler_idle(state)
     if !snapshot.0 {
         return
     }

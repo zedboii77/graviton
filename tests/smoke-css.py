@@ -16,7 +16,9 @@ import urllib.request
 import urllib.error
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TMP = os.path.expanduser("~/workspace/.tmp-css/smoke")
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base  # noqa: E402
+TMP = tmp_base("css-smoke")
 PORT = 3466
 BASE = f"http://127.0.0.1:{PORT}"
 PW = "smoke-password"
@@ -83,13 +85,13 @@ def main():
         "HOME": TMP + "/home",
         "GRAVITON_PASSWORD": PW,
         "GRAVITON_SSH_CONFIG": TMP + "/home/.ssh/config",
-        "TMPDIR": os.path.expanduser("~/workspace/.tmp-css"),
+        "TMPDIR": tmp_base("css"),
     })
     proc = subprocess.Popen(
-        [os.path.join(ROOT, "graviton-blood"), "--port", str(PORT),
+        [SERVER, "--port", str(PORT),
          "--dir", ROOT, "--data-dir", TMP + "/data",
-         "--claude-bin", os.path.join(ROOT, "tests/mock-claude.sh"),
-         "--agy-bin", os.path.join(ROOT, "tests/mock-agy.sh")],
+         "--claude-bin", MOCK_CLAUDE,
+         "--agy-bin", MOCK_AGY],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         ok = wait_for(lambda: req("GET", "/api/health", auth=False)[0] == 200, 20)
@@ -110,6 +112,7 @@ def main():
         names = [a["envNames"] for a in st["accounts"] if a["id"] == aid][0]
         check("env set names only", code == 200 and names == ["ANTHROPIC_API_KEY"])
         check("env reserved rejected", req("POST", f"/api/claude/accounts/{aid}/env", {"name": "CLAUDE_CONFIG_DIR", "value": "/x"})[0] == 400)
+        req("POST", "/api/claude", {"enabled": True})
         code, st = req("POST", f"/api/claude/accounts/{aid}/activate", {})
         check("activate + api-key signedIn", code == 200 and st["activeAccountId"] == aid and st["signedIn"] is True and st["ready"] is True, str(st)[:300])
         code, st = req("PATCH", f"/api/claude/accounts/{aid}", {"name": "Work 2"})
@@ -132,6 +135,8 @@ def main():
         check("signout", code == 200 and st["signedIn"] is False, str(st)[:200])
 
         # --- Claude chat turn ---
+        code, st = req("POST", "/api/claude", {"enabled": True})
+        check("claude enabled on request", code == 200 and st["enabled"] is True, str(st)[:200])
         code, sess = req("POST", "/api/sessions", {"title": "claude chat", "model": "claude:sonnet", "provider": "claude"})
         sid = sess["id"]
         code, sess = req("POST", f"/api/sessions/{sid}/prompt", {"prompt": "say hello"})
@@ -176,7 +181,7 @@ def main():
         code, result = req("GET", f"/api/secrets/requests/{rid}")
         sfile = result.get("result", {}).get("file", "")
         check("secret result file only", code == 200 and result["status"] == "saved" and sfile and TOKEN not in json.dumps(result), str(result)[:200])
-        check("secret file 0600 + content", bool(sfile) and stat.S_IMODE(os.stat(sfile).st_mode) == 0o600
+        check("secret file 0600 + content", bool(sfile) and private_file(sfile)
               and open(sfile).read() == TOKEN)
         check("secret result one-shot", req("GET", f"/api/secrets/requests/{rid}")[0] == 404)
 
@@ -211,7 +216,7 @@ def main():
         # --- persistence modes + non-leak ---
         for name in ["provider-credentials.json"]:
             path = os.path.join(TMP, "data", name)
-            check(f"{name} 0600", os.path.exists(path) and stat.S_IMODE(os.stat(path).st_mode) == 0o600)
+            check(f"{name} 0600", os.path.exists(path) and private_file(path))
         joined = "\n".join(bodies)
         check("no secret in any response", SECRET not in joined and SSH_PW not in joined and TOKEN not in joined)
         check("account env unset", req("POST", f"/api/claude/accounts/{aid}/env", {"name": "ANTHROPIC_API_KEY", "value": None})[0] == 200)
@@ -231,10 +236,10 @@ def main():
         check("no secret in server log", SECRET not in log and SSH_PW not in log and TOKEN not in log)
     # Missing-binary honesty: install 501 (no ~330MB download), sign-in 502.
     proc2 = subprocess.Popen(
-        [os.path.join(ROOT, "graviton-blood"), "--port", str(PORT),
+        [SERVER, "--port", str(PORT),
          "--dir", ROOT, "--data-dir", TMP + "/data",
          "--claude-bin", "/nonexistent/claude",
-         "--agy-bin", os.path.join(ROOT, "tests/mock-agy.sh")],
+         "--agy-bin", MOCK_AGY],
         cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         wait_for(lambda: req("GET", "/api/health", auth=False)[0] == 200, 20)

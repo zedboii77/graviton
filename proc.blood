@@ -1,0 +1,488 @@
+namespace graviton_blood
+
+// Platform layer. Every long-lived child other than the ACP one (terminal
+// commands, Google/Claude sign-in, Claude turns) is a ProcSlot: a child on
+// ordinary pipes, owned by State and pumped without blocking from the
+// reactor tick. No FIFOs, setsid, log files or `kill`, so the same code runs
+// on Windows, Linux and macOS.
+
+pub struct ProcSlot {
+    id: u64 = 0
+    child: Option<std.sys.IoChild> = .None
+    out: Vec<u8> = []
+    err: Vec<u8> = []
+    exited: bool = false
+    code: i64 = -1
+}
+
+@derive(Eq, Show)
+pub struct ProcSpec {
+    program: str
+    args: Vec<str> = []
+    cwd: str = ""
+    env: Vec<str> = []
+    // Written right after the start; close_stdin then sends EOF.
+    input: str = ""
+    close_stdin: bool = false
+}
+
+// Output nobody reads is capped so a runaway child cannot exhaust memory.
+const PROC_MAX_BUFFER: u64 = 8388608
+
+pub fn on_windows() -> bool {
+    std.os.target_os() == 2u8
+}
+
+pub fn platform_name() -> str {
+    if on_windows() {
+        return "win32"
+    }
+    if std.os.linux() {
+        return "linux"
+    }
+    "darwin"
+}
+
+// Windows spells one path many ways. Internally every path uses `/`, which
+// Windows programs accept, so prefix checks work the same everywhere.
+pub fn slash_path(path: str) -> str {
+    if !on_windows() {
+        return path.clone()
+    }
+    windows_slash_path(path)
+}
+
+pub fn windows_slash_path(path: str) -> str {
+    let out = path.replace("\\", "/")
+    if out.starts_with("//?/UNC/") {
+        out = "//${out[8..out.len()]}"
+    } else if out.starts_with("//?/") {
+        out = out[4..out.len()].clone()
+    }
+    if out.len() >= 2 && out.byte(1) == 58 && out.byte(0) >= 97 && out.byte(0) <= 122 {
+        let letter = out[0..1].clone()
+        let drive = std.text.ascii_upper_str(letter)
+        let rest = out[1..out.len()].clone()
+        out = "$drive$rest"
+    }
+    out
+}
+
+pub fn windows_absolute(path: str) -> bool {
+    if path.starts_with("/") || path.starts_with("\\") {
+        return true
+    }
+    path.len() >= 3 && path.byte(1) == 58 && (path.byte(2) == 47 || path.byte(2) == 92)
+}
+
+pub fn is_absolute(path: str) -> bool {
+    if on_windows() {
+        return windows_absolute(path)
+    }
+    path.starts_with("/")
+}
+
+fn resolve_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    slash_path(std.sys.Fs.resolve(path)?)
+}
+
+// Is `target` the folder `root` or inside it? Both must be resolved.
+pub fn path_within(root: str, target: str) -> bool {
+    if on_windows() {
+        let r = std.text.ascii_lower_str(root)
+        let t = std.text.ascii_lower_str(target)
+        return t == r || t.starts_with(if r.ends_with("/") { r.clone() } else { "$r/" })
+    }
+    target == root || target.starts_with(if root.ends_with("/") { root.clone() } else { "$root/" })
+}
+
+fn home_dir() -> str needs { std.sys.Env } {
+    if on_windows() {
+        let profile = std.sys.Env.var("USERPROFILE") ?? ""
+        if !profile.is_empty() {
+            return slash_path(profile)
+        }
+    }
+    std.sys.Env.var("HOME") ?? ""
+}
+
+// Tokens derive from 32 bytes the OS gave at startup, a counter and a
+// purpose, hashed; none of them reveals the seed or another token.
+fn fresh_token(state: std.sync.Shared<std.sync.Mutex<State>>, purpose: str) -> str {
+    let parts = std.sync.Shared.with_mutex(state, { mut st =>
+        st.next_token += 1
+        (st.cfg.entropy.clone(), st.next_token)
+    })
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str("${parts.0}|$purpose|${parts.1}")))
+}
+
+// Git Bash when installed, so commands read the same as on Linux.
+fn windows_bash() -> str needs { std.sys.Env, std.sys.Fs } {
+    let bases: Vec<str> = [std.sys.Env.var("ProgramFiles") ?? "", std.sys.Env.var("ProgramFiles(x86)") ?? ""]
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if !local.is_empty() {
+        bases.push("$local/Programs")
+    }
+    for base in bases {
+        if base.is_empty() {
+            continue
+        }
+        // Not Git/bin/bash.exe: that is a launcher.
+        let file = "${slash_path(base)}/Git/usr/bin/bash.exe"
+        if std.sys.Fs.exists(file) ?? false {
+            return file
+        }
+    }
+    ""
+}
+
+pub fn is_batch_file(program: str) -> bool {
+    let low = std.text.ascii_lower_str(program)
+    low.ends_with(".cmd") || low.ends_with(".bat")
+}
+
+// Command line for cmd.exe, or .None when an argument could break out of
+// its quotes. Inside double quotes only `"` and `%` stay special.
+pub fn batch_script(program: str, args: Vec<str>) -> Option<str> {
+    let out = ""
+    let parts: Vec<str> = [program.replace("/", "\\")]
+    for arg in args {
+        parts.push(arg.clone())
+    }
+    for part in parts {
+        if part.contains("\"") || part.contains("%") || part.contains("\n") || part.contains("\r") {
+            return .None
+        }
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        // A trailing backslash would escape the closing quote.
+        out.push("\"$part${if part.ends_with("\\") { "\\" } else { "" }}\"")
+    }
+    .Some(out)
+}
+
+// Every child is built here. npm installs tools as `.cmd` files, which
+// Windows can only run through cmd.exe.
+fn program_command(program: str, args: Vec<str>) -> Option<std.sys.Command> needs { std.sys.Env } {
+    if on_windows() && is_batch_file(program) {
+        let script = batch_script(program, args) ?? return .None
+        return .Some(std.sys.shell_command(script))
+    }
+    let cmd = std.sys.command(program)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    .Some(cmd)
+}
+
+test "batch quoting" {
+    assert (batch_script("C:/a b/x.cmd", ["--v", "a&b"]) ?? "?") == "\"C:\\a b\\x.cmd\" \"--v\" \"a&b\""
+    assert batch_script("x.cmd", ["a\"b"]).is_none() && batch_script("x.cmd", ["%PATH%"]).is_none()
+    assert is_batch_file("X.CMD") && !is_batch_file("x.exe")
+}
+
+fn proc_start(state: std.sync.Shared<std.sync.Mutex<State>>, spec: ProcSpec) -> u64 needs { std.sys.Process, std.sys.Env } {
+    let cmd = program_command(spec.program, spec.args) ?? return 0
+    if !spec.cwd.is_empty() {
+        std.sys.in_dir(mut cmd, spec.cwd)
+    }
+    cmd.env = .Some(spec.env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let child = spawned.ok() ?? return 0
+    if !spec.input.is_empty() {
+        std.sys.IoChild.write_all(mut child, std.bytes.of_str(spec.input)) ?? ()
+    }
+    if spec.close_stdin {
+        std.sys.IoChild.close_stdin(mut child)
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.next_proc += 1
+        let id = st.next_proc
+        st.procs.push(ProcSlot { id, child: .Some(move child) })
+        id
+    })
+}
+
+fn proc_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.procs.len() {
+            let taken = st.procs[i].child.take()
+            match move taken {
+                .Some(owned) => {
+                    let rounds: u64 = 0
+                    let quiet = false
+                    while rounds < 16 && !quiet {
+                        rounds += 1
+                        let out = std.bytes.Bytes.new()
+                        let err = std.bytes.Bytes.new()
+                        let n = std.sys.IoChild.read_stdout_within(mut owned, mut out, 0) ?? 0
+                        let m = std.sys.IoChild.read_stderr_within(mut owned, mut err, 0) ?? 0
+                        for b in out.view_of() {
+                            if st.procs[i].out.len() < PROC_MAX_BUFFER {
+                                st.procs[i].out.push(b)
+                            }
+                        }
+                        for b in err.view_of() {
+                            if st.procs[i].err.len() < PROC_MAX_BUFFER {
+                                st.procs[i].err.push(b)
+                            }
+                        }
+                        quiet = n == 0 && m == 0
+                    }
+                    let ended: Option<i64> = .None
+                    if quiet {
+                        if (std.sys.IoChild.try_wait(mut owned) ?? .None) is .Some(exit) {
+                            ended = .Some(exit_code(exit))
+                        }
+                    }
+                    if ended is .Some(code) {
+                        // Output written between the last read and the exit.
+                        let more = true
+                        while more {
+                            let out = std.bytes.Bytes.new()
+                            let err = std.bytes.Bytes.new()
+                            let n = std.sys.IoChild.read_stdout_within(mut owned, mut out, 0) ?? 0
+                            let m = std.sys.IoChild.read_stderr_within(mut owned, mut err, 0) ?? 0
+                            for b in out.view_of() { st.procs[i].out.push(b) }
+                            for b in err.view_of() { st.procs[i].err.push(b) }
+                            more = n > 0 || m > 0
+                        }
+                        st.procs[i].exited = true
+                        st.procs[i].code = code
+                        std.sys.IoChild.abort(move owned)
+                    } else {
+                        let previous = std.mem.replace(mut st.procs[i].child, .Some(move owned))
+                        match move previous {
+                            .Some(old) => std.sys.IoChild.abort(move old),
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+            i += 1
+        }
+    })
+}
+
+pub fn exit_code(exit: std.sys.Exit) -> i64 {
+    match exit {
+        std.sys.Exit.Code { code: c } => c.to_i64(),
+        std.sys.Exit.Signal { number: n } => 128 + n.to_i64(),
+        std.sys.Exit.Unknown => -1,
+    }
+}
+
+fn proc_alive(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> bool needs { std.sys.Process } {
+    if id == 0 {
+        return false
+    }
+    proc_pump(state)
+    std.sync.Shared.with_mutex(state, { st =>
+        let alive = false
+        for slot in st.procs {
+            if slot.id == id && slot.child.is_some() {
+                alive = true
+            }
+        }
+        alive
+    })
+}
+
+fn proc_code(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> i64 {
+    std.sync.Shared.with_mutex(state, { st =>
+        let code: i64 = -1
+        for slot in st.procs {
+            if slot.id == id {
+                code = slot.code
+            }
+        }
+        code
+    })
+}
+
+fn proc_write(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, text: str) -> bool needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let ok = false
+        let i: u64 = 0
+        while i < st.procs.len() {
+            if st.procs[i].id == id {
+                let taken = st.procs[i].child.take()
+                match move taken {
+                    .Some(owned) => {
+                        ok = true
+                        std.sys.IoChild.write_all(mut owned, std.bytes.of_str(text)) ?? {
+                            ok = false
+                        }
+                        let previous = std.mem.replace(mut st.procs[i].child, .Some(move owned))
+                        match move previous {
+                            .Some(old) => std.sys.IoChild.abort(move old),
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            i += 1
+        }
+        ok
+    })
+}
+
+// Everything printed so far (stdout then stderr), without consuming it.
+fn proc_text(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> str {
+    std.sync.Shared.with_mutex(state, { st =>
+        let text = ""
+        for slot in st.procs {
+            if slot.id == id {
+                text = "${bytes_text(slot.out)}${bytes_text(slot.err)}"
+            }
+        }
+        text
+    })
+}
+
+// Take what stdout/stderr hold, keeping back a split UTF-8 character
+// while the child still runs.
+fn proc_take(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> (str, str) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let result = ("", "")
+        let i: u64 = 0
+        while i < st.procs.len() {
+            if st.procs[i].id == id {
+                let ended = st.procs[i].exited
+                let out_end = if ended { st.procs[i].out.len() } else { utf8_complete_len(st.procs[i].out) }
+                let err_end = if ended { st.procs[i].err.len() } else { utf8_complete_len(st.procs[i].err) }
+                result = (bytes_text(st.procs[i].out.slice(0, out_end)), bytes_text(st.procs[i].err.slice(0, err_end)))
+                st.procs[i].out = st.procs[i].out.slice(out_end, st.procs[i].out.len())
+                st.procs[i].err = st.procs[i].err.slice(err_end, st.procs[i].err.len())
+            }
+            i += 1
+        }
+        result
+    })
+}
+
+// Like proc_take for stdout only; stderr stays for the final error text.
+fn proc_take_out(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> str {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let result = ""
+        let i: u64 = 0
+        while i < st.procs.len() {
+            if st.procs[i].id == id {
+                let end = if st.procs[i].exited { st.procs[i].out.len() } else { utf8_complete_len(st.procs[i].out) }
+                result = bytes_text(st.procs[i].out.slice(0, end))
+                st.procs[i].out = st.procs[i].out.slice(end, st.procs[i].out.len())
+            }
+            i += 1
+        }
+        result
+    })
+}
+
+// End the child with everything it started, and free the slot.
+fn proc_kill(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) needs { std.sys.Process } {
+    if id == 0 {
+        return
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<ProcSlot> = []
+        let slots = std.mem.replace(mut st.procs, [])
+        for slot in move slots {
+            if slot.id == id {
+                match move slot.child {
+                    .Some(owned) => std.sys.IoChild.abort(move owned),
+                    .None => (),
+                }
+            } else {
+                kept.push(move slot)
+            }
+        }
+        proc_abort_all(std.mem.replace(mut st.procs, move kept))
+    })
+}
+
+// Windows tells a program its own path only through native calls, which
+// this package does not use. A short-lived child can see its parent's.
+fn self_path_tick(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env } {
+    if !on_windows() {
+        return
+    }
+    let info = std.sync.Shared.with_mutex(state, { st => (st.self_path_pid, st.self_path_done) })
+    if info.1 {
+        return
+    }
+    if info.0 == 0 {
+        let d = "$"
+        let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;${d}p=(Get-CimInstance Win32_Process -Filter ('ProcessId='+${d}PID)).ParentProcessId;[Console]::Out.Write((Get-Process -Id ${d}p).Path)"
+        let pid = proc_start(state, ProcSpec { program: "powershell.exe", args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], env: scrubbed_env([]), close_stdin: true })
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.self_path_pid = pid
+            st.self_path_done = pid == 0
+        })
+        return
+    }
+    if proc_alive(state, info.0) {
+        return
+    }
+    let path = slash_path(proc_take(state, info.0).0.trim())
+    proc_kill(state, info.0)
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.self_path_done = true
+        st.cfg.self_path = path.clone()
+    })
+}
+
+fn proc_abort_all(move slots: Vec<ProcSlot>) needs { std.sys.Process } {
+    for slot in move slots {
+        match move slot.child {
+            .Some(owned) => std.sys.IoChild.abort(move owned),
+            .None => (),
+        }
+    }
+}
+
+pub fn bytes_text(bytes: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(bytes)
+    buf.into_str_lossy()
+}
+
+// Length of the longest prefix not ending inside a UTF-8 character.
+pub fn utf8_complete_len(bytes: Vec<u8>) -> u64 {
+    let len = bytes.len()
+    let back: u64 = 1
+    while back <= 3 && back <= len {
+        let b = bytes[len - back]
+        if b >= 192 {
+            let need: u64 = if b >= 240 { 4 } else if b >= 224 { 3 } else { 2 }
+            return if need > back { len - back } else { len }
+        }
+        if b < 128 {
+            return len
+        }
+        back += 1
+    }
+    len
+}
+
+test "utf8 split" {
+    assert utf8_complete_len([]) == 0
+    assert utf8_complete_len([97, 98]) == 2
+    assert utf8_complete_len([97, 226, 130]) == 1
+    assert utf8_complete_len([97, 226, 130, 172]) == 4
+    assert utf8_complete_len([240, 159, 152]) == 0
+    assert utf8_complete_len([195]) == 0
+}
+
+test "windows paths" {
+    assert windows_slash_path("\\\\?\\C:\\Users\\a") == "C:/Users/a"
+    assert windows_slash_path("c:\\x") == "C:/x"
+    assert windows_slash_path("\\\\?\\UNC\\srv\\share") == "//srv/share"
+    assert windows_absolute("C:/x") && windows_absolute("C:\\x") && !windows_absolute("x/y") && !windows_absolute("C:x")
+    assert path_within("/a/b", "/a/b/c") && path_within("/a/b", "/a/b")
+    assert !path_within("/a/b", "/a/bc")
+}

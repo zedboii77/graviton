@@ -37,21 +37,7 @@ fn mcp_token(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.s
     if !existing.is_empty() {
         return existing
     }
-    // Real entropy from /dev/urandom via od; splitmix fallback.
-    let made = ""
-    let run = run_capture("od", ["-An", "-tx1", "-N32", "/dev/urandom"], "", 5, [])
-    if run.ok && run.code == 0 {
-        for part in run.stdout.split(" ") {
-            let clean = part.trim()
-            if clean.len() == 2 {
-                made.push(clean)
-            }
-        }
-    }
-    if made.len() < 64 {
-        let seed = std.rand.splitmix_mix(now_ms() ^ 0x6d6370746f6b656e)
-        made = "${hex_u64(std.rand.splitmix_mix(seed))}${hex_u64(std.rand.splitmix_mix(seed + 1))}${hex_u64(std.rand.splitmix_mix(seed + 2))}${hex_u64(std.rand.splitmix_mix(seed + 3))}"
-    }
+    let made = fresh_token(state, "mcp")
     std.sync.Shared.with_mutex(state, { mut st => {
         if st.mcp_token.is_empty() {
             st.mcp_token = made.clone()
@@ -104,7 +90,7 @@ fn mcp_specs_json(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64
         if snapshot.1 {
             out.push("{\"type\":\"http\",\"name\":${json_str(server)},\"url\":${json_str(mcp_url(snapshot.0, server, session_id))},\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer $token\"}]}")
         } else {
-            let exe = self_exe_path()
+            let exe = std.sync.Shared.with_mutex(state, { st => st.cfg.self_path.clone() })
             let url = mcp_url(snapshot.0, server, session_id)
             out.push("{\"name\":${json_str(server)},\"command\":${json_str(exe)},\"args\":[\"mcp-shim\",${json_str(server)}],\"env\":[{\"name\":\"GRAVITON_MCP_URL\",\"value\":${json_str(url)}},{\"name\":\"GRAVITON_MCP_TOKEN\",\"value\":${json_str(token)}},{\"name\":\"GRAVITON_MCP_SESSION\",\"value\":\"$session_id\"}]}")
         }
@@ -222,21 +208,22 @@ fn arg_str_list(args: std.json.Value, key: str) -> Vec<str> {
 // Resolve a search/transfer path inside the session cwd (symlinks
 // resolved, escapes rejected). Empty path = cwd itself.
 fn mcp_contained(cwd: str, path: str) -> Option<str> needs { std.sys.Fs } {
-    let root = std.sys.Fs.resolve(cwd) ?? return .None
+    let root = resolve_path(cwd) ?? return .None
     if path.is_empty() || path == "." {
         return .Some(root)
     }
-    let joined = if path.starts_with("/") { path.clone() } else { "$root/$path" }
-    let target = std.sys.Fs.resolve(joined) ?? return .None
-    if target == root || target.starts_with("$root/") {
+    let joined = if is_absolute(path) { slash_path(path) } else { "$root/$path" }
+    let target = resolve_path(joined) ?? return .None
+    if path_within(root, target) {
         return .Some(target)
     }
     .None
 }
 
 fn mcp_rel(root: str, path: str) -> str {
-    if path.starts_with("$root/") {
-        return path[root.len() + 1..path.len()].clone()
+    if path.len() > root.len() + 1 && path_within(root, slash_path(path)) {
+        let rel = path[root.len() + 1..path.len()].clone()
+        return slash_path(rel)
     }
     path.clone()
 }
@@ -260,8 +247,8 @@ fn mcp_cap_lines(text: str, max_results: u64, root: str) -> str {
     cap_text(out.trim(), 32000)
 }
 
-fn mcp_search_tool(cwd: str, name: str, args: std.json.Value) -> (str, bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let root = std.sys.Fs.resolve(cwd) ?? cwd.clone()
+fn mcp_search_tool(own: str, cwd: str, name: str, args: std.json.Value) -> (str, bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let root = resolve_path(cwd) ?? cwd.clone()
     let target = mcp_contained(cwd, arg_str(args, "path")) ?? return ("path escapes the session workspace or does not exist", true)
     let max_results = arg_u64(args, "maxResults")
     if max_results == 0 || max_results > 500 {
@@ -283,9 +270,9 @@ fn mcp_search_tool(cwd: str, name: str, args: std.json.Value) -> (str, bool) nee
             argv.push(glob.clone())
         }
         argv.push(target.clone())
-        let run = run_capture("rg", argv, root, 20, [])
+        let run = run_capture(search_program(own), argv, root, 20, [])
         if !run.ok {
-            return ("ripgrep (rg) is not available on this server", true)
+            return ("no search tool (bgrep or rg) is available on this server", true)
         }
         let query = arg_str(args, "query")
         let out = ""
@@ -351,9 +338,9 @@ fn mcp_search_tool(cwd: str, name: str, args: std.json.Value) -> (str, bool) nee
     argv.push("--")
     argv.push(pattern)
     argv.push(target.clone())
-    let run = run_capture("rg", argv, root, 20, [])
+    let run = run_capture(search_program(own), argv, root, 20, [])
     if !run.ok {
-        return ("ripgrep (rg) is not available on this server", true)
+        return ("no search tool (bgrep or rg) is available on this server", true)
     }
     if run.code != 0 && run.stdout.trim().is_empty() {
         let detail = run.stderr.trim()
@@ -756,7 +743,7 @@ fn handle_mcp(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, 
         return reply(200, mcp_text_result(rpc_id_json, "This tool is not available to subagent workers.", true))
     }
     if server == "graviton-search" {
-        let result = mcp_search_tool(cwd, tool, args)
+        let result = mcp_search_tool(std.sync.Shared.with_mutex(state, { st => st.cfg.self_path.clone() }), cwd, tool, args)
         return reply(200, mcp_text_result(rpc_id_json, result.0, result.1))
     }
     if server == "graviton-ssh" {

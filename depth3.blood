@@ -20,7 +20,7 @@ pub fn path_under(path: str, root: str) -> bool {
     if base.ends_with("/") && base.len() > 1 {
         base = base[0..base.len() - 1].clone()
     }
-    path == base || path.starts_with("$base/")
+    path_within(base, path)
 }
 
 pub fn estimate_tokens(text: str) -> u64 {
@@ -168,7 +168,7 @@ fn create_worker_worktree(state: std.sync.Shared<std.sync.Mutex<State>>, parent:
     let top = top_run.stdout.trim()
     let root = worktree_root(cfg, parent_cwd)
     std.sys.Fs.make_dir_all(root) ?? ()
-    let resolved_root = std.sys.Fs.resolve(root) ?? root.clone()
+    let resolved_root = resolve_path(root) ?? root.clone()
     let slug = slugify(name)
     let leaf = "${parent.id}-$worker_id"
     if !slug.is_empty() {
@@ -187,7 +187,7 @@ fn create_worker_worktree(state: std.sync.Shared<std.sync.Mutex<State>>, parent:
         return ("", "", "", "git worktree add failed: ${cap_text(add.stderr.trim(), 300)}")
     }
     // Preserve the parent's subdirectory offset inside the repo.
-    let resolved_parent = std.sys.Fs.resolve(parent_cwd) ?? parent_cwd.clone()
+    let resolved_parent = resolve_path(parent_cwd) ?? parent_cwd.clone()
     let child_cwd = path.clone()
     if resolved_parent.starts_with("$top/") {
         child_cwd = "$path${resolved_parent[top.len()..resolved_parent.len()]}"
@@ -203,7 +203,7 @@ fn remove_worker_worktree(state: std.sync.Shared<std.sync.Mutex<State>>, worker:
     }
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let root = worktree_root(cfg, worker.base_cwd)
-    let resolved_root = std.sys.Fs.resolve(root) ?? root.clone()
+    let resolved_root = resolve_path(root) ?? root.clone()
     if !path_under(worker.worktree_path, resolved_root) && !path_under(worker.worktree_path, root) {
         return "refusing to remove worktree outside the data directory: ${worker.worktree_path}"
     }
@@ -463,7 +463,7 @@ fn compaction_fallback_finish(state: std.sync.Shared<std.sync.Mutex<State>>, fin
     if next_strategy == "session_handoff" {
         let summary = build_handoff_summary(session, "session_handoff")
         std.sync.Shared.with_mutex(state, { mut st =>
-            st.acp.session_map = session_map_remove(st.acp.session_map, item.session_id)
+            forget_agent_session(mut st, item.session_id)
             let i: u64 = 0
             while i < st.acp.pending.len() {
                 if st.acp.pending[i].turn_id == item.turn_id {
@@ -499,7 +499,7 @@ fn compaction_fallback_finish(state: std.sync.Shared<std.sync.Mutex<State>>, fin
     // Bridge-trimmed: fresh ACP session seeded with trimmed history.
     let prompt = bridge_trimmed_prompt(session, "")
     std.sync.Shared.with_mutex(state, { mut st =>
-        st.acp.session_map = session_map_remove(st.acp.session_map, item.session_id)
+        forget_agent_session(mut st, item.session_id)
         let i: u64 = 0
         while i < st.acp.pending.len() {
             if st.acp.pending[i].turn_id == item.turn_id {
@@ -701,7 +701,7 @@ fn arm_provider_handoff(state: std.sync.Shared<std.sync.Mutex<State>>, session_i
     }
     let summary = build_handoff_summary(session, "provider_switch")
     std.sync.Shared.with_mutex(state, { mut st =>
-        st.acp.session_map = session_map_remove(st.acp.session_map, session_id)
+        forget_agent_session(mut st, session_id)
         if session_index(st, session_id) is .Some(idx) {
             st.sessions[idx].handoff_seed = summary.clone()
             st.sessions[idx].handoff_provider = to_provider.clone()
@@ -823,7 +823,7 @@ fn handle_ext_skill_install(state: std.sync.Shared<std.sync.Mutex<State>>, req: 
     if slug.is_empty() {
         return reply_error(400, "name is required")
     }
-    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let root = resolve_path(cfg.dir) ?? cfg.dir.clone()
     let dir = "$root/.gemini/skills/$slug"
     let file = "$dir/SKILL.md"
     let overwrite = body_field_bool(req, "overwrite") ?? false
@@ -858,7 +858,7 @@ fn handle_ext_mcp_install(state: std.sync.Shared<std.sync.Mutex<State>>, req: ht
     if !url.is_empty() && !valid_base_url(url) {
         return reply_error(400, "invalid MCP url")
     }
-    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let root = resolve_path(cfg.dir) ?? cfg.dir.clone()
     let file = "$root/.mcp.json"
     let existing = std.json.Value.parse(std.sys.Fs.read_text(file) ?? "") ?? std.json.Value.Null
     let servers_json = "{}"
@@ -915,7 +915,7 @@ fn handle_ext_mcp_install(state: std.sync.Shared<std.sync.Mutex<State>>, req: ht
 fn handle_ext_mcp_delete(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let name = req.param(0) ?? ""
-    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let root = resolve_path(cfg.dir) ?? cfg.dir.clone()
     let file = "$root/.mcp.json"
     let existing = std.json.Value.parse(std.sys.Fs.read_text(file) ?? "") ?? return reply_error(404, "MCP server not found: $name")
     let table = jobj(existing, "mcpServers") ?? return reply_error(404, "MCP server not found: $name")
@@ -947,23 +947,11 @@ fn handle_ext_mcp_delete(state: std.sync.Shared<std.sync.Mutex<State>>, req: htt
 // Existence via PATH only (agy is never executed for probing).
 fn handle_cli_tools(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Outcome needs { std.sys.Fs, std.sys.Env } {
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    let path_var = std.sys.Env.var("PATH") ?? ""
-    let tools: Vec<(str, str)> = [("agy", cfg.agy_bin.clone()), ("claude", cfg.claude_bin.clone()), ("git", "git"), ("ripgrep", "rg"), ("node", "node")]
+    let tools: Vec<(str, str)> = [("agy", cfg.agy_bin.clone()), ("claude", cfg.claude_bin.clone()), ("git", "git"), ("bgrep", "rg"), ("node", "node")]
     let out = "{\"tools\":["
     let first = true
     for tool in tools {
-        let found_path = ""
-        if tool.1.contains("/") {
-            if std.sys.Fs.exists(tool.1) ?? false {
-                found_path = tool.1.clone()
-            }
-        } else {
-            for dir in path_var.split(":") {
-                if found_path.is_empty() && !dir.is_empty() && (std.sys.Fs.exists("$dir/${tool.1}") ?? false) {
-                    found_path = "$dir/${tool.1}"
-                }
-            }
-        }
+        let found_path = if tool.1 == "rg" { search_program(cfg.self_path) } else { find_program(tool.1) }
         if !first {
             out.push(",")
         }
@@ -986,18 +974,6 @@ pub fn mcp_shim_url(server: str, session: str, explicit: str, port: str) -> str 
     }
     let scope = if session.is_empty() { "s-0" } else if session.starts_with("s-") { session.clone() } else { "s-$session" }
     "http://127.0.0.1:$port/mcp/$server/$scope"
-}
-
-fn self_exe_path() -> str needs { std.sys.Fs, std.sys.Env } {
-    let resolved = std.sys.Fs.resolve("/proc/self/exe") ?? ""
-    if !resolved.is_empty() && resolved.contains("/") {
-        return resolved
-    }
-    let arg0 = std.sys.Env.arg(0) ?? ""
-    if arg0.contains("/") {
-        return std.sys.Fs.resolve(arg0) ?? arg0.clone()
-    }
-    "graviton-blood"
 }
 
 pub fn run_mcp_shim(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {

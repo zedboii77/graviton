@@ -22,6 +22,10 @@ pub struct Config {
     password_file: str = ""
     help: bool = false
     version: bool = false
+    // 32 random bytes (hex) from the OS, set once in main; seeds tokens.
+    entropy: str = ""
+    // This running program ("" if the system will not say).
+    self_path: str = ""
 }
 
 @derive(std.Show)

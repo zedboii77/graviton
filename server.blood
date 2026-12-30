@@ -127,6 +127,8 @@ pub struct Session {
     workspace_id: str = "default"
     provider: str = ""
     claude_session_id: str = ""
+    // agy conversation, reopened after a restart.
+    acp_session: str = ""
     pinned: bool = false
     archived: bool = false
     num_turns: u64 = 0
@@ -285,6 +287,8 @@ pub struct AcpState {
     detail: str = "agy acp not started yet"
     agent_version: str = ""
     buffer: str = ""
+    // Tail of a UTF-8 character still arriving.
+    split: Vec<u8> = []
     next_rpc: u64 = 10
     spawn_count: u64 = 0
     init_rpc: u64 = 0
@@ -309,6 +313,18 @@ pub struct AcpState {
     mcp_http: bool = false
     // stdio MCP is the ACP baseline; only an explicit false disables it.
     mcp_stdio: bool = true
+    // The active profile has no usable sign-in.
+    auth_required: bool = false
+    account_tier: str = ""
+    // The empty conversation that discovers models was asked for.
+    probed: bool = false
+    probe_rpc: u64 = 0
+    // Agent accepts a system-prompt extension on session/new.
+    prompt_append: bool = false
+    // session/resume | session/load | "" (cannot reopen conversations)
+    reopen: str = ""
+    // rpc id -> Graviton session id for an in-flight reopen.
+    reopen_rpc: Vec<(u64, u64)> = []
 }
 
 pub struct State {
@@ -323,13 +339,13 @@ pub struct State {
     provider_configs: Vec<ProviderConfig> = []
     providers_loaded: bool = false
     active_profile: str = "default"
-    profile_names: Vec<(str, str)> = []
+    profiles: Vec<ProfileRec> = [ProfileRec { id: "default", name: "Primary" }]
     terminals: Vec<TermSlot> = []
     next_terminal: u64 = 1
     uploads: Vec<UploadSlot> = []
     next_upload: u64 = 1
     signin: SigninSlot = SigninSlot {}
-    claude_enabled: bool = true
+    claude_enabled: bool = false
     claude_models: Vec<str> = []
     // Wave-2 B (css.blood): Claude accounts/sign-in/chat, SSH hosts, secrets.
     claude_accounts: Vec<ClaudeAccount> = []
@@ -364,6 +380,15 @@ pub struct State {
     next_elic: u64 = 1
     next_turn: u64 = 1
     shutting_down: bool = false
+    procs: Vec<ProcSlot> = []
+    self_path_pid: u64 = 0
+    self_path_done: bool = false
+    sampler_pid: u64 = 0
+    sampler_tail: str = ""
+    sampler_line: str = ""
+    sampler_used_ms: u64 = 0
+    next_proc: u64 = 0
+    next_token: u64 = 0
     // Integration: kept-UI boot state (workspaces, per-workspace notes,
     // settings blobs, runtime probe cache, WS terminal bindings).
     workspaces: Vec<WorkspaceRec> = []
@@ -510,13 +535,9 @@ fn hex_u64(value: u64) -> str {
 // Resolve root and target through symlinks and require target under root.
 fn resolve_under(cfg: Config, rel: str) -> Option<str> needs { std.sys.Fs } {
     let joined = join_workspace(cfg.dir, rel) ?? return .None
-    let root = std.sys.Fs.resolve(cfg.dir) ?? return .None
-    let target = std.sys.Fs.resolve(joined) ?? return .None
-    if target == root {
-        return .Some(target)
-    }
-    let prefix = "$root/"
-    if target.starts_with(prefix) {
+    let root = resolve_path(cfg.dir) ?? return .None
+    let target = resolve_path(joined) ?? return .None
+    if path_within(root, target) {
         return .Some(target)
     }
     .None
@@ -1145,7 +1166,7 @@ fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
             mode: body_field(req, "mode"),
             cwd,
             workspace_id,
-            inject_ui: body_field_bool(req, "injectUiGuidance") ?? false,
+            inject_ui: body_field_bool(req, "injectUiGuidance") ?? true,
         })
         save_sessions(state)
         let body = session_snapshot_json_mode(state, made.id, compact_requested(req)) ?? "{}"
@@ -1418,14 +1439,11 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
             out.push(",\"agyVersion\":${json_str(st.acp.agent_version)}")
         }
         out.push(",\"acpSupported\":$installed")
-        let gemini = ProviderConfig { provider: "gemini" }
-        for item in st.provider_configs {
-            if item.provider == "gemini" {
-                gemini = item.clone()
-            }
-        }
-        if !gemini.auth_method.is_empty() {
-            out.push(",\"authMethod\":${json_str(gemini.auth_method)}")
+        let gemini = agent_auth_of(st)
+        out.push(",\"authMethod\":${json_str(gemini.method)}")
+        let issue = agent_auth_issue(gemini)
+        if !issue.is_empty() {
+            out.push(",\"authConfigIssue\":${json_str(issue)}")
         }
         if !gemini.project.is_empty() {
             out.push(",\"gcpProject\":${json_str(gemini.project)}")
@@ -1442,28 +1460,29 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
         }
         if !installed {
             out.push(",\"authHint\":${json_str("Antigravity CLI ('${cfg.agy_bin}') was not found. Install agy (>= 1.5.1) or pass --agy-bin <path> to its location.")}")
+        } else if !issue.is_empty() {
+            out.push(",\"authHint\":${json_str(issue)}")
+        } else if st.acp.auth_required {
+            out.push(",\"authHint\":${json_str(if gemini.method == "oauth-business" { "Sign in to Gemini Enterprise from a terminal on this server (see Settings → System and updates)." } else { "Sign in with your Google account in Settings → Account to load your available models." })}")
+        }
+        if !st.acp.account_tier.is_empty() {
+            out.push(",\"accountTier\":${json_str(st.acp.account_tier)}")
         }
         out.push(",\"profilePath\":${json_str(profile)},\"settingsPath\":${json_str("$profile/antigravity-acp/settings.json")},\"mcpConfigPath\":${json_str("$profile/config/mcp_config.json")}")
         let active_name = st.active_profile.clone()
-        for pair in st.profile_names {
-            if pair.0 == st.active_profile {
-                active_name = pair.1.clone()
+        for rec in st.profiles {
+            if rec.id == st.active_profile {
+                active_name = rec.name.clone()
             }
         }
-        out.push(",\"activeProfileId\":${json_str(st.active_profile)},\"activeProfileName\":${json_str(active_name)},\"profiles\":[")
-        out.push("{\"id\":\"default\",\"name\":\"Default\",\"isPrimary\":true,\"active\":${st.active_profile == "default"},\"profilePath\":${json_str(profile_dir(cfg, "default"))},\"createdAt\":0}")
-        for pair in st.profile_names {
-            if pair.0 != "default" {
-                out.push(",{\"id\":${json_str(pair.0)},\"name\":${json_str(pair.1)},\"isPrimary\":false,\"active\":${st.active_profile == pair.0},\"profilePath\":${json_str(profile_dir(cfg, pair.0))},\"createdAt\":0}")
-            }
-        }
-        out.push("],\"minAgyVersion\":\"1.5.1\",\"recommendedAgyVersion\":\"1.5.25\",\"authRequired\":${!cfg.password.is_empty()}")
+        out.push(",\"activeProfileId\":${json_str(st.active_profile)},\"activeProfileName\":${json_str(active_name)},\"profiles\":${profiles_list_json(st)}")
+        out.push(",\"minAgyVersion\":\"1.5.1\",\"recommendedAgyVersion\":\"1.5.25\",\"authRequired\":${st.acp.auth_required}")
         // Models/modes discovered live from ACP session/new +
         // config_option_update (honest empty until first discovery),
         // unioned with Claude custom models + CLI aliases when the
         // Claude provider is enabled (css.blood).
         let compaction = if st.compaction_json.is_empty() { compaction_default_json() } else { st.compaction_json.clone() }
-        let acp_models = st.acp.models_json.clone()
+        let acp_models = if st.acp.models_json == "[]" { FALLBACK_MODELS.clone() } else { st.acp.models_json.clone() }
         let claude_models = claude_models_json(st)
         let all_models = "["
         if acp_models.len() > 2 {
@@ -1478,9 +1497,7 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
         }
         all_models.push("]")
         out.push(",\"autoCompaction\":$compaction,\"availableModels\":$all_models")
-        if !st.acp.models_source.is_empty() {
-            out.push(",\"modelsSource\":${json_str(st.acp.models_source)}")
-        }
+        out.push(",\"modelsSource\":${json_str(if st.acp.models_json == "[]" { "fallback" } else { "account" })}")
         if !st.acp.default_model.is_empty() {
             out.push(",\"defaultModelId\":${json_str(st.acp.default_model)},\"currentModel\":${json_str(st.acp.default_model)}")
         }
@@ -1491,7 +1508,7 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
             out.push(",\"defaultEffort\":${json_str(st.acp.default_effort)}")
         }
         let modes = if st.acp.available_modes_json == "[]" { "[\"default\",\"accept-edits\",\"auto\",\"plan\",\"turbo\"]" } else { st.acp.available_modes_json.clone() }
-        out.push(",\"availableModes\":$modes,\"serverPort\":${cfg.port},\"hostname\":${json_str(cfg.host)},\"platform\":\"linux\"}")
+        out.push(",\"availableModes\":$modes,\"serverPort\":${cfg.port},\"hostname\":${json_str(cfg.host)},\"platform\":${json_str(platform_name())}}")
         out
     })
 }
@@ -1646,45 +1663,6 @@ fn env_key_removed(key: str) -> bool {
     k == "gemini_api_key" || k == "google_api_key" || k == "google_gemini_base_url" || k == "gemini_api_base_url" || k == "google_application_credentials" || k == "google_cloud_project" || k == "google_cloud_location" || k == "google_cloud_quota_project" || k == "google_genai_use_vertexai" || k == "gcloud_project" || k == "cloudsdk_core_project" || k == "agy_acp_ccpa_project" || k == "agy_acp_enable_oauth" || k == "gemini_home" || k == "agy_acp_force_file_storage" || k == "agy_cli_disable_auto_update" || k == "browser" || k == "pythonunbuffered" || k == "electron_run_as_node" || k == "chrome_crashpad_pipe_name" || k == "graviton_password" || k == "graviton_password_file"
 }
 
-// Spawn semantics preserved from the first slice: isolated profile dir,
-// managed settings.json, scrubbed environment, file credential storage.
-fn spawn_agy(cfg: Config) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let profile = agy_profile_dir(cfg)
-    std.sys.Fs.make_dir_all("$profile/antigravity-acp") ?? ()
-    let settings = "$profile/antigravity-acp/settings.json"
-    if !(std.sys.Fs.exists(settings) ?? false) {
-        std.sys.write_text(settings, "{\"auth\":{\"type\":\"oauth-personal\"}}\n") ?? ()
-    }
-    let cmd = std.sys.command(cfg.agy_bin)
-    std.sys.arg(mut cmd, "acp")
-    std.sys.arg(mut cmd, "--gemini-dir")
-    std.sys.arg(mut cmd, profile)
-    std.sys.arg(mut cmd, "--app-data-dir")
-    std.sys.arg(mut cmd, "antigravity-acp")
-    std.sys.in_dir(mut cmd, cfg.dir)
-    let env: Vec<str> = []
-    for pair in std.sys.Env.vars() {
-        if !env_key_removed(pair.0) {
-            env.push("${pair.0}=${pair.1}")
-        }
-    }
-    env.push("GEMINI_HOME=$profile")
-    env.push("AGY_ACP_FORCE_FILE_STORAGE=1")
-    env.push("AGY_CLI_DISABLE_AUTO_UPDATE=true")
-    env.push("PYTHONUNBUFFERED=1")
-    env.push("SSH_CONNECTION=127.0.0.1 0 127.0.0.1 0")
-    cmd.env = .Some(env)
-    let options = std.sys.SpawnOptions {
-        stdin: .Pipe,
-        stdout: .Capture,
-        stderr: .Capture,
-        own_group: false,
-        reset_sigpipe: true,
-    }
-    let spawned = try std.sys.spawn_io(cmd, options)
-    spawned.ok()
-}
-
 fn acp_write(state: std.sync.Shared<std.sync.Mutex<State>>, text: str) -> bool needs { std.sys.Process } {
     std.sync.Shared.with_mutex(state, { mut st =>
         let ok = false
@@ -1723,7 +1701,18 @@ fn ensure_acp(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std
         return true
     }
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    let child = spawn_agy(cfg)
+    load_providers(state)
+    let auth = agent_auth(state)
+    let issue = agent_auth_issue(auth)
+    if !issue.is_empty() {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.acp.stage = "failed"
+            st.acp.detail = issue.clone()
+        })
+        return false
+    }
+    let profile = std.sync.Shared.with_mutex(state, { st => profile_dir(st.cfg, st.active_profile) })
+    let child = spawn_agy(cfg, profile, auth, ("", ""))
     let owned = match move child {
         .Some(spawned) => spawned,
         .None => {
@@ -1937,6 +1926,16 @@ fn activate_pending(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
             let params = "{\"sessionId\":${json_str(sid)},\"prompt\":$blocks}"
             acp_write(state, acp_request(rpc, "session/prompt", params))
         } else {
+            // (method, conversation) when agy can reopen this one.
+            let reopen = std.sync.Shared.with_mutex(state, { st =>
+                let out = ("", "")
+                if session_index(st, pending.session_id) is .Some(idx) {
+                    if !st.acp.reopen.is_empty() && !st.sessions[idx].acp_session.is_empty() {
+                        out = (st.acp.reopen.clone(), st.sessions[idx].acp_session.clone())
+                    }
+                }
+                out
+            })
             let cwd = std.sync.Shared.with_mutex(state, { st =>
                 let dir = st.cfg.dir.clone()
                 if session_index(st, pending.session_id) is .Some(idx) {
@@ -1955,10 +1954,23 @@ fn activate_pending(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
                     }
                     i += 1
                 }
-                st.acp.session_new_rpc.push((rpc, pending.session_id))
+                if reopen.0.is_empty() {
+                    st.acp.session_new_rpc.push((rpc, pending.session_id))
+                } else {
+                    st.acp.reopen_rpc.push((rpc, pending.session_id))
+                }
             })
             let specs = mcp_specs_json(state, pending.session_id)
-            let params = "{\"cwd\":${json_str(cwd)},\"mcpServers\":$specs}"
+            if !reopen.0.is_empty() {
+                // agy kept the instructions with the conversation, so they
+                // are not sent again.
+                acp_write(state, acp_request(rpc, reopen.0, "{\"sessionId\":${json_str(reopen.1)},\"cwd\":${json_str(cwd)},\"mcpServers\":$specs}"))
+                continue
+            }
+            let append = std.sync.Shared.with_mutex(state, { st => st.acp.prompt_append })
+            let guidance = if append { agent_guidance(state, pending.session_id) } else { "" }
+            let meta = if guidance.is_empty() { "" } else { ",\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":${json_str(guidance)}}}}" }
+            let params = "{\"cwd\":${json_str(cwd)},\"mcpServers\":$specs$meta}"
             acp_write(state, acp_request(rpc, "session/new", params))
         }
     }
@@ -2349,6 +2361,14 @@ fn resolve_elicitation(state: std.sync.Shared<std.sync.Mutex<State>>, elic_id: s
 }
 
 // --- ACP message processing ---
+
+// ACP capabilities are `{}` or `true` when present.
+fn acp_has_cap(value: std.json.Value, key: str) -> bool {
+    if value.get_view(key) is .Some(field) {
+        return field.is_object() || (field.as_bool() ?? false)
+    }
+    false
+}
 
 fn jstr(value: std.json.Value, key: str) -> str {
     if value.get_view(key) is .Some(field) {
@@ -2896,7 +2916,7 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
         return
     }
     if trimmed.starts_with("Open the following link to authenticate") {
-        fail_handshake(state, "agy is not signed in; sign in with Google first")
+        agent_needs_signin(state)
         return
     }
     let value = std.json.Value.parse(trimmed) ?? return
@@ -2965,7 +2985,25 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
                         }
                     }
                 }
+                let append = false
+                if jobj(caps.clone(), "_meta") is .Some(meta) {
+                    if jobj(meta, "antigravity") is .Some(ext) {
+                        if jobj(ext, "systemPrompt") is .Some(prompt) {
+                            append = jbool(prompt, "append")
+                        }
+                    }
+                }
+                let reopen = if load || jbool(caps, "load_session") { "session/load" } else { "" }
+                if jobj(caps.clone(), "sessionCapabilities") is .Some(session_caps) {
+                    if acp_has_cap(session_caps, "resume") {
+                        reopen = "session/resume"
+                    } else if acp_has_cap(session_caps, "load") {
+                        reopen = "session/load"
+                    }
+                }
                 std.sync.Shared.with_mutex(state, { mut st =>
+                    st.acp.prompt_append = append
+                    st.acp.reopen = reopen.clone()
                     st.acp.mcp_http = mcp_http
                     st.acp.mcp_stdio = mcp_stdio
                 })
@@ -2985,17 +3023,71 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
             st.agy_installed = true
             st.agy_probed = true
         })
-        acp_write(state, acp_request(rpc, "authenticate", "{\"methodId\":\"oauth-personal\"}"))
+        let method = agent_wire_method(agent_auth(state).method)
+        acp_write(state, acp_request(rpc, "authenticate", "{\"methodId\":${json_str(method)}}"))
         return
     }
     if rpc_id == stage_info.2 && stage_info.0 == "auth" {
         if msg.is_error {
-            fail_handshake(state, "agy acp authenticate failed (not signed in?)")
+            agent_needs_signin(state)
             return
         }
+        agent_record_tier(state, value)
         std.sync.Shared.with_mutex(state, { mut st =>
             st.acp.stage = "ready"
             st.acp.detail = "agy acp initialize + authenticate succeeded"
+            st.acp.auth_required = false
+        })
+        agent_probe_session(state)
+        activate_pending(state)
+        return
+    }
+    // The empty discovery conversation: learn the models, then close it.
+    if rpc_id > 0 && rpc_id == std.sync.Shared.with_mutex(state, { st => st.acp.probe_rpc }) {
+        std.sync.Shared.with_mutex(state, { mut st => st.acp.probe_rpc = 0 })
+        if !msg.is_error {
+            let result = jobj(value, "result") ?? value.clone()
+            capture_discovery(state, 0, result, true)
+            let probe = jstr(result, "sessionId")
+            if !probe.is_empty() {
+                acp_write(state, acp_request(next_rpc_id(state), "session/close", "{\"sessionId\":${json_str(probe)}}"))
+            }
+            broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
+        }
+        return
+    }
+    // A reopened conversation keeps its id; one agy no longer has falls
+    // back to a fresh conversation.
+    let reopened = std.sync.Shared.with_mutex(state, { mut st =>
+        let found: u64 = 0
+        let kept: Vec<(u64, u64)> = []
+        for pair in st.acp.reopen_rpc {
+            if pair.0 == rpc_id {
+                found = pair.1
+            } else {
+                kept.push(pair)
+            }
+        }
+        st.acp.reopen_rpc = kept
+        found
+    })
+    if reopened > 0 {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            if session_index(st, reopened) is .Some(idx) {
+                if msg.is_error {
+                    st.sessions[idx].acp_session = ""
+                } else {
+                    let saved = st.sessions[idx].acp_session.clone()
+                    st.acp.session_map = session_map_put(st.acp.session_map, reopened, saved)
+                }
+            }
+            let i: u64 = 0
+            while i < st.acp.pending.len() {
+                if st.acp.pending[i].session_id == reopened && st.acp.pending[i].stage == "waiting_session" {
+                    st.acp.pending[i].stage = "queued"
+                }
+                i += 1
+            }
         })
         activate_pending(state)
         return
@@ -3046,6 +3138,9 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
         })
         std.sync.Shared.with_mutex(state, { mut st =>
             st.acp.session_map = session_map_put(st.acp.session_map, new_session_for, acp_session)
+            if session_index(st, new_session_for) is .Some(idx) {
+                st.sessions[idx].acp_session = acp_session.clone()
+            }
             // Back to queued so activate_pending sends the prompt now mapped.
             let i: u64 = 0
             while i < st.acp.pending.len() {
@@ -3174,9 +3269,12 @@ fn handle_child_exit(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.
         st.acp.pid = 0
         st.acp.session_map = []
         st.acp.session_new_rpc = []
+        st.acp.reopen_rpc = []
+        st.acp.probe_rpc = 0
         st.acp.steer_rpcs = []
         st.acp.config_rpcs = []
         st.acp.buffer = ""
+        st.acp.split = []
         st.acp.detail = "agy acp exited; will restart on next prompt"
         st.acp.detail.clone()
     })
@@ -3212,7 +3310,7 @@ fn acp_pump(state: std.sync.Shared<std.sync.Mutex<State>>, timeout_ns: u64) need
         // Read inside the lock: single reactor thread, and the linear child
         // never has to move out of state. Lines are processed after release.
         let read_result = std.sync.Shared.with_mutex(state, { mut st =>
-            let out: Option<(u64, str, bool)> = .None
+            let out: Option<(u64, Vec<u8>, bool)> = .None
             let taken = st.acp.child.take()
             match move taken {
                 .Some(owned) => {
@@ -3226,7 +3324,7 @@ fn acp_pump(state: std.sync.Shared<std.sync.Mutex<State>>, timeout_ns: u64) need
                         exited = true
                     }
                 }
-                out = .Some((n, buf.into_str_lossy(), exited))
+                out = .Some((n, buf.view_of().to_vec(), exited))
                 let previous = std.mem.replace(mut st.acp.child, .Some(move owned))
                 match move previous {
                     .Some(old) => std.sys.IoChild.abort(move old),
@@ -3257,7 +3355,12 @@ fn acp_pump(state: std.sync.Shared<std.sync.Mutex<State>>, timeout_ns: u64) need
         }
         let lines: Vec<str> = []
         std.sync.Shared.with_mutex(state, { mut st =>
-            st.acp.buffer.push(result.1.clone())
+            for b in result.1 {
+                st.acp.split.push(b)
+            }
+            let whole = utf8_complete_len(st.acp.split)
+            st.acp.buffer.push(bytes_text(st.acp.split.slice(0, whole)))
+            st.acp.split = st.acp.split.slice(whole, st.acp.split.len())
             while true {
                 let nl = find_char(st.acp.buffer, 10) ?? break
                 lines.push(st.acp.buffer[0..nl].clone())
@@ -3328,7 +3431,7 @@ fn handle_ws_message(state: std.sync.Shared<std.sync.Mutex<State>>, conn_id: u64
         return
     }
     if kind == "terminal:kill" {
-        ws_terminal_kill(state, conn_id, jstr(value, "terminalId"))
+        ws_terminal_kill(state, conn_id, jstr(value, "terminalId"), jbool(value, "close"))
         return
     }
     // subscribe: events are broadcast to all sockets like the original.
@@ -4157,6 +4260,7 @@ fn shutdown_layer(move state: std.sync.Shared<std.sync.Mutex<State>>, move signa
             .Some(child) => std.sys.IoChild.abort(move child),
             .None => (),
         }
+        proc_abort_all(move st.procs)
         for conn in move st.ws {
             match move conn.fd {
                 .Some(fd) => std.sys.Net.close(move fd) ?? (),
@@ -4405,6 +4509,8 @@ pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.
             acp_shutdown(state)
             return http.TickAction.Stop
         }
+        self_path_tick(state)
+        agent_probe_tick(state)
         acp_pump(state, 0)
         css_pump(state)
         ws_pump(state)
