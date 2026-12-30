@@ -2046,37 +2046,7 @@ fn ws_google_cancel(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Respo
 // --- Claude detection (original /api/claude shape) ---
 
 fn ws_claude(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
-    load_providers(state)
-    if req.method() == http.Method.Post {
-        std.sync.Shared.with_mutex(state, { mut st =>
-            if body_has(req, "enabled") {
-                st.claude_enabled = body_bool(req, "enabled")
-            }
-            let value = std.json.Value.parse(body_text(req)) ?? std.json.Value.Null
-            if value.get_view("customModels") is .Some(models) {
-                let list: Vec<str> = []
-                let i: u64 = 0
-                while i < models.len() && list.len() < 50 {
-                    if models.at_view(i) is .Some(entry) {
-                        let name = entry.as_str() ?? ""
-                        if !name.is_empty() {
-                            list.push(name)
-                        }
-                    }
-                    i += 1
-                }
-                st.claude_models = list
-            }
-        })
-    }
-    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.claude_enabled, st.claude_models.clone()) })
-    let cfg = snapshot.0
-    let run = run_capture(cfg.claude_bin, ["--version"], cfg.dir, 5, [])
-    let installed = run.ok && run.code == 0
-    let version = if installed { run.stdout.trim() } else { "" }
-    let issue = if installed { "" } else { "Claude CLI not installed (binary: ${cfg.claude_bin})" }
-    let home = std.sys.Env.var("HOME") ?? ""
-    json_response(200, "{\"enabled\":${snapshot.1},\"ready\":false,\"installed\":$installed,\"checking\":false,\"binaryPath\":${json_str(cfg.claude_bin)},\"version\":${json_str(version)},\"minVersion\":\"\",\"versionOk\":$installed,\"signedIn\":false,\"issue\":${json_str(issue)},\"accounts\":[{\"id\":\"default\",\"name\":\"Default\",\"isDefault\":true,\"active\":true,\"configDir\":${json_str("$home/.claude")},\"envNames\":[],\"createdAt\":0}],\"activeAccountId\":\"default\",\"customModels\":${std.json.encode(snapshot.2)},\"fastMode\":false,\"modelCount\":0,\"installCommand\":\"\",\"install\":{\"phase\":\"idle\"},\"checkedAt\":${now_ms()}}")
+    css_claude_status(state, req)
 }
 
 // --- quota (original: `agy usage --json`, fallback `agy -p /usage`) ---
