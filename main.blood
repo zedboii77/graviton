@@ -69,6 +69,9 @@ fn run() -> u8 needs { std.sys.Host, http.Client } fails { std.sys.IoError, http
     if !on_windows() {
         cfg.self_path = std.sys.Fs.resolve("/proc/self/exe") ?? ""
     }
+    if cfg.self_path.is_empty() {
+        cfg.self_path = started_as()
+    }
     cfg.agy_bin = launchable(cfg.agy_bin)
     let port = cfg.port.to_u16()
     let any = cfg.host == "0.0.0.0" || cfg.host == "::" || cfg.host == "*"
@@ -89,4 +92,13 @@ fn run() -> u8 needs { std.sys.Host, http.Client } fails { std.sys.IoError, http
         http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(25), config: http.Config { max_body: 33554432 } })?
     }
     0
+}
+
+// The program as it was started, looked up like the shell did; "" when that
+// names no file (self_path_tick then asks Windows).
+fn started_as() -> str needs { std.sys.Fs, std.sys.Env } {
+    let raw = std.os.argv0_bytes() ?? return ""
+    let name = raw.to_str() ?? return ""
+    let found = find_program(name)
+    if found.is_empty() { "" } else { resolve_path(found) ?? "" }
 }

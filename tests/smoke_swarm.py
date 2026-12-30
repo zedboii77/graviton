@@ -190,17 +190,12 @@ def main():
         check("swarm.json persisted", os.path.exists(swarm_file)
               and len(json.load(open(swarm_file))["workers"]) == 3)
 
-        # updates: check against stub, settings persisted, apply 501
-        s, upd, _, _ = req("POST", "/api/runtime/updates/check", {})
-        check("updates check latest", upd["graviton"]["latestVersion"] == "v9.9.9"
-              and upd["graviton"]["updateAvailable"] is True
-              and upd["graviton"]["canUpdate"] is False, str(upd)[:300])
+        # updates: settings persist (the rest: smoke_extras.py)
         s, upd, _, _ = req("PUT", "/api/runtime/updates/settings",
                            {"autoUpdateGraviton": True})
         check("updates settings", upd["settings"]["autoUpdateGraviton"] is True)
-        s, r, _, _ = req("POST", "/api/runtime/updates/apply", {"target": "graviton"})
-        check("updates apply 501 honest", s == 501 and "never replaces itself" in r["error"],
-              str(r))
+        s, r, _, _ = req("POST", "/api/runtime/updates/apply", {"target": "x"})
+        check("updates target checked", s == 400, str(r))
 
         # telemetry: default off, opt-in active, payload shape, no early send
         s, tel, _, _ = req("GET", "/api/runtime/telemetry")

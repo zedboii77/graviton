@@ -1,0 +1,571 @@
+namespace graviton_blood
+
+// Updates of agy (its own `agy update`) and of Graviton itself (pull the
+// git checkout it runs from, build, swap the program). One job runs at a
+// time, in steps, so chats go on meanwhile; automatic updates wait until
+// no chat is busy.
+
+pub struct UpdateJob {
+    // "" = idle | check | agy | graviton
+    kind: str = ""
+    // manifest | release | fetch | pull | build | agy
+    step: str = ""
+    call: WebCall = WebCall {}
+    proc: u64 = 0
+    until: u64 = 0
+    // The background cycle started it, so it goes on to install.
+    auto: bool = false
+    root: str = ""
+}
+
+@derive(Eq, Show)
+pub struct GitInfo {
+    branch: str = ""
+    commit: str = ""
+    dirty: bool = false
+    upstream: str = ""
+    latest_commit: str = ""
+    summary: str = ""
+    ahead: u64 = 0
+    behind: u64 = 0
+    upstream_version: str = ""
+    disk_version: str = ""
+}
+
+@derive(Eq, Show)
+pub struct UpdateState {
+    // From a git checkout, else from a release URL.
+    is_git: bool = false
+    git: GitInfo = GitInfo {}
+    checked_ms: u64 = 0
+    latest: str = ""
+    error: str = ""
+    reason: str = ""
+    updated_ms: u64 = 0
+    restarting: bool = false
+    agy_latest: str = ""
+    agy_error: str = ""
+    agy_checked_ms: u64 = 0
+    agy_updated_ms: u64 = 0
+    next_auto_ms: u64 = 0
+}
+
+const AGY_MANIFESTS: str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests"
+const UPDATE_EVERY_MS: u64 = 21600000
+const GIT_WAIT_MS: u64 = 30000
+const UPDATE_WAIT_MS: u64 = 600000
+
+// "1.2.3" out of "v1.2.3" or "agy 1.2.3 (abc)"; "" when there is none.
+pub fn plain_version(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c >= 48 && c <= 57 && (i == 0 || !(text.byte(i - 1) >= 48 && text.byte(i - 1) <= 57)) {
+            let j = i
+            let dots: u64 = 0
+            while j < text.len() && ((text.byte(j) >= 48 && text.byte(j) <= 57) || (text.byte(j) == 46 && dots < 2 && j + 1 < text.len() && text.byte(j + 1) >= 48 && text.byte(j + 1) <= 57)) {
+                if text.byte(j) == 46 {
+                    dots += 1
+                }
+                j += 1
+            }
+            if dots == 2 {
+                return text[i..j].clone()
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    ""
+}
+
+// The version line of a package.blood.
+pub fn package_version(text: str) -> str {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("version:") {
+            return plain_version(trimmed)
+        }
+    }
+    ""
+}
+
+fn machine_arch() -> str needs { std.sys.Process, std.sys.Env } {
+    let raw = if on_windows() { std.sys.Env.var("PROCESSOR_ARCHITEW6432") ?? std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? "" } else { run_capture("uname", ["-m"], "", 5, []).stdout }
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "x86_64" || low == "amd64" { "amd64" } else if low == "arm64" || low == "aarch64" { "arm64" } else { "" }
+}
+
+fn agy_manifest_url() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let arch = machine_arch()
+    if arch.is_empty() {
+        return ""
+    }
+    let base = std.sys.Env.var("GRAVITON_AGY_MANIFEST_URL") ?? AGY_MANIFESTS
+    let system = if on_windows() { "windows" } else if std.os.linux() { "linux" } else { "darwin" }
+    let musl = std.os.linux() && ((std.sys.Fs.exists("/lib/libc.musl-x86_64.so.1") ?? false) || (std.sys.Fs.exists("/lib/libc.musl-aarch64.so.1") ?? false))
+    "$base/${system}_$arch${if musl { "_musl" } else { "" }}.json"
+}
+
+// The checkout this program was built in, "" when it is not in one.
+fn update_root(cfg: Config) -> str needs { std.sys.Fs } {
+    if cfg.self_path.is_empty() {
+        return ""
+    }
+    let root = parent_of(slash_path(cfg.self_path))
+    let package = std.sys.Fs.read_text("$root/package.blood") ?? return ""
+    if (std.sys.Fs.exists("$root/.git") ?? false) && package.contains("name: \"graviton_blood\"") { root } else { "" }
+}
+
+fn update_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for item in scrubbed_env(["NO_COLOR=1", "FORCE_COLOR=0", "GIT_TERMINAL_PROMPT=0"]) {
+        if !std.text.ascii_upper_str(item).starts_with("AGY_CLI_DISABLE_AUTO_UPDATE=") {
+            env.push(item.clone())
+        }
+    }
+    env
+}
+
+fn git_text(root: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } {
+    let run = run_capture("git", args, root, 12, ["GIT_TERMINAL_PROMPT=0"])
+    if run.ok && run.code == 0 { run.stdout.trim().clone() } else { "" }
+}
+
+// What the checkout knows without asking the network.
+fn read_git_info(root: str) -> GitInfo needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let out = GitInfo {
+        branch: git_text(root, ["rev-parse", "--abbrev-ref", "HEAD"]),
+        commit: git_text(root, ["rev-parse", "--short", "HEAD"]),
+        dirty: !git_text(root, ["status", "--porcelain", "--untracked-files=no"]).is_empty(),
+        upstream: git_text(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]),
+        disk_version: package_version(std.sys.Fs.read_text("$root/package.blood") ?? ""),
+    }
+    if out.upstream.is_empty() {
+        return out
+    }
+    let counts = git_text(root, ["rev-list", "--left-right", "--count", "HEAD...@{u}"]).replace("\t", " ").split(" ")
+    if counts.len() > 1 {
+        out.ahead = parse_u64_or(counts[0], 0)
+        out.behind = parse_u64_or(counts[counts.len() - 1], 0)
+    }
+    out.latest_commit = git_text(root, ["rev-parse", "--short", "@{u}"])
+    out.summary = cap_text(git_text(root, ["log", "-1", "--format=%s", "@{u}"]), 140)
+    out.upstream_version = package_version(git_text(root, ["show", "@{u}:package.blood"]))
+    out
+}
+
+// (newest version known, why it cannot be installed)
+pub fn update_verdict(git: GitInfo, running: str) -> (str, str) {
+    if git.upstream.is_empty() {
+        return ("", "Current branch has no upstream remote configured.")
+    }
+    let latest = if git.upstream_version.is_empty() || version_newer(git.disk_version, git.upstream_version) { git.disk_version.clone() } else { git.upstream_version.clone() }
+    let pull = git.behind > 0 && version_newer(git.upstream_version, running)
+    if pull && git.dirty {
+        return (latest, "Working tree has uncommitted changes. Commit or stash them before updating.")
+    }
+    if pull && git.ahead > 0 {
+        return (latest, "Local branch has diverged from upstream (cannot fast-forward).")
+    }
+    (latest, "")
+}
+
+fn updates_running(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool {
+    std.sync.Shared.with_mutex(state, { st => !st.update_job.kind.is_empty() })
+}
+
+fn updates_status_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    load_runtime_settings(state)
+    std.sync.Shared.with_mutex(state, { st =>
+        let up = st.updates.clone()
+        let kind = st.update_job.kind.clone()
+        let settings = if st.updates_settings_json.is_empty() { "{\"autoUpdateAgy\":false,\"autoUpdateGraviton\":false}" } else { st.updates_settings_json.clone() }
+        let out = "{\"settings\":$settings,\"checking\":${kind == "check"}"
+        if up.checked_ms > 0 {
+            out.push(",\"lastCheckedAt\":${up.checked_ms}")
+        }
+        let agy = plain_version(st.acp.agent_version)
+        out.push(",\"agy\":{\"installed\":${st.agy_installed}")
+        put_str(mut out, "currentVersion", if agy.is_empty() { st.acp.agent_version.clone() } else { agy.clone() })
+        put_str(mut out, "latestVersion", up.agy_latest)
+        out.push(",\"updateAvailable\":${st.agy_installed && !agy.is_empty() && version_newer(up.agy_latest, agy)},\"updating\":${kind == "agy"}")
+        if up.agy_checked_ms > 0 {
+            out.push(",\"lastCheckedAt\":${up.agy_checked_ms}")
+        }
+        if up.agy_updated_ms > 0 {
+            out.push(",\"lastUpdatedAt\":${up.agy_updated_ms}")
+        }
+        put_str(mut out, "error", up.agy_error)
+        out.push("},\"graviton\":{\"currentVersion\":${json_str(VERSION)}")
+        put_str(mut out, "latestVersion", up.latest)
+        out.push(",\"source\":\"${if up.is_git { "git" } else { "package" }}\"")
+        if up.is_git {
+            put_str(mut out, "branch", up.git.branch)
+            put_str(mut out, "currentCommit", up.git.commit)
+            put_str(mut out, "latestCommit", up.git.latest_commit)
+            put_str(mut out, "latestSummary", up.git.summary)
+            out.push(",\"behindCount\":${up.git.behind},\"aheadCount\":${up.git.ahead},\"dirty\":${up.git.dirty}")
+        }
+        let newer = version_newer(up.latest, VERSION) && up.updated_ms == 0
+        out.push(",\"updateAvailable\":$newer,\"canUpdate\":${up.is_git && up.reason.is_empty()}")
+        put_str(mut out, "cannotUpdateReason", if up.is_git { up.reason.clone() } else { "Graviton is not running from a git checkout." })
+        out.push(",\"updating\":${kind == "graviton"},\"restarting\":${up.restarting}")
+        if up.checked_ms > 0 {
+            out.push(",\"lastCheckedAt\":${up.checked_ms}")
+        }
+        if up.updated_ms > 0 {
+            out.push(",\"lastUpdatedAt\":${up.updated_ms}")
+        }
+        put_str(mut out, "error", up.error)
+        out.push("}}")
+        out
+    })
+}
+
+fn broadcast_updates(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock } {
+    broadcast_ws(state, "{\"type\":\"updates:status\",\"updates\":${updates_status_json(state)}}")
+}
+
+fn update_put(state: std.sync.Shared<std.sync.Mutex<State>>, up: UpdateState) {
+    std.sync.Shared.with_mutex(state, { mut st => st.updates = up.clone() })
+}
+
+fn update_begin(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str, auto: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    probe_agy_installed(state, false)
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let root = update_root(cfg)
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.updates.is_git = !root.is_empty()
+        if kind != "agy" {
+            st.updates.error = ""
+            st.updates.restarting = false
+        }
+        if kind != "graviton" {
+            st.updates.agy_error = ""
+        }
+        st.update_job = UpdateJob { kind: kind.clone(), auto, root: root.clone() }
+    })
+    if kind == "check" {
+        update_ask_manifest(state)
+    } else if kind == "agy" {
+        update_run(state, "agy", cfg.agy_bin, ["update"], "", UPDATE_WAIT_MS)
+    } else {
+        update_fetch(state)
+    }
+    broadcast_updates(state)
+}
+
+fn update_ask_manifest(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let url = agy_manifest_url()
+    let call = if url.is_empty() { WebCall { ended: true, error: "Unsupported platform for automatic manifest lookup." } } else { web_start(state, WebReq { url, headers: [("Accept", "application/json"), ("User-Agent", WEB_AGENT)], timeout_s: 8 }) }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.update_job.step = "manifest"
+        st.update_job.call = call.clone()
+    })
+}
+
+fn update_run(state: std.sync.Shared<std.sync.Mutex<State>>, step: str, program: str, args: Vec<str>, cwd: str, wait_ms: u64) needs { std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let proc = proc_start(state, ProcSpec { program: program.clone(), args: args.clone(), cwd: cwd.clone(), env: update_env(), close_stdin: true })
+    let until = now_ms() + wait_ms
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.update_job.step = step.clone()
+        st.update_job.proc = proc
+        st.update_job.until = until
+    })
+}
+
+fn update_fetch(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let job = std.sync.Shared.with_mutex(state, { st => (st.update_job.root.clone(), st.cfg.update_url.clone()) })
+    if job.0.is_empty() {
+        if job.1.is_empty() {
+            update_end(state, "")
+            return
+        }
+        // Installed without git: only say that a newer release exists.
+        let call = web_start(state, WebReq { url: job.1, headers: [("Accept", "application/json"), ("User-Agent", WEB_AGENT)], timeout_s: 10 })
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.update_job.step = "release"
+            st.update_job.call = call.clone()
+        })
+        return
+    }
+    let upstream = git_text(job.0, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    let cut = std.text.find(upstream, "/") ?? 0
+    if cut == 0 {
+        update_judge(state)
+        return
+    }
+    update_run(state, "fetch", "git", ["fetch", "--quiet", "--no-tags", upstream[0..cut].clone(), upstream[cut + 1..upstream.len()].clone()], job.0, GIT_WAIT_MS)
+}
+
+// The checkout is up to date with its remote; decide and go on.
+fn update_judge(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let job = std.sync.Shared.with_mutex(state, { st => (st.update_job.root.clone(), st.update_job.kind.clone(), st.updates.clone()) })
+    let git = read_git_info(job.0)
+    let verdict = update_verdict(git, VERSION)
+    let up = job.2.clone()
+    up.git = git.clone()
+    up.latest = verdict.0.clone()
+    up.reason = verdict.1.clone()
+    update_put(state, up)
+    if job.1 != "graviton" || !version_newer(verdict.0, VERSION) {
+        update_end(state, "")
+    } else if !verdict.1.is_empty() {
+        update_end(state, verdict.1)
+    } else if git.behind > 0 {
+        update_run(state, "pull", "git", ["pull", "--ff-only"], job.0, GIT_WAIT_MS)
+    } else {
+        update_build(state, job.0)
+    }
+}
+
+fn update_program(root: str, tail: str) -> str {
+    "$root/graviton-blood$tail${if on_windows() { ".exe" } else { "" }}"
+}
+
+fn update_build(state: std.sync.Shared<std.sync.Mutex<State>>, root: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let compiler = find_program("blood")
+    if compiler.is_empty() {
+        update_end(state, "The Blood compiler (blood) is not on PATH, so the new version cannot be built.")
+        return
+    }
+    update_run(state, "build", compiler, ["build", "-o", update_program(root, "-next")], root, UPDATE_WAIT_MS)
+}
+
+// A running program cannot be overwritten, but it can be renamed.
+fn update_swap(root: str, own: str) -> bool needs { std.sys.Fs } {
+    let old = "$own.old"
+    std.sys.Fs.remove(old) ?? ()
+    let first = try std.sys.Fs.rename(own, old)
+    if first is .Err(_) {
+        return false
+    }
+    let second = try std.sys.Fs.rename(update_program(root, "-next"), own)
+    if second is .Err(_) {
+        std.sys.Fs.rename(old, own) ?? ()
+        return false
+    }
+    true
+}
+
+// Under systemd the service is restarted a moment later, so this answer
+// still gets out. Elsewhere the user restarts Graviton.
+fn update_restart(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !std.os.linux() {
+        return false
+    }
+    for unit in ["graviton-blood.service", "graviton.service"] {
+        if run_capture("systemctl", ["is-active", unit.clone()], "", 4, []).stdout.trim() == "active" {
+            let run = run_capture("sudo", ["-n", "systemd-run", "--on-active=3s", "--unit=graviton-update-${now_ms()}", "/bin/systemctl", "restart", unit.clone()], "", 6, [])
+            return run.ok && run.code == 0
+        }
+    }
+    false
+}
+
+fn update_end(state: std.sync.Shared<std.sync.Mutex<State>>, error: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let now = now_ms()
+    let next = std.sync.Shared.with_mutex(state, { mut st =>
+        let kind = st.update_job.kind.clone()
+        let auto = st.update_job.auto
+        if kind == "agy" {
+            st.updates.agy_error = error.clone()
+        } else {
+            if !error.is_empty() || kind == "graviton" {
+                st.updates.error = error.clone()
+            }
+            st.updates.checked_ms = now
+        }
+        st.update_job = UpdateJob {}
+        if auto && !update_busy(st) { kind } else { "" }
+    })
+    broadcast_updates(state)
+    if next.is_empty() {
+        return
+    }
+    let status = parsed(updates_status_json(state))
+    let wants = jobj(status.clone(), "settings") ?? std.json.Value.Null
+    let agy = jobj(status.clone(), "agy") ?? std.json.Value.Null
+    let own = jobj(status, "graviton") ?? std.json.Value.Null
+    if next == "check" && jbool(wants.clone(), "autoUpdateAgy") && jbool(agy, "updateAvailable") {
+        update_begin(state, "agy", true)
+    } else if next != "graviton" && jbool(wants, "autoUpdateGraviton") && jbool(own.clone(), "updateAvailable") && jbool(own, "canUpdate") {
+        update_begin(state, "graviton", true)
+    }
+}
+
+fn update_busy(st: State) -> bool {
+    for session in st.sessions {
+        if session.status == "running" || session.status == "compacting" || session.status == "waiting_permission" {
+            return true
+        }
+    }
+    false
+}
+
+fn manifest_version(call: WebCall) -> (str, str) {
+    if !call.error.is_empty() {
+        return ("", call.error.clone())
+    }
+    if call.status != 200 {
+        return ("", "The release server answered HTTP ${call.status}.")
+    }
+    let doc = parsed(call.text)
+    for key in ["version", "tag_name", "latest", "latestVersion"] {
+        let found = plain_version(jstr(doc.clone(), key))
+        if !found.is_empty() {
+            return (found, "")
+        }
+    }
+    ("", "The release server named no version.")
+}
+
+fn updates_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if std.sync.Shared.with_mutex(state, { st => st.arch.is_empty() }) {
+        // First tick: saved settings decide whether to look for updates.
+        load_runtime_settings(state)
+        // Named like the original's telemetry does.
+        let arch = machine_arch()
+        std.sync.Shared.with_mutex(state, { mut st => st.arch = if arch == "amd64" { "x64" } else if arch.is_empty() { "unknown" } else { arch.clone() } })
+    }
+    let now = now_ms()
+    let job = std.sync.Shared.with_mutex(state, { st => (st.update_job.kind.clone(), st.update_job.step.clone(), st.update_job.call.clone(), st.update_job.proc, st.update_job.until, st.update_job.root.clone(), st.updates.next_auto_ms, st.updates_settings_json.contains("true"), st.cfg.self_path.clone()) })
+    if job.0.is_empty() {
+        if job.7 && job.6 == 0 {
+            std.sync.Shared.with_mutex(state, { mut st => st.updates.next_auto_ms = now + 60000 })
+        } else if job.7 && now >= job.6 {
+            std.sync.Shared.with_mutex(state, { mut st => st.updates.next_auto_ms = now + UPDATE_EVERY_MS })
+            update_begin(state, "check", true)
+        }
+        return
+    }
+    if job.1 == "manifest" || job.1 == "release" {
+        let call = job.2.clone()
+        web_poll(state, mut call)
+        if !call.ended {
+            std.sync.Shared.with_mutex(state, { mut st => st.update_job.call = call.clone() })
+            return
+        }
+        let found = manifest_version(call)
+        std.sync.Shared.with_mutex(state, { mut st =>
+            if job.1 == "release" {
+                st.updates.latest = found.0.clone()
+            } else {
+                st.updates.agy_checked_ms = now
+                st.updates.agy_error = found.1.clone()
+                if !found.0.is_empty() {
+                    st.updates.agy_latest = found.0.clone()
+                }
+            }
+        })
+        if job.1 == "release" {
+            update_end(state, found.1)
+        } else {
+            update_fetch(state)
+        }
+        return
+    }
+    if job.3 == 0 {
+        update_end(state, "${if job.1 == "agy" { "agy" } else { job.1.clone() }} could not be started.")
+        return
+    }
+    let ended = proc_result(state, job.3, job.4) ?? return
+    if ended.0 == "timeout" || ended.1 != 0 {
+        let why = if ended.3.trim().is_empty() { ended.2.trim().clone() } else { ended.3.trim().clone() }
+        let from = if why.len() > 600 { why.floor_char_boundary(why.len() - 600) } else { 0 }
+        let what = if job.1 == "agy" { "Failed to update Antigravity CLI" } else if job.1 == "build" { "The new version could not be built" } else { "git ${job.1} failed" }
+        update_end(state, "$what: ${if ended.0 == "timeout" { "it took too long" } else { why[from..why.len()].clone() }}")
+        return
+    }
+    if job.1 == "fetch" {
+        update_judge(state)
+    } else if job.1 == "pull" {
+        update_build(state, job.5)
+    } else if job.1 == "build" {
+        if !update_swap(job.5, job.8) {
+            update_end(state, "The new version was built, but the running program could not be replaced.")
+            return
+        }
+        let git = read_git_info(job.5)
+        let restarting = update_restart(state)
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.updates.git = git.clone()
+            st.updates.updated_ms = now
+            st.updates.restarting = restarting
+        })
+        update_end(state, "")
+    } else {
+        // agy replaced itself; the next chat starts the new one.
+        let bin = std.sync.Shared.with_mutex(state, { st => st.cfg.agy_bin.clone() })
+        let version = plain_version(run_capture(bin, ["--version"], "", 10, []).stdout)
+        let idle = std.sync.Shared.with_mutex(state, { mut st =>
+            st.updates.agy_updated_ms = now
+            if !version.is_empty() {
+                st.acp.agent_version = version.clone()
+            }
+            !update_busy(st)
+        })
+        if idle {
+            agent_restart(state)
+        }
+        update_end(state, "")
+    }
+}
+
+// Answers when the running job is done, so the page can show the outcome.
+fn updates_reply(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    if !updates_running(state) {
+        return reply(200, updates_status_json(state))
+    }
+    let flight = new_flight(state, 0, "", "updates", 0)
+    http.Outcome.Pull { head: pull_head("application/json"), flight: http.FlightId.new(flight) }
+}
+
+fn handle_updates_check(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    load_runtime_settings(state)
+    if !updates_running(state) {
+        update_begin(state, "check", false)
+    }
+    updates_reply(state)
+}
+
+fn handle_updates_apply(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let target = body_field(req, "target")
+    if target != "agy" && target != "graviton" {
+        return reply_error(400, "target must be 'agy' or 'graviton'")
+    }
+    if updates_running(state) {
+        return updates_reply(state)
+    }
+    probe_agy_installed(state, false)
+    let now = std.sync.Shared.with_mutex(state, { st => (st.agy_installed, st.cfg.clone()) })
+    let problem = if target == "agy" && !now.0 {
+        "Antigravity CLI (agy) is not installed on this server."
+    } else if target == "graviton" && update_root(now.1).is_empty() {
+        "Failed to update Graviton: Graviton is not running from a git checkout."
+    } else {
+        ""
+    }
+    if !problem.is_empty() {
+        return reply(400, "{\"error\":${json_str(problem)},\"updates\":${updates_status_json(state)}}")
+    }
+    update_begin(state, target, false)
+    updates_reply(state)
+}
+
+test "versions" {
+    assert plain_version("v1.2.3") == "1.2.3" && plain_version("agy 1.20.3-rc1 (ab12)") == "1.20.3"
+    assert plain_version("1.2") == "" && plain_version("none") == ""
+    assert package_version("Package {\n    name: \"x\"\n    version: \"0.4.1\"\n}") == "0.4.1"
+}
+
+test "what an update may do" {
+    let git = GitInfo { upstream: "origin/main", behind: 2, upstream_version: "0.2.0", disk_version: "0.1.0" }
+    assert update_verdict(git, "0.1.0") == ("0.2.0", "")
+    assert update_verdict(GitInfo { upstream: "origin/main", behind: 2, dirty: true, upstream_version: "0.2.0" }, "0.1.0").1.starts_with("Working tree")
+    assert update_verdict(GitInfo { upstream: "origin/main", behind: 2, ahead: 1, upstream_version: "0.2.0" }, "0.1.0").1.starts_with("Local branch")
+    assert update_verdict(GitInfo { upstream: "origin/main", behind: 1, dirty: true, upstream_version: "0.1.0" }, "0.1.0").1 == ""
+    assert !update_verdict(GitInfo {}, "0.1.0").1.is_empty()
+}

@@ -27,6 +27,16 @@ pub fn gzip_compress(data: Vec<u8>) -> Vec<u8> {
     gzip_stored(data)
 }
 
+// Large JSON answers are compressed for clients that accept it.
+fn gzip_json(move response: http.Response) -> http.Response {
+    let size = response.body.len()
+    if size <= 2048 || size > 8388608 || !(response.header("content-type") ?? "").starts_with("application/json") || response.header("content-encoding") is .Some(_) {
+        return response
+    }
+    response.body = http.Body.Bytes(gzip_compress(response.body.as_bytes().to_vec()))
+    response.with_header("content-encoding", "gzip").with_header("vary", "Accept-Encoding")
+}
+
 // --- auth session records (hashes only at rest) ---
 
 @derive(std.Json, Eq, Show)

@@ -1,0 +1,448 @@
+namespace graviton_blood
+
+// Downloads sent piece by piece: files too large to hold in memory, and
+// folders as a zip that is made while it is sent.
+
+@derive(Eq, Show)
+pub struct ZipItem {
+    // Name in the zip; folders end with "/".
+    name: str = ""
+    path: str = ""
+    size: u64 = 0
+    mtime_ms: u64 = 0
+}
+
+pub struct DownloadJob {
+    zip: bool = false
+    items: Vec<ZipItem> = []
+    // Next item to open; the open one is `next - 1`.
+    next: u64 = 0
+    // Part of the open file still to be read.
+    at: u64 = 0
+    end: u64 = 0
+    crc: u32 = 0u32
+    start: u64 = 0
+    // Ready bytes, `sent` of them gone.
+    buf: Vec<u8> = []
+    sent: u64 = 0
+    // Bytes produced so far.
+    offset: u64 = 0
+    // The zip's table of contents, written last.
+    index: Vec<u8> = []
+    finished: bool = false
+}
+
+pub struct DownloadSlot {
+    flight: u64 = 0
+    job: Option<DownloadJob> = .None
+}
+
+const DOWNLOAD_WHOLE: u64 = 4194304
+const DOWNLOAD_READ: u64 = 1048576
+const DOWNLOAD_PIECE: u64 = 65536
+const ZIP_MAX_ITEMS: u64 = 60000
+
+fn put_u16(mut out: Vec<u8>, value: u64) {
+    out.push((value & 255).to_u8())
+    out.push(((value >> 8) & 255).to_u8())
+}
+
+fn put_u32(mut out: Vec<u8>, value: u64) {
+    put_u16(mut out, value & 65535)
+    put_u16(mut out, (value >> 16) & 65535)
+}
+
+// (time, date) as zip stores them, UTC.
+pub fn dos_time(ms: u64) -> (u64, u64) {
+    let day = day_of(ms)
+    let year = parse_u64_or(day[0..4], 1980)
+    let secs = ms / 1000 % 86400
+    let time = ((secs / 3600) << 11) | ((secs / 60 % 60) << 5) | (secs % 60 / 2)
+    if year < 1980 {
+        return (0, 33)
+    }
+    (time, ((year - 1980) << 9) | (parse_u64_or(day[5..7], 1) << 5) | parse_u64_or(day[8..10], 1))
+}
+
+fn stored_as_is(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for end in [".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".mp3", ".mp4", ".m4a", ".mov", ".webm", ".ogg", ".woff", ".woff2", ".pdf"] {
+        if low.ends_with(end) {
+            return true
+        }
+    }
+    false
+}
+
+// The fields a file's own header and its line in the index share.
+fn zip_common(mut out: Vec<u8>, item: ZipItem, packed: bool, sizes: (u32, u64, u64)) {
+    let folder = item.name.ends_with("/")
+    let when = dos_time(item.mtime_ms)
+    put_u16(mut out, 20)
+    // UTF-8 name; the sizes of a file follow its content.
+    put_u16(mut out, if folder { 2048 } else { 2056 })
+    put_u16(mut out, if packed { 8 } else { 0 })
+    put_u16(mut out, when.0)
+    put_u16(mut out, when.1)
+    put_u32(mut out, sizes.0.to_u64())
+    put_u32(mut out, sizes.1)
+    put_u32(mut out, sizes.2)
+    put_u16(mut out, item.name.len())
+    put_u16(mut out, 0)
+}
+
+fn zip_open(mut job: DownloadJob, item: ZipItem, packed: bool) {
+    job.start = job.offset
+    put_u32(mut job.buf, 67324752)
+    zip_common(mut job.buf, item, packed, (0u32, 0, 0))
+    for b in std.bytes.of_str(item.name) {
+        job.buf.push(b)
+    }
+}
+
+fn zip_close(mut job: DownloadJob, item: ZipItem, packed: bool, sizes: (u32, u64, u64)) {
+    let folder = item.name.ends_with("/")
+    if !folder {
+        put_u32(mut job.buf, 134695760)
+        put_u32(mut job.buf, sizes.0.to_u64())
+        put_u32(mut job.buf, sizes.1)
+        put_u32(mut job.buf, sizes.2)
+    }
+    put_u32(mut job.index, 33639248)
+    put_u16(mut job.index, 788)
+    zip_common(mut job.index, item, packed, sizes)
+    put_u16(mut job.index, 0)
+    put_u16(mut job.index, 0)
+    put_u16(mut job.index, 0)
+    put_u32(mut job.index, if folder { 1106051072 } else { 2175008768 })
+    put_u32(mut job.index, job.start)
+    for b in std.bytes.of_str(item.name) {
+        job.index.push(b)
+    }
+}
+
+fn read_piece(path: str, at: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, std.sys.OpenHow.Read)
+    let fd = opened.ok() ?? return .None
+    let data = std.bytes.Bytes.new()
+    let ok = true
+    while data.len() < len {
+        let got = try std.sys.Fs.read_at(fd, at + data.len(), len - data.len(), mut data)
+        let n = got.ok() ?? {
+            ok = false
+            0
+        }
+        if n == 0 {
+            break
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if ok { .Some(data.into_vec()) } else { .None }
+}
+
+// Make the next ready bytes. False when a file cannot be read, which ends
+// the download as broken rather than quietly incomplete.
+fn download_fill(mut job: DownloadJob) -> bool needs { std.sys.Fs } {
+    job.buf = []
+    job.sent = 0
+    if job.at < job.end {
+        let item = job.items[job.next - 1].clone()
+        let want = if job.end - job.at > DOWNLOAD_READ { DOWNLOAD_READ } else { job.end - job.at }
+        let data = read_piece(item.path, job.at, want) ?? return false
+        if data.len() < want {
+            return false
+        }
+        if job.zip {
+            job.crc = std.hash.crc32_from(job.crc, data.view_of())
+        }
+        job.at += want
+        job.buf = data
+        if job.zip && job.at >= job.end {
+            zip_close(mut job, item, false, (job.crc, item.size, item.size))
+        }
+    } else if job.next < job.items.len() {
+        let item = job.items[job.next].clone()
+        job.next += 1
+        if item.name.ends_with("/") {
+            zip_open(mut job, item, false)
+            zip_close(mut job, item, false, (0u32, 0, 0))
+        } else if item.size > DOWNLOAD_WHOLE {
+            // Too large to compress in memory: stored.
+            zip_open(mut job, item, false)
+            job.crc = 0u32
+            job.at = 0
+            job.end = item.size
+        } else {
+            let data = read_piece(item.path, 0, DOWNLOAD_WHOLE + 1) ?? return false
+            let crc = std.hash.crc32(data.view_of())
+            let plain = data.len()
+            let packed = false
+            if plain > 0 && !stored_as_is(item.name) {
+                // Without gzip's 10 byte header and 8 byte trailer.
+                let gz = std.compress.gzip.compress_level(data, 6)
+                if gz.len() > 18 && gz.len() - 18 < plain {
+                    packed = true
+                    data = gz[10..gz.len() - 8].to_vec()
+                }
+            }
+            zip_open(mut job, item, packed)
+            for b in data {
+                job.buf.push(b)
+            }
+            zip_close(mut job, item, packed, (crc, data.len(), plain))
+        }
+    } else {
+        if job.zip {
+            let count = job.items.len()
+            job.buf = job.index.clone()
+            let size = job.index.len()
+            put_u32(mut job.buf, 101010256)
+            put_u32(mut job.buf, 0)
+            put_u16(mut job.buf, count)
+            put_u16(mut job.buf, count)
+            put_u32(mut job.buf, size)
+            put_u32(mut job.buf, job.offset)
+            put_u16(mut job.buf, 0)
+        }
+        job.finished = true
+    }
+    job.offset += job.buf.len()
+    true
+}
+
+fn download_start(state: std.sync.Shared<std.sync.Mutex<State>>, move job: DownloadJob) -> u64 {
+    let id = new_flight(state, 0, "", "download", 0)
+    let slot = DownloadSlot { flight: id, job: .Some(move job) }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        // A download its browser dropped is never asked for again.
+        while st.downloads.len() >= 32 {
+            let oldest = st.downloads[0].flight
+            let _ = st.downloads.remove(0) ?? DownloadSlot {}
+            let kept: Vec<Flight> = []
+            for item in st.flights {
+                if item.id != oldest {
+                    kept.push(item.clone())
+                }
+            }
+            st.flights = kept
+        }
+        st.downloads.push(move slot)
+    })
+    id
+}
+
+fn download_has(st: State, id: u64) -> bool {
+    for slot in st.downloads {
+        if slot.flight == id {
+            return true
+        }
+    }
+    false
+}
+
+fn download_pull(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Fs } {
+    let taken = std.sync.Shared.with_mutex(state, { mut st =>
+        let found: Option<DownloadJob> = .None
+        let i: u64 = 0
+        while i < st.downloads.len() {
+            if st.downloads[i].flight == id {
+                found = st.downloads[i].job.take()
+            }
+            i += 1
+        }
+        move found
+    })
+    let job = taken ?? return http.PullStep.Abort
+    let ok = true
+    while ok && !job.finished && job.sent >= job.buf.len() {
+        ok = download_fill(mut job)
+    }
+    if ok {
+        let to = if job.buf.len() - job.sent > DOWNLOAD_PIECE { job.sent + DOWNLOAD_PIECE } else { job.buf.len() }
+        out.push_bytes(job.buf[job.sent..to])
+        job.sent = to
+    }
+    let done = !ok || (job.finished && job.sent >= job.buf.len())
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.downloads.len() {
+            if st.downloads[i].flight == id {
+                if done {
+                    let _ = st.downloads.remove(i) ?? DownloadSlot {}
+                } else {
+                    st.downloads[i].job = .Some(move job)
+                }
+                break
+            }
+            i += 1
+        }
+    })
+    if done {
+        remove_flight(state, id)
+    }
+    if !ok { http.PullStep.Abort } else if done { http.PullStep.Done } else { http.PullStep.More }
+}
+
+// Everything in a folder; links are not followed. The error text is ""
+// when all went well.
+fn zip_collect(root: str, dir: str, prefix: str, max: u64, mut items: Vec<ZipItem>, mut total: u64) -> str needs { std.sys.Fs } {
+    let list = std.sys.Fs.list(dir) ?? return "Could not read ${leaf_of(dir)}."
+    if list.is_empty() {
+        items.push(ZipItem { name: prefix.clone(), path: dir.clone(), mtime_ms: mtime_ms(std.sys.Fs.stat(dir) ?? return "Could not read ${leaf_of(dir)}.") })
+    }
+    let names: Vec<str> = []
+    for entry in list {
+        names.push(entry.name.clone())
+    }
+    for name in sorted_strs(names) {
+        let path = "$dir/$name"
+        let stat = std.sys.Fs.lstat(path) ?? continue
+        if stat.kind == std.sys.FileKind.Dir {
+            let problem = zip_collect(root, path, "$prefix$name/", max, mut items, mut total)
+            if !problem.is_empty() {
+                return problem
+            }
+        } else if stat.kind == std.sys.FileKind.File {
+            total += stat.len
+            if total > max {
+                return "Folder is too large to download as a zip (limit ${max / 1048576} MB). Download smaller parts instead."
+            }
+            items.push(ZipItem { name: "$prefix$name", path, size: stat.len, mtime_ms: mtime_ms(stat) })
+        }
+        if items.len() > ZIP_MAX_ITEMS {
+            return "Folder has too many files to zip (limit $ZIP_MAX_ITEMS)."
+        }
+    }
+    ""
+}
+
+// Browsers read filename*; the plain name is for the rest.
+pub fn file_disposition(kind: str, name: str) -> str {
+    let plain = ""
+    let coded = ""
+    for b in std.bytes.of_str(name) {
+        let odd = b < 32 || b > 126 || b == 34 || b == 92 || b == 37
+        plain.push(if odd { "_" } else { std.text.from_utf8([b]) ?? "_" })
+        let word = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126 || b == 33
+        coded.push(if word { std.text.from_utf8([b]) ?? "" } else { "${percent_byte(b)}" })
+    }
+    "$kind; filename=\"$plain\"; filename*=UTF-8''$coded"
+}
+
+const FILE_SANDBOX: str = "sandbox; default-src 'none'; frame-ancestors 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'"
+
+fn download_headers(move response: http.Response, disposition: str) -> http.Response {
+    response.with_header("content-disposition", disposition)
+        .with_header("accept-ranges", "bytes")
+        .with_header("cache-control", "no-store")
+        .with_header("x-content-type-options", "nosniff")
+        .with_header("content-security-policy", FILE_SANDBOX)
+}
+
+// (from, to) of a Range header; .None = send everything, from > to = bad.
+pub fn read_range(header: str, size: u64) -> Option<(u64, u64)> {
+    let text = header.trim()
+    if !text.starts_with("bytes=") || text.contains(",") {
+        return .None
+    }
+    let spec = text[6..text.len()].clone()
+    let parts = spec.split("-")
+    if parts.len() != 2 || (parts[0].is_empty() && parts[1].is_empty()) {
+        return .None
+    }
+    if parts[0].is_empty() {
+        let tail = std.num.parse_u64(parts[1]) ?? return .None
+        if tail == 0 || size == 0 {
+            return .Some((1, 0))
+        }
+        return .Some((if tail >= size { 0 } else { size - tail }, size - 1))
+    }
+    let from = std.num.parse_u64(parts[0]) ?? return .None
+    if from >= size {
+        return .Some((1, 0))
+    }
+    let to = if parts[1].is_empty() { size - 1 } else { std.num.parse_u64(parts[1]) ?? return .None }
+    .Some((from, if to >= size { size - 1 } else { to }))
+}
+
+fn send_file(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, target: str, stat: std.sys.Stat) -> http.Outcome needs { std.sys.Fs } {
+    let name = leaf_of(target)
+    let disposition = file_disposition(if qparam(req, "inline") == "1" { "inline" } else { "attachment" }, name)
+    if read_range(req.header("range") ?? "", stat.len) is .Some(range) {
+        if range.0 > range.1 {
+            return http.Outcome.Reply(http.Response.text(416, "range not satisfiable").with_header("content-range", "bytes */${stat.len}"))
+        }
+        // A shorter part than asked for is allowed; players ask again.
+        let to = if range.1 - range.0 >= DOWNLOAD_WHOLE { range.0 + DOWNLOAD_WHOLE - 1 } else { range.1 }
+        let part = read_piece(target, range.0, to - range.0 + 1) ?? return reply_error(500, "read failed")
+        return http.Outcome.Reply(download_headers(http.Response.bytes(206, part).with_content_type(mime_of(name)), disposition)
+            .with_header("content-range", "bytes ${range.0}-$to/${stat.len}"))
+    }
+    let head_only = req.method() == http.Method.Head
+    if head_only || stat.len <= DOWNLOAD_WHOLE {
+        let bytes: Vec<u8> = if head_only { [] } else { read_piece(target, 0, DOWNLOAD_WHOLE + 1) ?? return reply_error(500, "read failed") }
+        let response = download_headers(http.Response.bytes(200, bytes).with_content_type(mime_of(name)), disposition)
+        if head_only {
+            response.body = http.Body.SizedEmpty(stat.len)
+        }
+        return http.Outcome.Reply(response)
+    }
+    let id = download_start(state, DownloadJob { items: [ZipItem { name: name.clone(), path: target.clone(), size: stat.len }], next: 1, end: stat.len })
+    http.Outcome.Pull { head: download_head(mime_of(name), disposition), flight: http.FlightId.new(id) }
+}
+
+fn download_head(mime: str, disposition: str) -> http.ResponseHead {
+    let head = http.ResponseHead.ok().with_content_type(mime) ?? http.ResponseHead.ok()
+    for pair in [("X-Content-Type-Options", "nosniff"), ("Cache-Control", "no-store"), ("Accept-Ranges", "bytes"), ("Content-Security-Policy", FILE_SANDBOX)] {
+        head = add_head_header(move head, pair.0, pair.1)
+    }
+    add_head_header(move head, "Content-Disposition", disposition)
+}
+
+fn ws_files_download(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    if !cwd_ok(cfg, qparam(req, "cwd")) {
+        return reply_error(403, "cwd is not the configured workspace")
+    }
+    let target = resolve_under(cfg, qparam(req, "path")) ?? return reply_error(404, "not found or outside workspace")
+    let stat = std.sys.Fs.stat(target) ?? return reply_error(404, "not found")
+    if stat.kind == std.sys.FileKind.File {
+        return send_file(state, req, target, stat)
+    }
+    if stat.kind != std.sys.FileKind.Dir {
+        return reply_error(400, "not a file or folder")
+    }
+    let top = leaf_of(target)
+    let disposition = file_disposition("attachment", "$top.zip")
+    if req.method() == http.Method.Head {
+        return http.Outcome.Reply(http.Response.bytes(200, []).with_content_type("application/zip").with_header("content-disposition", disposition).with_header("cache-control", "no-store"))
+    }
+    let items: Vec<ZipItem> = [ZipItem { name: "$top/", path: target.clone(), mtime_ms: now_ms() }]
+    let total: u64 = 0
+    let problem = zip_collect(target, target, "$top/", cfg.max_zip, mut items, mut total)
+    if !problem.is_empty() {
+        return reply_error(413, problem)
+    }
+    if items.len() > 1 && items[1].name == items[0].name {
+        let _ = items.remove(1) ?? ZipItem {}
+    }
+    let id = download_start(state, DownloadJob { zip: true, items })
+    http.Outcome.Pull { head: download_head("application/zip", disposition), flight: http.FlightId.new(id) }
+}
+
+test "download headers" {
+    assert file_disposition("inline", "a b.txt") == "inline; filename=\"a b.txt\"; filename*=UTF-8''a%20b.txt"
+    assert file_disposition("attachment", "é\"") == "attachment; filename=\"___\"; filename*=UTF-8''%C3%A9%22"
+    assert read_range("bytes=2-", 10) == .Some((2, 9)) && read_range("bytes=-3", 10) == .Some((7, 9))
+    assert read_range("bytes=0-99", 10) == .Some((0, 9)) && read_range("bytes=10-", 10) == .Some((1, 0))
+    assert read_range("bytes=0-1,4-5", 10) == .None && read_range("", 10) == .None
+}
+
+test "zip time" {
+    assert dos_time(1798675200000) == (0, (46 << 9) | (12 << 5) | 31)
+    assert dos_time(0) == (0, 33)
+}
+
+fn percent_byte(b: u8) -> str {
+    let hex = std.text.ascii_upper_str(hex_u64(b.to_u64()))
+    "%${hex[hex.len() - 2..hex.len()]}"
+}

@@ -684,7 +684,7 @@ pub fn model_family(id: str) -> str {
     if lower.contains("gemini-4") || lower.contains("gemini-helium") {
         return "Gemini 4"
     }
-    if lower.contains("gemini-3") || lower.contains("gemini") {
+    if lower.contains("gemini-3") {
         return "Gemini 3"
     }
     if lower.contains("claude") {

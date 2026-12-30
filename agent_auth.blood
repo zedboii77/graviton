@@ -348,6 +348,8 @@ fn agent_restart(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.
         agent_stop_all(mut st)
         st.acp.models_json = "[]"
         st.acp.models_source = ""
+        st.acp.model_ids = []
+        st.acp.variants_json = ""
         st.acp.default_model = ""
         st.acp.default_effort = ""
         st.acp.available_modes_json = "[]"
@@ -396,6 +398,43 @@ fn agent_probe_session(state: std.sync.Shared<std.sync.Mutex<State>>) needs { st
     let rpc = next_rpc_id(state)
     std.sync.Shared.with_mutex(state, { mut st => st.acp.hosts[st.acp.cur].probe_rpc = rpc })
     let _ = acp_write(state, acp_request(rpc, "session/new", "{\"cwd\":${json_str(cwd)},\"mcpServers\":[]}"))
+}
+
+// The agent named no models: ask the command line, like `agy models`.
+fn agent_list_models(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let ask = std.sync.Shared.with_mutex(state, { st =>
+        (st.acp.models_json == "[]" && st.acp.models_proc == 0 && !st.acp.auth_required && agent_auth_of(st).method != "openai-compatible", st.cfg.clone(), st.active_profile.clone())
+    })
+    if !ask.0 {
+        return
+    }
+    let env = agent_env(profile_dir(ask.1, ask.2), agent_auth(state), ("", ""))
+    let proc = proc_start(state, ProcSpec { program: ask.1.agy_bin, args: ["models"], cwd: ask.1.dir, env, close_stdin: true })
+    std.sync.Shared.with_mutex(state, { mut st => st.acp.models_proc = proc })
+}
+
+fn agent_models_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env } {
+    let proc = std.sync.Shared.with_mutex(state, { st => st.acp.models_proc })
+    if proc == 0 || proc_alive(state, proc) {
+        return
+    }
+    let text = if proc_code(state, proc) == 0 { proc_take(state, proc).0 } else { "" }
+    proc_kill(state, proc)
+    let rows = parse_agy_models(text)
+    let used = std.sync.Shared.with_mutex(state, { mut st =>
+        st.acp.models_proc = 0
+        let use_it = !rows.is_empty() && st.acp.models_json == "[]"
+        if use_it {
+            st.acp.models_json = model_rows_json(rows)
+            st.acp.models_source = "account"
+            st.acp.default_model = rows[0].id.clone()
+            st.acp.default_effort = rows[0].default_effort.clone()
+        }
+        use_it
+    })
+    if used {
+        broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
+    }
 }
 
 // Next prompt starts a fresh agy conversation.

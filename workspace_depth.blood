@@ -392,6 +392,7 @@ fn ws_session_patch(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Req
 fn ws_session_delete(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     load_sessions(state)
     stop_session(state, id)
+    keep_deleted_stats(state, id)
     let found = std.sync.Shared.with_mutex(state, { mut st =>
         let kept: Vec<Session> = []
         let hit = false
@@ -478,6 +479,7 @@ fn ws_session_fork(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, req: 
             mode: source.mode.clone(),
             workspace_id: source.workspace_id.clone(),
             cwd: source.cwd.clone(),
+            extra_dirs: source.extra_dirs.clone(),
             created_at: now,
             updated_at: now,
         }
@@ -842,72 +844,6 @@ fn ws_files_delete(cfg: Config, req: http.Request) -> http.Response needs { std.
     json_response(200, "{\"ok\":true,\"path\":${json_str(safe)}}")
 }
 
-fn ws_files_download(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
-    if !cwd_ok(cfg, qparam(req, "cwd")) {
-        return error_response(403, "cwd is not the configured workspace")
-    }
-    let rel = qparam(req, "path")
-    let target = resolve_under(cfg, rel) ?? return error_response(404, "not found or outside workspace")
-    let stat = std.sys.Fs.stat(target) ?? return error_response(404, "not found")
-    if stat.kind != std.sys.FileKind.File {
-        return error_response(400, "not a file")
-    }
-    if stat.len > 67108864 {
-        return error_response(413, "file too large to download (64 MiB cap)")
-    }
-    let bytes = std.sys.Fs.read(target) ?? return error_response(500, "read failed")
-    let disposition = if qparam(req, "inline") == "1" { "inline" } else { "attachment" }
-    let range = req.header("range") ?? ""
-    if range.starts_with("bytes=") && stat.len > 0 {
-        let spec = range[6..range.len()].clone()
-        let dash = spec.len()
-        let di: u64 = 0
-        while di < spec.len() {
-            if spec.byte(di) == 45 {
-                dash = di
-                break
-            }
-            di += 1
-        }
-        let start_text = spec[0..dash].clone()
-        let end_text = if dash < spec.len() { spec[dash + 1..spec.len()].clone() } else { "" }
-        let from: u64 = 0
-        let to: u64 = stat.len - 1
-        if start_text.is_empty() {
-            // Suffix range: last N bytes.
-            let suffix = parse_id_text(end_text)
-            if suffix == 0 {
-                return http.Response.text(416, "range not satisfiable").with_header("content-range", "bytes */${stat.len}")
-            }
-            from = if suffix >= stat.len { 0 } else { stat.len - suffix }
-        } else {
-            from = parse_id_text(start_text)
-            if !end_text.is_empty() {
-                to = parse_id_text(end_text)
-            }
-            if to >= stat.len {
-                to = stat.len - 1
-            }
-        }
-        if from > to || from >= stat.len {
-            return http.Response.text(416, "range not satisfiable").with_header("content-range", "bytes */${stat.len}")
-        }
-        return http.Response.bytes(206, bytes.slice(from, to + 1))
-            .with_content_type(mime_of(rel))
-            .with_header("content-disposition", "$disposition; filename=\"${leaf_of(rel)}\"")
-            .with_header("accept-ranges", "bytes")
-            .with_header("content-range", "bytes $from-$to/${stat.len}")
-            .with_header("x-content-type-options", "nosniff")
-            .with_header("content-security-policy", "sandbox; default-src 'none'; frame-ancestors 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'")
-    }
-    http.Response.bytes(200, bytes)
-        .with_content_type(mime_of(rel))
-        .with_header("content-disposition", "$disposition; filename=\"${leaf_of(rel)}\"")
-        .with_header("accept-ranges", "bytes")
-        .with_header("x-content-type-options", "nosniff")
-        .with_header("content-security-policy", "sandbox; default-src 'none'; frame-ancestors 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'")
-}
-
 fn ws_files_upload_raw(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
     if !cwd_ok(cfg, qparam(req, "cwd")) {
         return error_response(403, "cwd is not the configured workspace")
@@ -1028,8 +964,8 @@ fn ws_upload_init(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Reque
     if name.is_empty() || name.contains("/") || name.contains("\\") || name == ".." {
         return error_response(400, "invalid file name")
     }
-    if size > 67108864 {
-        return error_response(413, "upload too large (64 MiB cap)")
+    if size > cfg.max_upload {
+        return error_response(413, "File is too large (limit ${cfg.max_upload / 1048576} MB)")
     }
     let rel = if dir.is_empty() { name.clone() } else { "$dir/$name" }
     let parts = resolve_parent_leaf(cfg, rel) ?? return error_response(400, "destination escapes workspace or parent missing")
@@ -1052,7 +988,7 @@ fn ws_upload_init(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Reque
         made
     })
     std.sys.Fs.write(slot.tmp_path, []) ?? return error_response(500, "upload storage unavailable")
-    json_response(201, "{\"uploadId\":${json_str(slot.id)},\"chunkSize\":1048576,\"maxBytes\":67108864}")
+    json_response(201, "{\"uploadId\":${json_str(slot.id)},\"chunkSize\":1048576,\"maxBytes\":${cfg.max_upload}}")
 }
 
 fn find_upload(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> Option<UploadSlot> {
@@ -1078,11 +1014,13 @@ fn ws_upload_chunk(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
     if slot.received + body.len > slot.size || body.len > 8388608 {
         return error_response(413, "chunk exceeds declared size")
     }
-    let existing = std.sys.Fs.read(slot.tmp_path) ?? []
-    for byte in body {
-        existing.push(byte)
+    let opened = try std.sys.Fs.open(slot.tmp_path, std.sys.OpenHow.ReadWrite)
+    let file = opened.ok() ?? return error_response(500, "chunk write failed")
+    let wrote = try std.sys.Fs.write_at(file, slot.received, body)
+    std.sys.Fs.close_quiet(move file)
+    if wrote is .Err(_) {
+        return error_response(500, "chunk write failed")
     }
-    std.sys.Fs.write(slot.tmp_path, existing) ?? return error_response(500, "chunk write failed")
     let received = slot.received + body.len
     std.sync.Shared.with_mutex(state, { mut st =>
         let i: u64 = 0
@@ -1126,9 +1064,12 @@ fn ws_upload_finish(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Req
     if (std.sys.Fs.exists(target) ?? false) && !body_bool(req, "overwrite") {
         return error_response(409, "destination already exists")
     }
-    let bytes = std.sys.Fs.read(slot.tmp_path) ?? return error_response(500, "upload data missing")
-    std.sys.Fs.write(target, bytes) ?? return error_response(500, "upload finish failed")
-    std.sys.Fs.remove(slot.tmp_path) ?? ()
+    // The data folder can be on another disk, where a rename is refused.
+    let moved = try std.sys.Fs.rename(slot.tmp_path, target)
+    if moved is .Err(_) {
+        let _ = std.sys.Fs.copy_file(slot.tmp_path, target) ?? return error_response(500, "upload finish failed")
+        std.sys.Fs.remove(slot.tmp_path) ?? ()
+    }
     drop_upload(state, id)
     let entry = entry_json(cfg, parts.0) ?? return json_response(200, "{\"ok\":true,\"path\":${json_str(parts.0)}}")
     json_response(200, entry)

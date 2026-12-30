@@ -744,65 +744,6 @@ fn handle_updates_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req: h
     reply(200, updates_status_json(state))
 }
 
-// --- Stats ---
-
-fn stats_json(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> str needs { std.sys.Fs } {
-    load_sessions(state)
-    let workspace_id = qparam(req, "workspaceId")
-    let sessions = std.sync.Shared.with_mutex(state, { st => st.sessions.clone() })
-    let total_sessions: u64 = 0
-    let active: u64 = 0
-    let archived: u64 = 0
-    let total_turns: u64 = 0
-    let total_tokens: u64 = 0
-    let in_tokens: u64 = 0
-    let out_tokens: u64 = 0
-    let tool_calls: u64 = 0
-    let by_model: Vec<(str, u64, u64, u64)> = []
-    for session in sessions {
-        if !workspace_id.is_empty() && session.workspace_id != workspace_id {
-            continue
-        }
-        total_sessions += 1
-        if session.archived {
-            archived += 1
-        } else {
-            active += 1
-        }
-        total_turns += session.num_turns
-        total_tokens += session.total_tokens
-        in_tokens += session.in_tokens
-        out_tokens += session.out_tokens
-        for turn in session.turns {
-            tool_calls += turn.tool_calls.len()
-        }
-        let model = if session.model.is_empty() { "default" } else { session.model.clone() }
-        let hit = false
-        let i: u64 = 0
-        while i < by_model.len() {
-            if by_model[i].0 == model {
-                by_model[i] = (model.clone(), by_model[i].1 + 1, by_model[i].2 + session.num_turns, by_model[i].3 + session.total_tokens)
-                hit = true
-            }
-            i += 1
-        }
-        if !hit {
-            by_model.push((model, 1, session.num_turns, session.total_tokens))
-        }
-    }
-    let models = "["
-    let first = true
-    for entry in by_model {
-        if !first {
-            models.push(",")
-        }
-        first = false
-        models.push("{\"model\":${json_str(entry.0)},\"sessions\":${entry.1},\"turns\":${entry.2},\"tokens\":${entry.3}}")
-    }
-    models.push("]")
-    "{\"totalSessions\":$total_sessions,\"activeSessions\":$active,\"archivedSessions\":$archived,\"totalTurns\":$total_turns,\"totalTokens\":$total_tokens,\"inputTokens\":$in_tokens,\"outputTokens\":$out_tokens,\"thinkingTokens\":0,\"cacheReadTokens\":0,\"cacheHitRate\":0,\"totalToolCalls\":$tool_calls,\"byModel\":$models,\"byDay\":[]}"
-}
-
 // --- File preview / stat (absolute paths, authenticated) ---
 
 fn handle_files_preview(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
@@ -830,27 +771,17 @@ fn handle_files_preview(cfg: Config, req: http.Request) -> http.Response needs {
     json_response(200, "{\"path\":${json_str(target)},\"name\":${json_str(leaf_of(target))},\"size\":${stat.len},\"mtimeMs\":${mtime_ms(stat)},\"etag\":${json_str(etag_of(stat))},\"mime\":${json_str(mime_of(target))},\"binary\":$binary,\"tooLarge\":$too_large,\"content\":${json_str(content)}}")
 }
 
-fn handle_files_preview_raw(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
+fn handle_files_preview_raw(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
     let given = qparam(req, "path")
     if given.is_empty() {
-        return error_response(400, "path is required")
+        return reply_error(400, "path is required")
     }
-    let target = resolve_path(given) ?? return error_response(404, "not found")
-    let stat = std.sys.Fs.stat(target) ?? return error_response(404, "not found")
+    let target = resolve_path(given) ?? return reply_error(404, "not found")
+    let stat = std.sys.Fs.stat(target) ?? return reply_error(404, "not found")
     if stat.kind != std.sys.FileKind.File {
-        return error_response(400, "not a file")
+        return reply_error(400, "not a file")
     }
-    if stat.len > 67108864 {
-        return error_response(413, "file too large (64 MiB cap)")
-    }
-    let bytes = std.sys.Fs.read(target) ?? return error_response(500, "read failed")
-    let disposition = if qparam(req, "inline") == "1" { "inline" } else { "attachment" }
-    http.Response.bytes(200, bytes)
-        .with_content_type(mime_of(target))
-        .with_header("content-disposition", "$disposition; filename=\"${leaf_of(target)}\"")
-        .with_header("accept-ranges", "bytes")
-        .with_header("x-content-type-options", "nosniff")
-        .with_header("content-security-policy", "sandbox; default-src 'none'; frame-ancestors 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'")
+    send_file(state, req, target, stat)
 }
 
 fn handle_files_stat(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {

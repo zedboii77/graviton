@@ -30,6 +30,15 @@ const chunk = (sessionId, kind, text) =>
 
 log({ kind: 'spawn', pid: process.pid, args: process.argv.slice(2) });
 
+// `agy --version`, `agy update` and `agy models`, kept in MOCK_AGY_HOME.
+const versionFile = process.env.MOCK_AGY_HOME && `${process.env.MOCK_AGY_HOME}/version`;
+if (versionFile && process.argv[2] !== 'acp') {
+  if (process.argv[2] === '--version') console.log(`agy ${fs.readFileSync(versionFile, 'utf8')}`);
+  if (process.argv[2] === 'update') fs.writeFileSync(versionFile, '2.0.0');
+  if (process.argv[2] === 'models') console.log('Available models\n  cli-1-low   Cli One (Low)\n  cli-1-high  Cli One (High)');
+  process.exit(0);
+}
+
 let sessionCounter = 0;
 let pendingPermission = null; // { reqId, promptId, sessionId }
 let pendingElicitation = null;
@@ -38,13 +47,22 @@ const MODELS = [
   { modelId: 'mock-model', name: 'Mock Model', description: 'Default mock model' },
   { modelId: 'mock-model-fast', name: 'Mock Fast', description: 'Faster mock model' },
 ];
+// MOCK_AGY_MODELS=variants lists one model once per effort; none names none.
+const SHAPE = process.env.MOCK_AGY_MODELS;
+if (SHAPE === 'variants') {
+  MODELS.push({ modelId: 'fam-1-low', name: 'Fam 1 (Low)' }, { modelId: 'fam-1-high', name: 'Fam 1 (High)' });
+}
+const modelList = SHAPE === 'none' ? [] : MODELS;
+const modelOptions = () => SHAPE === 'variants'
+  ? [{ value: 'mock-model', name: 'Mock Model' }, { value: 'fam-1', name: 'Fam 1' }]
+  : modelList.map((m) => ({ value: m.modelId, name: m.name, description: m.description }));
 const MODES = [
   { id: 'default', name: 'Default' }, { id: 'accept-edits', name: 'Accept Edits' },
   { id: 'auto', name: 'Auto' }, { id: 'plan', name: 'Plan' },
 ];
 const configOptionsFor = (st) => ([
-  { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: st.model,
-    options: MODELS.map((m) => ({ value: m.modelId, name: m.name, description: m.description })) },
+  { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: SHAPE === 'none' ? '' : st.model,
+    options: modelOptions() },
   { id: 'thought_level', name: 'Thinking', category: 'thought_level', type: 'select', currentValue: st.effort,
     options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] },
 ]);
@@ -87,8 +105,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     case 'initialize':
       send({ id: msg.id, result: {
         protocolVersion: 1,
-        agentInfo: { name: 'Mock Antigravity ACP', version: '0.0.0-mock' },
-        agentCapabilities: { loadSession: false, mcpCapabilities: { http: process.env.MOCK_AGY_MCP_HTTP !== '0', sse: false, stdio: true }, ...(process.env.MOCK_AGY_APPEND ? { _meta: { antigravity: { systemPrompt: { append: true } } }, sessionCapabilities: { resume: {}, fork: {}, close: {} } } : {}) },
+        agentInfo: { name: 'Mock Antigravity ACP', version: versionFile ? fs.readFileSync(versionFile, 'utf8') : '0.0.0-mock' },
+        agentCapabilities: { loadSession: false, mcpCapabilities: { http: process.env.MOCK_AGY_MCP_HTTP !== '0', sse: false, stdio: true }, ...(process.env.MOCK_AGY_APPEND ? { _meta: { antigravity: { systemPrompt: { append: true } } }, sessionCapabilities: { resume: {}, fork: {}, close: {}, additionalDirectories: {} } } : {}) },
         authMethods: [{ id: 'oauth-personal', name: 'Google' }],
       } });
       break;
@@ -103,7 +121,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       send({ id: msg.id, result: {
         sessionId,
         modes: { currentModeId: st.mode, availableModes: MODES },
-        models: { currentModelId: st.model, availableModels: MODELS },
+        ...(SHAPE === 'none' ? {} : { models: { currentModelId: st.model, availableModels: modelList } }),
         configOptions: configOptionsFor(st),
         availableCommands: [
           { name: 'compact', description: 'Compact conversation context' },
@@ -151,7 +169,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     case 'session/set_config_option': {
       const st = sessionState.get(msg.params.sessionId);
       const { configId, value } = msg.params;
-      const ok = st && ((configId === 'model' && MODELS.some((m) => m.modelId === value))
+      const ok = st && ((configId === 'model' && modelOptions().some((m) => m.value === value))
         || (configId === 'thought_level' && ['low', 'medium', 'high'].includes(value)));
       if (!ok) {
         send({ id: msg.id, error: { code: -32602, message: 'unknown config option value' } });

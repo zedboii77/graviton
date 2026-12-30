@@ -167,6 +167,8 @@ pub struct Session {
     queued: Vec<QueuedRec> = []
     available_commands_json: str = "[]"
     inject_ui: bool = false
+    // Folders besides `cwd` the agent may work in.
+    extra_dirs: Vec<str> = []
     auto_compaction: str = ""
     auto_compaction_threshold: u64 = 0
     compaction_paused: str = ""
@@ -345,6 +347,7 @@ pub struct AcpHost {
     prompt_append: bool = false
     // Can copy a conversation (1.5.23+).
     can_fork: bool = false
+    extra_dirs: bool = false
     // session/resume | session/load | "" (cannot reopen conversations)
     reopen: str = ""
     last_used_ms: u64 = 0
@@ -371,6 +374,12 @@ pub struct AcpState {
     config_rpcs: Vec<ConfigRpc> = []
     // Model/mode discovery captured from ACP session/new, config_option_update.
     models_json: str = "[]"
+    // Every model id as agy spells it, and its list of variants.
+    model_ids: Vec<str> = []
+    variants_json: str = ""
+    models_proc: u64 = 0
+    // Chats whose folders changed since agy opened them.
+    stale_dirs: Vec<u64> = []
     default_model: str = ""
     default_effort: str = ""
     available_modes_json: str = "[]"
@@ -493,12 +502,16 @@ pub struct State {
     next_worker: u64 = 1
     subagents_config_json: str = ""
     runtime_settings_loaded: bool = false
+    seen_windows: Vec<SeenWindow> = []
+    deleted_stats: Vec<ChatStats> = []
+    deleted_stats_loaded: bool = false
     telemetry_last_sent_ms: u64 = 0
     telemetry_install_id: str = ""
     telemetry_next_ms: u64 = 0
-    updates_last_checked_ms: u64 = 0
-    updates_latest: str = ""
-    updates_error: str = ""
+    updates: UpdateState = UpdateState {}
+    update_job: UpdateJob = UpdateJob {}
+    // Processor type, read at the first tick.
+    arch: str = ""
     cpu_prev_total: u64 = 0
     cpu_prev_idle: u64 = 0
     resources_last_ms: u64 = 0
@@ -506,6 +519,9 @@ pub struct State {
     // Builtin MCP (mcp.blood): per-process bearer token + blocking waits.
     mcp_token: str = ""
     mcp_waits: Vec<McpWaitRec> = []
+    downloads: Vec<DownloadSlot> = []
+    // Set by a tool that started a remote command instead of answering.
+    mcp_started: Option<McpWaitRec> = .None
     // Wave-3 depth (depth3.blood).
     ext_loaded: bool = false
     ext_disabled_skills: Vec<str> = []
@@ -1129,6 +1145,9 @@ fn session_json_mode(cfg: Config, session: Session, perms: Vec<PermReq>, elics: 
         out.push(",\"provider\":${json_str(session.provider)}")
     }
     out.push(",\"workspaceId\":${json_str(session.workspace_id)},\"cwd\":${json_str(cwd)},\"title\":${json_str(session.title)},\"pinned\":${session.pinned},\"archived\":${session.archived},\"model\":${json_str(model)},\"effort\":${json_str(session.effort)},\"mode\":${json_str(session.mode)},\"injectUiGuidance\":${session.inject_ui}")
+    if !session.extra_dirs.is_empty() {
+        out.push(",\"additionalDirectories\":${str_list_json(session.extra_dirs)}")
+    }
     if !session.auto_compaction.is_empty() {
         out.push(",\"autoCompaction\":${json_str(session.auto_compaction)}")
     }
@@ -1215,7 +1234,38 @@ pub struct SessionSpec {
     cwd: str = "",
     workspace_id: str = "",
     inject_ui: bool = false,
+    extra_dirs: Vec<str> = [],
     hidden: bool = false,
+}
+
+// additionalDirectories of a request, .None when it has none.
+fn body_dirs(req: http.Request) -> Option<Vec<str>> {
+    let body = parsed(body_text(req))
+    let list = jobj(body, "additionalDirectories") ?? return .None
+    if !list.is_array() {
+        return .None
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(item) {
+            let dir = (item.as_str() ?? "").trim().clone()
+            if !dir.is_empty() && !out.contains(dir) {
+                out.push(dir)
+            }
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+// `,"additionalDirectories":[…]` when the chat has some and agy takes them.
+fn acp_dirs(st: State, session_id: u64) -> str {
+    let idx = session_index(st, session_id) ?? return ""
+    if st.sessions[idx].extra_dirs.is_empty() || !st.acp.hosts[st.acp.cur].extra_dirs {
+        return ""
+    }
+    ",\"additionalDirectories\":${str_list_json(st.sessions[idx].extra_dirs)}"
 }
 
 fn create_session(state: std.sync.Shared<std.sync.Mutex<State>>, spec: SessionSpec) -> Session needs { std.sys.Clock } {
@@ -1227,6 +1277,13 @@ fn create_session(state: std.sync.Shared<std.sync.Mutex<State>>, spec: SessionSp
     let workspace_id = spec.workspace_id.clone()
     let now = now_ms()
     std.sync.Shared.with_mutex(state, { mut st =>
+        if model.is_empty() && spec.provider.is_empty() {
+            let start = default_choice(st)
+            model = start.0.clone()
+            if effort.is_empty() {
+                effort = start.1.clone()
+            }
+        }
         let name = title.clone()
         if name.trim().is_empty() {
             name = "New session"
@@ -1239,6 +1296,7 @@ fn create_session(state: std.sync.Shared<std.sync.Mutex<State>>, spec: SessionSp
             mode: if mode.is_empty() { "default" } else { mode.clone() },
             cwd: cwd.clone(),
             inject_ui: spec.inject_ui,
+            extra_dirs: spec.extra_dirs.clone(),
             hidden: spec.hidden,
             provider: spec.provider.clone(),
             workspace_id: if workspace_id.is_empty() { "default" } else { workspace_id.clone() },
@@ -1268,6 +1326,7 @@ fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
             cwd,
             workspace_id,
             inject_ui: body_field_bool(req, "injectUiGuidance") ?? true,
+            extra_dirs: body_dirs(req) ?? [],
         })
         save_sessions(state)
         let body = session_snapshot_json_mode(state, made.id, compact_requested(req)) ?? "{}"
@@ -1359,6 +1418,7 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
         let pinned = body_field_bool(req, "pinned")
         let archived = body_field_bool(req, "archived")
         let inject_ui = body_field_bool(req, "injectUiGuidance")
+        let dirs = body_dirs(req)
         let auto_compaction = body_field(req, "autoCompaction")
         let threshold = body_field_u64(req, "autoCompactionThresholdPercent")
         if !effort.is_empty() && !valid_effort(effort) {
@@ -1379,24 +1439,13 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
         // belong to other backends and are stored without ACP application.
         let discovery = std.sync.Shared.with_mutex(state, { st => (st.acp.models_json.clone(), st.acp.available_modes_json.clone(), st.acp.config_options_json.clone()) })
         if !model.is_empty() && discovery.0 != "[]" && !model.contains(":") && !model.starts_with("claude-") {
-            let known = false
-            let parsed = std.json.Value.parse(discovery.0) ?? std.json.Value.Null
-            let i: u64 = 0
-            while i < parsed.len() {
-                if parsed.at_view(i) is .Some(item) {
-                    if jstr(item.clone(), "id") == model {
-                        known = true
-                    }
-                }
-                i += 1
-            }
-            if !known {
+            if !model_offered(discovery.0, model, "") {
                 return reply_error(400, "Model not available from the agent: $model")
             }
         }
-        if !effort.is_empty() {
-            let info = config_option_info(discovery.2)
-            if !info.2.is_empty() && info.4 != "[]" && !info.4.contains("\"$effort\"") {
+        if !effort.is_empty() && discovery.0 != "[]" {
+            let on = if model.is_empty() { (find_session(state, session_id) ?? Session { id: 0, title: "" }).model.clone() } else { model.clone() }
+            if !model_offered(discovery.0, on, effort) && model_offered(discovery.0, on, "") {
                 return reply_error(400, "Effort not available from the agent: $effort")
             }
         }
@@ -1415,8 +1464,10 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
         if find_session(state, session_id) is .Some(before_patch) {
             previous_provider = if !before_patch.last_provider.is_empty() { before_patch.last_provider.clone() } else { session_provider(before_patch) }
         }
-        let found = std.sync.Shared.with_mutex(state, { mut st =>
+        let outcome = std.sync.Shared.with_mutex(state, { mut st =>
             let ok = false
+            let resized: u64 = 0
+            let context_used: u64 = 0
             let i: u64 = 0
             while i < st.sessions.len() {
                 if st.sessions[i].id == session_id {
@@ -1425,6 +1476,17 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
                         st.sessions[i].title = title.clone()
                     }
                     if !model.is_empty() {
+                        if model != st.sessions[i].model && st.sessions[i].context_size > 0 {
+                            let window = model_window_of(st, model)
+                            if window > 0 {
+                                st.sessions[i].context_size = window
+                                resized = window
+                                if st.sessions[i].turns.is_empty() {
+                                    st.sessions[i].context_used = 0
+                                }
+                                context_used = st.sessions[i].context_used
+                            }
+                        }
                         st.sessions[i].model = model.clone()
                     }
                     if !provider.is_empty() {
@@ -1445,6 +1507,15 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
                     if inject_ui is .Some(v) {
                         st.sessions[i].inject_ui = v
                     }
+                    if dirs is .Some(list) {
+                        if list != st.sessions[i].extra_dirs {
+                            st.sessions[i].extra_dirs = list.clone()
+                            // Reopened with the new folders by the next prompt.
+                            if session_map_get(st.acp.session_map, session_id) is .Some(_) {
+                                st.acp.stale_dirs.push(session_id)
+                            }
+                        }
+                    }
                     if !auto_compaction.is_empty() {
                         st.sessions[i].auto_compaction = auto_compaction.clone()
                         if auto_compaction != "off" {
@@ -1458,9 +1529,9 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
                 }
                 i += 1
             }
-            ok
+            (ok, resized, context_used)
         })
-        if !found {
+        if !outcome.0 {
             return reply_error(404, "Session not found")
         }
         save_sessions(state)
@@ -1489,6 +1560,9 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
         if !model.is_empty() {
             patch.push(",\"model\":${json_str(model)}")
         }
+        if outcome.1 > 0 {
+            patch.push(",\"contextUsage\":{\"used\":${outcome.2},\"size\":${outcome.1}}")
+        }
         if !effort.is_empty() {
             patch.push(",\"effort\":${json_str(effort)}")
         }
@@ -1504,6 +1578,9 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
         if inject_ui is .Some(v) {
             patch.push(",\"injectUiGuidance\":$v")
         }
+        if dirs is .Some(list) {
+            patch.push(",\"additionalDirectories\":${str_list_json(list)}")
+        }
         if !auto_compaction.is_empty() {
             patch.push(",\"autoCompaction\":${json_str(auto_compaction)}")
         }
@@ -1515,6 +1592,26 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
     }
     let body = session_snapshot_json_mode(state, session_id, compact_requested(req)) ?? return reply_error(404, "Session not found")
     reply(200, body)
+}
+
+// Does the agent's list hold this model, and this effort for it?
+fn model_offered(models_json: str, model: str, effort: str) -> bool {
+    let list = parsed(models_json)
+    let base = split_effort(model).0
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(item) {
+            let id = jstr(item.clone(), "id")
+            if id == model || id == base {
+                let efforts: Vec<str> = std.json.decode<Vec<str>>((jobj(item.clone(), "efforts") ?? std.json.Value.Null).encode()) ?? []
+                if effort.is_empty() || efforts.is_empty() || efforts.contains(effort) {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
 }
 
 fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Env } {
@@ -1567,7 +1664,7 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { st
         // Claude provider is enabled (css.blood).
         let compaction = if st.compaction_json.is_empty() { compaction_default_json() } else { st.compaction_json.clone() }
         let own_models = gemini.method != "openai-compatible"
-        let acp_models = if !own_models { "[]" } else if st.acp.models_json == "[]" { FALLBACK_MODELS.clone() } else { st.acp.models_json.clone() }
+        let acp_models = if !own_models { "[]" } else { account_models_json(st) }
         let custom_models = if !own_models { provider_models_json(st.custom, false) } else if provider_enabled(st.custom) { provider_models_json(st.custom, true) } else { "" }
         let claude_models = claude_models_json(st)
         let all_models = "["
@@ -2045,7 +2142,19 @@ fn activate_pending_host(state: std.sync.Shared<std.sync.Mutex<State>>) needs { 
             })
             continue
         }
-        let acp_session = std.sync.Shared.with_mutex(state, { st => session_map_get(st.acp.session_map, pending.session_id) })
+        let acp_session = std.sync.Shared.with_mutex(state, { mut st =>
+            if st.acp.stale_dirs.contains(pending.session_id) && !st.acp.hosts[st.acp.cur].reopen.is_empty() {
+                st.acp.session_map = session_map_remove(st.acp.session_map, pending.session_id)
+                let left: Vec<u64> = []
+                for id in st.acp.stale_dirs {
+                    if id != pending.session_id {
+                        left.push(id)
+                    }
+                }
+                st.acp.stale_dirs = left
+            }
+            session_map_get(st.acp.session_map, pending.session_id)
+        })
         let rpc = next_rpc_id(state)
         if acp_session is .Some(sid) {
             std.sync.Shared.with_mutex(state, { mut st =>
@@ -2096,7 +2205,7 @@ fn activate_pending_host(state: std.sync.Shared<std.sync.Mutex<State>>) needs { 
                     st.acp.reopen_rpc.push((rpc, pending.session_id))
                 }
             })
-            let specs = mcp_specs_json(state, pending.session_id)
+            let specs = "${mcp_specs_json(state, pending.session_id)}${std.sync.Shared.with_mutex(state, { st => acp_dirs(st, pending.session_id) })}"
             if !reopen.0.is_empty() {
                 // agy kept the instructions with the conversation, so they
                 // are not sent again.
@@ -2573,7 +2682,7 @@ fn graviton_session_for(state: std.sync.Shared<std.sync.Mutex<State>>, acp_sessi
     })
 }
 
-fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, update: std.json.Value) needs { std.sys.Clock } {
+fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, update: std.json.Value) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let kind = jstr(update, "sessionUpdate")
     if kind.is_empty() {
         kind = jstr(update, "type")
@@ -2601,6 +2710,14 @@ fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
         })
         if window > 0 && size > 0 {
             size = window
+        } else if size > 0 {
+            note_window(state, std.sync.Shared.with_mutex(state, { st =>
+                let model = ""
+                if session_index(st, session_id) is .Some(idx) {
+                    model = st.sessions[idx].model.clone()
+                }
+                model
+            }), size)
         }
         let live_part = ""
         if jobj(update, "usage") is .Some(usage) {
@@ -3308,9 +3425,11 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
                     }
                 }
                 let can_fork = false
+                let extra_dirs = false
                 let reopen = if load || jbool(caps, "load_session") { "session/load" } else { "" }
                 if jobj(caps.clone(), "sessionCapabilities") is .Some(session_caps) {
                     can_fork = acp_has_cap(session_caps, "fork")
+                    extra_dirs = acp_has_cap(session_caps, "additionalDirectories")
                     if acp_has_cap(session_caps, "resume") {
                         reopen = "session/resume"
                     } else if acp_has_cap(session_caps, "load") {
@@ -3320,6 +3439,7 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
                 std.sync.Shared.with_mutex(state, { mut st =>
                     st.acp.hosts[st.acp.cur].prompt_append = append
                     st.acp.hosts[st.acp.cur].can_fork = can_fork
+                    st.acp.hosts[st.acp.cur].extra_dirs = extra_dirs
                     st.acp.hosts[st.acp.cur].reopen = reopen.clone()
                     st.acp.hosts[st.acp.cur].mcp_http = mcp_http
                     st.acp.hosts[st.acp.cur].mcp_stdio = mcp_stdio
@@ -3376,6 +3496,7 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
                 acp_write(state, acp_request(next_rpc_id(state), "session/close", "{\"sessionId\":${json_str(probe)}}"))
             }
             broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
+            agent_list_models(state)
         }
         return
     }
@@ -4208,6 +4329,10 @@ fn flight_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, mu
     if bridge_has(state, flight_id) {
         return bridge_pull(state, flight_id, mut out)
     }
+    // Before the pumps: their short waits would slow a large file down.
+    if std.sync.Shared.with_mutex(state, { st => download_has(st, flight_id) }) {
+        return download_pull(state, flight_id, mut out)
+    }
     acp_pump(state, 30000000)
     css_pump(state)
     ws_pump(state)
@@ -4226,6 +4351,14 @@ fn flight_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, mu
     let record = flight ?? return http.PullStep.Done
     if record.kind == "mcp" {
         return mcp_pull(state, flight_id, mut out)
+    }
+    if record.kind == "updates" {
+        if updates_running(state) {
+            return http.PullStep.Wait
+        }
+        out.push_str(updates_status_json(state))
+        remove_flight(state, flight_id)
+        return http.PullStep.Done
     }
     if record.kind == "claude" || record.kind == "quota" {
         if claude_checking(state) {
@@ -4328,8 +4461,9 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
             return http.Outcome.Reply(with_security_headers(error_response(415, "Content-Type must be application/json")))
         }
     }
+    let gzip = accept_gzip(req.header("accept-encoding") ?? "")
     match dispatch_inner(state, mut req) {
-        http.Outcome.Reply(response) => http.Outcome.Reply(with_security_headers(move response)),
+        http.Outcome.Reply(response) => http.Outcome.Reply(with_security_headers(if gzip { gzip_json(move response) } else { response })),
         other => other,
     }
 }
@@ -4454,7 +4588,7 @@ fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.R
         109 => http.Outcome.Reply(ws_files_rename(cfg, req)),
         110 => http.Outcome.Reply(ws_files_delete(cfg, req)),
         111 => http.Outcome.Reply(ws_files_upload_raw(cfg, req)),
-        112 => http.Outcome.Reply(ws_files_download(cfg, req)),
+        112 => ws_files_download(state, cfg, req),
         113 => http.Outcome.Reply(ws_files_list(cfg, req)),
         114 => reply(200, tree_json(cfg, "", 0, 2000).0),
         115 => http.Outcome.Reply(ws_files_open(cfg, req, false)),
@@ -4529,10 +4663,10 @@ fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.R
         210 => handle_runtime_agy(state, req),
         211 => handle_runtime_agy(state, req),
         212 => reply(200, resources_snapshot(state)),
-        213 => http.Outcome.Reply(ws_files_download(cfg, req)),
+        213 => ws_files_download(state, cfg, req),
         214 => http.Outcome.Reply(handle_files_preview(cfg, req)),
-        215 => http.Outcome.Reply(handle_files_preview_raw(cfg, req)),
-        216 => http.Outcome.Reply(handle_files_preview_raw(cfg, req)),
+        215 => handle_files_preview_raw(state, req),
+        216 => handle_files_preview_raw(state, req),
         217 => http.Outcome.Reply(handle_files_stat(cfg, req)),
         218 => handle_queue_delete(state, req),
         219 => handle_session_rewind(state, req),
@@ -4886,6 +5020,7 @@ pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.
         terminal_pump(state)
         resources_tick(state)
         telemetry_tick(state)
+        updates_pump(state)
         swarm_tick(state)
         http.TickAction.Continue
     }

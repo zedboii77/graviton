@@ -14,16 +14,16 @@ namespace graviton_blood
 // for all four servers (original: cwd-scoped search/ssh on a separate
 // loopback-only ephemeral listener; here the endpoint shares the main
 // port and relies on the bearer token), search paths are contained to
-// the session cwd, secret run timeout keeps the existing 30 s cap, and
+// the session cwd, and
 // subagent_wait chunks at 110 s like the original. Blocking tool calls
-// (secret cards, subagent wait/spawn-wait/message-wait) ride Pull
+// (secret cards, ssh/scp, subagent wait/spawn-wait/message-wait) ride Pull
 // flights so the reactor keeps serving the WebUI meanwhile.
 
 @derive(Eq, Show)
 pub struct McpWaitRec {
     flight_id: u64 = 0
     rpc_id_json: str = "null"
-    // secret | workers
+    // secret | workers | ssh_exec | ssh_copy
     kind: str = ""
     secret_id: str = ""
     parent: u64 = 0
@@ -37,6 +37,11 @@ pub struct McpWaitRec {
     single: bool = false
     steered: bool = false
     canceled: bool = false
+    // Remote commands: the ssh/scp child, what to hide in its output and
+    // the start of the answer.
+    proc: u64 = 0
+    hide: Vec<(str, str)> = []
+    started_ms: u64 = 0
 }
 
 fn mcp_token(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -361,6 +366,58 @@ fn mcp_search_tool(own: str, cwd: str, name: str, args: std.json.Value) -> (str,
     (mcp_cap_lines(run.stdout, max_results, root), false)
 }
 
+// Start ssh or scp; its answer comes from mcp_pull, so a long remote command
+// holds up nobody else.
+fn mcp_ssh_start(state: std.sync.Shared<std.sync.Mutex<State>>, program: str, argv: Vec<str>, cwd: str, env: Vec<(str, str)>, wait: McpWaitRec) -> (str, bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let proc = proc_start(state, ProcSpec { program: program.clone(), args: argv.clone(), cwd: cwd.clone(), env: css_env(env), close_stdin: true })
+    if proc == 0 {
+        return ("Failed to start $program; is it installed on this server?", true)
+    }
+    let record = wait.clone()
+    record.proc = proc
+    record.started_ms = now_ms()
+    record.deadline_ms = record.started_ms + wait.asked_ms
+    std.sync.Shared.with_mutex(state, { mut st => st.mcp_started = .Some(record) })
+    ("", false)
+}
+
+// "" while the remote command runs.
+fn mcp_ssh_answer(state: std.sync.Shared<std.sync.Mutex<State>>, record: McpWaitRec) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let ended = proc_result(state, record.proc, record.deadline_ms) ?? return ""
+    let out = safe_tail(ended.2, record.hide)
+    let err = safe_tail(ended.3, record.hide)
+    let timed_out = ended.0 == "timeout"
+    let text = "{${record.extra}${if record.kind == "ssh_copy" { ",\"ok\":${!timed_out && ended.1 == 0}" } else { "" }},\"exitCode\":${if timed_out { "null" } else { "${ended.1}" }},\"timedOut\":$timed_out,\"durationMs\":${now_ms() - record.started_ms},\"stdout\":${json_str(out.0)},\"stderr\":${json_str(err.0)}"
+    if record.kind == "ssh_exec" {
+        text.push(",\"truncated\":${out.1 || err.1}")
+    }
+    text.push("}")
+    text
+}
+
+// Remote commands whose caller went away before the answer.
+fn mcp_ssh_sweep(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Clock } {
+    let now = now_ms()
+    let gone = std.sync.Shared.with_mutex(state, { mut st =>
+        let out: Vec<u64> = []
+        let kept: Vec<McpWaitRec> = []
+        for item in st.mcp_waits {
+            if item.proc > 0 && now > item.deadline_ms + 15000 {
+                out.push(item.proc)
+            } else {
+                kept.push(item.clone())
+            }
+        }
+        if !out.is_empty() {
+            st.mcp_waits = kept
+        }
+        out
+    })
+    for proc in gone {
+        proc_kill(state, proc)
+    }
+}
+
 fn mcp_ssh_tool(state: std.sync.Shared<std.sync.Mutex<State>>, cwd: str, name: str, args: std.json.Value) -> (str, bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     load_ssh(state)
     if name == "ssh_list_hosts" {
@@ -376,7 +433,13 @@ fn mcp_ssh_tool(state: std.sync.Shared<std.sync.Mutex<State>>, cwd: str, name: s
     }
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let timeout_ms = arg_u64(args, "timeoutMs")
-    let timeout_s = if timeout_ms == 0 { 60 } else if timeout_ms / 1000 > 300 { 300 } else if timeout_ms / 1000 == 0 { 1 } else { timeout_ms / 1000 }
+    if timeout_ms == 0 {
+        timeout_ms = 60000
+    } else if timeout_ms > 300000 {
+        timeout_ms = 300000
+    } else if timeout_ms < 1000 {
+        timeout_ms = 1000
+    }
     let redact_pairs = ssh_redact_pairs(host)
     if name == "ssh_exec" {
         let command = arg_str(args, "command")
@@ -399,9 +462,8 @@ fn mcp_ssh_tool(state: std.sync.Shared<std.sync.Mutex<State>>, cwd: str, name: s
         argv.push("${host.port}")
         argv.push("${host.username}@${host.host}")
         argv.push(command)
-        let run = css_run("ssh", argv, cwd, timeout_s, conn.1)
-        let body = "{\"ok\":${run.ok && run.code == 0},\"exitCode\":${run.code},\"stdout\":${json_str(cap_text(redact_secret_values(run.stdout, redact_pairs), 32000))},\"stderr\":${json_str(cap_text(redact_secret_values(run.stderr, redact_pairs), 8000))}}"
-        return (body, !run.ok)
+        let head = "\"host\":${json_str(host.name)},\"target\":${json_str("${host.username}@${host.host}:${host.port}")}"
+        return mcp_ssh_start(state, "ssh", argv, cwd, conn.1, McpWaitRec { kind: "ssh_exec", hide: redact_pairs, extra: head, asked_ms: timeout_ms })
     }
     // ssh_upload / ssh_download via scp
     let local_arg = arg_str(args, "localPath")
@@ -440,9 +502,8 @@ fn mcp_ssh_tool(state: std.sync.Shared<std.sync.Mutex<State>>, cwd: str, name: s
         argv.push(remote)
         argv.push(local.clone())
     }
-    let run = css_run("scp", argv, cwd, timeout_s, conn.1)
-    let body = "{\"ok\":${run.ok && run.code == 0},\"exitCode\":${run.code},\"stdout\":${json_str(cap_text(redact_secret_values(run.stdout, redact_pairs), 4000))},\"stderr\":${json_str(cap_text(redact_secret_values(run.stderr, redact_pairs), 4000))}}"
-    (body, !run.ok)
+    let head = "\"host\":${json_str(host.name)},\"direction\":\"${if name == "ssh_upload" { "upload" } else { "download" }}\",\"localPath\":${json_str(local)},\"remotePath\":${json_str(remote_path)}"
+    mcp_ssh_start(state, "scp", argv, cwd, conn.1, McpWaitRec { kind: "ssh_copy", hide: redact_pairs, extra: head, asked_ms: timeout_ms })
 }
 
 // --- blocking waits (Pull flights) ---
@@ -498,11 +559,18 @@ fn mcp_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, mut o
             is_error = true
             done = true
         }
-        if !done && now >= record.deadline_ms {
+        let running = false
+        if item is .Some(waiting) {
+            running = waiting.run_ready
+        }
+        if !done && !running && now >= record.deadline_ms {
             text = "{\"status\":\"declined\",\"note\":\"The secret request timed out.\"}"
             is_error = true
             done = true
         }
+    } else if record.proc > 0 {
+        text = mcp_ssh_answer(state, record)
+        done = !text.is_empty()
     } else {
         text = worker_wait_answer(state, record)
         done = !text.is_empty()
@@ -592,6 +660,13 @@ fn handle_mcp(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, 
     }
     if server == "graviton-ssh" {
         let result = mcp_ssh_tool(state, cwd, tool, args)
+        let started = std.sync.Shared.with_mutex(state, { mut st => st.mcp_started.take() })
+        if started is .Some(wait) {
+            let record = wait.clone()
+            record.rpc_id_json = rpc_id_json.clone()
+            record.parent = session_id
+            return mcp_wait_outcome(state, record)
+        }
         return reply(200, mcp_text_result(rpc_id_json, result.0, result.1))
     }
     if server == "graviton-subagents" {

@@ -104,7 +104,7 @@ pub struct SecretPending {
     project_id: str = ""
     created_at: u64 = 0
     deadline_ms: u64 = 0
-    timeout_s: u64 = 30
+    timeout_ms: u64 = 120000
     // internal, never serialized into the pending card:
     saved_values: Vec<(str, str)> = []
     saved_scopes: Vec<(str, str)> = []
@@ -114,6 +114,8 @@ pub struct SecretPending {
     result_json: str = ""
     run_values: Vec<(str, str)> = []
     run_ready: bool = false
+    run_proc: u64 = 0
+    run_until: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -2046,7 +2048,7 @@ fn secret_create_from(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str, 
     }
     // kind == "run"
     let program = jstr(payload, "program").trim()
-    if program.is_empty() || program.contains(" ") || program.contains("\n") {
+    if program.is_empty() || program.contains("\n") {
         return (400, error_json("program is required: executable name on PATH or absolute path (no shell)."))
     }
     let reason = jstr(payload, "reason").trim()
@@ -2102,7 +2104,9 @@ fn secret_create_from(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str, 
     if timeout_ms > 600000 {
         return (400, error_json("timeoutMs must be an integer between 1 and 600000."))
     }
-    let timeout_s = if timeout_ms == 0 { 30 } else if timeout_ms / 1000 > 30 { 30 } else if timeout_ms / 1000 == 0 { 1 } else { timeout_ms / 1000 }
+    if timeout_ms == 0 {
+        timeout_ms = 120000
+    }
     let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.secret_saved.clone(), st.secret_leases.clone()) })
     let missing: Vec<str> = []
     let reused: Vec<str> = []
@@ -2169,7 +2173,7 @@ fn secret_create_from(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str, 
         project_id: project_id.clone(),
         created_at: now,
         deadline_ms: now + 600000,
-        timeout_s,
+        timeout_ms,
         saved_values,
         saved_scopes,
         leased_values,
@@ -2178,10 +2182,9 @@ fn secret_create_from(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str, 
         // Everything leased: run without a card (original behavior).
         item.run_values = item.leased_values.clone()
         item.run_ready = true
+        item.deadline_ms = 0
         secret_store(state, item)
-        secret_run_execute(state, item)
-        let done = secret_find(state, id) ?? item
-        return (200, "{\"id\":${json_str(id)},\"status\":${json_str(done.result_status)},\"result\":${done.result_json}}")
+        return (201, "{\"id\":${json_str(id)},\"status\":\"running\"}")
     }
     secret_store(state, item)
     broadcast_ws(state, "{\"type\":\"secret:requested\",\"request\":${secret_pending_json(item)}}")
@@ -2225,7 +2228,7 @@ fn css_secret_answer(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
         return error_response(404, "This secret request is no longer waiting.")
     }
     if body_bool(req, "declined") {
-        secret_resolve(state, item, "declined", "{\"status\":\"declined\"}")
+        secret_resolve(state, item, "declined", "{\"status\":\"declined\",\"note\":${json_str(if item.kind == "run" { SECRET_NOT_RUN } else { SECRET_NOT_GIVEN })}}")
         return json_response(200, "{\"status\":\"declined\"}")
     }
     if item.kind == "forget" {
@@ -2258,7 +2261,7 @@ fn css_secret_answer(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
         if !css_write_secret_file(file, value) {
             return error_response(500, "Could not store the secret securely.")
         }
-        secret_resolve(state, item, "saved", "{\"status\":\"saved\",\"file\":${json_str(file)}}")
+        secret_resolve(state, item, "saved", "{\"status\":\"saved\",\"file\":${json_str(file)},\"note\":${json_str(SECRET_IN_FILE)}}")
         return json_response(200, "{\"status\":\"saved\"}")
     }
     // kind == "run"
@@ -2382,6 +2385,7 @@ fn css_secret_answer(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
     }
     item.run_values = values.clone()
     item.run_ready = true
+    item.deadline_ms = 0
     secret_store(state, item)
     broadcast_ws(state, "{\"type\":\"secret:resolved\",\"sessionId\":${json_str(item.session_id)},\"requestId\":${json_str(item.id)}}")
     json_response(200, "{\"status\":\"submitted\"}")
@@ -2445,16 +2449,86 @@ fn css_secret_forget_saved(state: std.sync.Shared<std.sync.Mutex<State>>, req: h
     json_response(200, secret_pending_json(item))
 }
 
-// Execute a resolved run card: argv spawn, secrets only in child env,
-// output redacted. Runs on the reactor tick (timeout capped at 30 s,
-// original allows 600 s via its async bridge).
-fn secret_run_execute(state: std.sync.Shared<std.sync.Mutex<State>>, item: SecretPending) needs { std.sys.Process, std.sys.Env } {
+const SECRET_RAN: str = "The command ran once with the secrets in its environment. In stdout and stderr every secret value is replaced by [secret:NAME]. Fix a failing command and call graviton_secret_run again; env names in remembered are reused without asking while remembered (10 minutes or whole session). Env names in saved are kept for this project or globally and confirmed with one click on later runs."
+const SECRET_NOT_RUN: str = "The user declined to give the secrets, so the command did not run. Continue without it or explain what is blocked; ask again only if they want to."
+const SECRET_NOT_GIVEN: str = "The user declined to give this secret. Continue without it or explain what is blocked; ask again only if they want to."
+const SECRET_IN_FILE: str = "The user saved the secret to a private 0600 file. Read it inside the command that needs it (e.g. TOKEN=\"$$(cat <file>)\"); never print, echo, log, or copy it into the project. The file is deleted 24 hours after it was saved."
+
+// The end of a command's output, without secrets. The end is where a
+// failing command says what went wrong.
+fn safe_tail(text: str, values: Vec<(str, str)>) -> (str, bool) {
+    let clean = redact_secret_values(text, values)
+    if clean.len() <= 32000 {
+        return (clean, false)
+    }
+    let from = clean.len() - 32000
+    let cut = clean.floor_char_boundary(from)
+    (clean[cut..clean.len()].clone(), true)
+}
+
+// How a command started with proc_start ended: ("exited" | "timeout",
+// code, stdout, stderr); .None while it runs.
+fn proc_result(state: std.sync.Shared<std.sync.Mutex<State>>, proc: u64, until: u64) -> Option<(str, i64, str, str)> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let alive = proc_alive(state, proc)
+    if alive && now_ms() < until {
+        return .None
+    }
+    let text = proc_take(state, proc)
+    let code = if alive { 0 - 1 } else { proc_code(state, proc) }
+    proc_kill(state, proc)
+    .Some((if alive { "timeout" } else { "exited" }, code, text.0, text.1))
+}
+
+// A run card the user answered: start its command, then report how it
+// ended. The secrets are only in that command's environment.
+fn secret_run_step(state: std.sync.Shared<std.sync.Mutex<State>>, given: SecretPending) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let item = given.clone()
     let values = item.run_values.clone()
-    let run = css_run(item.program, item.args, item.cwd, item.timeout_s, values)
-    let outcome = if !run.ok { "spawn_error" } else if run.code == 0 { "exit" } else { "exit" }
-    let stdout = cap_text(redact_secret_values(run.stdout, values), 32000)
-    let stderr = cap_text(redact_secret_values(run.stderr, values), 32000)
-    let result = "{\"status\":\"ran\",\"outcome\":${json_str(outcome)},\"exitCode\":${run.code},\"stdout\":${json_str(stdout)},\"stderr\":${json_str(stderr)}}"
+    if item.run_proc == 0 {
+        item.run_proc = proc_start(state, ProcSpec { program: item.program.clone(), args: item.args.clone(), cwd: item.cwd.clone(), env: css_env(values), close_stdin: true })
+        item.run_until = now_ms() + item.timeout_ms
+        if item.run_proc == 0 {
+            secret_resolve(state, item, "ran", "{\"status\":\"ran\",\"outcome\":\"not-started\",\"exitCode\":null,\"stdout\":\"\",\"stderr\":\"\",\"error\":${json_str("${item.program} could not be started; is it installed and does the folder exist?")},\"note\":${json_str(SECRET_RAN)}}")
+            return
+        }
+        secret_store(state, item)
+        return
+    }
+    let ended = proc_result(state, item.run_proc, item.run_until) ?? return
+    let out = safe_tail(ended.2, values)
+    let err = safe_tail(ended.3, values)
+    let now = now_ms()
+    let kept = std.sync.Shared.with_mutex(state, { st =>
+        let remembered: Vec<str> = []
+        let saved: Vec<str> = []
+        for input in item.inputs {
+            for lease in st.secret_leases {
+                if lease.session_id == item.session_id && lease.env == input.env && (lease.expires_ms == 0 || lease.expires_ms > now) && !remembered.contains(input.env) {
+                    remembered.push(input.env.clone())
+                }
+            }
+            for pair in values {
+                for one in st.secret_saved {
+                    if pair.0 == input.env && one.env == input.env && one.value == pair.1 && (one.scope == "global" || one.scope == "project:${item.project_id}") && !saved.contains(input.env) {
+                        saved.push(input.env.clone())
+                    }
+                }
+            }
+        }
+        (remembered, saved)
+    })
+    let timed_out = ended.0 == "timeout"
+    let result = "{\"status\":\"ran\",\"outcome\":\"${ended.0}\",\"exitCode\":${if timed_out { "null" } else { "${ended.1}" }},\"stdout\":${json_str(out.0)},\"stderr\":${json_str(err.0)},\"remembered\":${str_list_json(kept.0)}"
+    if !kept.1.is_empty() {
+        result.push(",\"saved\":${str_list_json(kept.1)}")
+    }
+    if out.1 || err.1 {
+        result.push(",\"truncated\":{\"stdout\":${out.1},\"stderr\":${err.1}}")
+    }
+    if timed_out {
+        result.push(",\"error\":\"Command timed out after ${item.timeout_ms}ms\"")
+    }
+    result.push(",\"note\":${json_str(SECRET_RAN)}}")
     secret_resolve(state, item, "ran", result)
 }
 
@@ -2497,6 +2571,8 @@ fn claude_boot(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs
 // Reactor tick: claude sign-in/chat progress, secret expiry + run cards.
 fn css_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     claude_signin_pump(state)
+    agent_models_pump(state)
+    mcp_ssh_sweep(state)
     claude_boot(state)
     claude_check_pump(state)
     claude_install_pump(state)
@@ -2506,7 +2582,7 @@ fn css_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, s
     let items = std.sync.Shared.with_mutex(state, { st => st.secret_pending.clone() })
     for item in items {
         if item.run_ready && !item.resolved {
-            secret_run_execute(state, item)
+            secret_run_step(state, item)
         }
     }
 }

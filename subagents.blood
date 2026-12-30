@@ -231,7 +231,7 @@ fn sub_models(st: State) -> SubModels {
     let own = agent_auth_of(st).method == "openai-compatible"
     out.google_issue = if !st.agy_installed && st.acp.hosts[0].pid == 0 { "Antigravity CLI is not installed." } else if own { "Primary auth method is set to OpenAI-compatible." } else if st.acp.auth_required { "Sign in with your Google account in Settings → Account to use Google models." } else { "" }
     if out.google_issue.is_empty() {
-        out.google = read_sub_models(parsed(if st.acp.models_json == "[]" { FALLBACK_MODELS.clone() } else { st.acp.models_json.clone() }), "google")
+        out.google = read_sub_models(parsed(account_models_json(st)), "google")
     }
     out.custom_issue = if st.custom.base_url.is_empty() || !st.custom.enabled { "Enable and configure a Custom Provider in Settings → Custom provider." } else { provider_issue(st.custom) }
     if out.custom_issue.is_empty() {

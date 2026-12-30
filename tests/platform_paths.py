@@ -30,6 +30,9 @@ def private_file(path):
     return WINDOWS or stat.S_IMODE(os.stat(path).st_mode) == 0o600
 
 
+# Never the real update server.
+os.environ.setdefault("GRAVITON_AGY_MANIFEST_URL", "http://127.0.0.1:9/manifests")
+
 # Never the sign-in of whoever runs the tests. Signed in for the mock.
 CLAUDE_CONFIG = tempfile.mkdtemp(prefix="claude-", dir=tmp_base("config"))
 CLAUDE_SIGNED_IN = os.path.join(CLAUDE_CONFIG, ".mock-signed-in")

@@ -1,0 +1,553 @@
+namespace graviton_blood
+
+// The models agy offers the signed-in account. agy may list one model
+// several times, once per effort ("gemini-4-neon-low", "-high"); the UI
+// shows such a family once, with the efforts to choose from.
+
+@derive(Eq, Show)
+pub struct ModelRow {
+    id: str = ""
+    label: str = ""
+    description: str = ""
+    efforts: Vec<str> = []
+    default_effort: str = "medium"
+    current: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ModelCatalog {
+    rows: Vec<ModelRow> = []
+    // Every id as agy spells it.
+    ids: Vec<str> = []
+    default_model: str = ""
+    default_effort: str = ""
+}
+
+// A context size agy reported for a model, kept per sign-in.
+@derive(std.Json, Eq, Show)
+pub struct SeenWindow {
+    scope: str = ""
+    model: str = ""
+    size: u64 = 0
+}
+
+const EFFORT_NAMES: Vec<str> = ["low", "medium", "high", "xhigh", "max"]
+
+// "gemini-4-neon-high" -> ("gemini-4-neon", "high"); effort "" when absent.
+pub fn split_effort(id: str) -> (str, str) {
+    let lower = std.text.ascii_lower_str(id)
+    for name in EFFORT_NAMES {
+        let tail = "-$name"
+        if lower.len() > tail.len() && lower.ends_with(tail) {
+            return (id[0..id.len() - tail.len()].clone(), name.clone())
+        }
+    }
+    (id.clone(), "")
+}
+
+fn sort_efforts(given: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in EFFORT_NAMES {
+        if given.contains(name) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+fn pick_effort(efforts: Vec<str>, preferred: str) -> str {
+    if !preferred.is_empty() && (efforts.is_empty() || efforts.contains(preferred)) {
+        return preferred.clone()
+    }
+    if efforts.contains("medium") {
+        return "medium"
+    }
+    if efforts.contains("high") {
+        return "high"
+    }
+    if efforts.is_empty() { "medium" } else { efforts[0].clone() }
+}
+
+fn label_without_effort(label: str) -> str {
+    let trimmed = label.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    for name in ["low", "medium", "high", "xhigh", "extra", "max"] {
+        if lower.ends_with("($name)") {
+            let rest = trimmed[0..trimmed.len() - name.len() - 2].trim()
+            return if rest.is_empty() { label.clone() } else { rest.clone() }
+        }
+    }
+    label.clone()
+}
+
+fn known_model_text(id: str) -> str {
+    match id {
+        "gemini-4-neon" => "Frontier reasoning and coding model for deep engineering tasks"
+        "gemini-helium" => "Best-in-class intelligence with speed for high-frequency loops and parallel subagents"
+        "gemini-4-hydrogen" => "Fast, cost-efficient agentic model for rapid loops and edits"
+        "gemini-4-carbon" => "High-precision reasoning for complex planning and code audits"
+        "gemini-4-argon" => "Long-context workhorse for large repositories (Gemini Enterprise only)"
+        "gemini-pro-orchestrator-neon" => "Plans with Gemini 4 Neon and delegates execution to worker models"
+        "gemini-pro-orchestrator" => "Plans with Gemini 4 Carbon and delegates execution to worker models"
+        "gemini-pro-orchestrator-argon" => "Plans with Gemini 4 Argon and delegates execution to worker models"
+        "gemini-3.8-flash" => "Lightweight fast model for quick questions and scripting"
+        "gemini-3.7-flash" => "Fast Gemini 3 Flash model for responsive coding and iteration"
+        "gemini-3.6-flash" => "Lightweight Gemini 3 Flash model"
+        "gemini-3.1-pro" => "High-capability Gemini 3 Pro reasoning and coding model"
+        "claude-opus-5-5" => "Anthropic Claude Opus frontier reasoning model"
+        "claude-sonnet-5-5" => "Anthropic Claude Sonnet balanced coding and reasoning model"
+        "claude-opus-4-6-thinking" => "Anthropic Claude Opus thinking model"
+        "claude-sonnet-4-6" => "Anthropic Claude Sonnet thinking model"
+        "gpt-oss-120b-medium" => "Open-weight GPT-OSS 120B reasoning model"
+        _ => ""
+    }
+}
+
+fn model_text(row: ModelRow) -> str {
+    if !row.description.is_empty() {
+        return row.description.clone()
+    }
+    let own = known_model_text(row.id)
+    if !own.is_empty() {
+        return own
+    }
+    let base = known_model_text(split_effort(row.id).0)
+    if base.is_empty() { "Available on your Antigravity account" } else { base }
+}
+
+fn model_row_json(row: ModelRow) -> str {
+    let out = "{\"id\":${json_str(row.id)},\"label\":${json_str(if row.label.is_empty() { row.id.clone() } else { row.label.clone() })},\"family\":${json_str(model_family(row.id))},\"provider\":\"antigravity\",\"contextWindow\":${model_context_window(row.id)},\"contextWindowSource\":\"estimated\",\"efforts\":${std.json.encode(row.efforts)},\"defaultEffort\":${json_str(row.default_effort)},\"description\":${json_str(model_text(row))}"
+    if row.current {
+        out.push(",\"badge\":\"Default\"")
+    }
+    out.push("}")
+    out
+}
+
+fn model_rows_json(rows: Vec<ModelRow>) -> str {
+    let out = "["
+    for row in rows {
+        if out.len() > 1 {
+            out.push(",")
+        }
+        out.push(model_row_json(row))
+    }
+    out.push("]")
+    out
+}
+
+// The row for an id as stored in a chat: exact, else without its effort.
+fn model_row_find(rows: Vec<ModelRow>, id: str) -> Option<ModelRow> {
+    if id.is_empty() {
+        return .None
+    }
+    for row in rows {
+        if row.id == id {
+            return .Some(row.clone())
+        }
+    }
+    let base = split_effort(id).0
+    for row in rows {
+        if row.id == base {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+// Entries are (id, name, description). One row per family.
+fn group_models(entries: Vec<(str, str, str)>, current: str) -> Vec<ModelRow> {
+    let bases: Vec<str> = []
+    for entry in entries {
+        let base = split_effort(entry.0).0
+        if !bases.contains(base) {
+            bases.push(base)
+        }
+    }
+    let now = split_effort(current)
+    let out: Vec<ModelRow> = []
+    for base in bases {
+        let first: Option<(str, str, str)> = .None
+        let found: Vec<str> = []
+        for entry in entries {
+            let split = split_effort(entry.0)
+            if split.0 == base {
+                if first is .None {
+                    first = .Some(entry.clone())
+                }
+                if !split.1.is_empty() {
+                    found.push(split.1.clone())
+                }
+            }
+        }
+        let head = first ?? ("", "", "")
+        let efforts = sort_efforts(found)
+        let joined = efforts.len() > 1
+        let id = if joined { base.clone() } else { head.0.clone() }
+        let is_current = !current.is_empty() && (id == current || (joined && now.0 == id))
+        let own = split_effort(head.0).1
+        if !joined {
+            efforts = if own.is_empty() { [] } else { [own.clone()] }
+        }
+        out.push(ModelRow {
+            id,
+            label: if joined { label_without_effort(head.1) } else { head.1.clone() },
+            description: head.2.clone(),
+            default_effort: pick_effort(efforts, if is_current { now.1.clone() } else { own }),
+            efforts,
+            current: is_current,
+        })
+    }
+    out
+}
+
+fn option_entries(list: std.json.Value) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(item) {
+            if item.is_str() {
+                let value = (item.as_str() ?? "").trim().clone()
+                if !value.is_empty() {
+                    out.push((value.clone(), value, ""))
+                }
+            } else {
+                let value = jstr(item.clone(), "value").trim().clone()
+                if !value.is_empty() {
+                    out.push((value, jstr(item.clone(), "name").trim().clone(), jstr(item.clone(), "description").trim().clone()))
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// What a session/new answer or a config update says about models.
+fn read_model_catalog(result: std.json.Value) -> ModelCatalog {
+    let options = jobj(result, "configOptions") ?? std.json.Value.Null
+    let info = config_option_info(options.encode())
+    let choices: Vec<(str, str, str)> = []
+    let i: u64 = 0
+    while i < options.len() {
+        if options.at_view(i) is .Some(item) {
+            if !info.0.is_empty() && jstr(item.clone(), "id") == info.0 && choices.is_empty() {
+                if jobj(item.clone(), "options") is .Some(list) {
+                    choices = option_entries(list)
+                }
+            }
+        }
+        i += 1
+    }
+    let current = info.1.trim().clone()
+    let raw: Vec<(str, str, str)> = []
+    if jobj(result, "models") is .Some(models) {
+        if current.is_empty() {
+            current = jstr(models, "currentModelId").trim().clone()
+        }
+        if jobj(models, "availableModels") is .Some(list) {
+            let j: u64 = 0
+            while j < list.len() {
+                if list.at_view(j) is .Some(item) {
+                    let id = jstr(item.clone(), "modelId").trim().clone()
+                    if !id.is_empty() {
+                        raw.push((id, jstr(item.clone(), "name").trim().clone(), jstr(item.clone(), "description").trim().clone()))
+                    }
+                }
+                j += 1
+            }
+        }
+    }
+    let thoughts: Vec<str> = std.json.decode<Vec<str>>(info.4) ?? []
+    let now = split_effort(current)
+    let wanted = if valid_effort(info.3) { info.3.clone() } else { now.1.clone() }
+    let out = ModelCatalog {}
+    if choices.is_empty() {
+        out.rows = group_models(raw, current)
+        for entry in raw {
+            out.ids.push(entry.0.clone())
+        }
+    }
+    for choice in choices {
+        out.ids.push(choice.0.clone())
+        let id = choice.0.clone()
+        let is_current = !current.is_empty() && (id == current || id == now.0)
+        let own = split_effort(id).1
+        let variants: Vec<str> = []
+        for entry in raw {
+            let split = split_effort(entry.0)
+            if split.0 == id && !split.1.is_empty() {
+                variants.push(split.1.clone())
+            }
+        }
+        let efforts = sort_efforts(variants)
+        if efforts.is_empty() {
+            if is_current && !thoughts.is_empty() {
+                efforts = sort_efforts(thoughts)
+            } else if !own.is_empty() {
+                efforts.push(own.clone())
+            }
+        }
+        out.rows.push(ModelRow {
+            id,
+            label: choice.1.clone(),
+            description: choice.2.clone(),
+            default_effort: pick_effort(efforts, if is_current { wanted.clone() } else { own }),
+            efforts,
+            current: is_current,
+        })
+    }
+    if out.rows.is_empty() {
+        out.default_effort = if valid_effort(info.3) { info.3.clone() } else { "" }
+        return out
+    }
+    let chosen = model_row_find(out.rows, current) ?? out.rows[0].clone()
+    out.default_model = chosen.id.clone()
+    out.default_effort = pick_effort(chosen.efforts, wanted)
+    out
+}
+
+// (model value, effort) to send for a chat's choice; model "" = agy does
+// not offer it, so its own setting stays.
+fn resolve_model(ids: Vec<str>, model: str, effort: str) -> (str, str) {
+    if model.is_empty() || ids.is_empty() || ids.contains(model) {
+        return (model.clone(), effort.clone())
+    }
+    let split = split_effort(model)
+    if ids.contains(split.0) {
+        return (split.0.clone(), if effort.is_empty() { split.1.clone() } else { effort.clone() })
+    }
+    for want in [effort.clone(), split.1.clone(), "medium", "high"] {
+        if !want.is_empty() && ids.contains("${split.0}-$want") {
+            return ("${split.0}-$want", effort.clone())
+        }
+    }
+    ("", effort.clone())
+}
+
+// --- `agy models` (used when the agent itself names none) ---
+
+fn parse_agy_models(text: str) -> Vec<ModelRow> {
+    let entries: Vec<(str, str, str)> = []
+    for raw in strip_ansi(text).replace("\r", "\n").lines() {
+        let line = raw.trim().clone()
+        let lower = std.text.ascii_lower_str(line)
+        let first_word = lower.split(" ")[0].trim().clone()
+        if line.is_empty() || first_word == "id" || first_word == "model" || first_word == "name" || lower.starts_with("available models") || lower.starts_with("fetching available models") {
+            continue
+        }
+        for mark in ["• ", "* ", "- "] {
+            if line.starts_with(mark) {
+                line = line[mark.len()..line.len()].trim().clone()
+            }
+        }
+        let cut: u64 = 0
+        while cut < line.len() && model_id_byte(line.byte(cut)) {
+            cut += 1
+        }
+        // Spinners, rules and prose do not start with an id.
+        if cut == 0 || (cut < line.len() && line.byte(cut) != 32 && line.byte(cut) != 9) {
+            continue
+        }
+        let slug = line[0..cut].clone()
+        let label = line[cut..line.len()].trim().clone()
+        for dash in ["- ", "– ", "— ", ": "] {
+            if label.starts_with(dash) {
+                label = label[dash.len()..label.len()].trim().clone()
+            }
+        }
+        let has_word = false
+        let i: u64 = 0
+        while i < slug.len() {
+            if slug.byte(i) >= 48 && slug.byte(i) != 58 && slug.byte(i) != 95 {
+                has_word = true
+            }
+            i += 1
+        }
+        if !has_word || (label.is_empty() && !slug.contains("-") && !slug.contains(".") && !slug.contains("/")) {
+            continue
+        }
+        let seen = false
+        for entry in entries {
+            if entry.0 == slug {
+                seen = true
+            }
+        }
+        if !seen {
+            entries.push((slug.clone(), if label.is_empty() { slug } else { label }, ""))
+        }
+    }
+    group_models(entries, "")
+}
+
+fn model_id_byte(c: u8) -> bool {
+    (c >= 48 && c <= 58) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 47 || c == 95
+}
+
+// --- Context sizes agy reported ---
+
+fn window_scope(st: State) -> str {
+    let method = agent_auth_of(st).method
+    if method == "openai-compatible" { method } else { "$method:${st.active_profile}" }
+}
+
+// The model list with the sizes this sign-in has actually seen.
+fn with_seen_windows(st: State, models: str) -> str {
+    let scope = window_scope(st)
+    let sizes: Vec<SeenWindow> = []
+    for item in st.seen_windows {
+        if item.scope == scope {
+            sizes.push(item.clone())
+        }
+    }
+    if sizes.is_empty() {
+        return models.clone()
+    }
+    let list = parsed(models)
+    let out = "["
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(item) {
+            let id = jstr(item.clone(), "id")
+            let base = split_effort(id).0
+            let text = item.encode()
+            for seen in sizes {
+                if seen.model == id || seen.model == base {
+                    text = with_member(with_member(text, "contextWindow", "${seen.size}"), "contextWindowSource", "\"observed\"")
+                }
+            }
+            if out.len() > 1 {
+                out.push(",")
+            }
+            out.push(text)
+        }
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+// The list the UI shows for the Google sign-in.
+fn account_models_json(st: State) -> str {
+    with_seen_windows(st, if st.acp.models_json == "[]" { FALLBACK_MODELS.clone() } else { st.acp.models_json.clone() })
+}
+
+fn note_window(state: std.sync.Shared<std.sync.Mutex<State>>, model: str, size: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if size == 0 || size > 100000000 || model.is_empty() || model == "default" || model.contains(":") {
+        return
+    }
+    load_runtime_settings(state)
+    let changed = std.sync.Shared.with_mutex(state, { mut st =>
+        let scope = window_scope(st)
+        let key = split_effort(model).0
+        if scope == "openai-compatible" {
+            false
+        } else {
+            let found = false
+            let changed = false
+            let i: u64 = 0
+            while i < st.seen_windows.len() {
+                if st.seen_windows[i].scope == scope && st.seen_windows[i].model == key {
+                    found = true
+                    if st.seen_windows[i].size != size {
+                        st.seen_windows[i].size = size
+                        changed = true
+                    }
+                }
+                i += 1
+            }
+            if !found {
+                st.seen_windows.push(SeenWindow { scope, model: key, size })
+                changed = true
+            }
+            changed
+        }
+    })
+    if changed {
+        save_runtime_settings(state)
+        broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
+    }
+}
+
+// Tokens a model can hold, 0 when nothing is known about it.
+fn model_window_of(st: State, model: str) -> u64 {
+    if model.is_empty() || model == "default" {
+        return 0
+    }
+    let own = provider_window(st.custom, model)
+    if own > 0 {
+        return own
+    }
+    let lists: Vec<str> = [account_models_json(st), "[${claude_models_json(st)}]"]
+    let base = split_effort(model).0
+    let out: u64 = 0
+    for text in lists {
+        let list = parsed(text)
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(item) {
+                let id = jstr(item.clone(), "id")
+                if id == model || (out == 0 && id == base && !model.starts_with("claude-")) {
+                    out = ju64(item.clone(), "contextWindow")
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+// Model and effort of a new chat that names none.
+fn default_choice(st: State) -> (str, str) {
+    if st.agy_probed && !st.agy_installed && agent_auth_of(st).method != "openai-compatible" {
+        // Without agy, a working Claude beats a model nobody can reach.
+        let list = parsed("[${claude_models_json(st)}]")
+        if list.at_view(0) is .Some(first) {
+            return (jstr(first.clone(), "id"), jstr(first.clone(), "defaultEffort"))
+        }
+    }
+    (st.acp.default_model.clone(), st.acp.default_effort.clone())
+}
+
+test "effort suffixes" {
+    assert split_effort("gemini-4-neon-xhigh") == ("gemini-4-neon", "xhigh")
+    assert split_effort("Model-HIGH") == ("Model", "high")
+    assert split_effort("-low").1 == "" && split_effort("gemini-4-neon").1 == ""
+}
+
+test "models listed once per effort become one row" {
+    let entries: Vec<(str, str, str)> = [("m-1-low", "M 1 (Low)", ""), ("m-1-high", "M 1 (High)", ""), ("solo-high", "Solo (High)", "d"), ("plain", "", "")]
+    let rows = group_models(entries, "m-1-high")
+    assert rows.len() == 3
+    assert rows[0].id == "m-1" && rows[0].label == "M 1" && rows[0].default_effort == "high" && rows[0].current
+    let both: Vec<str> = ["low", "high"]
+    assert rows[0].efforts == both
+    assert rows[1].id == "solo-high" && rows[1].label == "Solo (High)" && rows[1].default_effort == "high"
+    assert rows[2].efforts.is_empty() && rows[2].default_effort == "medium"
+}
+
+test "model options take their efforts from the variants" {
+    let catalog = read_model_catalog(parsed("{\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"a\",\"options\":[{\"value\":\"a\",\"name\":\"A\"},{\"value\":\"b\"}]},{\"id\":\"thinking\",\"category\":\"thought_level\",\"currentValue\":\"high\",\"options\":[{\"value\":\"high\"},{\"value\":\"low\"}]}],\"models\":{\"availableModels\":[{\"modelId\":\"b-low\"},{\"modelId\":\"b-max\"}]}}"))
+    assert catalog.default_model == "a" && catalog.default_effort == "high"
+    let first: Vec<str> = ["low", "high"]
+    let second: Vec<str> = ["low", "max"]
+    assert catalog.rows[0].efforts == first && catalog.rows[0].default_effort == "high"
+    assert catalog.rows[1].efforts == second && catalog.rows[1].default_effort == "low"
+}
+
+test "a chat's model becomes a value agy knows" {
+    let plain: Vec<str> = ["a", "b"]
+    assert resolve_model(plain, "a-high", "") == ("a", "high")
+    assert resolve_model(plain, "a-high", "low") == ("a", "low")
+    assert resolve_model(plain, "gone", "low") == ("", "low")
+    let split: Vec<str> = ["a-low", "a-high"]
+    assert resolve_model(split, "a", "high") == ("a-high", "high")
+    assert resolve_model([], "x", "") == ("x", "")
+}
+
+test "agy models output" {
+    let rows = parse_agy_models("Available models\n----\n⠋ Fetching\n  gemini-4-neon-low   Gemini 4 Neon (Low)\n  gemini-4-neon-high  Gemini 4 Neon (High)\n* gpt-oss-120b-medium\nhello\n")
+    assert rows.len() == 2
+    assert rows[0].id == "gemini-4-neon" && rows[0].label == "Gemini 4 Neon"
+    assert rows[1].id == "gpt-oss-120b-medium"
+}

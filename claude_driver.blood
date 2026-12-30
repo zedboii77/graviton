@@ -559,7 +559,7 @@ fn claude_begin_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: 
         out
     })
     let cwd = if session.cwd.is_empty() { cfg.dir.clone() } else { session.cwd.clone() }
-    let key = claude_key(state, program, cwd)
+    let key = "${claude_key(state, program, cwd)}|${str_list_json(session.extra_dirs)}"
     let slot = ClaudeSlot {}
     let reuse = false
     if claude_slot(state, session_id) is .Some(have) {
@@ -643,6 +643,10 @@ fn claude_open(state: std.sync.Shared<std.sync.Mutex<State>>, session: Session, 
     args.push("--permission-prompt-tool=stdio")
     if !session.claude_session_id.is_empty() {
         args.push("--resume=${session.claude_session_id}")
+    }
+    for dir in session.extra_dirs {
+        args.push("--add-dir")
+        args.push(dir.clone())
     }
     args.push("--setting-sources=user,project,local")
     args.push("--permission-mode=${claude_mode_arg(session.mode, root, v_bool(info, "supportsAutoMode") ?? true)}")

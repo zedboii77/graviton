@@ -1,0 +1,304 @@
+namespace graviton_blood
+
+// Usage totals per model, project and day. A deleted chat leaves its
+// numbers (never its content) behind, so the totals do not shrink.
+
+@derive(std.Json, Eq, Show)
+pub struct StatCount {
+    // A model id, project id or UTC day.
+    name: str = ""
+    chats: u64 = 0
+    turns: u64 = 0
+    tokens: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatStats {
+    id: u64 = 0
+    workspace_id: str = ""
+    archived: bool = false
+    turns: u64 = 0
+    tools: u64 = 0
+    in_tokens: u64 = 0
+    out_tokens: u64 = 0
+    think_tokens: u64 = 0
+    cache_tokens: u64 = 0
+    total_tokens: u64 = 0
+    models: Vec<StatCount> = []
+    days: Vec<StatCount> = []
+}
+
+const DAY_MS: u64 = 86400000
+
+// "2026-12-31" for a time in milliseconds, UTC.
+pub fn day_of(ms: u64) -> str {
+    let z = ms / DAY_MS + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    "$year-${if month < 10 { "0" } else { "" }}$month-${if day < 10 { "0" } else { "" }}$day"
+}
+
+fn stat_add(mut list: Vec<StatCount>, name: str, chats: u64, turns: u64, tokens: u64) {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].name == name {
+            list[i].chats += chats
+            list[i].turns += turns
+            list[i].tokens += tokens
+            return
+        }
+        i += 1
+    }
+    list.push(StatCount { name: name.clone(), chats, turns, tokens })
+}
+
+fn chat_stats(session: Session) -> ChatStats {
+    let out = ChatStats {
+        id: session.id,
+        workspace_id: if session.workspace_id.is_empty() { "default" } else { session.workspace_id.clone() },
+        archived: session.archived,
+        in_tokens: session.in_tokens,
+        out_tokens: session.out_tokens,
+        think_tokens: session.think_tokens,
+        cache_tokens: session.cache_tokens,
+        total_tokens: session.total_tokens,
+    }
+    let main = if session.model.is_empty() { "default" } else { session.model.clone() }
+    stat_add(mut out.models, main, 1, 0, 0)
+    let counted: u64 = 0
+    for turn in session.turns {
+        let model = if turn.model.is_empty() { main.clone() } else { turn.model.clone() }
+        let day = day_of(turn.created_at)
+        if turn.role == "user" {
+            out.turns += 1
+            stat_add(mut out.models, model, 0, 1, 0)
+            stat_add(mut out.days, day, 0, 1, 0)
+        } else if turn.role == "assistant" {
+            out.tools += turn.tool_calls.len()
+            let tokens = if turn.usage_json.is_empty() { 0 } else { ju64(parsed(turn.usage_json), "totalTokens") }
+            counted += tokens
+            stat_add(mut out.models, model, 0, 0, tokens)
+            stat_add(mut out.days, day, 0, 0, tokens)
+        }
+    }
+    if out.total_tokens > counted {
+        stat_add(mut out.models, main, 0, 0, out.total_tokens - counted)
+    }
+    out
+}
+
+// A worker's use counts for the chat that started it.
+fn add_worker_stats(mut out: ChatStats, worker: ChatStats) {
+    out.tools += worker.tools
+    out.in_tokens += worker.in_tokens
+    out.out_tokens += worker.out_tokens
+    out.think_tokens += worker.think_tokens
+    out.cache_tokens += worker.cache_tokens
+    out.total_tokens += worker.total_tokens
+    for item in worker.models {
+        stat_add(mut out.models, item.name, 0, item.turns, item.tokens)
+    }
+    for item in worker.days {
+        stat_add(mut out.days, item.name, 0, 0, item.tokens)
+    }
+}
+
+// Every chat, the deleted ones, and how many of them are deleted.
+fn all_stats(st: State) -> (Vec<ChatStats>, u64) {
+    let out: Vec<ChatStats> = []
+    for session in st.sessions {
+        if !session.hidden {
+            out.push(chat_stats(session))
+        }
+    }
+    let alive = out.len()
+    for gone in st.deleted_stats {
+        out.push(gone.clone())
+    }
+    for worker in st.swarm_workers {
+        for session in st.sessions {
+            if session.id == worker.child_session && session.hidden {
+                let own = chat_stats(session)
+                let i: u64 = 0
+                while i < out.len() {
+                    if out[i].id == worker.parent_session {
+                        let one = out[i].clone()
+                        add_worker_stats(mut one, own)
+                        out[i] = one
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+    (out, alive)
+}
+
+// Call before the chat and its workers are removed.
+fn keep_deleted_stats(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) needs { std.sys.Fs, std.sys.Clock } {
+    load_deleted_stats(state)
+    let now = now_ms()
+    let text = std.sync.Shared.with_mutex(state, { mut st =>
+        let all = all_stats(st).0
+        for item in all {
+            if item.id == id && (item.turns > 0 || item.tools > 0 || item.total_tokens > 0) {
+                let gone = item.clone()
+                let dated: u64 = 0
+                for day in gone.days {
+                    dated += day.tokens
+                }
+                if gone.total_tokens > dated {
+                    stat_add(mut gone.days, day_of(now), 0, 0, gone.total_tokens - dated)
+                }
+                st.deleted_stats.push(gone)
+            }
+        }
+        std.json.encode(st.deleted_stats)
+    })
+    save_blob(state, "deleted-stats.json", text)
+}
+
+fn load_deleted_stats(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    if std.sync.Shared.with_mutex(state, { st => st.deleted_stats_loaded }) {
+        return
+    }
+    let loaded: Vec<ChatStats> = std.json.decode<Vec<ChatStats>>(load_blob(state, "deleted-stats.json")) ?? []
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.deleted_stats = loaded.clone()
+        st.deleted_stats_loaded = true
+    })
+}
+
+fn stats_json(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock } {
+    load_sessions(state)
+    load_swarm(state)
+    load_deleted_stats(state)
+    let now = now_ms()
+    let workspace = qparam(req, "workspaceId")
+    let every = std.sync.Shared.with_mutex(state, { st => all_stats(st) })
+    let sum = ChatStats {}
+    let total: u64 = 0
+    let archived: u64 = 0
+    let deleted: u64 = 0
+    let projects: Vec<StatCount> = []
+    let days: Vec<StatCount> = []
+    let back: u64 = 14
+    while back > 0 {
+        back -= 1
+        days.push(StatCount { name: day_of(now - back * DAY_MS) })
+    }
+    let i: u64 = 0
+    while i < every.0.len() {
+        let chat = every.0[i].clone()
+        i += 1
+        if !workspace.is_empty() && chat.workspace_id != workspace {
+            continue
+        }
+        total += 1
+        if i > every.1 {
+            deleted += 1
+        } else if chat.archived {
+            archived += 1
+        }
+        sum.turns += chat.turns
+        sum.tools += chat.tools
+        sum.in_tokens += chat.in_tokens
+        sum.out_tokens += chat.out_tokens
+        sum.think_tokens += chat.think_tokens
+        sum.cache_tokens += chat.cache_tokens
+        sum.total_tokens += chat.total_tokens
+        stat_add(mut projects, chat.workspace_id, 1, chat.turns, chat.total_tokens)
+        for model in chat.models {
+            stat_add(mut sum.models, model.name, 1, model.turns, model.tokens)
+        }
+        for day in chat.days {
+            let d: u64 = 0
+            while d < days.len() {
+                if days[d].name == day.name {
+                    days[d].turns += day.turns
+                    days[d].tokens += day.tokens
+                }
+                d += 1
+            }
+        }
+    }
+    let input = sum.in_tokens + sum.cache_tokens
+    let rate = if input == 0 { "0" } else { fraction(sum.cache_tokens, input) }
+    "{\"totalSessions\":$total,\"activeSessions\":${total - deleted - archived},\"archivedSessions\":$archived,\"deletedSessions\":$deleted,\"totalTurns\":${sum.turns},\"totalTokens\":${sum.total_tokens},\"inputTokens\":${sum.in_tokens},\"outputTokens\":${sum.out_tokens},\"thinkingTokens\":${sum.think_tokens},\"cacheReadTokens\":${sum.cache_tokens},\"cacheHitRate\":$rate,\"totalToolCalls\":${sum.tools},\"byModel\":${stat_list("model", by_tokens(sum.models), true)},\"byWorkspace\":${stat_list("workspaceId", by_tokens(projects), true)},\"byDay\":${stat_list("date", days, false)}}"
+}
+
+// part / whole with four decimals; part <= whole.
+pub fn fraction(part: u64, whole: u64) -> str {
+    let scaled = part * 10000 / whole
+    if scaled >= 10000 {
+        return "1"
+    }
+    let digits = "${10000 + scaled}"
+    "0.${digits[1..5]}"
+}
+
+fn by_tokens(list: Vec<StatCount>) -> Vec<StatCount> {
+    let rest = list.clone()
+    let out: Vec<StatCount> = []
+    while !rest.is_empty() {
+        let best: u64 = 0
+        let i: u64 = 1
+        while i < rest.len() {
+            if rest[i].tokens > rest[best].tokens || (rest[i].tokens == rest[best].tokens && rest[i].chats > rest[best].chats) {
+                best = i
+            }
+            i += 1
+        }
+        out.push(rest[best].clone())
+        let next: Vec<StatCount> = []
+        let j: u64 = 0
+        while j < rest.len() {
+            if j != best {
+                next.push(rest[j].clone())
+            }
+            j += 1
+        }
+        rest = next
+    }
+    out
+}
+
+fn stat_list(key: str, list: Vec<StatCount>, chats: bool) -> str {
+    let out = "["
+    for item in list {
+        if out.len() > 1 {
+            out.push(",")
+        }
+        out.push("{\"$key\":${json_str(item.name)}")
+        if chats {
+            out.push(",\"sessions\":${item.chats}")
+        }
+        out.push(",\"turns\":${item.turns},\"tokens\":${item.tokens}}")
+    }
+    out.push("]")
+    out
+}
+
+test "days" {
+    assert day_of(0) == "1970-01-01"
+    assert day_of(951782400000) == "2000-02-29"
+    assert day_of(1798675199999) == "2026-12-30" && day_of(1798675200000) == "2026-12-31"
+}
+
+test "usage per model and day" {
+    let session = Session { id: 1, title: "t", model: "a", total_tokens: 100, turns: [
+        Turn { role: "user", model: "a", created_at: 1000 },
+        Turn { role: "assistant", model: "b", created_at: DAY_MS + 5, usage_json: "{\"totalTokens\":60}" },
+    ] }
+    let stats = chat_stats(session)
+    assert stats.turns == 1 && stats.models.len() == 2
+    assert stats.models[0].tokens == 40 && stats.models[1].tokens == 60
+    assert stats.days[1].name == "1970-01-02" && stats.days[1].tokens == 60
+    assert fraction(1, 4) == "0.2500" && fraction(4, 4) == "1"
+}

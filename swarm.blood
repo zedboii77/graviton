@@ -72,6 +72,7 @@ pub struct RuntimeSettingsPersist {
     telemetry_enabled: bool = false
     telemetry_install_id: str = ""
     subagents_config_json: str = ""
+    seen_windows: Vec<SeenWindow> = []
 }
 
 // --- persistence ---
@@ -134,6 +135,7 @@ fn load_runtime_settings(state: std.sync.Shared<std.sync.Mutex<State>>) needs { 
             st.telemetry_enabled = loaded.telemetry_enabled
             st.telemetry_install_id = install_id.clone()
             st.subagents_config_json = if loaded.subagents_config_json.is_empty() { default_subagents_config() } else { loaded.subagents_config_json.clone() }
+            st.seen_windows = loaded.seen_windows.clone()
             st.runtime_settings_loaded = true
         }
     })
@@ -159,6 +161,7 @@ fn save_runtime_settings(state: std.sync.Shared<std.sync.Mutex<State>>) needs { 
             telemetry_enabled: st.telemetry_enabled,
             telemetry_install_id: st.telemetry_install_id.clone(),
             subagents_config_json: st.subagents_config_json.clone(),
+            seen_windows: st.seen_windows.clone(),
         }
     })
     save_blob(state, "runtime-settings.json", std.json.encode(snapshot))
@@ -207,102 +210,6 @@ fn version_parts(text: str) -> Vec<u64> {
     parts
 }
 
-fn updates_status_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock } {
-    load_runtime_settings(state)
-    let snapshot = std.sync.Shared.with_mutex(state, { st =>
-        (st.cfg.clone(), st.updates_settings_json.clone(), st.agy_installed, st.acp.agent_version.clone(), st.updates_last_checked_ms, st.updates_latest.clone(), st.updates_error.clone())
-    })
-    let settings = if snapshot.1.is_empty() { "{\"autoUpdateAgy\":false,\"autoUpdateGraviton\":false}" } else { snapshot.1.clone() }
-    let configured = !snapshot.0.update_url.is_empty()
-    let available = configured && !snapshot.5.is_empty() && version_newer(snapshot.5, VERSION)
-    let reason = if configured {
-        "Blood port never self-replaces its binary; download/build the new release manually"
-    } else {
-        "no update remote configured (set GRAVITON_UPDATE_URL to a release JSON URL); Blood repo has no remote yet"
-    }
-    let out = "{\"settings\":$settings,\"checking\":false"
-    if snapshot.4 > 0 {
-        out.push(",\"lastCheckedAt\":${snapshot.4}")
-    }
-    out.push(",\"agy\":{\"installed\":${snapshot.2}")
-    if !snapshot.3.is_empty() {
-        out.push(",\"currentVersion\":${json_str(snapshot.3)}")
-    }
-    out.push(",\"updateAvailable\":false,\"updating\":false},\"graviton\":{\"currentVersion\":${json_str(VERSION)}")
-    if !snapshot.5.is_empty() {
-        out.push(",\"latestVersion\":${json_str(snapshot.5)}")
-    }
-    out.push(",\"source\":\"package\",\"updateAvailable\":$available,\"canUpdate\":false,\"cannotUpdateReason\":${json_str(reason)},\"updating\":false")
-    if snapshot.4 > 0 {
-        out.push(",\"lastCheckedAt\":${snapshot.4}")
-    }
-    if !snapshot.6.is_empty() {
-        out.push(",\"error\":${json_str(snapshot.6)}")
-    }
-    out.push("}}")
-    out
-}
-
-fn broadcast_updates(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock } {
-    broadcast_ws(state, "{\"type\":\"updates:status\",\"updates\":${updates_status_json(state)}}")
-}
-
-fn handle_updates_check(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, http.Client } {
-    load_runtime_settings(state)
-    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    let now = now_ms()
-    if cfg.update_url.is_empty() {
-        std.sync.Shared.with_mutex(state, { mut st =>
-            st.updates_last_checked_ms = now
-            st.updates_error = "no update remote configured (GRAVITON_UPDATE_URL unset)"
-        })
-        broadcast_updates(state)
-        return reply(200, updates_status_json(state))
-    }
-    // Accepts a GitHub-releases-style JSON ({tag_name}) or {version}/{latest}.
-    let request = http.ClientRequest.get(cfg.update_url.clone())
-        .with_max_response_bytes(1048576)
-        .with_timeout(http.ClientTimeout { total_ms: 10000 })
-    let result = try http.Client.execute(request)
-    let latest = ""
-    let error = ""
-    if result is .Ok(resp) {
-        if resp.status >= 200 && resp.status < 300 {
-            let body = std.text.from_utf8(resp.body) ?? ""
-            let value = std.json.Value.parse(body) ?? std.json.Value.Null
-            for key in ["tag_name", "version", "latest", "latestVersion"] {
-                if latest.is_empty() {
-                    if value.get_view(key) is .Some(field) {
-                        latest = field.as_str() ?? ""
-                    }
-                }
-            }
-            if latest.is_empty() {
-                error = "update endpoint returned no version field"
-            }
-        } else {
-            error = "update endpoint returned HTTP ${resp.status}"
-        }
-    } else {
-        error = "update check request failed"
-    }
-    std.sync.Shared.with_mutex(state, { mut st =>
-        st.updates_last_checked_ms = now
-        if !latest.is_empty() {
-            st.updates_latest = latest.clone()
-        }
-        st.updates_error = error.clone()
-    })
-    broadcast_updates(state)
-    reply(200, updates_status_json(state))
-}
-
-fn handle_updates_apply(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
-    let target = body_field(req, "target")
-    broadcast_updates(state)
-    reply_error(501, "self-update apply is not implemented in the Blood port (target '${if target.is_empty() { "graviton" } else { target }}'): the binary never replaces itself; install the new release manually")
-}
-
 // --- telemetry ---
 // Default OFF in the Blood port (original defaults on with a baked-in
 // endpoint). Nothing is sent unless the user opts in via
@@ -318,7 +225,8 @@ fn telemetry_active(cfg: Config, enabled: bool) -> bool {
 fn telemetry_payload(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock } {
     load_runtime_settings(state)
     let install_id = std.sync.Shared.with_mutex(state, { st => st.telemetry_install_id.clone() })
-    "{\"installId\":${json_str(install_id)},\"version\":${json_str(VERSION)},\"os\":\"linux\",\"arch\":\"unknown\",\"node\":\"\"}"
+    let st_arch = std.sync.Shared.with_mutex(state, { st => st.arch.clone() })
+    "{\"installId\":${json_str(install_id)},\"version\":${json_str(VERSION)},\"os\":\"${platform_name()}\",\"arch\":${json_str(st_arch)},\"node\":\"\"}"
 }
 
 fn telemetry_status_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock } {

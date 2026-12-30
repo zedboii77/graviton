@@ -411,8 +411,8 @@ fn self_path_tick(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys
     if !on_windows() {
         return
     }
-    let info = std.sync.Shared.with_mutex(state, { st => (st.self_path_pid, st.self_path_done) })
-    if info.1 {
+    let info = std.sync.Shared.with_mutex(state, { st => (st.self_path_pid, st.self_path_done, !st.cfg.self_path.is_empty()) })
+    if info.1 || info.2 {
         return
     }
     if info.0 == 0 {

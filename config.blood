@@ -20,6 +20,8 @@ pub struct Config {
     telemetry_optout: str = ""
     password: str = ""
     password_file: str = ""
+    max_upload: u64 = 2147483648
+    max_zip: u64 = 2147483648
     help: bool = false
     version: bool = false
     // 32 random bytes (hex) from the OS, set once in main; seeds tokens.
@@ -63,6 +65,12 @@ fn parse_port(text: str) -> u64 fails { ConfigError } {
     n
 }
 
+// A byte limit; anything but a positive number keeps the current one.
+fn parse_limit(text: str, current: u64) -> u64 {
+    let n = std.num.parse_u64(text.trim()) ?? 0
+    if n == 0 { current } else { n }
+}
+
 // Apply GRAVITON_* environment pairs (KEY, VALUE) over the defaults.
 pub fn apply_env(move cfg: Config, pairs: Vec<(str, str)>) -> Config fails { ConfigError } {
     for pair in pairs {
@@ -80,7 +88,7 @@ pub fn apply_env(move cfg: Config, pairs: Vec<(str, str)>) -> Config fails { Con
             cfg.agy_bin = value.clone()
         } else if key == "GRAVITON_CLAUDE_BIN" {
             cfg.claude_bin = value.clone()
-        } else if key == "GRAVITON_WEB_DIR" {
+        } else if key == "GRAVITON_WEB_DIR" || key == "GRAVITON_STATIC_DIR" {
             cfg.web_dir = value.clone()
         } else if key == "GRAVITON_PASSWORD" {
             cfg.password = value.clone()
@@ -92,6 +100,10 @@ pub fn apply_env(move cfg: Config, pairs: Vec<(str, str)>) -> Config fails { Con
             cfg.cookie_secure = env_truthy(value)
         } else if key == "GRAVITON_TERMINAL_PTY" {
             cfg.terminal_pty = env_truthy(value)
+        } else if key == "GRAVITON_MAX_UPLOAD_BYTES" {
+            cfg.max_upload = parse_limit(value, cfg.max_upload)
+        } else if key == "GRAVITON_MAX_ZIP_BYTES" {
+            cfg.max_zip = parse_limit(value, cfg.max_zip)
         } else if key == "GRAVITON_UPDATE_URL" {
             cfg.update_url = value.clone()
         } else if key == "GRAVITON_TELEMETRY_URL" {

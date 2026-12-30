@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Smaller areas: model families, context sizes, extra folders, usage
+statistics, long secret and ssh commands, folder downloads, large files,
+compressed JSON and updates (agy's and Graviton's own, in a throwaway
+checkout with a stand-in compiler).
+"""
+import gzip
+import http.client
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, tmp_base  # noqa: E402
+
+TMP = tempfile.mkdtemp(prefix="extras-", dir=tmp_base("extras"))
+NODE = shutil.which("node")
+passed = failed = 0
+
+
+def check(name, cond, extra=""):
+    global passed, failed
+    passed, failed = (passed + 1, failed) if cond else (passed, failed + 1)
+    print(f"{'PASS' if cond else 'FAIL'} {name}" + ("" if cond else f" {str(extra)[:400]}"), flush=True)
+
+
+def wait_for(fn, timeout=20):
+    end = time.time() + timeout
+    while time.time() < end:
+        value = fn()
+        if value:
+            return value
+        time.sleep(0.1)
+    return None
+
+
+class Server:
+    def __init__(self, port, ws, data, env, program=SERVER):
+        self.port, self.data = port, data
+        full = dict(os.environ)
+        full.update(env)
+        self.proc = subprocess.Popen(
+            [program, "--port", str(port), "--dir", ws, "--data-dir", data, "--agy-bin", MOCK_AGY,
+             "--claude-bin", MOCK_CLAUDE, "--web-dir", os.path.join(ROOT, "web-dist")],
+            cwd=ROOT, env=full, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def raw(self, method, path, body=None, headers=None, timeout=40):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        data = body if isinstance(body, bytes) or body is None else json.dumps(body).encode()
+        head = {"Content-Type": "application/json"} if data is not None and not isinstance(body, bytes) else {}
+        head.update(headers or {})
+        conn.request(method, path, data, head)
+        resp = conn.getresponse()
+        out = resp.read()
+        conn.close()
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, out
+
+    def req(self, method, path, body=None):
+        code, _, data = self.raw(method, path, body)
+        try:
+            return code, json.loads(data or b"null")
+        except ValueError:
+            return code, data
+
+    def up(self):
+        def ok():
+            try:
+                return self.req("GET", "/api/health")[0] == 200
+            except OSError:
+                return False
+        return wait_for(ok)
+
+    def idle(self, sid):
+        return wait_for(lambda: (lambda s: s if s["status"] == "idle" and s["turns"] else None)(self.req("GET", f"/api/sessions/{sid}")[1]))
+
+    def ask(self, sid, text):
+        self.req("POST", f"/api/sessions/{sid}/prompt", {"prompt": text})
+        return self.idle(sid)
+
+    def stop(self):
+        self.proc.terminate()
+        self.proc.wait(10)
+
+
+def rpcs(log, method):
+    with open(log) as f:
+        rows = [json.loads(line) for line in f if line.strip()]
+    return [r["params"] for r in rows if r.get("method") == method]
+
+
+def main_server():
+    ws = os.path.join(TMP, "ws")
+    os.makedirs(ws + "/docs/inner/empty")
+    text = "hello folder\n" * 500
+    with open(ws + "/docs/a.txt", "w", newline="") as f:
+        f.write(text)
+    with open(ws + "/docs/inner/é.bin", "wb") as f:
+        f.write(os.urandom(5_000))
+    big = os.urandom(1 << 20) * 70 + b"end"
+    with open(ws + "/big.bin", "wb") as f:
+        f.write(big)
+    log = TMP + "/agy.log"
+    s = Server(3475, ws, TMP + "/data", {"MOCK_AGY_LOG": log, "MOCK_AGY_MODELS": "variants", "MOCK_AGY_APPEND": "1", "GRAVITON_MAX_ZIP_BYTES": "30000000"})
+    try:
+        check("server up", s.up())
+
+        # --- model families ---
+        def models():
+            rt = s.req("GET", "/api/runtime")[1]
+            return rt if any(m["id"] == "fam-1" for m in rt["availableModels"]) else None
+        rt = wait_for(models)
+        fam = next((m for m in (rt or {}).get("availableModels", []) if m["id"] == "fam-1"), {})
+        check("one row per family with its efforts", fam.get("efforts") == ["low", "high"] and fam["defaultEffort"] == "high", fam)
+        check("default model and effort", rt and rt["defaultModelId"] == "mock-model" and rt["defaultEffort"] == "medium", rt and rt.get("defaultModelId"))
+        code, sess = s.req("POST", "/api/sessions", {"additionalDirectories": [TMP + "/one", " "]})
+        sid = sess["id"]
+        check("new chat starts with the default model", sess["model"] == "mock-model" and sess["additionalDirectories"] == [TMP + "/one"], sess)
+        code, _ = s.req("PATCH", f"/api/sessions/{sid}", {"model": "fam-1", "effort": "medium"})
+        check("effort the family lacks refused", code == 400, code)
+        code, got = s.req("PATCH", f"/api/sessions/{sid}", {"model": "fam-1", "effort": "low"})
+        check("family and effort chosen", code == 200 and got["model"] == "fam-1" and got["effort"] == "low", got)
+        done = s.ask(sid, "hello")
+        sent = [(p["configId"], p["value"]) for p in rpcs(log, "session/set_config_option")]
+        check("agy told the family and the effort", ("model", "fam-1") in sent and ("thought_level", "low") in sent, sent)
+        check("chat keeps its family", done and done["model"] == "fam-1", done and done["model"])
+        check("extra folder reaches agy", any(p.get("additionalDirectories") == [TMP + "/one"] for p in rpcs(log, "session/new")))
+
+        # --- context sizes agy reported stay with the model ---
+        s.ask(sid, "/compact")
+        seen = wait_for(lambda: next((m for m in s.req("GET", "/api/runtime")[1]["availableModels"] if m["contextWindowSource"] == "observed"), None), 5)
+        check("reported context size kept", seen and seen["id"] == "fam-1" and seen["contextWindow"] == 100000, seen)
+        size = s.req("GET", f"/api/sessions/{sid}")[1]["contextUsage"]["size"]
+        got = s.req("PATCH", f"/api/sessions/{sid}", {"model": "mock-model", "effort": "medium"})[1]
+        check("new model, new context size", got["contextUsage"]["size"] != 0 and size == 100000, got["contextUsage"])
+
+        # --- changed folders reopen the conversation ---
+        s.req("PATCH", f"/api/sessions/{sid}", {"additionalDirectories": [TMP + "/two"]})
+        s.ask(sid, "again")
+        check("changed folders reach the same conversation", [p.get("additionalDirectories") for p in rpcs(log, "session/resume")][-1:] == [[TMP + "/two"]], rpcs(log, "session/resume"))
+
+        # --- statistics ---
+        st = s.req("GET", "/api/stats")[1]
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        check("14 days, today last", len(st["byDay"]) == 14 and st["byDay"][-1]["date"] == today and st["byDay"][-1]["turns"] >= 2, st["byDay"][-2:])
+        check("by model and project", {m["model"] for m in st["byModel"]} >= {"fam-1", "mock-model"} and st["byWorkspace"][0]["sessions"] == 1, st)
+        s.req("DELETE", f"/api/sessions/{sid}")
+        after = s.req("GET", "/api/stats")[1]
+        check("deleted chat still counted", after["deletedSessions"] == 1 and after["activeSessions"] == 0 and after["totalTokens"] == st["totalTokens"] and after["totalTurns"] == st["totalTurns"], after)
+
+        # --- a long secret command holds up nobody ---
+        body = {"kind": "run", "sessionId": "x", "program": NODE, "args": ["-e", "setTimeout(()=>{console.log('got '+process.env.TOK);process.exit(3)},2500)"], "reason": "test", "inputs": [{"env": "TOK", "label": "Token"}], "timeoutMs": 60000}
+        code, card = secret_card(s, body)
+        check("secret card", code == 201 and card["status"] == "pending", card)
+        s.req("POST", f"/api/secrets/{card['id']}/answer", {"values": {"TOK": "hunter-22"}, "rememberSession": ["TOK"]})
+        slowest, answer, end = 0, None, time.time() + 20
+        while time.time() < end and not answer:
+            t0 = time.time()
+            s.req("GET", "/api/health")
+            slowest = max(slowest, time.time() - t0)
+            got = secret_result(s, card["id"])
+            answer = got if got.get("result") else None
+            time.sleep(0.05)
+        res = (answer or {}).get("result", {})
+        check("command output without the secret", res.get("outcome") == "exited" and res["exitCode"] == 3 and res["stdout"].strip() == "got [secret:TOK]" and res["remembered"] == ["TOK"], res)
+        check("server answered meanwhile", slowest < 1.0, f"{slowest:.2f}s")
+        body.update(args=["-e", "setTimeout(()=>{},60000)"], timeoutMs=700)
+        code, card = secret_card(s, body)
+        check("remembered secret needs no card", code == 201 and card["status"] == "running", card)
+        got = wait_for(lambda: (lambda r: r if r.get("result") else None)(secret_result(s, card["id"])), 10) or {}
+        check("time limit", got.get("result", {}).get("outcome") == "timeout" and got["result"]["exitCode"] is None, got)
+
+        # --- downloads ---
+        code, head, data = s.raw("GET", "/api/files/download?path=docs")
+        z = zipfile.ZipFile(io.BytesIO(data))
+        check("folder as zip", code == 200 and head["content-type"] == "application/zip" and "docs.zip" in head["content-disposition"] and z.testzip() is None, head)
+        check("zip content", z.read("docs/a.txt").decode() == text and len(z.read("docs/inner/é.bin")) == 5000 and "docs/inner/empty/" in z.namelist(), z.namelist())
+        check("text compressed", z.getinfo("docs/a.txt").compress_size < 500, z.getinfo("docs/a.txt"))
+        code, _, data = s.raw("GET", "/api/files/download?path=")
+        check("folder over the limit refused", code == 413 and b"too large" in data, data[:200])
+        code, head, data = s.raw("GET", "/api/files/download?path=big.bin")
+        check("file over 64 MB", code == 200 and data == big, (code, len(data)))
+        code, head, data = s.raw("HEAD", "/api/files/download?path=big.bin")
+        check("size without the file", code == 200 and head.get("content-length") == str(len(big)), head)
+        code, head, data = s.raw("GET", "/api/files/download?path=big.bin", headers={"Range": f"bytes={len(big) - 3}-"})
+        check("last bytes", code == 206 and data == b"end", (code, data[:20]))
+
+        # --- uploads in pieces ---
+        blob = os.urandom(3 << 20)
+        code, up = s.req("POST", "/api/files/upload/init", {"dir": "docs", "name": "up.bin", "size": len(blob)})
+        check("2 GB allowed", code == 201 and up["maxBytes"] == 2147483648, up)
+        for at in range(0, len(blob), up["chunkSize"]):
+            s.raw("PUT", f"/api/files/upload/chunk?uploadId={up['uploadId']}&offset={at}", blob[at:at + up["chunkSize"]], {"Content-Type": "application/octet-stream"})
+        code, _ = s.req("POST", "/api/files/upload/finish", {"uploadId": up["uploadId"]})
+        with open(ws + "/docs/up.bin", "rb") as f:
+            check("uploaded file intact", code == 200 and f.read() == blob, code)
+
+        # --- compressed JSON ---
+        code, head, data = s.raw("GET", "/api/runtime", headers={"Accept-Encoding": "gzip"})
+        plain = s.raw("GET", "/api/runtime")[2]
+        check("large JSON compressed", head.get("content-encoding") == "gzip" and json.loads(gzip.decompress(data)).keys() == json.loads(plain).keys() and len(data) < len(plain) / 2, head)
+    finally:
+        s.stop()
+    s = Server(3475, ws, TMP + "/data", {"MOCK_AGY_MODELS": "variants"})
+    try:
+        s.up()
+        seen = wait_for(lambda: next((m for m in s.req("GET", "/api/runtime")[1]["availableModels"] if m["id"] == "fam-1" and m["contextWindowSource"] == "observed"), None))
+        check("context size survives a restart", seen and seen["contextWindow"] == 100000, seen)
+        check("deleted chat's numbers survive a restart", s.req("GET", "/api/stats")[1]["deletedSessions"] == 1)
+    finally:
+        s.stop()
+
+
+def secret_card(s, body):
+    return s.req("POST", "/api/secrets/request", body)
+
+
+def secret_result(s, ident):
+    return s.req("GET", f"/api/secrets/requests/{ident}")[1] or {}
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class Manifest(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{"version":"2.0.0"}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def update_server():
+    """A checkout one release behind its remote, with a `blood` that copies."""
+    stub = HTTPServer(("127.0.0.1", 0), Manifest)
+    threading.Thread(target=stub.serve_forever, daemon=True).start()
+    up, work, tools, home = (os.path.join(TMP, n) for n in ("upstream", "checkout", "tools", "agyhome"))
+    for path in (up, tools, home):
+        os.makedirs(path)
+    package = 'Package {\n    name: "graviton_blood"\n    version: "%s"\n}\n'
+    with open(up + "/package.blood", "w") as f:
+        f.write(package % "0.1.0")
+    with open(up + "/.gitignore", "w") as f:
+        f.write("graviton-blood*\n")
+    git(up, "init", "-q", "-b", "main")
+    git(up, "add", ".")
+    git(up, "commit", "-qm", "first")
+    git(TMP, "clone", "-q", up, work)
+    exe = os.path.join(work, os.path.basename(SERVER))
+    shutil.copy2(SERVER, exe)
+    with open(up + "/package.blood", "w") as f:
+        f.write(package % "0.9.0")
+    git(up, "commit", "-qam", "Release 0.9.0")
+    # The stand-in compiler: `blood build -o OUT` copies the program there.
+    with open(tools + "/blood.js", "w") as f:
+        f.write("const fs=require('fs');const a=process.argv;fs.copyFileSync(%s,a[a.indexOf('-o')+1]);" % json.dumps(SERVER))
+    if WINDOWS:
+        with open(tools + "/blood.cmd", "w") as f:
+            f.write('@node "%~dp0blood.js" %*\n')
+    else:
+        with open(tools + "/blood", "w") as f:
+            f.write('#!/bin/sh\nexec node "$(dirname "$0")/blood.js" "$@"\n')
+        os.chmod(tools + "/blood", 0o755)
+    with open(home + "/version", "w") as f:
+        f.write("1.0.0")
+    # First on PATH, whatever the variable is called here.
+    key = next(k for k in os.environ if k.upper() == "PATH")
+    s = Server(3476, up, TMP + "/data2", {key: tools + os.pathsep + os.environ[key], "MOCK_AGY_HOME": home, "MOCK_AGY_MODELS": "none", "GRAVITON_AGY_MANIFEST_URL": f"http://127.0.0.1:{stub.server_address[1]}"}, exe)
+    try:
+        check("second server up", s.up())
+        rt = wait_for(lambda: (lambda r: r if any(m["id"] == "cli-1" for m in r["availableModels"]) else None)(s.req("GET", "/api/runtime")[1]))
+        row = next((m for m in (rt or {}).get("availableModels", []) if m["id"] == "cli-1"), {})
+        check("models from `agy models`", row.get("efforts") == ["low", "high"] and row["label"] == "Cli One", row)
+
+        # Windows learns the program's own path a moment after the start.
+        st = wait_for(lambda: (lambda r: r if r["graviton"]["source"] == "git" else None)(s.req("POST", "/api/runtime/updates/check", {})[1])) or s.req("GET", "/api/runtime/updates")[1]
+        g, a = st["graviton"], st["agy"]
+        check("agy update found", a["currentVersion"] == "1.0.0" and a["latestVersion"] == "2.0.0" and a["updateAvailable"], a)
+        check("Graviton update found", g.get("latestVersion") == "0.9.0" and g["updateAvailable"] and g["canUpdate"] and g["behindCount"] == 1 and g["latestSummary"] == "Release 0.9.0", g)
+        st = s.req("POST", "/api/runtime/updates/apply", {"target": "agy"})[1]
+        check("agy updated", st["agy"]["currentVersion"] == "2.0.0" and not st["agy"]["updateAvailable"] and st["agy"].get("lastUpdatedAt"), st["agy"])
+
+        with open(work + "/package.blood", "a") as f:
+            f.write("// mine\n")
+        st = s.req("POST", "/api/runtime/updates/apply", {"target": "graviton"})[1]
+        check("own edits are never overwritten", "uncommitted" in st["graviton"].get("error", "") and git(work, "rev-parse", "HEAD") != git(up, "rev-parse", "HEAD"), st["graviton"])
+        git(work, "checkout", "-q", "package.blood")
+        before = os.stat(exe).st_mtime_ns, os.stat(exe).st_ino
+        st = s.req("POST", "/api/runtime/updates/apply", {"target": "graviton"})[1]
+        g = st["graviton"]
+        check("Graviton updated", g.get("lastUpdatedAt") and not g.get("error") and not g["updateAvailable"] and git(work, "rev-parse", "HEAD") == git(up, "rev-parse", "HEAD"), g)
+        check("program swapped, old one kept aside", os.path.exists(exe + ".old") and (os.stat(exe).st_mtime_ns, os.stat(exe).st_ino) != before)
+        check("still serving", s.req("GET", "/api/health")[0] == 200)
+    finally:
+        s.stop()
+        stub.shutdown()
+
+
+def main():
+    jobs = [threading.Thread(target=fn) for fn in (guard(main_server), guard(update_server))]
+    for job in jobs:
+        job.start()
+    for job in jobs:
+        job.join()
+    shutil.rmtree(TMP, ignore_errors=True)
+    print(f"\n{passed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+def guard(fn):
+    def run():
+        try:
+            fn()
+        except Exception as err:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            check(f"{fn.__name__} finished", False, repr(err))
+    return run
+
+
+if __name__ == "__main__":
+    sys.exit(main())

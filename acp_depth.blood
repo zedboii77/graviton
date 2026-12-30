@@ -333,18 +333,6 @@ fn config_option_info(options_json: str) -> (str, str, str, str, str) {
     (model_id, model_current, effort_id, effort_current, efforts)
 }
 
-fn model_descriptor_json(entry: (str, str, str), efforts_json: str, default_effort: str, is_default: bool) -> str {
-    let id = entry.0.clone()
-    let label = entry.1.clone()
-    let description = entry.2.clone()
-    let out = "{\"id\":${json_str(id)},\"label\":${json_str(if label.is_empty() { id.clone() } else { label })},\"family\":${json_str(model_family(id))},\"provider\":\"antigravity\",\"contextWindow\":${model_context_window(id)},\"contextWindowSource\":\"estimated\",\"efforts\":$efforts_json,\"defaultEffort\":${json_str(if valid_effort(default_effort) { default_effort.clone() } else { "medium" })},\"description\":${json_str(if description.is_empty() { "Available on your Antigravity account" } else { description })}"
-    if is_default {
-        out.push(",\"badge\":\"Default\"")
-    }
-    out.push("}")
-    out
-}
-
 fn commands_json_from(list: std.json.Value) -> str {
     let out = "["
     let first = true
@@ -375,74 +363,30 @@ fn commands_json_from(list: std.json.Value) -> str {
 // `sync_session` (config updates) also mirrors current model/effort/mode
 // onto the session; session/new only fills unset fields so a user preset
 // survives to be applied via set_config_option/set_mode afterwards.
-fn capture_discovery(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, result: std.json.Value, sync_session: bool) needs { std.sys.Clock } {
+fn capture_discovery(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, answer: std.json.Value, sync_session: bool) needs { std.sys.Clock } {
     // Behind the bridge agy lists Google models that are not in use.
     if std.sync.Shared.with_mutex(state, { st => st.acp.cur > 0 }) {
         return
     }
     let now = now_ms()
+    let result = answer.clone()
+    // Config updates name no variants; agy listed those with the session.
+    if jobj(result, "models") is .Some(models) {
+        std.sync.Shared.with_mutex(state, { mut st => st.acp.variants_json = models.encode() })
+    } else {
+        let variants = std.sync.Shared.with_mutex(state, { st => st.acp.variants_json.clone() })
+        if !variants.is_empty() {
+            result = parsed(with_member(result.encode(), "models", variants))
+        }
+    }
     let config_options = jobj(result, "configOptions")
     let options_json = ""
     if config_options is .Some(options) {
         options_json = options.encode()
     }
     let info = config_option_info(if options_json.is_empty() { "[]" } else { options_json.clone() })
-    // Model entries: config option values win, else models.availableModels.
-    let entries: Vec<(str, str, str)> = []
-    if config_options is .Some(options) {
-        let i: u64 = 0
-        while i < options.len() {
-            if options.at_view(i) is .Some(item) {
-                let entry = item.clone()
-                if jstr(entry, "id") == info.0 && !info.0.is_empty() {
-                    if jobj(entry, "options") is .Some(values) {
-                        let j: u64 = 0
-                        while j < values.len() {
-                            if values.at_view(j) is .Some(opt) {
-                                if opt.is_str() {
-                                    let v = opt.as_str() ?? ""
-                                    if !v.is_empty() {
-                                        entries.push((v.clone(), v, ""))
-                                    }
-                                } else {
-                                    let v = jstr(opt.clone(), "value")
-                                    if !v.is_empty() {
-                                        entries.push((v, jstr(opt.clone(), "name"), jstr(opt.clone(), "description")))
-                                    }
-                                }
-                            }
-                            j += 1
-                        }
-                    }
-                }
-            }
-            i += 1
-        }
-    }
-    let current_model = info.1.clone()
-    if jobj(result, "models") is .Some(models) {
-        if current_model.is_empty() {
-            current_model = jstr(models, "currentModelId")
-        }
-        if entries.len() == 0 {
-            if jobj(models, "availableModels") is .Some(list) {
-                let i: u64 = 0
-                while i < list.len() {
-                    if list.at_view(i) is .Some(item) {
-                        let entry = item.clone()
-                        let id = jstr(entry, "modelId")
-                        if id.is_empty() {
-                            id = jstr(entry, "id")
-                        }
-                        if !id.is_empty() {
-                            entries.push((id, jstr(entry, "name"), jstr(entry, "description")))
-                        }
-                    }
-                    i += 1
-                }
-            }
-        }
-    }
+    let catalog = read_model_catalog(result)
+    let current_model = catalog.default_model.clone()
     let modes_json = ""
     let current_mode = ""
     if jobj(result, "modes") is .Some(modes) {
@@ -475,27 +419,7 @@ fn capture_discovery(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: 
             }
         }
     }
-    let models_json = ""
-    let current_efforts = info.4.clone()
-    let current_default_effort = info.3.clone()
-    if entries.len() > 0 {
-        let out = "["
-        let first = true
-        for entry in entries {
-            if !first {
-                out.push(",")
-            }
-            first = false
-            let is_current = entry.0 == current_model
-            if is_current {
-                out.push(model_descriptor_json(entry, current_efforts, current_default_effort, true))
-            } else {
-                out.push(model_descriptor_json(entry, "[]", "medium", false))
-            }
-        }
-        out.push("]")
-        models_json = out
-    }
+    let models_json = if catalog.rows.is_empty() { "" } else { model_rows_json(catalog.rows) }
     let commands = ""
     if jobj(result, "availableCommands") is .Some(list) {
         commands = commands_json_from(list)
@@ -504,14 +428,9 @@ fn capture_discovery(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: 
         if !models_json.is_empty() {
             st.acp.models_json = models_json.clone()
             st.acp.models_source = "account"
-            if !current_model.is_empty() {
-                st.acp.default_model = current_model.clone()
-            } else if entries.len() > 0 {
-                st.acp.default_model = entries[0].0.clone()
-            }
-            if valid_effort(info.3) {
-                st.acp.default_effort = info.3.clone()
-            }
+            st.acp.model_ids = catalog.ids.clone()
+            st.acp.default_model = current_model.clone()
+            st.acp.default_effort = catalog.default_effort.clone()
         }
         if !modes_json.is_empty() {
             st.acp.available_modes_json = modes_json.clone()
@@ -577,7 +496,11 @@ fn apply_session_options(state: std.sync.Shared<std.sync.Mutex<State>>, session_
     let snapshot = std.sync.Shared.with_mutex(state, { st =>
         let host = agent_host_of(st, session_id)
         let stage = if host < st.acp.hosts.len() { st.acp.hosts[host].stage.clone() } else { "down" }
-        (session_map_get(st.acp.session_map, session_id) ?? "", stage, st.acp.config_options_json.clone(), host > 0)
+        let now = ""
+        if session_index(st, session_id) is .Some(idx) {
+            now = st.sessions[idx].model.clone()
+        }
+        (session_map_get(st.acp.session_map, session_id) ?? "", stage, st.acp.config_options_json.clone(), host > 0, st.acp.model_ids.clone(), now)
     })
     if snapshot.0.is_empty() || snapshot.1 != "ready" {
         return
@@ -594,6 +517,14 @@ fn apply_session_options(state: std.sync.Shared<std.sync.Mutex<State>>, session_
     if snapshot.3 {
         return
     }
+    // Without an effort setting the effort is part of the model's id.
+    let in_id = info.2.is_empty() && !effort.is_empty() && !snapshot.4.contains(snapshot.5)
+    if model.is_empty() && in_id && !snapshot.5.contains(":") && !snapshot.5.starts_with("claude-") {
+        model = snapshot.5.clone()
+    }
+    let choice = resolve_model(snapshot.4, model, effort)
+    model = choice.0.clone()
+    effort = choice.1.clone()
     if !model.is_empty() {
         let rpc = next_rpc_id(state)
         std.sync.Shared.with_mutex(state, { mut st => st.acp.config_rpcs.push(ConfigRpc { rpc_id: rpc, session_id, field: "model", previous: prev_model.clone(), value: model.clone() }) })
@@ -1217,7 +1148,7 @@ test "config option info and model descriptor" {
     assert info.0 == "model" && info.1 == "mock-model"
     assert info.2 == "thought_level" && info.3 == "high"
     assert info.4 == "[\"low\",\"high\"]"
-    let descriptor = model_descriptor_json(("mock-model", "Mock Model", ""), info.4, "high", true)
+    let descriptor = model_row_json(ModelRow { id: "mock-model", label: "Mock Model", efforts: ["low", "high"], default_effort: "high", current: true })
     let parsed = std.json.Value.parse(descriptor) ?? fail std.NotFound {}
     assert (parsed.get("id")?.as_str() ?? "") == "mock-model"
     assert (parsed.get("contextWindow")?.as_u64() ?? 0) == 100000
