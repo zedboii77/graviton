@@ -1,0 +1,3170 @@
+namespace graviton_blood
+
+// Wave-2 workstream B: Claude accounts / sign-in / chat, SSH hosts, secrets.
+// Semantics mirrored from the read-only original (claude-provider.ts,
+// claude-signin.ts, claude-cli.ts, ssh-host-service.ts, secret-service.ts,
+// builtin-mcp-http.ts, secret-mcp-shim.mjs). See PORTING.md for gaps.
+//
+// Secret handling: env values / SSH passwords+passphrases / saved secrets
+// are persisted only in 0600 files under the data dir (chmod via argv
+// spawn; Blood std.sys.Fs has no chmod in 0.0.28). If chmod fails the file
+// is removed and values stay memory-only. Values are never echoed in any
+// response: account summaries carry env *names*, SSH hosts carry
+// hasPassword/hasPassphrase/hasPrivateKey booleans, pending secret cards
+// carry env names only.
+
+@derive(std.Json, Eq, Show)
+pub struct ClaudeAccount {
+    id: str = ""
+    name: str = ""
+    created_at: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ClaudeEnvVar {
+    account_id: str = ""
+    name: str = ""
+    value: str = ""
+}
+
+pub struct ClaudeSigninSlot {
+    phase: str = "idle"
+    account_id: str = ""
+    method: str = ""
+    url: str = ""
+    error: str = ""
+    pid: u64 = 0
+    dir: str = ""
+    started_at: u64 = 0
+    deadline_ms: u64 = 0
+}
+
+pub struct ClaudeRun {
+    session_id: u64 = 0
+    turn_id: str = ""
+    pid: u64 = 0
+    dir: str = ""
+    offset: u64 = 0
+    deadline_ms: u64 = 0
+    saw_result: bool = false
+    result_error: str = ""
+    in_tokens: u64 = 0
+    out_tokens: u64 = 0
+    total_tokens: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SshHostRec {
+    id: str = ""
+    name: str = ""
+    host: str = ""
+    port: u64 = 22
+    username: str = ""
+    auth_type: str = "agent"
+    key_path: str = ""
+    has_private_key: bool = false
+    password: str = ""
+    passphrase: str = ""
+    jump_host: str = ""
+    default_dir: str = ""
+    tags: Vec<str> = []
+    notes: str = ""
+    strict: str = "accept-new"
+    created_at: u64 = 0
+    updated_at: u64 = 0
+    last_tested_at: u64 = 0
+    last_test_ok: bool = false
+    last_tested: bool = false
+    last_latency_ms: u64 = 0
+    last_error: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SshCandidate {
+    name: str = ""
+    host: str = ""
+    port: u64 = 22
+    username: str = ""
+    auth_type: str = "agent"
+    key_path: str = ""
+    jump_host: str = ""
+    already_exists: bool = false
+}
+
+@derive(Eq, Show)
+pub struct SecretInput {
+    env: str = ""
+    label: str = ""
+    placeholder: str = ""
+}
+
+pub struct SecretPending {
+    id: str = ""
+    session_id: str = ""
+    kind: str = "request"
+    title: str = ""
+    reason: str = ""
+    program: str = ""
+    args: Vec<str> = []
+    cwd: str = ""
+    command_preview: str = ""
+    inputs: Vec<SecretInput> = []
+    missing: Vec<str> = []
+    reused: Vec<str> = []
+    saved_names: Vec<str> = []
+    saved_global: Vec<str> = []
+    placeholder: str = ""
+    can_save_project: bool = false
+    project_id: str = ""
+    created_at: u64 = 0
+    deadline_ms: u64 = 0
+    timeout_s: u64 = 30
+    // internal, never serialized into the pending card:
+    saved_values: Vec<(str, str)> = []
+    saved_scopes: Vec<(str, str)> = []
+    leased_values: Vec<(str, str)> = []
+    resolved: bool = false
+    result_status: str = ""
+    result_json: str = ""
+    run_values: Vec<(str, str)> = []
+    run_ready: bool = false
+}
+
+@derive(Eq, Show)
+pub struct SavedSecret {
+    scope: str = ""
+    env: str = ""
+    value: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SecretLease {
+    session_id: str = ""
+    env: str = ""
+    value: str = ""
+    expires_ms: u64 = 0
+}
+
+// --- pure helpers (unit-tested) ---
+
+pub fn css_is_alnum(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+pub fn valid_env_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false
+    }
+    let first = name.byte(0)
+    if !(first == 95 || (first >= 65 && first <= 90) || (first >= 97 && first <= 122)) {
+        return false
+    }
+    let i: u64 = 1
+    while i < name.len() {
+        let c = name.byte(i)
+        if !(c == 95 || css_is_alnum(c)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn reserved_env_name(name: str) -> bool {
+    let k = std.text.ascii_lower_str(name)
+    k == "claude_config_dir" || k == "path" || k == "home" || k == "userprofile"
+}
+
+pub fn valid_claude_account_id(id: str) -> bool {
+    if id == "default" {
+        return true
+    }
+    if id.len() != 13 || !id.starts_with("acct-") {
+        return false
+    }
+    let i: u64 = 5
+    while i < id.len() {
+        let c = id.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Original HOST_NAME_RE: ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$
+pub fn valid_ssh_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || !css_is_alnum(name.byte(0)) {
+        return false
+    }
+    let i: u64 = 1
+    while i < name.len() {
+        let c = name.byte(i)
+        if !(css_is_alnum(c) || c == 46 || c == 95 || c == 45) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Strict host/user/jump token: no whitespace/control/shell metacharacters,
+// never starts with '-' (would be parsed as an ssh option). argv spawn is
+// used everywhere; this is defense in depth, tighter than the original
+// SAFE_TOKEN_RE.
+pub fn valid_ssh_token(value: str, allow_at_colon: bool) -> bool {
+    if value.is_empty() || value.len() > 255 || value.byte(0) == 45 {
+        return false
+    }
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value.byte(i)
+        let ok = css_is_alnum(c) || c == 46 || c == 95 || c == 45 || (allow_at_colon && (c == 64 || c == 58))
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn parse_semver(text: str) -> Vec<u64> {
+    // First d.d.d run in the text (claude --version prints e.g.
+    // "2.1.327 (Claude Code)").
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) >= 48 && text.byte(i) <= 57 {
+            let parts: Vec<u64> = []
+            let cur: u64 = 0
+            let digits = false
+            let j = i
+            while j < text.len() {
+                let c = text.byte(j)
+                if c >= 48 && c <= 57 {
+                    cur = cur * 10 + (c - 48).to_u64()
+                    digits = true
+                } else if c == 46 && digits && parts.len() < 2 {
+                    parts.push(cur)
+                    cur = 0
+                    digits = false
+                } else {
+                    break
+                }
+                j += 1
+            }
+            if digits && parts.len() == 2 {
+                parts.push(cur)
+                return parts
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    []
+}
+
+pub fn version_at_least(version: Vec<u64>, min: Vec<u64>) -> bool {
+    if version.len() < 3 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 3 {
+        if version[i] != min[i] {
+            return version[i] > min[i]
+        }
+        i += 1
+    }
+    true
+}
+
+// First https link on an Anthropic host (original extractClaudeSignInUrl).
+pub fn extract_claude_url(text: str) -> str {
+    let needle = "https://"
+    let i: u64 = 0
+    while i + needle.len() <= text.len() {
+        if text[i..i + needle.len()] == needle {
+            let end = i + needle.len()
+            while end < text.len() {
+                let c = text.byte(end)
+                if c == 32 || c == 10 || c == 13 || c == 34 || c == 39 || c == 60 || c == 62 || c == 41 || c == 93 {
+                    break
+                }
+                end += 1
+            }
+            let link = text[i..end].clone()
+            let rest = text[i + needle.len()..end].clone()
+            let host_end: u64 = 0
+            while host_end < rest.len() && rest.byte(host_end) != 47 && rest.byte(host_end) != 63 && rest.byte(host_end) != 35 {
+                host_end += 1
+            }
+            let host = std.text.ascii_lower_str(rest[0..host_end].clone())
+            if !host.contains("@") && (host == "claude.ai" || host.ends_with(".claude.ai") || host == "claude.com" || host.ends_with(".claude.com") || host == "anthropic.com" || host.ends_with(".anthropic.com")) {
+                return link
+            }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    ""
+}
+
+// Replace every occurrence of each secret value with [secret:NAME]
+// (original redactSecrets, simplified: whole-value replacement).
+pub fn redact_secret_values(text: str, values: Vec<(str, str)>) -> str {
+    let out = text.clone()
+    for pair in values {
+        if pair.1.len() >= 1 {
+            out = out.replace(pair.1, "[secret:${pair.0}]")
+        }
+    }
+    out
+}
+
+pub fn sorted_strs(input: Vec<str>) -> Vec<str> {
+    let out = input.clone()
+    let i: u64 = 0
+    while i < out.len() {
+        let j = i + 1
+        while j < out.len() {
+            if out[j] < out[i] {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn str_list_contains(list: Vec<str>, value: str) -> bool {
+    for item in list {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+// Parse ~/.ssh/config into import candidates (original parseSshConfigText):
+// wildcard/Match blocks skipped, first value wins per block, secrets in
+// the config are never read (only Host/HostName/User/Port/IdentityFile/
+// ProxyJump keys are looked at).
+pub fn parse_ssh_config(text: str, existing_lower: Vec<str>, default_user: str) -> Vec<SshCandidate> {
+    let out: Vec<SshCandidate> = []
+    let seen: Vec<str> = []
+    let aliases: Vec<str> = []
+    let host_name = ""
+    let user = ""
+    let port: u64 = 0
+    let identity = ""
+    let jump = ""
+    let in_block = false
+    // Flush closure substitute: inline at Host/Match/end via helper list.
+    let blocks: Vec<(Vec<str>, str, str, u64, str, str)> = []
+    for raw in text.lines() {
+        let line = raw.clone()
+        // strip comment
+        let hash: u64 = 0
+        let cut = line.len()
+        while hash < line.len() {
+            if line.byte(hash) == 35 {
+                cut = hash
+                break
+            }
+            hash += 1
+        }
+        line = line[0..cut].trim()
+        if line.is_empty() {
+            continue
+        }
+        // key (alnum) then whitespace or '=' then value
+        let k: u64 = 0
+        while k < line.len() && css_is_alnum(line.byte(k)) {
+            k += 1
+        }
+        if k == 0 || k >= line.len() {
+            continue
+        }
+        let key = std.text.ascii_lower_str(line[0..k].clone())
+        let rest = line[k..line.len()].trim()
+        if rest.starts_with("=") {
+            rest = rest[1..rest.len()].trim()
+        }
+        if rest.is_empty() {
+            continue
+        }
+        let value = rest.clone()
+        if value.len() >= 2 && value.byte(0) == 34 && value.byte(value.len() - 1) == 34 {
+            value = value[1..value.len() - 1].clone()
+        }
+        if key == "host" {
+            if in_block {
+                blocks.push((aliases.clone(), host_name.clone(), user.clone(), port, identity.clone(), jump.clone()))
+            }
+            aliases = []
+            for part in value.split(" ") {
+                let alias = part.trim()
+                if !alias.is_empty() {
+                    aliases.push(alias)
+                }
+            }
+            host_name = ""
+            user = ""
+            port = 0
+            identity = ""
+            jump = ""
+            in_block = true
+            continue
+        }
+        if key == "match" {
+            if in_block {
+                blocks.push((aliases.clone(), host_name.clone(), user.clone(), port, identity.clone(), jump.clone()))
+            }
+            in_block = false
+            aliases = []
+            continue
+        }
+        if !in_block {
+            continue
+        }
+        if key == "hostname" && host_name.is_empty() {
+            host_name = value.clone()
+        } else if key == "user" && user.is_empty() {
+            user = value.clone()
+        } else if key == "port" && port == 0 {
+            let parsed = parse_u64_or(value, 0)
+            if parsed >= 1 && parsed <= 65535 {
+                port = parsed
+            }
+        } else if key == "identityfile" && identity.is_empty() {
+            identity = value.clone()
+        } else if key == "proxyjump" && jump.is_empty() {
+            jump = value.clone()
+        }
+    }
+    if in_block {
+        blocks.push((aliases.clone(), host_name.clone(), user.clone(), port, identity.clone(), jump.clone()))
+    }
+    for block in blocks {
+        for alias in block.0 {
+            if alias.contains("*") || alias.contains("?") || alias.contains("!") {
+                continue
+            }
+            if !valid_ssh_name(alias) {
+                continue
+            }
+            let lower = std.text.ascii_lower_str(alias)
+            if str_list_contains(seen, lower) {
+                continue
+            }
+            let host = if block.1.is_empty() { alias.clone() } else { block.1.clone() }
+            if !valid_ssh_token(host, true) {
+                continue
+            }
+            let username = if !block.2.is_empty() { block.2.clone() } else if !default_user.is_empty() { default_user.clone() } else { "root" }
+            if !valid_ssh_token(username, false) {
+                continue
+            }
+            seen.push(lower.clone())
+            out.push(SshCandidate {
+                name: alias.clone(),
+                host,
+                port: if block.3 == 0 { 22 } else { block.3 },
+                username,
+                auth_type: if block.4.is_empty() { "agent" } else { "key_path" },
+                key_path: block.4.clone(),
+                jump_host: block.5.clone(),
+                already_exists: str_list_contains(existing_lower, lower),
+            })
+        }
+    }
+    out
+}
+
+// --- storage / env / process helpers ---
+
+fn css_data_dir(cfg: Config) -> str {
+    if cfg.data_dir.is_empty() {
+        return "${cfg.dir}/.graviton-blood"
+    }
+    cfg.data_dir.clone()
+}
+
+fn css_hex(state: std.sync.Shared<std.sync.Mutex<State>>, chars: u64) -> str needs { std.sys.Clock } {
+    let seed = std.sync.Shared.with_mutex(state, { mut st =>
+        st.next_css += 1
+        std.rand.splitmix_mix(now_ms() ^ (st.next_css * 2654435761))
+    })
+    let full = "${hex_u64(seed)}${hex_u64(std.rand.splitmix_mix(seed + 7))}"
+    full[0..chars].clone()
+}
+
+// Blood Fs has no chmod (0.0.28): enforce mode via argv chmod. Returns
+// false when the mode could not be enforced; callers then remove the
+// file and keep values memory-only rather than leave secrets readable.
+fn css_chmod(path: str, mode: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    if !shell_quote_ok(path) {
+        return false
+    }
+    let run = run_capture("chmod", [mode.clone(), path.clone()], "", 5, [])
+    run.ok && run.code == 0
+}
+
+fn css_write_secret_file(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let parent = parent_of(path)
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) ?? return false
+        css_chmod(parent, "700")
+    }
+    // Write via tmp+rename, then chmod before it becomes the live file is
+    // not possible with write_atomic; chmod immediately after and verify.
+    // The window is the rename->chmod gap on a 0700 directory.
+    write_atomic_text(path, text)
+    if !css_chmod(path, "600") {
+        std.sys.Fs.remove(path) ?? ()
+        return false
+    }
+    true
+}
+
+// Environment for claude/ssh/secret children: inherited env minus
+// host-session + Graviton-secret vars, with overrides replacing (not
+// duplicating) inherited keys.
+fn css_env(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let k = std.text.ascii_lower_str(pair.0)
+        if env_key_removed(pair.0) || k == "claudecode" || k.starts_with("claude_code_") || k == "claude_agent_sdk_version" || k == "claude_effort" || k == "claude_pid" {
+            continue
+        }
+        let overridden = false
+        for item in overrides {
+            if item.0 == pair.0 {
+                overridden = true
+            }
+        }
+        if !overridden {
+            env.push("${pair.0}=${pair.1}")
+        }
+    }
+    for item in overrides {
+        env.push("${item.0}=${item.1}")
+    }
+    env
+}
+
+fn css_run(program: str, args: Vec<str>, cwd: str, timeout_s: u64, overrides: Vec<(str, str)>) -> RunResult needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command(program)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    cmd.env = .Some(css_env(overrides))
+    cmd.timeout_ns = timeout_s * 1000000000
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let child = spawned.ok() ?? return RunResult {}
+    let finished = try std.sys.IoChild.close(move child)
+    let out = finished.ok() ?? return RunResult {}
+    let code: i64 = -1
+    match out.status {
+        std.sys.Exit.Code { code: c } => code = c.to_i64(),
+        std.sys.Exit.Signal { number: n } => code = 128 + n.to_i64(),
+        std.sys.Exit.Unknown => code = -1,
+    }
+    RunResult { ok: true, code, stdout: cap_text(out.stdout, 1048576), stderr: cap_text(out.stderr, 65536) }
+}
+
+// Spawn a detached (setsid) process with stdin/stdout/stderr redirected
+// to files, args passed positionally (no shell quoting of user data).
+// `script` uses $1..$n for `args`. Returns pid or 0.
+fn css_spawn_detached(script: str, args: Vec<str>, cwd: str, overrides: Vec<(str, str)>) -> u64 needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "sh")
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    cmd.env = .Some(css_env(overrides))
+    cmd.timeout_ns = 5000000000
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let child = spawned.ok() ?? return 0
+    let finished = try std.sys.IoChild.close(move child)
+    let out = finished.ok() ?? return 0
+    parse_id_text(out.stdout)
+}
+
+fn css_kill_group(pid: u64) needs { std.sys.Process, std.sys.Env } {
+    if pid > 0 {
+        let _ = run_capture("kill", ["-TERM", "--", "-$pid"], "", 5, [])
+    }
+}
+
+// --- Claude: persistence ---
+
+fn claude_config_dir(cfg: Config, account_id: str) -> str needs { std.sys.Env } {
+    if account_id == "default" {
+        let inherited = (std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "").trim()
+        if !inherited.is_empty() {
+            return inherited
+        }
+        let home = std.sys.Env.var("HOME") ?? ""
+        return "$home/.claude"
+    }
+    "${css_data_dir(cfg)}/claude-accounts/$account_id"
+}
+
+fn claude_binary(cfg: Config, override_path: str) -> str {
+    if override_path.trim().is_empty() {
+        return cfg.claude_bin.clone()
+    }
+    override_path.trim()
+}
+
+fn load_claude(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let already = std.sync.Shared.with_mutex(state, { st => st.claude_loaded })
+    if already {
+        return
+    }
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let base = css_data_dir(cfg)
+    let doc = std.json.Value.parse(std.sys.Fs.read_text("$base/claude.json") ?? "") ?? std.json.Value.Null
+    let accounts: Vec<ClaudeAccount> = []
+    if jobj(doc, "accounts") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() && accounts.len() < 10 {
+            if list.at_view(i) is .Some(item) {
+                let id = jstr(item.clone(), "id")
+                if valid_claude_account_id(id) && id != "default" {
+                    accounts.push(ClaudeAccount { id, name: jstr(item.clone(), "name"), created_at: ju64(item.clone(), "createdAt") })
+                }
+            }
+            i += 1
+        }
+    }
+    let models: Vec<str> = []
+    if jobj(doc, "customModels") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() && models.len() < 50 {
+            if list.at_view(i) is .Some(item) {
+                let name = item.as_str() ?? ""
+                if !name.is_empty() {
+                    models.push(name)
+                }
+            }
+            i += 1
+        }
+    }
+    let creds = std.json.Value.parse(std.sys.Fs.read_text("$base/provider-credentials.json") ?? "") ?? std.json.Value.Null
+    let env_vars: Vec<ClaudeEnvVar> = []
+    if jobj(creds, "claudeEnv") is .Some(table) {
+        if table is .Object { keys, values } {
+            let i: u64 = 0
+            while i < keys.len() {
+                let account_id = keys[i].clone()
+                if valid_claude_account_id(account_id) {
+                    if values[i].clone() is .Object { keys: names, values: vals } {
+                        let j: u64 = 0
+                        while j < names.len() {
+                            if valid_env_name(names[j]) {
+                                if vals[j].as_str() is .Some(value) {
+                                    env_vars.push(ClaudeEnvVar { account_id: account_id.clone(), name: names[j].clone(), value })
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    let active = jstr(doc, "activeAccountId")
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if !st.claude_loaded {
+            st.claude_accounts = accounts.clone()
+            st.claude_env = env_vars.clone()
+            if doc.get_view("enabled") is .Some(field) {
+                st.claude_enabled = field.as_bool() ?? st.claude_enabled
+            }
+            if doc.get_view("fastMode") is .Some(field) {
+                st.claude_fast = field.as_bool() ?? false
+            }
+            st.claude_binary = jstr(doc, "binaryPath")
+            if models.len() > 0 {
+                st.claude_models = models.clone()
+            }
+            st.claude_active = "default"
+            for account in st.claude_accounts {
+                if account.id == active {
+                    st.claude_active = active.clone()
+                }
+            }
+            st.claude_loaded = true
+        }
+    })
+}
+
+fn save_claude(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.claude_enabled, st.claude_fast, st.claude_binary.clone(), st.claude_active.clone(), st.claude_accounts.clone(), st.claude_models.clone(), st.claude_env.clone()) })
+    let base = css_data_dir(snapshot.0)
+    std.sys.Fs.make_dir_all(base) ?? return
+    let accounts = "["
+    let first = true
+    for account in snapshot.5 {
+        if !first {
+            accounts.push(",")
+        }
+        first = false
+        accounts.push("{\"id\":${json_str(account.id)},\"name\":${json_str(account.name)},\"createdAt\":${account.created_at}}")
+    }
+    accounts.push("]")
+    write_atomic_text("$base/claude.json", "{\"enabled\":${snapshot.1},\"fastMode\":${snapshot.2},\"binaryPath\":${json_str(snapshot.3)},\"activeAccountId\":${json_str(snapshot.4)},\"accounts\":$accounts,\"customModels\":${std.json.encode(snapshot.6)}}\n")
+    // Env values may be API keys: 0600 credentials file, names-only in API.
+    let by_account = "{"
+    let seen: Vec<str> = []
+    let first_account = true
+    for item in snapshot.7 {
+        if str_list_contains(seen, item.account_id) {
+            continue
+        }
+        seen.push(item.account_id.clone())
+        if !first_account {
+            by_account.push(",")
+        }
+        first_account = false
+        by_account.push("${json_str(item.account_id)}:{")
+        let first_var = true
+        for other in snapshot.7 {
+            if other.account_id == item.account_id {
+                if !first_var {
+                    by_account.push(",")
+                }
+                first_var = false
+                by_account.push("${json_str(other.name)}:${json_str(other.value)}")
+            }
+        }
+        by_account.push("}")
+    }
+    by_account.push("}")
+    if snapshot.7.len() == 0 {
+        std.sys.Fs.remove("$base/provider-credentials.json") ?? ()
+    } else {
+        let _ = css_write_secret_file("$base/provider-credentials.json", "{\"claudeEnv\":$by_account}\n")
+    }
+}
+
+fn claude_env_pairs(state: std.sync.Shared<std.sync.Mutex<State>>, account_id: str) -> Vec<(str, str)> {
+    std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<(str, str)> = []
+        for item in st.claude_env {
+            if item.account_id == account_id {
+                out.push((item.name.clone(), item.value.clone()))
+            }
+        }
+        out
+    })
+}
+
+fn claude_spawn_env(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, account_id: str) -> Vec<(str, str)> needs { std.sys.Env } {
+    let pairs = claude_env_pairs(state, account_id)
+    if account_id != "default" {
+        pairs.push(("CLAUDE_CONFIG_DIR", claude_config_dir(cfg, account_id)))
+    }
+    pairs
+}
+
+fn claude_account_exists(state: std.sync.Shared<std.sync.Mutex<State>>, account_id: str) -> bool {
+    if account_id == "default" {
+        return true
+    }
+    std.sync.Shared.with_mutex(state, { st =>
+        let found = false
+        for account in st.claude_accounts {
+            if account.id == account_id {
+                found = true
+            }
+        }
+        found
+    })
+}
+
+fn claude_accounts_json(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config) -> str needs { std.sys.Env } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.claude_accounts.clone(), st.claude_active.clone(), st.claude_env.clone()) })
+    let out = "["
+    let all: Vec<ClaudeAccount> = [ClaudeAccount { id: "default", name: "This computer", created_at: 0 }]
+    for account in snapshot.0 {
+        all.push(account.clone())
+    }
+    let first = true
+    for account in all {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        let names: Vec<str> = []
+        for item in snapshot.2 {
+            if item.account_id == account.id {
+                names.push(item.name.clone())
+            }
+        }
+        out.push("{\"id\":${json_str(account.id)},\"name\":${json_str(account.name)},\"isDefault\":${account.id == "default"},\"active\":${account.id == snapshot.1},\"configDir\":${json_str(claude_config_dir(cfg, account.id))},\"envNames\":${std.json.encode(sorted_strs(names))},\"createdAt\":${account.created_at}}")
+    }
+    out.push("]")
+    out
+}
+
+fn claude_account_json(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, account_id: str) -> str needs { std.sys.Env } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.claude_accounts.clone(), st.claude_active.clone(), st.claude_env.clone()) })
+    let found = ClaudeAccount { id: "default", name: "This computer", created_at: 0 }
+    for account in snapshot.0 {
+        if account.id == account_id {
+            found = account.clone()
+        }
+    }
+    let names: Vec<str> = []
+    for item in snapshot.2 {
+        if item.account_id == account_id {
+            names.push(item.name.clone())
+        }
+    }
+    "{\"id\":${json_str(found.id)},\"name\":${json_str(found.name)},\"isDefault\":${found.id == "default"},\"active\":${found.id == snapshot.1},\"configDir\":${json_str(claude_config_dir(cfg, found.id))},\"envNames\":${std.json.encode(sorted_strs(names))},\"createdAt\":${found.created_at}}"
+}
+
+// Full ClaudeProviderStatus. Probes --version and (when installed)
+// `auth status --json` for the active account; never executes anything
+// else. Model discovery via the Agent SDK is not ported: modelCount is
+// the custom-model count and ready does not require a model list.
+fn claude_status_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.claude_enabled, st.claude_models.clone(), st.claude_fast, st.claude_binary.clone(), st.claude_active.clone()) })
+    let cfg = snapshot.0
+    let binary = claude_binary(cfg, snapshot.4)
+    let version_run = css_run(binary, ["--version"], cfg.dir, 5, [])
+    let installed = version_run.ok && version_run.code == 0
+    let version_parts = parse_semver(version_run.stdout)
+    let version = if version_parts.len() == 3 { "${version_parts[0]}.${version_parts[1]}.${version_parts[2]}" } else { "" }
+    let version_ok = installed && version_at_least(version_parts, [2, 1, 327])
+    let signed_in = false
+    let auth_label = ""
+    let email = ""
+    if installed && version_ok {
+        let auth = css_run(binary, ["auth", "status", "--json"], cfg.dir, 10, claude_spawn_env(state, cfg, snapshot.5))
+        let doc = std.json.Value.parse(auth.stdout.trim()) ?? std.json.Value.Null
+        if doc.get_view("loggedIn") is .Some(field) {
+            signed_in = field.as_bool() ?? false
+        }
+        let provider = jstr(doc, "apiProvider")
+        if !provider.is_empty() && provider != "firstParty" {
+            signed_in = true
+            auth_label = "Cloud provider"
+        }
+        email = jstr(doc, "email")
+        let subscription = jstr(doc, "subscriptionType")
+        if signed_in && auth_label.is_empty() {
+            auth_label = if subscription.is_empty() { "API key" } else { "Claude $subscription" }
+        }
+        if !signed_in {
+            for pair in claude_env_pairs(state, snapshot.5) {
+                if (pair.0 == "ANTHROPIC_API_KEY" || pair.0 == "ANTHROPIC_AUTH_TOKEN" || pair.0 == "CLAUDE_CODE_OAUTH_TOKEN") && !pair.1.is_empty() {
+                    signed_in = true
+                    auth_label = "API key"
+                }
+            }
+        }
+    }
+    let ready = snapshot.1 && installed && version_ok && signed_in
+    let issue = ""
+    if !installed {
+        issue = "The Claude CLI is not installed on this server yet."
+    } else if !version_ok {
+        issue = "Claude CLI $version is too old. Graviton needs 2.1.327 or newer."
+    } else if !signed_in {
+        issue = "Sign in to Claude to use its models."
+    } else if !snapshot.1 {
+        issue = "Claude is turned off."
+    }
+    let out = "{\"enabled\":${snapshot.1},\"ready\":$ready,\"installed\":$installed,\"checking\":false,\"binaryPath\":${json_str(snapshot.4)}"
+    if installed {
+        out.push(",\"resolvedPath\":${json_str(binary)}")
+    }
+    if !version.is_empty() {
+        out.push(",\"version\":${json_str(version)}")
+    }
+    out.push(",\"minVersion\":\"2.1.327\",\"versionOk\":$version_ok,\"signedIn\":$signed_in")
+    if !auth_label.is_empty() {
+        out.push(",\"authLabel\":${json_str(auth_label)}")
+    }
+    if !email.is_empty() {
+        out.push(",\"email\":${json_str(email)}")
+    }
+    if !issue.is_empty() {
+        out.push(",\"issue\":${json_str(issue)}")
+    }
+    out.push(",\"accounts\":${claude_accounts_json(state, cfg)},\"activeAccountId\":${json_str(snapshot.5)},\"customModels\":${std.json.encode(snapshot.2)},\"fastMode\":${snapshot.3},\"modelCount\":${snapshot.2.len()},\"installCommand\":\"curl -fsSL https://claude.ai/install.sh | bash\",\"install\":{\"phase\":\"idle\"},\"checkedAt\":${now_ms()}}")
+    std.sync.Shared.with_mutex(state, { mut st => st.claude_status_cache = out.clone() })
+    out
+}
+
+fn claude_models_json(st: State) -> str {
+    if !st.claude_enabled {
+        return ""
+    }
+    let out = ""
+    let first = true
+    let ids: Vec<str> = []
+    for model in st.claude_models {
+        ids.push(model.clone())
+    }
+    for alias in ["sonnet", "opus", "haiku"] {
+        if !str_list_contains(ids, alias) {
+            ids.push(alias.clone())
+        }
+    }
+    for model in ids {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        let id = if model.starts_with("claude:") { model.clone() } else { "claude:$model" }
+        out.push("{\"id\":${json_str(id)},\"label\":${json_str(model)},\"family\":\"Claude\",\"provider\":\"claude\",\"providerName\":\"Claude\",\"contextWindow\":200000,\"contextWindowSource\":\"estimated\",\"efforts\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"],\"defaultEffort\":\"medium\",\"description\":\"Claude model via the Claude CLI\",\"capabilities\":{\"reasoning\":true,\"vision\":true,\"tools\":true}}")
+    }
+    out
+}
+
+fn css_claude_status(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    if req.method() == http.Method.Post {
+        let binary_patch = body_field(req, "binaryPath")
+        if body_has(req, "binaryPath") && !binary_patch.trim().is_empty() {
+            let probe = css_run(binary_patch.trim(), ["--version"], "", 5, [])
+            if !probe.ok || probe.code != 0 {
+                return error_response(400, "No Claude CLI was found at ${binary_patch.trim()}.")
+            }
+        }
+        let value = std.json.Value.parse(body_text(req)) ?? std.json.Value.Null
+        if jobj(value, "customModels") is .Some(models) {
+            let i: u64 = 0
+            while i < models.len() {
+                if models.at_view(i) is .Some(entry) {
+                    let name = entry.as_str() ?? ""
+                    if name.is_empty() || name.len() > 200 || !valid_ssh_token(name, true) {
+                        return error_response(400, "\"$name\" is not a valid model ID.")
+                    }
+                }
+                i += 1
+            }
+            if models.len() > 50 {
+                return error_response(400, "Add at most 50 models.")
+            }
+        }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            if body_has(req, "enabled") {
+                st.claude_enabled = body_bool(req, "enabled")
+            }
+            if body_has(req, "fastMode") {
+                st.claude_fast = body_bool(req, "fastMode")
+            }
+            if body_has(req, "binaryPath") {
+                st.claude_binary = binary_patch.trim()
+            }
+            if jobj(value, "customModels") is .Some(models) {
+                let list: Vec<str> = []
+                let i: u64 = 0
+                while i < models.len() {
+                    if models.at_view(i) is .Some(entry) {
+                        let name = entry.as_str() ?? ""
+                        if !name.is_empty() && !str_list_contains(list, name) {
+                            list.push(name)
+                        }
+                    }
+                    i += 1
+                }
+                st.claude_models = list
+            }
+        })
+        save_claude(state)
+    }
+    json_response(200, claude_status_json(state))
+}
+
+fn css_claude_install(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.claude_binary.clone()) })
+    let binary = claude_binary(snapshot.0, snapshot.1)
+    let probe = css_run(binary, ["--version"], snapshot.0.dir, 5, [])
+    if probe.ok && probe.code == 0 {
+        return json_response(200, claude_status_json(state))
+    }
+    // Honest 501: the original downloads the ~330 MB Claude CLI binary
+    // (plus a second copy while installing). This port does not download
+    // large binaries; install it on the server and refresh.
+    error_response(501, "Claude CLI install is not performed by the Blood backend: it would download a ~330 MB binary. Install it on the server (curl -fsSL https://claude.ai/install.sh | bash) or set --claude-bin, then refresh.")
+}
+
+fn css_claude_install_cancel(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    json_response(200, claude_status_json(state))
+}
+
+fn claude_clean_name(raw: str) -> str {
+    let flat = raw.trim().replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    if flat.len() > 48 {
+        return flat[0..flat.floor_char_boundary(48)].clone()
+    }
+    flat
+}
+
+fn css_claude_account_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    let name = claude_clean_name(body_field(req, "name"))
+    if name.is_empty() {
+        return error_response(400, "Give the account a name.")
+    }
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.claude_accounts.clone()) })
+    if snapshot.1.len() >= 10 {
+        return error_response(400, "You can add up to 10 Claude accounts.")
+    }
+    if std.text.ascii_lower_str(name) == "this computer" {
+        return error_response(409, "There already is a Claude account called \"$name\".")
+    }
+    for account in snapshot.1 {
+        if std.text.ascii_lower_str(account.name) == std.text.ascii_lower_str(name) {
+            return error_response(409, "There already is a Claude account called \"$name\".")
+        }
+    }
+    let id = "acct-${css_hex(state, 8)}"
+    let dir = claude_config_dir(snapshot.0, id)
+    std.sys.Fs.make_dir_all(dir) ?? return error_response(500, "Could not create the account folder.")
+    css_chmod(dir, "700")
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.claude_accounts.push(ClaudeAccount { id: id.clone(), name: name.clone(), created_at: now })
+    })
+    save_claude(state)
+    json_response(200, "{\"account\":${claude_account_json(state, snapshot.0, id)},\"status\":${claude_status_json(state)}}")
+}
+
+fn css_claude_account_rename(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    let id = req.param(0) ?? ""
+    if !claude_account_exists(state, id) {
+        return error_response(404, "Unknown Claude account.")
+    }
+    if id == "default" {
+        return error_response(400, "This account cannot be renamed.")
+    }
+    let name = claude_clean_name(body_field(req, "name"))
+    if name.is_empty() {
+        return error_response(400, "Give the account a name.")
+    }
+    let clash = std.sync.Shared.with_mutex(state, { st =>
+        let found = false
+        for account in st.claude_accounts {
+            if account.id != id && std.text.ascii_lower_str(account.name) == std.text.ascii_lower_str(name) {
+                found = true
+            }
+        }
+        found
+    })
+    if clash || std.text.ascii_lower_str(name) == "this computer" {
+        return error_response(409, "There already is a Claude account called \"$name\".")
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.claude_accounts.len() {
+            if st.claude_accounts[i].id == id {
+                st.claude_accounts[i].name = name.clone()
+            }
+            i += 1
+        }
+    })
+    save_claude(state)
+    json_response(200, claude_status_json(state))
+}
+
+fn css_claude_account_activate(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    let id = req.param(0) ?? ""
+    if !claude_account_exists(state, id) {
+        return error_response(404, "Unknown Claude account.")
+    }
+    std.sync.Shared.with_mutex(state, { mut st => st.claude_active = id.clone() })
+    save_claude(state)
+    json_response(200, claude_status_json(state))
+}
+
+fn css_claude_account_env(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    let id = req.param(0) ?? ""
+    if !claude_account_exists(state, id) {
+        return error_response(404, "Unknown Claude account.")
+    }
+    let name = body_field(req, "name")
+    if !valid_env_name(name) {
+        return error_response(400, "Variable names use letters, digits and underscores.")
+    }
+    if reserved_env_name(name) {
+        return error_response(400, "Graviton sets $name itself.")
+    }
+    let value = std.json.Value.parse(body_text(req)) ?? std.json.Value.Null
+    let field = value.get_view("value")
+    if field is .None {
+        return error_response(400, "value is required (string, or null to remove).")
+    }
+    let given = field ?? std.json.Value.Null
+    if given is .Null {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let kept: Vec<ClaudeEnvVar> = []
+            for item in st.claude_env {
+                if !(item.account_id == id && item.name == name) {
+                    kept.push(item.clone())
+                }
+            }
+            st.claude_env = kept
+        })
+    } else {
+        let text = given.as_str() ?? return error_response(400, "That value is too long or not text.")
+        if text.len() > 32768 {
+            return error_response(400, "That value is too long or not text.")
+        }
+        let count = std.sync.Shared.with_mutex(state, { st =>
+            let n: u64 = 0
+            for item in st.claude_env {
+                if item.account_id == id && item.name != name {
+                    n += 1
+                }
+            }
+            n
+        })
+        if count >= 50 {
+            return error_response(400, "Set at most 50 variables.")
+        }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let kept: Vec<ClaudeEnvVar> = []
+            for item in st.claude_env {
+                if !(item.account_id == id && item.name == name) {
+                    kept.push(item.clone())
+                }
+            }
+            kept.push(ClaudeEnvVar { account_id: id.clone(), name: name.clone(), value: text.clone() })
+            st.claude_env = kept
+        })
+    }
+    save_claude(state)
+    json_response(200, claude_status_json(state))
+}
+
+fn claude_logout(state: std.sync.Shared<std.sync.Mutex<State>>, account_id: str) -> (bool, bool) needs { std.sys.Process, std.sys.Env } {
+    // (binary present, logout ok)
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.claude_binary.clone()) })
+    let binary = claude_binary(snapshot.0, snapshot.1)
+    let probe = css_run(binary, ["--version"], snapshot.0.dir, 5, [])
+    if !probe.ok || probe.code != 0 {
+        return (false, false)
+    }
+    let run = css_run(binary, ["auth", "logout"], snapshot.0.dir, 20, claude_spawn_env(state, snapshot.0, account_id))
+    (true, run.ok && run.code == 0)
+}
+
+fn css_claude_account_signout(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    let id = req.param(0) ?? ""
+    if !claude_account_exists(state, id) {
+        return error_response(404, "Unknown Claude account.")
+    }
+    claude_signin_cancel_for(state, id)
+    let result = claude_logout(state, id)
+    if !result.0 {
+        return error_response(409, "The Claude CLI is not installed on this server.")
+    }
+    if !result.1 {
+        return error_response(502, "Claude could not sign out.")
+    }
+    json_response(200, claude_status_json(state))
+}
+
+fn css_claude_account_delete(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    let id = req.param(0) ?? ""
+    if !claude_account_exists(state, id) {
+        return error_response(404, "Unknown Claude account.")
+    }
+    if id == "default" {
+        return error_response(400, "This account cannot be removed.")
+    }
+    claude_signin_cancel_for(state, id)
+    claude_logout(state, id)
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<ClaudeAccount> = []
+        for account in st.claude_accounts {
+            if account.id != id {
+                kept.push(account.clone())
+            }
+        }
+        st.claude_accounts = kept
+        let kept_env: Vec<ClaudeEnvVar> = []
+        for item in st.claude_env {
+            if item.account_id != id {
+                kept_env.push(item.clone())
+            }
+        }
+        st.claude_env = kept_env
+        if st.claude_active == id {
+            st.claude_active = "default"
+        }
+    })
+    save_claude(state)
+    // id is acct-<8hex> validated on load/create, so this path is contained.
+    std.sys.Fs.remove_tree(claude_config_dir(cfg, id)) ?? ()
+    json_response(200, claude_status_json(state))
+}
+
+// --- Claude sign-in (`claude auth login`, original claude-signin.ts) ---
+
+fn claude_signin_json(slot: ClaudeSigninSlot) -> str needs { std.sys.Clock } {
+    let out = "{\"phase\":${json_str(slot.phase)}"
+    if !slot.account_id.is_empty() {
+        out.push(",\"accountId\":${json_str(slot.account_id)}")
+    }
+    if !slot.method.is_empty() {
+        out.push(",\"method\":${json_str(slot.method)}")
+    }
+    if !slot.url.is_empty() {
+        out.push(",\"authorizationUrl\":${json_str(slot.url)}")
+    }
+    if !slot.error.is_empty() {
+        out.push(",\"error\":${json_str(slot.error)}")
+    }
+    if slot.started_at > 0 {
+        out.push(",\"startedAt\":${slot.started_at}")
+    }
+    if slot.phase == "starting" || slot.phase == "awaiting-code" || slot.phase == "verifying" {
+        let left = if slot.deadline_ms > now_ms() { slot.deadline_ms - now_ms() } else { 0 }
+        out.push(",\"expiresInMs\":$left")
+    }
+    out.push("}")
+    out
+}
+
+fn claude_signin_slot(state: std.sync.Shared<std.sync.Mutex<State>>) -> ClaudeSigninSlot {
+    std.sync.Shared.with_mutex(state, { st => st.claude_signin.clone() })
+}
+
+fn claude_signin_store(state: std.sync.Shared<std.sync.Mutex<State>>, slot: ClaudeSigninSlot) {
+    std.sync.Shared.with_mutex(state, { mut st => st.claude_signin = slot.clone() })
+}
+
+fn claude_signin_cancel_for(state: std.sync.Shared<std.sync.Mutex<State>>, account_id: str) needs { std.sys.Process, std.sys.Env } {
+    let slot = claude_signin_slot(state)
+    if slot.account_id == account_id && (slot.phase == "starting" || slot.phase == "awaiting-code" || slot.phase == "verifying") {
+        css_kill_group(slot.pid)
+        slot.phase = "canceled"
+        slot.pid = 0
+        claude_signin_store(state, slot)
+    }
+}
+
+// Advance the sign-in flow from the child's log file / exit / deadlines.
+fn claude_signin_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let slot = claude_signin_slot(state)
+    if slot.phase != "starting" && slot.phase != "awaiting-code" && slot.phase != "verifying" {
+        return
+    }
+    let now = now_ms()
+    if slot.deadline_ms > 0 && now >= slot.deadline_ms {
+        css_kill_group(slot.pid)
+        slot.phase = "error"
+        slot.error = "The Claude sign-in timed out. Start it again."
+        slot.pid = 0
+        claude_signin_store(state, slot)
+        return
+    }
+    let text = std.sys.Fs.read_text("${slot.dir}/log") ?? ""
+    if slot.url.is_empty() {
+        let url = extract_claude_url(text)
+        if !url.is_empty() {
+            slot.url = url
+            if slot.phase == "starting" {
+                slot.phase = "awaiting-code"
+            }
+        }
+    }
+    if slot.phase == "starting" && slot.started_at > 0 && now > slot.started_at + 45000 {
+        css_kill_group(slot.pid)
+        slot.phase = "error"
+        slot.error = "Claude did not show a sign-in link in time. Check the server's network connection and try again."
+        slot.pid = 0
+        claude_signin_store(state, slot)
+        return
+    }
+    if slot.pid > 0 && !pid_alive(slot.pid) {
+        // Success is exit + `auth status` reporting signed in (original).
+        let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.claude_binary.clone()) })
+        let binary = claude_binary(snapshot.0, snapshot.1)
+        let auth = css_run(binary, ["auth", "status", "--json"], snapshot.0.dir, 10, claude_spawn_env(state, snapshot.0, slot.account_id))
+        let doc = std.json.Value.parse(auth.stdout.trim()) ?? std.json.Value.Null
+        let logged_in = false
+        if doc.get_view("loggedIn") is .Some(field) {
+            logged_in = field.as_bool() ?? false
+        }
+        slot.pid = 0
+        if logged_in {
+            slot.phase = "success"
+            slot.error = ""
+        } else {
+            slot.phase = "error"
+            slot.error = "Claude could not finish the sign-in. Start it again."
+        }
+        claude_signin_store(state, slot)
+        return
+    }
+    claude_signin_store(state, slot)
+}
+
+fn css_claude_signin_status(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    claude_signin_pump(state)
+    json_response(200, claude_signin_json(claude_signin_slot(state)))
+}
+
+fn css_claude_signin_start(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    claude_signin_pump(state)
+    let current = claude_signin_slot(state)
+    if current.phase == "starting" || current.phase == "awaiting-code" || current.phase == "verifying" {
+        return error_response(409, "A Claude sign-in is already running. Finish or cancel it first.")
+    }
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.claude_binary.clone(), st.claude_active.clone()) })
+    let cfg = snapshot.0
+    let account_id = body_field(req, "accountId")
+    if account_id.is_empty() {
+        account_id = snapshot.2.clone()
+    }
+    if !claude_account_exists(state, account_id) {
+        return error_response(404, "Unknown Claude account.")
+    }
+    let method = body_field(req, "method")
+    if method.is_empty() {
+        method = "claudeai"
+    }
+    if method != "claudeai" && method != "console" && method != "sso" {
+        return error_response(400, "Unknown Claude sign-in method.")
+    }
+    let binary = claude_binary(cfg, snapshot.1)
+    let probe = css_run(binary, ["--version"], cfg.dir, 5, [])
+    let now = now_ms()
+    if !probe.ok || probe.code != 0 {
+        let slot = ClaudeSigninSlot { phase: "error", account_id: account_id.clone(), method: method.clone(), error: "The Claude CLI is not installed on this server yet.", started_at: now }
+        claude_signin_store(state, slot)
+        return json_response(502, claude_signin_json(slot))
+    }
+    let config_dir = claude_config_dir(cfg, account_id)
+    std.sys.Fs.make_dir_all(config_dir) ?? ()
+    if account_id != "default" {
+        css_chmod(config_dir, "700")
+    }
+    let base = "${css_data_dir(cfg)}/claude-signin"
+    if !shell_quote_ok(base) {
+        return error_response(500, "path cannot be used for sign-in")
+    }
+    std.sys.Fs.make_dir_all(base) ?? return error_response(500, "sign-in storage unavailable")
+    css_chmod(base, "700")
+    let fifo = "$base/in"
+    let log = "$base/log"
+    std.sys.Fs.remove(fifo) ?? ()
+    let mk = run_capture("mkfifo", [fifo.clone()], "", 5, [])
+    if !mk.ok || mk.code != 0 {
+        return error_response(500, "mkfifo failed")
+    }
+    std.sys.Fs.write(log, []) ?? ()
+    css_chmod(log, "600")
+    // BROWSER=true: CLI prints the link instead of opening a browser.
+    let overrides = claude_spawn_env(state, cfg, account_id)
+    overrides.push(("BROWSER", "true"))
+    let home = std.sys.Env.var("HOME") ?? cfg.dir.clone()
+    let pid = css_spawn_detached("setsid sh -c 'exec 3<>\"$3\"; exec \"$1\" auth login \"--$2\" <\"$3\" >>\"$4\" 2>&1' sh \"$1\" \"$2\" \"$3\" \"$4\" >/dev/null 2>&1 & echo $!", [binary.clone(), method.clone(), fifo.clone(), log.clone()], home, overrides)
+    if pid == 0 {
+        let slot = ClaudeSigninSlot { phase: "error", account_id: account_id.clone(), method: method.clone(), error: "Could not start the Claude sign-in.", started_at: now }
+        claude_signin_store(state, slot)
+        return json_response(502, claude_signin_json(slot))
+    }
+    let slot = ClaudeSigninSlot { phase: "starting", account_id: account_id.clone(), method: method.clone(), pid, dir: base.clone(), started_at: now, deadline_ms: now + 600000 }
+    claude_signin_store(state, slot)
+    // The link usually takes a second or two; waiting spares a poll.
+    let rounds: u64 = 0
+    while rounds < 25 {
+        claude_signin_pump(state)
+        let seen = claude_signin_slot(state)
+        if seen.phase != "starting" {
+            break
+        }
+        sleep_ms(200)
+        rounds += 1
+    }
+    let seen = claude_signin_slot(state)
+    if seen.phase == "error" {
+        return json_response(502, claude_signin_json(seen))
+    }
+    json_response(200, claude_signin_json(seen))
+}
+
+fn css_claude_signin_submit(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    claude_signin_pump(state)
+    let code = body_field(req, "code").trim()
+    if code.is_empty() || code.len() > 4096 || code.contains(" ") || code.contains("\t") || code.contains("\n") {
+        return error_response(400, "That does not look like the code. Paste exactly what Claude's page shows.")
+    }
+    let slot = claude_signin_slot(state)
+    if slot.phase != "awaiting-code" || slot.pid == 0 || !pid_alive(slot.pid) {
+        return error_response(409, "No Claude sign-in is waiting for a code. Start it first.")
+    }
+    if !write_fifo("${slot.dir}/in", "$code\n") {
+        return error_response(500, "failed to submit code")
+    }
+    slot.phase = "verifying"
+    claude_signin_store(state, slot)
+    json_response(200, claude_signin_json(slot))
+}
+
+fn css_claude_signin_cancel(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    let slot = claude_signin_slot(state)
+    if slot.phase == "starting" || slot.phase == "awaiting-code" || slot.phase == "verifying" {
+        css_kill_group(slot.pid)
+        slot.phase = "canceled"
+        slot.pid = 0
+        claude_signin_store(state, slot)
+    }
+    json_response(200, claude_signin_json(claude_signin_slot(state)))
+}
+
+// --- Claude chat (print mode, stream-json) ---
+// Original uses the Agent SDK over a persistent CLI; this port spawns
+// `claude -p --output-format stream-json --verbose` per turn with the
+// prompt on stdin (file redirect, never argv), --resume for continuity,
+// and maps system/init, stream_event text/thinking deltas, assistant
+// tool_use blocks, user tool_result blocks and the final result onto
+// turn:delta / tool:update / turn:finished. No interactive permission
+// bridge: session mode maps to --permission-mode (plan/acceptEdits/
+// bypassPermissions for turbo; default otherwise).
+
+fn claude_permission_mode(mode: str) -> str {
+    if mode == "plan" {
+        return "plan"
+    }
+    if mode == "accept-edits" || mode == "auto" {
+        return "acceptEdits"
+    }
+    if mode == "turbo" {
+        return "bypassPermissions"
+    }
+    "default"
+}
+
+pub fn claude_model_arg(model: str) -> str {
+    if model.starts_with("claude:") {
+        return model[7..model.len()].clone()
+    }
+    model.clone()
+}
+
+fn claude_start_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, prompt: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    let snapshot = std.sync.Shared.with_mutex(state, { st =>
+        let session = Session { id: 0, title: "" }
+        for item in st.sessions {
+            if item.id == session_id {
+                session = item.clone()
+            }
+        }
+        (st.cfg.clone(), st.claude_binary.clone(), st.claude_active.clone(), st.claude_enabled, st.claude_fast, session)
+    })
+    let cfg = snapshot.0
+    let session = snapshot.5
+    if !snapshot.3 {
+        finish_turn(state, TurnFinish { turn_id: turn_id.clone(), status: "error", stop_reason: "", error_message: "Claude is turned off. Turn it on in Settings, Claude." })
+        return
+    }
+    let binary = claude_binary(cfg, snapshot.1)
+    let probe = css_run(binary, ["--version"], cfg.dir, 5, [])
+    if !probe.ok || probe.code != 0 {
+        finish_turn(state, TurnFinish { turn_id: turn_id.clone(), status: "error", stop_reason: "", error_message: "The Claude CLI is not installed on this server yet. Open Settings, Claude." })
+        return
+    }
+    let account_id = snapshot.2
+    let config_dir = claude_config_dir(cfg, account_id)
+    std.sys.Fs.make_dir_all(config_dir) ?? ()
+    let run_dir = "${css_data_dir(cfg)}/claude-runs/$turn_id"
+    std.sys.Fs.make_dir_all(run_dir) ?? {
+        finish_turn(state, TurnFinish { turn_id: turn_id.clone(), status: "error", stop_reason: "", error_message: "Could not create the Claude run folder." })
+        return
+    }
+    css_chmod(run_dir, "700")
+    let prompt_file = "$run_dir/prompt"
+    if !css_write_secret_file(prompt_file, prompt) {
+        finish_turn(state, TurnFinish { turn_id: turn_id.clone(), status: "error", stop_reason: "", error_message: "Could not stage the prompt securely." })
+        return
+    }
+    let log = "$run_dir/log"
+    let err_log = "$run_dir/err"
+    std.sys.Fs.write(log, []) ?? ()
+    std.sys.Fs.write(err_log, []) ?? ()
+    css_chmod(log, "600")
+    css_chmod(err_log, "600")
+    let model = claude_model_arg(session.model)
+    let cwd = if session.cwd.is_empty() { cfg.dir.clone() } else { session.cwd.clone() }
+    // Args: $1 binary $2 prompt $3 log $4 err $5 model $6 mode $7 resume $8 effort
+    let script = "setsid sh -c 'p=\"$2\"; l=\"$3\"; e=\"$4\"; m=\"$5\"; mode=\"$6\"; r=\"$7\"; set -- \"$1\" -p --output-format stream-json --verbose --permission-mode \"$$mode\"; if [ -n \"$$m\" ] && [ \"$$m\" != default ]; then set -- \"$@\" --model \"$$m\"; fi; if [ -n \"$$r\" ]; then set -- \"$@\" --resume \"$$r\"; fi; exec \"$@\" <\"$$p\" >>\"$$l\" 2>>\"$$e\"' sh \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" \"$7\" >/dev/null 2>&1 & echo $!"
+    let overrides = claude_spawn_env(state, cfg, account_id)
+    if snapshot.4 {
+        overrides.push(("CLAUDE_CODE_FAST_MODE", "1"))
+    }
+    let pid = css_spawn_detached(script, [binary.clone(), prompt_file.clone(), log.clone(), err_log.clone(), model.clone(), claude_permission_mode(session.mode), session.claude_session_id.clone()], cwd, overrides)
+    if pid == 0 {
+        finish_turn(state, TurnFinish { turn_id: turn_id.clone(), status: "error", stop_reason: "", error_message: "Could not start the Claude CLI." })
+        return
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.acp.pending.len() {
+            if st.acp.pending[i].turn_id == turn_id {
+                st.acp.pending[i].stage = "running"
+            }
+            i += 1
+        }
+        st.claude_runs.push(ClaudeRun { session_id, turn_id: turn_id.clone(), pid, dir: run_dir.clone(), deadline_ms: now_ms() + 1800000 })
+    })
+}
+
+fn claude_cancel_turn(state: std.sync.Shared<std.sync.Mutex<State>>, turn_id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let runs = std.sync.Shared.with_mutex(state, { mut st =>
+        let mine: Vec<ClaudeRun> = []
+        let kept: Vec<ClaudeRun> = []
+        for run in st.claude_runs {
+            if run.turn_id == turn_id {
+                mine.push(run.clone())
+            } else {
+                kept.push(run.clone())
+            }
+        }
+        st.claude_runs = kept
+        mine
+    })
+    for run in runs {
+        css_kill_group(run.pid)
+        std.sys.Fs.remove_tree(run.dir) ?? ()
+    }
+}
+
+fn claude_append_text(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, text: str, thinking: bool) needs { std.sys.Clock } {
+    if text.is_empty() {
+        return
+    }
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if session_index(st, session_id) is .Some(idx) {
+            let t: u64 = 0
+            while t < st.sessions[idx].turns.len() {
+                if st.sessions[idx].turns[t].id == turn_id {
+                    if thinking {
+                        st.sessions[idx].turns[t].thinking.push(text.clone())
+                    } else {
+                        st.sessions[idx].turns[t].content.push(text.clone())
+                    }
+                }
+                t += 1
+            }
+            st.sessions[idx].updated_at = now
+        }
+    })
+    if thinking {
+        broadcast_ws(state, "{\"type\":\"turn:delta\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"thinkingDelta\":${json_str(text)}}")
+        emit_event(state, session_id, event_thought(session_id, turn_id, text))
+    } else {
+        broadcast_ws(state, "{\"type\":\"turn:delta\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"textDelta\":${json_str(text)}}")
+        emit_event(state, session_id, event_delta(session_id, turn_id, text))
+    }
+}
+
+fn claude_upsert_tool(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, tool: ToolCall) needs { std.sys.Clock } {
+    let now = now_ms()
+    let snapshot = std.sync.Shared.with_mutex(state, { mut st =>
+        let out = tool.clone()
+        if session_index(st, session_id) is .Some(idx) {
+            let t: u64 = 0
+            while t < st.sessions[idx].turns.len() {
+                if st.sessions[idx].turns[t].id == turn_id {
+                    let at: Option<u64> = .None
+                    let c: u64 = 0
+                    while c < st.sessions[idx].turns[t].tool_calls.len() {
+                        if st.sessions[idx].turns[t].tool_calls[c].id == tool.id {
+                            at = .Some(c)
+                        }
+                        c += 1
+                    }
+                    if at is .None {
+                        st.sessions[idx].turns[t].tool_calls.push(tool.clone())
+                    } else {
+                        let c = at ?? 0
+                        if !tool.name.is_empty() {
+                            st.sessions[idx].turns[t].tool_calls[c].name = tool.name.clone()
+                            st.sessions[idx].turns[t].tool_calls[c].kind = tool.kind.clone()
+                            st.sessions[idx].turns[t].tool_calls[c].title = tool.title.clone()
+                        }
+                        if !tool.parameters_json.is_empty() {
+                            st.sessions[idx].turns[t].tool_calls[c].parameters_json = tool.parameters_json.clone()
+                        }
+                        if !tool.output.is_empty() {
+                            st.sessions[idx].turns[t].tool_calls[c].output = tool.output.clone()
+                        }
+                        st.sessions[idx].turns[t].tool_calls[c].status = tool.status.clone()
+                        if tool.status == "done" || tool.status == "error" {
+                            st.sessions[idx].turns[t].tool_calls[c].finished_at = now
+                        }
+                    }
+                    out = st.sessions[idx].turns[t].tool_calls[st.sessions[idx].turns[t].tool_calls.len() - 1].clone()
+                    let c: u64 = 0
+                    while c < st.sessions[idx].turns[t].tool_calls.len() {
+                        if st.sessions[idx].turns[t].tool_calls[c].id == tool.id {
+                            out = st.sessions[idx].turns[t].tool_calls[c].clone()
+                        }
+                        c += 1
+                    }
+                }
+                t += 1
+            }
+            st.sessions[idx].updated_at = now
+        }
+        out
+    })
+    let tool_str = tool_json(snapshot)
+    broadcast_ws(state, "{\"type\":\"tool:update\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"toolCall\":$tool_str}")
+    emit_event(state, session_id, "{\"type\":\"tool\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"tool_call\":$tool_str,\"toolCall\":$tool_str}")
+}
+
+// One stream-json line -> turn events. Returns (saw_result, error, in, out).
+fn claude_process_line(state: std.sync.Shared<std.sync.Mutex<State>>, run: ClaudeRun, line: str) -> (bool, str, u64, u64) needs { std.sys.Clock } {
+    let doc = std.json.Value.parse(line.trim()) ?? return (false, "", 0, 0)
+    let kind = jstr(doc, "type")
+    let cli_session = jstr(doc, "session_id")
+    if !cli_session.is_empty() {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            if session_index(st, run.session_id) is .Some(idx) {
+                st.sessions[idx].claude_session_id = cli_session.clone()
+            }
+        })
+    }
+    if kind == "stream_event" {
+        if jobj(doc, "event") is .Some(event) {
+            if jstr(event, "type") == "content_block_delta" {
+                if jobj(event, "delta") is .Some(delta) {
+                    let delta_type = jstr(delta, "type")
+                    if delta_type == "text_delta" {
+                        claude_append_text(state, run.session_id, run.turn_id, jstr(delta, "text"), false)
+                    } else if delta_type == "thinking_delta" {
+                        claude_append_text(state, run.session_id, run.turn_id, jstr(delta, "thinking"), true)
+                    }
+                }
+            }
+        }
+        return (false, "", 0, 0)
+    }
+    if kind == "assistant" {
+        if jobj(doc, "message") is .Some(message) {
+            if jobj(message, "content") is .Some(content) {
+                let i: u64 = 0
+                while i < content.len() {
+                    if content.at_view(i) is .Some(block) {
+                        let block_type = jstr(block.clone(), "type")
+                        if block_type == "tool_use" {
+                            let name = jstr(block.clone(), "name")
+                            let params = ""
+                            if jobj(block.clone(), "input") is .Some(input) {
+                                params = cap_text(input.encode(), 8192)
+                            }
+                            claude_upsert_tool(state, run.session_id, run.turn_id, ToolCall { id: jstr(block.clone(), "id"), name: name.clone(), kind: infer_tool_kind(name), status: "running", title: name.clone(), parameters_json: params, started_at: now_ms() })
+                        }
+                        // text blocks duplicate stream deltas; only use
+                        // them when the turn has no streamed text yet.
+                        if block_type == "text" {
+                            let existing = std.sync.Shared.with_mutex(state, { st =>
+                                let found = ""
+                                if session_index(st, run.session_id) is .Some(idx) {
+                                    for turn in st.sessions[idx].turns {
+                                        if turn.id == run.turn_id {
+                                            found = turn.content.clone()
+                                        }
+                                    }
+                                }
+                                found
+                            })
+                            if existing.is_empty() {
+                                claude_append_text(state, run.session_id, run.turn_id, jstr(block.clone(), "text"), false)
+                            }
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        return (false, "", 0, 0)
+    }
+    if kind == "user" {
+        if jobj(doc, "message") is .Some(message) {
+            if jobj(message, "content") is .Some(content) {
+                let i: u64 = 0
+                while i < content.len() {
+                    if content.at_view(i) is .Some(block) {
+                        if jstr(block.clone(), "type") == "tool_result" {
+                            let output = ""
+                            if jobj(block.clone(), "content") is .Some(inner) {
+                                output = cap_text(acp_content_text(inner), 32768)
+                            }
+                            let is_error = false
+                            if block.get_view("is_error") is .Some(field) {
+                                is_error = field.as_bool() ?? false
+                            }
+                            claude_upsert_tool(state, run.session_id, run.turn_id, ToolCall { id: jstr(block.clone(), "tool_use_id"), status: if is_error { "error" } else { "done" }, output, finished_at: now_ms() })
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        return (false, "", 0, 0)
+    }
+    if kind == "result" {
+        let subtype = jstr(doc, "subtype")
+        let error = ""
+        if subtype != "success" {
+            error = jstr(doc, "result")
+            if error.is_empty() {
+                if jobj(doc, "errors") is .Some(errors) {
+                    if errors.at_view(0) is .Some(first) {
+                        error = first.as_str() ?? ""
+                    }
+                }
+            }
+            if error.is_empty() {
+                error = "Claude turn failed ($subtype)."
+            }
+        }
+        let in_tokens: u64 = 0
+        let out_tokens: u64 = 0
+        if jobj(doc, "usage") is .Some(usage) {
+            in_tokens = ju64(usage, "input_tokens") + ju64(usage, "cache_read_input_tokens") + ju64(usage, "cache_creation_input_tokens")
+            out_tokens = ju64(usage, "output_tokens")
+        }
+        // Non-streaming fallback: result text when nothing streamed.
+        let result_text = jstr(doc, "result")
+        if subtype == "success" && !result_text.is_empty() {
+            let existing = std.sync.Shared.with_mutex(state, { st =>
+                let found = ""
+                if session_index(st, run.session_id) is .Some(idx) {
+                    for turn in st.sessions[idx].turns {
+                        if turn.id == run.turn_id {
+                            found = turn.content.clone()
+                        }
+                    }
+                }
+                found
+            })
+            if existing.is_empty() {
+                claude_append_text(state, run.session_id, run.turn_id, result_text, false)
+            }
+        }
+        return (true, error, in_tokens, out_tokens)
+    }
+    (false, "", 0, 0)
+}
+
+fn claude_runs_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let runs = std.sync.Shared.with_mutex(state, { st => st.claude_runs.clone() })
+    for run in runs {
+        let bytes = std.sys.Fs.read("${run.dir}/log") ?? []
+        let offset = run.offset
+        if offset > bytes.len() {
+            offset = 0
+        }
+        let chunk = ""
+        if bytes.len() > offset {
+            chunk = std.text.from_utf8(bytes.slice(offset, bytes.len())) ?? ""
+        }
+        // Only consume complete lines unless the child has exited.
+        let alive = pid_alive(run.pid)
+        let consumed = chunk.len()
+        if alive {
+            let last_nl: u64 = 0
+            let found_nl = false
+            let i: u64 = 0
+            while i < chunk.len() {
+                if chunk.byte(i) == 10 {
+                    last_nl = i + 1
+                    found_nl = true
+                }
+                i += 1
+            }
+            consumed = if found_nl { last_nl } else { 0 }
+        }
+        let saw_result = run.saw_result
+        let result_error = run.result_error.clone()
+        let in_tokens = run.in_tokens
+        let out_tokens = run.out_tokens
+        if consumed > 0 {
+            for line in chunk[0..consumed].lines() {
+                if line.trim().is_empty() {
+                    continue
+                }
+                let outcome = claude_process_line(state, run, line)
+                if outcome.0 {
+                    saw_result = true
+                    result_error = outcome.1.clone()
+                    in_tokens = outcome.2
+                    out_tokens = outcome.3
+                }
+            }
+        }
+        let timed_out = run.deadline_ms > 0 && now_ms() >= run.deadline_ms
+        if timed_out && alive {
+            css_kill_group(run.pid)
+        }
+        let finished = saw_result || !alive || timed_out
+        std.sync.Shared.with_mutex(state, { mut st =>
+            if finished {
+                let kept: Vec<ClaudeRun> = []
+                for item in st.claude_runs {
+                    if item.turn_id != run.turn_id {
+                        kept.push(item.clone())
+                    }
+                }
+                st.claude_runs = kept
+            } else {
+                let i: u64 = 0
+                while i < st.claude_runs.len() {
+                    if st.claude_runs[i].turn_id == run.turn_id {
+                        st.claude_runs[i].offset = offset + consumed
+                        st.claude_runs[i].saw_result = saw_result
+                        st.claude_runs[i].result_error = result_error.clone()
+                        st.claude_runs[i].in_tokens = in_tokens
+                        st.claude_runs[i].out_tokens = out_tokens
+                    }
+                    i += 1
+                }
+            }
+        })
+        if finished {
+            if alive && saw_result {
+                css_kill_group(run.pid)
+            }
+            let err_text = cap_text((std.sys.Fs.read_text("${run.dir}/err") ?? "").trim(), 2000)
+            std.sys.Fs.remove_tree(run.dir) ?? ()
+            if timed_out && !saw_result {
+                finish_turn(state, TurnFinish { turn_id: run.turn_id.clone(), status: "error", stop_reason: "", error_message: "Claude turn timed out." })
+            } else if !result_error.is_empty() {
+                finish_turn_usage(state, TurnFinish { turn_id: run.turn_id.clone(), status: "error", stop_reason: "", error_message: result_error.clone() }, in_tokens, out_tokens, in_tokens + out_tokens)
+            } else if saw_result {
+                finish_turn_usage(state, TurnFinish { turn_id: run.turn_id.clone(), status: "done", stop_reason: "end_turn", error_message: "" }, in_tokens, out_tokens, in_tokens + out_tokens)
+            } else {
+                let detail = if err_text.is_empty() { "Claude CLI exited without a result." } else { err_text.clone() }
+                finish_turn(state, TurnFinish { turn_id: run.turn_id.clone(), status: "error", stop_reason: "", error_message: detail })
+            }
+        }
+    }
+}
+
+// --- SSH hosts (original ssh-host-service.ts, public shape only) ---
+
+fn load_ssh(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let already = std.sync.Shared.with_mutex(state, { st => st.ssh_loaded })
+    if already {
+        return
+    }
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let hosts: Vec<SshHostRec> = std.json.decode<Vec<SshHostRec>>(std.sys.Fs.read_text("${css_data_dir(cfg)}/ssh-hosts.json") ?? "") ?? []
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if !st.ssh_loaded {
+            st.ssh_hosts = hosts.clone()
+            st.ssh_loaded = true
+        }
+    })
+}
+
+fn save_ssh(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.ssh_hosts.clone()) })
+    // Registry may hold passwords/passphrases: 0600 like the original.
+    let _ = css_write_secret_file("${css_data_dir(snapshot.0)}/ssh-hosts.json", "${std.json.encode(snapshot.1)}\n")
+}
+
+fn ssh_public_json(host: SshHostRec) -> str {
+    let out = "{\"id\":${json_str(host.id)},\"name\":${json_str(host.name)},\"host\":${json_str(host.host)},\"port\":${host.port},\"username\":${json_str(host.username)},\"authType\":${json_str(host.auth_type)}"
+    if !host.key_path.is_empty() {
+        out.push(",\"keyPath\":${json_str(host.key_path)}")
+    }
+    out.push(",\"hasPrivateKey\":${host.has_private_key},\"hasPassword\":${!host.password.is_empty()},\"hasPassphrase\":${!host.passphrase.is_empty()}")
+    if !host.jump_host.is_empty() {
+        out.push(",\"jumpHost\":${json_str(host.jump_host)}")
+    }
+    if !host.default_dir.is_empty() {
+        out.push(",\"defaultDir\":${json_str(host.default_dir)}")
+    }
+    if host.tags.len() > 0 {
+        out.push(",\"tags\":${std.json.encode(host.tags)}")
+    }
+    if !host.notes.is_empty() {
+        out.push(",\"notes\":${json_str(host.notes)}")
+    }
+    out.push(",\"strictHostKeyChecking\":${json_str(host.strict)},\"createdAt\":${host.created_at},\"updatedAt\":${host.updated_at}")
+    if host.last_tested {
+        out.push(",\"lastTestedAt\":${host.last_tested_at},\"lastTestOk\":${host.last_test_ok},\"lastTestLatencyMs\":${host.last_latency_ms}")
+        if !host.last_error.is_empty() {
+            out.push(",\"lastTestError\":${json_str(host.last_error)}")
+        }
+    }
+    out.push("}")
+    out
+}
+
+fn ssh_list_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
+    let hosts = std.sync.Shared.with_mutex(state, { st => st.ssh_hosts.clone() })
+    let out = "["
+    let first = true
+    for host in hosts {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(ssh_public_json(host))
+    }
+    out.push("]")
+    out
+}
+
+fn ssh_broadcast(state: std.sync.Shared<std.sync.Mutex<State>>) {
+    broadcast_ws(state, "{\"type\":\"ssh:hosts\",\"hosts\":${ssh_list_json(state)}}")
+}
+
+fn ssh_key_file(cfg: Config, id: str) -> str {
+    "${css_data_dir(cfg)}/ssh-keys/$id.key"
+}
+
+// Validate SshHostInput; returns (error_status, error, record-without-id).
+// `existing` supplies keep-existing secret semantics on update.
+fn ssh_validate(req: http.Request, existing: Option<SshHostRec>) -> (u16, str, SshHostRec) {
+    let name = body_field(req, "name").trim()
+    if !valid_ssh_name(name) {
+        return (400, "VM name must be 1-64 characters, start with a letter or digit, and use only letters, digits, \".\", \"_\" or \"-\".", SshHostRec {})
+    }
+    let host = body_field(req, "host").trim()
+    if !valid_ssh_token(host, true) {
+        return (400, "Host/IP must be a valid hostname or IP address.", SshHostRec {})
+    }
+    let username = body_field(req, "username").trim()
+    if username.len() > 64 || !valid_ssh_token(username, false) {
+        return (400, "Username must be a valid SSH username.", SshHostRec {})
+    }
+    let port = body_field_u64(req, "port")
+    if port == 0 {
+        port = 22
+    }
+    if port > 65535 {
+        return (400, "Port must be an integer between 1 and 65535.", SshHostRec {})
+    }
+    let auth_type = body_field(req, "authType")
+    if auth_type != "key" && auth_type != "key_path" && auth_type != "password" && auth_type != "agent" {
+        return (400, "Unsupported authType \"$auth_type\".", SshHostRec {})
+    }
+    let strict = body_field(req, "strictHostKeyChecking")
+    if strict.is_empty() {
+        strict = if existing is .Some(old) { old.strict.clone() } else { "accept-new" }
+    }
+    if strict != "accept-new" && strict != "yes" && strict != "no" {
+        return (400, "strictHostKeyChecking must be \"accept-new\", \"yes\", or \"no\".", SshHostRec {})
+    }
+    let private_key = body_field(req, "privateKey")
+    if private_key.len() > 64000 {
+        return (413, "Private key exceeds maximum length (64000 chars).", SshHostRec {})
+    }
+    let key_path = body_field(req, "keyPath").trim()
+    if key_path.len() > 1024 || key_path.contains("\n") || key_path.contains("\r") {
+        return (400, "Key file path is invalid.", SshHostRec {})
+    }
+    let password = body_field(req, "password")
+    if password.len() > 4096 {
+        return (413, "Password exceeds maximum length (4096 chars).", SshHostRec {})
+    }
+    let passphrase = body_field(req, "passphrase")
+    if passphrase.len() > 4096 {
+        return (413, "Passphrase exceeds maximum length (4096 chars).", SshHostRec {})
+    }
+    let has_existing_key = false
+    let existing_password = ""
+    let existing_passphrase = ""
+    if existing is .Some(old) {
+        has_existing_key = old.has_private_key
+        existing_password = old.password.clone()
+        existing_passphrase = old.passphrase.clone()
+    }
+    if auth_type == "key" && private_key.trim().is_empty() && !has_existing_key {
+        return (400, "A private key is required when authentication type is \"Private Key\".", SshHostRec {})
+    }
+    if auth_type == "key_path" && key_path.is_empty() {
+        return (400, "A key file path is required when authentication type is \"Key Path\".", SshHostRec {})
+    }
+    if auth_type == "password" && password.is_empty() && existing_password.is_empty() {
+        return (400, "A password is required when authentication type is \"Password\".", SshHostRec {})
+    }
+    let jump = body_field(req, "jumpHost").trim()
+    if !jump.is_empty() && !valid_ssh_token(jump, true) {
+        return (400, "Jump host must be a saved VM name or user@host[:port].", SshHostRec {})
+    }
+    let default_dir = body_field(req, "defaultDir").trim()
+    if default_dir.len() > 512 || default_dir.contains("\n") || default_dir.contains("\r") {
+        return (400, "Default remote directory is invalid.", SshHostRec {})
+    }
+    let notes = body_field(req, "notes").trim()
+    if notes.len() > 2000 {
+        return (400, "Notes cannot exceed 2000 characters.", SshHostRec {})
+    }
+    let tags: Vec<str> = []
+    let value = std.json.Value.parse(body_text(req)) ?? std.json.Value.Null
+    if jobj(value, "tags") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() && tags.len() < 12 {
+            if list.at_view(i) is .Some(entry) {
+                let tag = (entry.as_str() ?? "").trim()
+                if !tag.is_empty() && tag.len() <= 32 && !tag.contains("\n") && !str_list_contains(tags, tag) {
+                    tags.push(tag)
+                }
+            }
+            i += 1
+        }
+    }
+    let record = SshHostRec {
+        name,
+        host,
+        port,
+        username,
+        auth_type: auth_type.clone(),
+        key_path: if auth_type == "key_path" { key_path.clone() } else { "" },
+        has_private_key: auth_type == "key",
+        password: if auth_type == "password" { if password.is_empty() { existing_password.clone() } else { password.clone() } } else { "" },
+        passphrase: if auth_type == "key" || auth_type == "key_path" {
+            if body_bool(req, "clearPassphrase") { "" } else if passphrase.is_empty() { existing_passphrase.clone() } else { passphrase.clone() }
+        } else { "" },
+        jump_host: jump,
+        default_dir,
+        tags,
+        notes,
+        strict,
+    }
+    // Stash a newly supplied private key in notes-free side channel: the
+    // caller reads it from the request again (never from the record).
+    (0, "", record)
+}
+
+fn ssh_store_key(cfg: Config, id: str, private_key: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let normalized = private_key.replace("\r\n", "\n").replace("\r", "\n")
+    if !normalized.ends_with("\n") {
+        normalized.push("\n")
+    }
+    css_write_secret_file(ssh_key_file(cfg, id), normalized)
+}
+
+fn css_ssh_list(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs } {
+    load_ssh(state)
+    json_response(200, ssh_list_json(state))
+}
+
+fn css_ssh_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_ssh(state)
+    let checked = ssh_validate(req, .None)
+    if checked.0 != 0 {
+        return error_response(checked.0, checked.1)
+    }
+    let record = checked.2
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.ssh_hosts.clone()) })
+    if snapshot.1.len() >= 200 {
+        return error_response(400, "Maximum of 200 SSH hosts reached.")
+    }
+    for host in snapshot.1 {
+        if std.text.ascii_lower_str(host.name) == std.text.ascii_lower_str(record.name) {
+            return error_response(409, "An SSH host named \"${record.name}\" already exists.")
+        }
+    }
+    record.id = "ssh-${css_hex(state, 16)}"
+    let now = now_ms()
+    record.created_at = now
+    record.updated_at = now
+    if record.auth_type == "key" {
+        if !ssh_store_key(snapshot.0, record.id, body_field(req, "privateKey")) {
+            return error_response(500, "Could not store the private key securely.")
+        }
+    }
+    std.sync.Shared.with_mutex(state, { mut st => st.ssh_hosts.push(record.clone()) })
+    save_ssh(state)
+    ssh_broadcast(state)
+    json_response(200, ssh_public_json(record))
+}
+
+fn css_ssh_update(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_ssh(state)
+    let id = req.param(0) ?? ""
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.ssh_hosts.clone()) })
+    let existing: Option<SshHostRec> = .None
+    for host in snapshot.1 {
+        if host.id == id {
+            existing = .Some(host.clone())
+        }
+    }
+    let old = existing ?? return error_response(404, "SSH host not found.")
+    let checked = ssh_validate(req, .Some(old.clone()))
+    if checked.0 != 0 {
+        return error_response(checked.0, checked.1)
+    }
+    let record = checked.2
+    for host in snapshot.1 {
+        if host.id != id && std.text.ascii_lower_str(host.name) == std.text.ascii_lower_str(record.name) {
+            return error_response(409, "Another SSH host named \"${record.name}\" already exists.")
+        }
+    }
+    record.id = id.clone()
+    record.created_at = old.created_at
+    record.updated_at = now_ms()
+    record.last_tested_at = old.last_tested_at
+    record.last_test_ok = old.last_test_ok
+    record.last_tested = old.last_tested
+    record.last_latency_ms = old.last_latency_ms
+    record.last_error = old.last_error.clone()
+    let private_key = body_field(req, "privateKey")
+    if record.auth_type == "key" && !private_key.trim().is_empty() {
+        if !ssh_store_key(snapshot.0, id, private_key) {
+            return error_response(500, "Could not store the private key securely.")
+        }
+    }
+    if record.auth_type != "key" && old.has_private_key {
+        std.sys.Fs.remove(ssh_key_file(snapshot.0, id)) ?? ()
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.ssh_hosts.len() {
+            if st.ssh_hosts[i].id == id {
+                st.ssh_hosts[i] = record.clone()
+            }
+            i += 1
+        }
+    })
+    save_ssh(state)
+    ssh_broadcast(state)
+    json_response(200, ssh_public_json(record))
+}
+
+fn css_ssh_delete(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    load_ssh(state)
+    let id = req.param(0) ?? ""
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let removed = std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<SshHostRec> = []
+        let found = false
+        for host in st.ssh_hosts {
+            if host.id == id {
+                found = true
+            } else {
+                kept.push(host.clone())
+            }
+        }
+        st.ssh_hosts = kept
+        found
+    })
+    if !removed {
+        return error_response(404, "SSH host not found.")
+    }
+    std.sys.Fs.remove(ssh_key_file(cfg, id)) ?? ()
+    save_ssh(state)
+    ssh_broadcast(state)
+    json_response(200, "{\"ok\":true,\"deleted\":true,\"id\":${json_str(id)}}")
+}
+
+fn css_ssh_discover(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    load_ssh(state)
+    // GRAVITON_SSH_CONFIG overrides the config path (tests / nonstandard
+    // homes); default is the read-only ~/.ssh/config.
+    let override_path = (std.sys.Env.var("GRAVITON_SSH_CONFIG") ?? "").trim()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path = if override_path.is_empty() { "$home/.ssh/config" } else { override_path.clone() }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() {
+        return json_response(200, "[]")
+    }
+    let existing: Vec<str> = []
+    let hosts = std.sync.Shared.with_mutex(state, { st => st.ssh_hosts.clone() })
+    for host in hosts {
+        existing.push(std.text.ascii_lower_str(host.name))
+    }
+    let default_user = std.sys.Env.var("USER") ?? "root"
+    let candidates = parse_ssh_config(text, existing, default_user)
+    let out = "["
+    let first = true
+    for candidate in candidates {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"name\":${json_str(candidate.name)},\"host\":${json_str(candidate.host)},\"port\":${candidate.port},\"username\":${json_str(candidate.username)},\"authType\":${json_str(candidate.auth_type)}")
+        if !candidate.key_path.is_empty() {
+            out.push(",\"keyPath\":${json_str(candidate.key_path)}")
+        }
+        if !candidate.jump_host.is_empty() {
+            out.push(",\"jumpHost\":${json_str(candidate.jump_host)}")
+        }
+        out.push(",\"alreadyExists\":${candidate.already_exists}}")
+    }
+    out.push("]")
+    json_response(200, out)
+}
+
+fn css_ssh_test(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_ssh(state)
+    let id = req.param(0) ?? ""
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.ssh_hosts.clone()) })
+    let found: Option<SshHostRec> = .None
+    for host in snapshot.1 {
+        if host.id == id || std.text.ascii_lower_str(host.name) == std.text.ascii_lower_str(id) {
+            found = .Some(host.clone())
+        }
+    }
+    let host = found ?? return error_response(404, "SSH host not found.")
+    // Re-validate stored fields before they reach argv (registry file
+    // could have been hand-edited).
+    if !valid_ssh_token(host.host, true) || !valid_ssh_token(host.username, false) || host.port == 0 || host.port > 65535 {
+        return error_response(400, "Stored SSH host is invalid.")
+    }
+    let args: Vec<str> = ["-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=${host.strict}", "-o", "NumberOfPasswordPrompts=1"]
+    let overrides: Vec<(str, str)> = []
+    let secret = if !host.password.is_empty() { host.password.clone() } else { host.passphrase.clone() }
+    if secret.is_empty() {
+        args.push("-o")
+        args.push("BatchMode=yes")
+    } else {
+        // Password/passphrase via askpass: secret travels in the child
+        // environment only, the script file contains no secret.
+        let askpass = "${css_data_dir(snapshot.0)}/ssh-askpass.sh"
+        std.sys.Fs.make_dir_all(css_data_dir(snapshot.0)) ?? ()
+        write_atomic_text(askpass, "#!/bin/sh\nprintf %s \"$$GRAVITON_SSH_SECRET\"\n")
+        css_chmod(askpass, "700")
+        overrides.push(("SSH_ASKPASS", askpass.clone()))
+        overrides.push(("SSH_ASKPASS_REQUIRE", "force"))
+        overrides.push(("DISPLAY", ":0"))
+        overrides.push(("GRAVITON_SSH_SECRET", secret.clone()))
+    }
+    if host.strict == "no" {
+        args.push("-o")
+        args.push("UserKnownHostsFile=/dev/null")
+        args.push("-o")
+        args.push("LogLevel=ERROR")
+    }
+    if host.auth_type == "key" {
+        args.push("-i")
+        args.push(ssh_key_file(snapshot.0, host.id))
+        args.push("-o")
+        args.push("IdentitiesOnly=yes")
+    } else if host.auth_type == "key_path" && !host.key_path.is_empty() {
+        let key_path = host.key_path.clone()
+        if key_path.starts_with("~/") {
+            let home = std.sys.Env.var("HOME") ?? ""
+            key_path = "$home/${key_path[2..key_path.len()]}"
+        }
+        args.push("-i")
+        args.push(key_path)
+        args.push("-o")
+        args.push("IdentitiesOnly=yes")
+    }
+    if !host.jump_host.is_empty() && valid_ssh_token(host.jump_host, true) {
+        args.push("-J")
+        args.push(host.jump_host.clone())
+    }
+    args.push("-p")
+    args.push("${host.port}")
+    args.push("${host.username}@${host.host}")
+    args.push("true")
+    let started = now_ms()
+    let run = css_run("ssh", args, snapshot.0.dir, 15, overrides)
+    let latency = now_ms() - started
+    let ok = run.ok && run.code == 0
+    let redact_pairs: Vec<(str, str)> = []
+    if !host.password.is_empty() {
+        redact_pairs.push(("SSH_PASSWORD", host.password.clone()))
+    }
+    if !host.passphrase.is_empty() {
+        redact_pairs.push(("SSH_PASSPHRASE", host.passphrase.clone()))
+    }
+    let output = cap_text(redact_secret_values(run.stdout.trim(), redact_pairs), 2000)
+    let error = ""
+    if !ok {
+        error = cap_text(redact_secret_values(if run.stderr.trim().is_empty() { if run.ok { "SSH exited with code ${run.code}." } else { "ssh could not be started." } } else { run.stderr.trim() }, redact_pairs), 400)
+    }
+    let tested_at = started
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.ssh_hosts.len() {
+            if st.ssh_hosts[i].id == host.id {
+                st.ssh_hosts[i].last_tested = true
+                st.ssh_hosts[i].last_tested_at = tested_at
+                st.ssh_hosts[i].last_test_ok = ok
+                st.ssh_hosts[i].last_latency_ms = latency
+                st.ssh_hosts[i].last_error = error.clone()
+                host = st.ssh_hosts[i].clone()
+            }
+            i += 1
+        }
+    })
+    save_ssh(state)
+    ssh_broadcast(state)
+    let out = "{\"ok\":$ok,\"latencyMs\":$latency"
+    if !output.is_empty() {
+        out.push(",\"output\":${json_str(output)}")
+    }
+    if !error.is_empty() {
+        out.push(",\"error\":${json_str(error)}")
+    }
+    out.push(",\"testedAt\":$tested_at,\"host\":${ssh_public_json(host)}}")
+    json_response(200, out)
+}
+
+// --- Secrets (original secret-service.ts) ---
+// Requester side (MCP shim compatible): POST /api/secrets/request
+// {kind:"request"|"run"|"forget", sessionId, ...} or the bridge alias
+// POST /api/secrets/bridge/{run|request|forget}; then poll
+// GET /api/secrets/requests/{id} for the one-shot result. The builtin
+// MCP HTTP endpoint / stdio shim themselves are not ported (no ACP
+// mcpServers wiring yet); this internal API is what they would call.
+// User side: GET /api/secrets/pending, POST /api/secrets/{id}/answer,
+// POST /api/secrets/{id}/forget-saved + secret:* WS events.
+
+fn load_secrets(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let already = std.sync.Shared.with_mutex(state, { st => st.secrets_loaded })
+    if already {
+        return
+    }
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let doc = std.json.Value.parse(std.sys.Fs.read_text("${css_data_dir(cfg)}/saved-secrets.json") ?? "") ?? std.json.Value.Null
+    let saved: Vec<SavedSecret> = []
+    if jobj(doc, "global") is .Some(table) {
+        if table is .Object { keys, values } {
+            let i: u64 = 0
+            while i < keys.len() {
+                if valid_env_name(keys[i]) {
+                    if values[i].as_str() is .Some(value) {
+                        if !value.is_empty() {
+                            saved.push(SavedSecret { scope: "global", env: keys[i].clone(), value })
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    if jobj(doc, "projects") is .Some(projects) {
+        if projects is .Object { keys, values } {
+            let i: u64 = 0
+            while i < keys.len() {
+                if values[i].clone() is .Object { keys: names, values: vals } {
+                    let j: u64 = 0
+                    while j < names.len() {
+                        if valid_env_name(names[j]) {
+                            if vals[j].as_str() is .Some(value) {
+                                if !value.is_empty() {
+                                    saved.push(SavedSecret { scope: "project:${keys[i]}", env: names[j].clone(), value })
+                                }
+                            }
+                        }
+                        j += 1
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if !st.secrets_loaded {
+            st.secret_saved = saved.clone()
+            st.secrets_loaded = true
+        }
+    })
+}
+
+fn save_secrets(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.secret_saved.clone()) })
+    let global = "{"
+    let first = true
+    for item in snapshot.1 {
+        if item.scope == "global" {
+            if !first {
+                global.push(",")
+            }
+            first = false
+            global.push("${json_str(item.env)}:${json_str(item.value)}")
+        }
+    }
+    global.push("}")
+    let projects = "{"
+    let seen: Vec<str> = []
+    let first_project = true
+    for item in snapshot.1 {
+        if !item.scope.starts_with("project:") {
+            continue
+        }
+        let project = item.scope[8..item.scope.len()].clone()
+        if str_list_contains(seen, project) {
+            continue
+        }
+        seen.push(project.clone())
+        if !first_project {
+            projects.push(",")
+        }
+        first_project = false
+        projects.push("${json_str(project)}:{")
+        let first_var = true
+        for other in snapshot.1 {
+            if other.scope == item.scope {
+                if !first_var {
+                    projects.push(",")
+                }
+                first_var = false
+                projects.push("${json_str(other.env)}:${json_str(other.value)}")
+            }
+        }
+        projects.push("}")
+    }
+    projects.push("}")
+    if snapshot.1.len() == 0 {
+        std.sys.Fs.remove("${css_data_dir(snapshot.0)}/saved-secrets.json") ?? ()
+    } else {
+        let _ = css_write_secret_file("${css_data_dir(snapshot.0)}/saved-secrets.json", "{\"global\":$global,\"projects\":$projects}\n")
+    }
+}
+
+fn secret_pending_json(item: SecretPending) -> str {
+    let out = "{\"id\":${json_str(item.id)},\"sessionId\":${json_str(item.session_id)},\"kind\":${json_str(item.kind)},\"title\":${json_str(item.title)},\"reason\":${json_str(item.reason)}"
+    if !item.program.is_empty() {
+        out.push(",\"program\":${json_str(item.program)}")
+    }
+    if !item.command_preview.is_empty() {
+        out.push(",\"commandPreview\":${json_str(item.command_preview)}")
+    }
+    if item.inputs.len() > 0 {
+        out.push(",\"inputs\":[")
+        let first = true
+        for input in item.inputs {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push("{\"env\":${json_str(input.env)},\"label\":${json_str(input.label)}")
+            if !input.placeholder.is_empty() {
+                out.push(",\"placeholder\":${json_str(input.placeholder)}")
+            }
+            out.push("}")
+        }
+        out.push("]")
+    }
+    if item.kind == "run" || item.kind == "forget" {
+        out.push(",\"missingEnvs\":${std.json.encode(item.missing)},\"reusedEnvs\":${std.json.encode(item.reused)},\"savedEnvs\":${std.json.encode(item.saved_names)},\"savedGlobalEnvs\":${std.json.encode(item.saved_global)},\"canSaveProject\":${item.can_save_project},\"canSaveGlobal\":true")
+    }
+    if !item.placeholder.is_empty() {
+        out.push(",\"placeholder\":${json_str(item.placeholder)}")
+    }
+    out.push(",\"createdAt\":${item.created_at}}")
+    out
+}
+
+fn css_secrets_pending(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    load_secrets(state)
+    secret_expire(state)
+    let filter = qparam(req, "sessionId")
+    let items = std.sync.Shared.with_mutex(state, { st => st.secret_pending.clone() })
+    let out = "["
+    let first = true
+    for item in items {
+        if item.resolved {
+            continue
+        }
+        if !filter.is_empty() && item.session_id != filter {
+            continue
+        }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(secret_pending_json(item))
+    }
+    out.push("]")
+    json_response(200, out)
+}
+
+fn secret_find(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> Option<SecretPending> {
+    std.sync.Shared.with_mutex(state, { st =>
+        let found: Option<SecretPending> = .None
+        for item in st.secret_pending {
+            if item.id == id {
+                found = .Some(item.clone())
+            }
+        }
+        found
+    })
+}
+
+fn secret_store(state: std.sync.Shared<std.sync.Mutex<State>>, item: SecretPending) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let replaced = false
+        let i: u64 = 0
+        while i < st.secret_pending.len() {
+            if st.secret_pending[i].id == item.id {
+                st.secret_pending[i] = item.clone()
+                replaced = true
+            }
+            i += 1
+        }
+        if !replaced {
+            st.secret_pending.push(item.clone())
+        }
+    })
+}
+
+fn secret_resolve(state: std.sync.Shared<std.sync.Mutex<State>>, given: SecretPending, status: str, result_json: str) {
+    let item = given.clone()
+    item.resolved = true
+    item.result_status = status.clone()
+    item.result_json = result_json.clone()
+    item.run_values = []
+    item.saved_values = []
+    item.leased_values = []
+    secret_store(state, item)
+    broadcast_ws(state, "{\"type\":\"secret:resolved\",\"sessionId\":${json_str(item.session_id)},\"requestId\":${json_str(item.id)}}")
+}
+
+fn secret_expire(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Clock } {
+    let now = now_ms()
+    let items = std.sync.Shared.with_mutex(state, { st => st.secret_pending.clone() })
+    for item in items {
+        if !item.resolved && item.deadline_ms > 0 && now >= item.deadline_ms {
+            secret_resolve(state, item, "declined", "{\"status\":\"declined\",\"note\":\"The secret request timed out.\"}")
+        }
+    }
+}
+
+pub fn format_command_preview(program: str, args: Vec<str>) -> str {
+    let out = program.clone()
+    for arg in args {
+        if arg.is_empty() || arg.contains(" ") || arg.contains("\"") || arg.contains("'") {
+            out.push(" ${json_str(arg)}")
+        } else {
+            out.push(" $arg")
+        }
+    }
+    cap_text(out, 500)
+}
+
+fn css_secret_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_secrets(state)
+    let kind = body_field(req, "kind")
+    if kind.is_empty() {
+        kind = req.param(0) ?? ""
+    }
+    if kind != "request" && kind != "run" && kind != "forget" {
+        return error_response(400, "kind must be \"request\", \"run\", or \"forget\".")
+    }
+    let session_id = body_field(req, "sessionId")
+    if session_id.is_empty() {
+        session_id = "default"
+    }
+    let now = now_ms()
+    let id = "sec-${css_hex(state, 16)}"
+    if kind == "request" {
+        let label = body_field(req, "label").trim()
+        let reason = body_field(req, "reason").trim()
+        let placeholder = body_field(req, "placeholder").trim()
+        if label.is_empty() || reason.is_empty() {
+            return error_response(400, "label and reason are required.")
+        }
+        if label.len() > 120 || reason.len() > 1000 || placeholder.len() > 80 {
+            return error_response(400, "label/reason/placeholder too long.")
+        }
+        let item = SecretPending { id: id.clone(), session_id, kind, title: label, reason, placeholder, created_at: now, deadline_ms: now + 600000 }
+        secret_store(state, item)
+        broadcast_ws(state, "{\"type\":\"secret:requested\",\"request\":${secret_pending_json(item)}}")
+        return json_response(201, "{\"id\":${json_str(id)},\"status\":\"pending\",\"request\":${secret_pending_json(item)}}")
+    }
+    if kind == "forget" {
+        let forgotten = std.sync.Shared.with_mutex(state, { mut st =>
+            let kept: Vec<SecretLease> = []
+            let n: u64 = 0
+            for lease in st.secret_leases {
+                if lease.session_id == session_id {
+                    n += 1
+                } else {
+                    kept.push(lease.clone())
+                }
+            }
+            st.secret_leases = kept
+            n
+        })
+        if !body_bool(req, "saved") {
+            return json_response(200, "{\"status\":\"forgotten\",\"forgotten\":$forgotten}")
+        }
+        let project_id = body_field(req, "projectId")
+        let saved = std.sync.Shared.with_mutex(state, { st => st.secret_saved.clone() })
+        let names: Vec<str> = []
+        let global_names: Vec<str> = []
+        for item in saved {
+            if item.scope == "global" {
+                if !str_list_contains(names, item.env) {
+                    names.push(item.env.clone())
+                }
+                global_names.push(item.env.clone())
+            } else if !project_id.is_empty() && item.scope == "project:$project_id" {
+                if !str_list_contains(names, item.env) {
+                    names.push(item.env.clone())
+                }
+            }
+        }
+        if names.len() == 0 {
+            return json_response(200, "{\"status\":\"forgotten\",\"forgotten\":$forgotten,\"forgottenSaved\":[]}")
+        }
+        let item = SecretPending { id: id.clone(), session_id, kind, title: "Forget saved secrets?", reason: "Confirm removing these saved secrets from Graviton storage.", saved_names: names, saved_global: global_names, project_id, created_at: now, deadline_ms: now + 600000 }
+        secret_store(state, item)
+        broadcast_ws(state, "{\"type\":\"secret:requested\",\"request\":${secret_pending_json(item)}}")
+        return json_response(201, "{\"id\":${json_str(id)},\"status\":\"pending\",\"forgotten\":$forgotten,\"request\":${secret_pending_json(item)}}")
+    }
+    // kind == "run"
+    let program = body_field(req, "program").trim()
+    if program.is_empty() || program.contains(" ") || program.contains("\n") {
+        return error_response(400, "program is required: executable name on PATH or absolute path (no shell).")
+    }
+    let reason = body_field(req, "reason").trim()
+    if reason.is_empty() || reason.len() > 1000 {
+        return error_response(400, "reason is required and must be at most 1000 characters.")
+    }
+    let value = std.json.Value.parse(body_text(req)) ?? std.json.Value.Null
+    let args: Vec<str> = []
+    if jobj(value, "args") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(entry) {
+                let arg = entry.as_str() ?? return error_response(400, "args must be an array of strings.")
+                args.push(arg)
+            }
+            i += 1
+        }
+    }
+    if args.len() > 64 {
+        return error_response(400, "args has ${args.len()} entries; the limit is 64.")
+    }
+    let inputs: Vec<SecretInput> = []
+    if jobj(value, "inputs") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(entry) {
+                let env = jstr(entry.clone(), "env").trim()
+                let label = jstr(entry.clone(), "label").trim()
+                let placeholder = jstr(entry.clone(), "placeholder").trim()
+                if !valid_env_name(env) {
+                    return error_response(400, "inputs[$i].env must be a valid env var name.")
+                }
+                for prior in inputs {
+                    if prior.env == env {
+                        return error_response(400, "inputs[$i].env '$env' appears twice.")
+                    }
+                }
+                if label.is_empty() || label.len() > 120 {
+                    return error_response(400, "inputs[$i].label is required (max 120 chars).")
+                }
+                if placeholder.len() > 80 {
+                    return error_response(400, "inputs[$i].placeholder exceeds 80 chars.")
+                }
+                inputs.push(SecretInput { env, label, placeholder })
+            }
+            i += 1
+        }
+    }
+    if inputs.is_empty() || inputs.len() > 8 {
+        return error_response(400, "inputs is required: 1-8 { env, label } entries.")
+    }
+    let timeout_ms = body_field_u64(req, "timeoutMs")
+    if timeout_ms > 600000 {
+        return error_response(400, "timeoutMs must be an integer between 1 and 600000.")
+    }
+    let timeout_s = if timeout_ms == 0 { 30 } else if timeout_ms / 1000 > 30 { 30 } else if timeout_ms / 1000 == 0 { 1 } else { timeout_ms / 1000 }
+    let project_id = body_field(req, "projectId")
+    let cwd = body_field(req, "cwd")
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.secret_saved.clone(), st.secret_leases.clone()) })
+    let missing: Vec<str> = []
+    let reused: Vec<str> = []
+    let saved_names: Vec<str> = []
+    let saved_global: Vec<str> = []
+    let saved_values: Vec<(str, str)> = []
+    let saved_scopes: Vec<(str, str)> = []
+    let leased_values: Vec<(str, str)> = []
+    for input in inputs {
+        let leased = ""
+        for lease in snapshot.2 {
+            if lease.session_id == session_id && lease.env == input.env && (lease.expires_ms == 0 || lease.expires_ms > now) {
+                leased = lease.value.clone()
+            }
+        }
+        if !leased.is_empty() {
+            reused.push(input.env.clone())
+            leased_values.push((input.env.clone(), leased.clone()))
+            continue
+        }
+        let saved_value = ""
+        let saved_scope = ""
+        for item in snapshot.1 {
+            if !project_id.is_empty() && item.scope == "project:$project_id" && item.env == input.env {
+                saved_value = item.value.clone()
+                saved_scope = "project"
+            }
+        }
+        if saved_value.is_empty() {
+            for item in snapshot.1 {
+                if item.scope == "global" && item.env == input.env {
+                    saved_value = item.value.clone()
+                    saved_scope = "global"
+                }
+            }
+        }
+        if !saved_value.is_empty() {
+            saved_names.push(input.env.clone())
+            if saved_scope == "global" {
+                saved_global.push(input.env.clone())
+            }
+            saved_values.push((input.env.clone(), saved_value.clone()))
+            saved_scopes.push((input.env.clone(), saved_scope.clone()))
+        } else {
+            missing.push(input.env.clone())
+        }
+    }
+    let item = SecretPending {
+        id: id.clone(),
+        session_id: session_id.clone(),
+        kind,
+        title: "Secret required for $program",
+        reason,
+        program: program.clone(),
+        args: args.clone(),
+        cwd: if cwd.is_empty() { snapshot.0.dir.clone() } else { cwd.clone() },
+        command_preview: format_command_preview(program, args),
+        inputs,
+        missing: missing.clone(),
+        reused,
+        saved_names: saved_names.clone(),
+        saved_global,
+        can_save_project: !project_id.is_empty(),
+        project_id,
+        created_at: now,
+        deadline_ms: now + 600000,
+        timeout_s,
+        saved_values,
+        saved_scopes,
+        leased_values,
+    }
+    if missing.len() == 0 && saved_names.len() == 0 {
+        // Everything leased: run without a card (original behavior).
+        item.run_values = item.leased_values.clone()
+        item.run_ready = true
+        secret_store(state, item)
+        secret_run_execute(state, item)
+        let done = secret_find(state, id) ?? item
+        return json_response(200, "{\"id\":${json_str(id)},\"status\":${json_str(done.result_status)},\"result\":${done.result_json}}")
+    }
+    secret_store(state, item)
+    broadcast_ws(state, "{\"type\":\"secret:requested\",\"request\":${secret_pending_json(item)}}")
+    json_response(201, "{\"id\":${json_str(id)},\"status\":\"pending\",\"request\":${secret_pending_json(item)}}")
+}
+
+fn secret_validate_value(value: str, label: str) -> str {
+    if value.trim().is_empty() {
+        return "A value for $label is required."
+    }
+    if value.len() > 16000 {
+        return "The value for $label is too long; the limit is 16000."
+    }
+    ""
+}
+
+fn body_str_list(req: http.Request, key: str) -> Vec<str> {
+    let value = std.json.Value.parse(body_text(req)) ?? return []
+    let out: Vec<str> = []
+    if jobj(value, key) is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(entry) {
+                let name = entry.as_str() ?? ""
+                if !name.is_empty() && !str_list_contains(out, name) {
+                    out.push(name)
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+fn css_secret_answer(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_secrets(state)
+    secret_expire(state)
+    let id = req.param(0) ?? ""
+    let item = secret_find(state, id) ?? return error_response(404, "This secret request is no longer waiting.")
+    if item.resolved {
+        return error_response(404, "This secret request is no longer waiting.")
+    }
+    if body_bool(req, "declined") {
+        secret_resolve(state, item, "declined", "{\"status\":\"declined\"}")
+        return json_response(200, "{\"status\":\"declined\"}")
+    }
+    if item.kind == "forget" {
+        let names = item.saved_names.clone()
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let kept: Vec<SavedSecret> = []
+            for saved in st.secret_saved {
+                let drop = saved.scope == "global" || (!item.project_id.is_empty() && saved.scope == "project:${item.project_id}")
+                if !drop {
+                    kept.push(saved.clone())
+                }
+            }
+            st.secret_saved = kept
+        })
+        save_secrets(state)
+        secret_resolve(state, item, "forgotten", "{\"status\":\"forgotten\",\"forgottenSaved\":${std.json.encode(names)}}")
+        return json_response(200, "{\"status\":\"forgotten\"}")
+    }
+    if item.kind == "request" {
+        let value = body_field(req, "value")
+        let problem = secret_validate_value(value, item.title)
+        if !problem.is_empty() {
+            return error_response(400, problem)
+        }
+        let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+        let dir = "${css_data_dir(cfg)}/secrets-tmp"
+        std.sys.Fs.make_dir_all(dir) ?? return error_response(500, "secret storage unavailable")
+        css_chmod(dir, "700")
+        let file = "$dir/${css_hex(state, 32)}"
+        if !css_write_secret_file(file, value) {
+            return error_response(500, "Could not store the secret securely.")
+        }
+        secret_resolve(state, item, "saved", "{\"status\":\"saved\",\"file\":${json_str(file)}}")
+        return json_response(200, "{\"status\":\"saved\"}")
+    }
+    // kind == "run"
+    let value = std.json.Value.parse(body_text(req)) ?? std.json.Value.Null
+    let given: Vec<(str, str)> = []
+    if jobj(value, "values") is .Some(table) {
+        if table is .Object { keys, values } {
+            let i: u64 = 0
+            while i < keys.len() {
+                if values[i].as_str() is .Some(text) {
+                    given.push((keys[i].clone(), text))
+                }
+                i += 1
+            }
+        }
+    }
+    let values: Vec<(str, str)> = []
+    for pair in item.leased_values {
+        values.push(pair.clone())
+    }
+    for env in item.missing {
+        let text = ""
+        let present = false
+        for pair in given {
+            if pair.0 == env {
+                text = pair.1.clone()
+                present = true
+            }
+        }
+        if !present {
+            return error_response(400, "A value for $env is required.")
+        }
+        let problem = secret_validate_value(text, env)
+        if !problem.is_empty() {
+            return error_response(400, problem)
+        }
+        values.push((env.clone(), text.clone()))
+    }
+    let confirmed = body_str_list(req, "saved")
+    for pair in item.saved_values {
+        let replacement = ""
+        let present = false
+        for given_pair in given {
+            if given_pair.0 == pair.0 {
+                replacement = given_pair.1.clone()
+                present = true
+            }
+        }
+        if present {
+            let problem = secret_validate_value(replacement, pair.0)
+            if !problem.is_empty() {
+                return error_response(400, problem)
+            }
+            values.push((pair.0.clone(), replacement.clone()))
+        } else if str_list_contains(confirmed, pair.0) {
+            values.push(pair.clone())
+        } else {
+            return error_response(409, "Saved secret ${pair.0} must be confirmed or replaced with a new value.")
+        }
+    }
+    for pair in given {
+        if !str_list_contains(item.missing, pair.0) && !str_list_contains(item.saved_names, pair.0) {
+            return error_response(400, "${pair.0} is not a requested secret for this card.")
+        }
+    }
+    let now = now_ms()
+    let remember = body_str_list(req, "remember")
+    let remember_session = body_str_list(req, "rememberSession")
+    let save = body_str_list(req, "save")
+    let save_globally = body_str_list(req, "saveGlobally")
+    std.sync.Shared.with_mutex(state, { mut st =>
+        for env in remember {
+            for pair in values {
+                if pair.0 == env && !str_list_contains(remember_session, env) {
+                    st.secret_leases.push(SecretLease { session_id: item.session_id.clone(), env: env.clone(), value: pair.1.clone(), expires_ms: now + 600000 })
+                }
+            }
+        }
+        for env in remember_session {
+            for pair in values {
+                if pair.0 == env {
+                    st.secret_leases.push(SecretLease { session_id: item.session_id.clone(), env: env.clone(), value: pair.1.clone(), expires_ms: 0 })
+                }
+            }
+        }
+        for env in save {
+            if !item.project_id.is_empty() {
+                for pair in values {
+                    if pair.0 == env {
+                        let kept: Vec<SavedSecret> = []
+                        for saved in st.secret_saved {
+                            if !(saved.scope == "project:${item.project_id}" && saved.env == env) {
+                                kept.push(saved.clone())
+                            }
+                        }
+                        kept.push(SavedSecret { scope: "project:${item.project_id}", env: env.clone(), value: pair.1.clone() })
+                        st.secret_saved = kept
+                    }
+                }
+            }
+        }
+        for env in save_globally {
+            if !str_list_contains(save, env) {
+                for pair in values {
+                    if pair.0 == env {
+                        let kept: Vec<SavedSecret> = []
+                        for saved in st.secret_saved {
+                            if !(saved.scope == "global" && saved.env == env) {
+                                kept.push(saved.clone())
+                            }
+                        }
+                        kept.push(SavedSecret { scope: "global", env: env.clone(), value: pair.1.clone() })
+                        st.secret_saved = kept
+                    }
+                }
+            }
+        }
+    })
+    if save.len() > 0 || save_globally.len() > 0 {
+        save_secrets(state)
+    }
+    item.run_values = values.clone()
+    item.run_ready = true
+    secret_store(state, item)
+    broadcast_ws(state, "{\"type\":\"secret:resolved\",\"sessionId\":${json_str(item.session_id)},\"requestId\":${json_str(item.id)}}")
+    json_response(200, "{\"status\":\"submitted\"}")
+}
+
+fn css_secret_forget_saved(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    load_secrets(state)
+    let id = req.param(0) ?? ""
+    let env = body_field(req, "env")
+    let item = secret_find(state, id) ?? return error_response(404, "This secret request is no longer waiting.")
+    if item.resolved || item.kind != "run" {
+        return error_response(400, "Cannot forget individual secrets on this card.")
+    }
+    let scope = ""
+    for pair in item.saved_scopes {
+        if pair.0 == env {
+            scope = pair.1.clone()
+        }
+    }
+    if scope.is_empty() {
+        return error_response(400, "$env is not a saved secret on this card.")
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<SavedSecret> = []
+        for saved in st.secret_saved {
+            let drop = saved.env == env && ((scope == "global" && saved.scope == "global") || (scope == "project" && saved.scope == "project:${item.project_id}"))
+            if !drop {
+                kept.push(saved.clone())
+            }
+        }
+        st.secret_saved = kept
+    })
+    save_secrets(state)
+    let kept_values: Vec<(str, str)> = []
+    for pair in item.saved_values {
+        if pair.0 != env {
+            kept_values.push(pair.clone())
+        }
+    }
+    item.saved_values = kept_values
+    let kept_scopes: Vec<(str, str)> = []
+    for pair in item.saved_scopes {
+        if pair.0 != env {
+            kept_scopes.push(pair.clone())
+        }
+    }
+    item.saved_scopes = kept_scopes
+    item.missing.push(env.clone())
+    item.saved_names = []
+    item.saved_global = []
+    for pair in item.saved_values {
+        item.saved_names.push(pair.0.clone())
+    }
+    for pair in item.saved_scopes {
+        if pair.1 == "global" {
+            item.saved_global.push(pair.0.clone())
+        }
+    }
+    secret_store(state, item)
+    broadcast_ws(state, "{\"type\":\"secret:updated\",\"request\":${secret_pending_json(item)}}")
+    json_response(200, secret_pending_json(item))
+}
+
+// Execute a resolved run card: argv spawn, secrets only in child env,
+// output redacted. Runs on the reactor tick (timeout capped at 30 s,
+// original allows 600 s via its async bridge).
+fn secret_run_execute(state: std.sync.Shared<std.sync.Mutex<State>>, item: SecretPending) needs { std.sys.Process, std.sys.Env } {
+    let values = item.run_values.clone()
+    let run = css_run(item.program, item.args, item.cwd, item.timeout_s, values)
+    let outcome = if !run.ok { "spawn_error" } else if run.code == 0 { "exit" } else { "exit" }
+    let stdout = cap_text(redact_secret_values(run.stdout, values), 32000)
+    let stderr = cap_text(redact_secret_values(run.stderr, values), 32000)
+    let result = "{\"status\":\"ran\",\"outcome\":${json_str(outcome)},\"exitCode\":${run.code},\"stdout\":${json_str(stdout)},\"stderr\":${json_str(stderr)}}"
+    secret_resolve(state, item, "ran", result)
+}
+
+fn css_secret_result(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    load_secrets(state)
+    secret_expire(state)
+    let id = req.param(0) ?? ""
+    let item = secret_find(state, id) ?? return error_response(404, "Secret request not found.")
+    if !item.resolved {
+        if item.run_ready {
+            return json_response(200, "{\"id\":${json_str(id)},\"status\":\"running\"}")
+        }
+        return json_response(200, "{\"id\":${json_str(id)},\"status\":\"pending\",\"request\":${secret_pending_json(item)}}")
+    }
+    // One-shot delivery: the result (and any file path) is handed out once.
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<SecretPending> = []
+        for other in st.secret_pending {
+            if other.id != id {
+                kept.push(other.clone())
+            }
+        }
+        st.secret_pending = kept
+    })
+    json_response(200, "{\"id\":${json_str(id)},\"status\":${json_str(item.result_status)},\"result\":${item.result_json}}")
+}
+
+// Reactor tick: claude sign-in/chat progress, secret expiry + run cards.
+fn css_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    claude_signin_pump(state)
+    claude_runs_pump(state)
+    secret_expire(state)
+    let items = std.sync.Shared.with_mutex(state, { st => st.secret_pending.clone() })
+    for item in items {
+        if item.run_ready && !item.resolved {
+            secret_run_execute(state, item)
+        }
+    }
+}
+
+test "css validators" {
+    assert valid_env_name("ANTHROPIC_API_KEY")
+    assert !valid_env_name("1BAD")
+    assert !valid_env_name("BAD-NAME")
+    assert reserved_env_name("CLAUDE_CONFIG_DIR")
+    assert valid_claude_account_id("default")
+    assert valid_claude_account_id("acct-0123abcd")
+    assert !valid_claude_account_id("acct-../../etc")
+    assert valid_ssh_name("prod-api_1.example")
+    assert !valid_ssh_name("-oProxyCommand=x")
+    assert valid_ssh_token("example.com", true)
+    assert valid_ssh_token("user@host:2222", true)
+    assert !valid_ssh_token("-oProxyCommand=id", true)
+    assert !valid_ssh_token("host; rm -rf /", true)
+    assert !valid_ssh_token("ho st", true)
+    assert !valid_ssh_token("$(id)", true)
+}
+
+test "css version and url" {
+    assert parse_semver("2.1.327 (Claude Code)").len() == 3
+    assert version_at_least(parse_semver("2.1.327"), [2, 1, 327])
+    assert !version_at_least(parse_semver("2.1.100"), [2, 1, 327])
+    assert extract_claude_url("open https://claude.ai/oauth/authorize?x=1 now") == "https://claude.ai/oauth/authorize?x=1"
+    assert extract_claude_url("open https://evil.example.com/oauth now") == ""
+    assert extract_claude_url("https://sub.anthropic.com/login.") == "https://sub.anthropic.com/login."
+}
+
+test "css redaction and preview" {
+    let values: Vec<(str, str)> = [("TOKEN", "s3cr3t-value")]
+    assert redact_secret_values("leaked s3cr3t-value here", values) == "leaked [secret:TOKEN] here"
+    assert redact_secret_values("clean", values) == "clean"
+    assert format_command_preview("curl", ["-H", "Authorization: Bearer x"]) == "curl -H \"Authorization: Bearer x\""
+    assert claude_model_arg("claude:sonnet") == "sonnet"
+    assert claude_model_arg("sonnet") == "sonnet"
+}
+
+test "ssh config parse" {
+    let text = "# comment\nHost prod\n  HostName 10.0.0.5\n  User deploy\n  Port 2222\n  IdentityFile ~/.ssh/prod_key\n  ProxyJump bastion\nHost *.wild\n  User nobody\nHost plain\nMatch user bob\n  HostName ignored.example\n"
+    let candidates = parse_ssh_config(text, ["plain"], "alice")
+    assert candidates.len() == 2
+    assert candidates[0].name == "prod"
+    assert candidates[0].host == "10.0.0.5"
+    assert candidates[0].username == "deploy"
+    assert candidates[0].port == 2222
+    assert candidates[0].auth_type == "key_path"
+    assert candidates[0].key_path == "~/.ssh/prod_key"
+    assert candidates[0].jump_host == "bastion"
+    assert !candidates[0].already_exists
+    assert candidates[1].name == "plain"
+    assert candidates[1].host == "plain"
+    assert candidates[1].username == "alice"
+    assert candidates[1].auth_type == "agent"
+    assert candidates[1].already_exists
+}
+
+test "secret pending json has no values" {
+    let item = SecretPending { id: "sec-1", session_id: "s1", kind: "run", title: "t", reason: "r", missing: ["TOKEN"], saved_values: [("TOKEN", "s3cr3t-value")] }
+    let json = secret_pending_json(item)
+    assert !json.contains("s3cr3t-value")
+    assert json.contains("TOKEN")
+    let host = SshHostRec { id: "ssh-1", name: "prod", host: "example.com", username: "deploy", auth_type: "password", password: "hunter2-value", passphrase: "phrase-value" }
+    let public = ssh_public_json(host)
+    assert !public.contains("hunter2-value")
+    assert !public.contains("phrase-value")
+    assert public.contains("\"hasPassword\":true")
+}

@@ -56,6 +56,7 @@ docked file tree + editor, multi-shell terminal, notes, quota monitor,
 Layout: `server.blood` (HTTP app, ACP client, WS, auth),
 `workspace_depth.blood` (session persistence, file manager, git,
 terminal shells, providers/profiles/sign-in, quota, skills/MCP),
+`css.blood` (Claude accounts/sign-in/chat, SSH hosts, secrets),
 `integration.blood` (static serving, boot routes, workspaces, notes,
 settings, stats, WS terminal binding), `config.blood`, `util.blood`,
 `ui.blood` (fallback page), `main.blood`.
@@ -70,9 +71,9 @@ settings, stats, WS terminal binding), `config.blood`, `util.blood`,
 | Sessions & chat (6.3) | 16 | 1 (compaction/reset returns session) | 2 (compact, images) |
 | Files (6.4, both generations) | 19 | 0 | 0 |
 | Notes/stats/extensions (6.5) | 5 | 0 | 0 |
-| Providers/profiles/sign-in (6.6) | 16 | 2 (claude signin status/cancel = idle) | 10 (claude install/accounts/sign-in) |
-| Advanced (6.7) | 0 | 5 (secrets/pending `[]`, ssh list/discover `[]`, subagents status/list, swarm snapshot) | 17 (swarm/subagent actions, secrets answer/forget, ssh writes/test) |
-| **Total** | **76** | **13** | **30** |
+| Providers/profiles/sign-in (6.6) | 27 | 0 | 1 (claude install: honest 501, no ~330 MB download) |
+| Advanced (6.7) | 9 | 2 (subagents status/list, swarm snapshot) | 11 (swarm/subagent actions) |
+| **Total** | **96** | **8** | **15** |
 
 Plus: static/PWA serving, `/ws` (connected, subscribe, ping/pong,
 turn:added/delta/plan/finished, tool:update, session:patch/updated/
@@ -84,16 +85,13 @@ output/exit), and the first-slice alias contract (`/api/chat`,
 Stubbed routes return honest `{error}` bodies (501) or well-formed
 empty shapes where the UI tolerates them (boot/panels degrade, the app
 still boots and chats). The full stub list: `POST
-/api/runtime/updates/apply`; `POST /api/claude/install{,/cancel}`,
-`POST|PATCH|DELETE /api/claude/accounts[/:id]`,
-`POST /api/claude/accounts/:id/{activate,signout,env}`,
-`POST /api/claude/signin/{start,submit}`;
+/api/runtime/updates/apply`; `POST /api/claude/install` (501: the
+original downloads a ~330 MB CLI binary; this port does not download
+large binaries — install on the server and refresh);
 `POST /api/sessions/:id/compact`, `GET /api/sessions/:id/images/:imageId`;
 `PUT /api/runtime/subagents`,
 `GET|POST /api/sessions/:id/subagents/:workerId[/kill]`;
-swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
-`POST /api/secrets/:id/{answer,forget-saved}`;
-`POST|PUT|DELETE /api/ssh-hosts[/:id]`, `POST /api/ssh-hosts/:id/test`.
+swarm worker detail + `board|workers|message|kill|respawn|kill-all`.
 
 ## Working now (verified)
 
@@ -182,8 +180,53 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
   compatible config + real `/models` fetch + chat forwarding via Blood
   http client (unaudited TLS), Google profiles CRUD/activate/logout
   (logout is an honest no-op shape), Google sign-in spawn + URL capture
-  + code submit. Claude: binary detection + status shape,
-  enabled/customModels stored; install/accounts/sign-in stubbed.
+  + code submit.
+- **Claude** (`css.blood`): full `ClaudeProviderStatus` (version probe
+  vs min 2.1.327, `auth status --json` for the active account, API-key
+  env detection; model discovery via the Agent SDK not ported —
+  `modelCount` is the custom-model count, runtime lists custom models +
+  `claude:sonnet|opus|haiku` CLI aliases when enabled). Accounts CRUD/
+  activate/rename/signout/env with isolated `CLAUDE_CONFIG_DIR` under
+  `<data-dir>/claude-accounts/acct-<8hex>` (0700), registry persisted in
+  `claude.json`, env values only in `provider-credentials.json` (0600,
+  chmod via argv spawn — Blood Fs has no chmod in 0.0.28; if chmod
+  fails the file is removed and values stay memory-only), env *names*
+  only in responses, reserved names rejected. Sign-in spawns
+  `claude auth login --<method>` (FIFO stdin + log, `BROWSER=true`),
+  captures only Anthropic-host URLs, submit/cancel, 45 s link + 10 min
+  deadlines, success = exit + auth status; missing binary → 502.
+  Install → honest 501 (no ~330 MB download); install/cancel → status.
+  Chat: sessions with `provider:"claude"` or a `claude:` model spawn
+  `claude -p --output-format stream-json --verbose` per turn (prompt on
+  stdin via a 0600 file, never argv; `--resume` continuity;
+  mode→`--permission-mode`), mapping text/thinking deltas, tool_use/
+  tool_result and the final result+usage onto turn:delta/tool:update/
+  turn:finished; cancel kills the process group. No interactive
+  permission bridge for Claude tools.
+- **SSH hosts**: CRUD + `discover-config` (read-only `~/.ssh/config`
+  parse, wildcard/Match skipped, `GRAVITON_SSH_CONFIG` override) +
+  `test` via argv `ssh -o BatchMode=yes -o ConnectTimeout=5
+  -o StrictHostKeyChecking=<mode> [-i key] [-J jump] -p port user@host
+  true` (password/passphrase via askpass env instead of BatchMode).
+  Strict host/user/jump validation (no leading `-`, no shell
+  metacharacters), registry in `ssh-hosts.json` (0600), private keys in
+  `ssh-keys/<id>.key` (0600), public shape carries only
+  hasPassword/hasPassphrase/hasPrivateKey, `ssh:hosts` WS event on
+  change, last-test fields persisted, output redacted.
+- **Secrets**: pending/answer/forget-saved with `secret:requested/
+  updated/resolved` WS events; requester API for MCP-shim compatibility
+  (`POST /api/secrets/request` or `/api/secrets/bridge/{run,request,
+  forget}`, poll `GET /api/secrets/requests/:id` one-shot result) —
+  the builtin-MCP HTTP endpoint/stdio shim and ACP `mcpServers` wiring
+  are not ported yet. Kinds request (value → 0600 temp file, path only
+  returned), run (argv spawn, secrets only in child env, output
+  redacted `[secret:NAME]`, leased/saved reuse, remember 10 min /
+  rememberSession / save project / saveGlobally, saved-confirmation
+  409; execution on the reactor tick, timeout capped at 30 s vs the
+  original 600 s), forget (leases + saved-confirmation card). Saved
+  secrets in `saved-secrets.json` (0600, original global/projects
+  shape); values never in pending cards, responses, or logs; cards
+  expire after 10 min.
 - **Quota**: `agy usage --json` with profile env, fallback
   `agy -p /usage --output-format json`, normalized
   AccountQuotaSnapshot; agy missing → `available:false` with reason.
@@ -191,8 +234,14 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
 - **CLI/config**: Graviton flags + `GRAVITON_*` env including
   `--web-dir`, help/version, password file, non-loopback bind refusal
   without password. Unit-tested.
-- **Tests**: 24 Blood unit tests; `tests/smoke.py` 42 end-to-end checks
-  (ACP/streaming, port 3461) passing unmodified after the merge;
+- **Tests**: 29 Blood unit tests (incl. ssh-config parse, host/env
+  validation, redaction, secret/SSH public-shape non-leak);
+  `tests/smoke.py` 42 end-to-end checks (ACP/streaming, port 3461) and
+  `tests/smoke-css.py` 58 checks (Claude accounts/sign-in/chat vs
+  `tests/mock-claude.sh`, SSH CRUD/discover/test, secrets
+  request/run/forget, 0600 modes, secret non-leak in responses/log,
+  missing-binary 501/502, restart persistence; port 3466, password)
+  passing;
   integration verification on port 3464 (60 checks: static/ETag/HEAD/
   SPA/traversal, cookie auth + lockout message + cross-origin 403,
   boot routes, WS prompt events, files/notes/git/skills/profiles with
@@ -207,8 +256,11 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
   and echoed but not pushed into ACP config options.
 - **Compact projection** and image attachments (see above).
 - **Queue/steer** semantics, **compaction** execution (settings only).
-- **Subagent bridge / swarm / secrets / SSH**: shapes or 501 only.
-- **Claude** install/accounts/sign-in; **self-update**; **telemetry**
+- **Subagent bridge / swarm**: shapes or 501 only. Secrets/SSH MCP
+  tools (`graviton-secrets`/`graviton-ssh` over builtin-MCP) not wired
+  into ACP sessions; the internal secrets requester API exists.
+- **Claude** install (501, ~330 MB download), SDK model/quota
+  discovery, interactive tool permissions; **self-update**; **telemetry**
   (preference stored, nothing sent, endpoint not configured).
 - **Gzip** static encoding (no std encoder), HEAD `Content-Length: 0`,
   no delta throttling/coalescing, dead WS entries linger until restart,
@@ -222,8 +274,8 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
    updates, compact projection, image/attachment prompts.
 2. Real-`agy` verification (sign-in, quota, permissions against the
    actual CLI) once agy is available in an environment.
-3. Claude install/accounts/sign-in; subagent bridge + swarm; secrets
-   tool; SSH hosts.
+3. Subagent bridge + swarm; builtin-MCP wiring for secrets/SSH tools;
+   Claude SDK model discovery + install (large download).
 4. Compaction execution, true queue/steer, session images endpoint.
 5. Interactive PTY terminal (needs FFI approval), gzip (needs std
    encoder or precompressed dist), self-update, telemetry.
@@ -233,13 +285,14 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
 
 ## Coverage estimate
 
-Blood backend: ~8,200 lines (`server` 3,611 + `workspace_depth` 2,539 +
-`integration` 1,053 + `util` 705 + `config` 189 + `main` 62; plus
-1,000-line embedded fallback UI) against the original's ~116,500 lines
-of TypeScript, of which the kept frontend is no longer ported at all.
-By contract surface: 76/119 routes implemented, 13 well-formed
-empty/shape stubs, 30 honest 501/404 stubs; core boot + chat + files +
-terminal loop works end-to-end against the mock agent.
+Blood backend: ~11,400 lines (`css` 3,170 + `server` 3,672 +
+`workspace_depth` 2,509 + `integration` 1,053 + `util` 705 + `config`
+189 + `main` 62; plus 1,000-line embedded fallback UI) against the
+original's ~116,500 lines of TypeScript, of which the kept frontend is
+no longer ported at all. By contract surface: 96/119 routes
+implemented, 8 well-formed empty/shape stubs, 15 honest 501/404 stubs;
+core boot + chat + files + terminal loop works end-to-end against the
+mock agent, and Claude chat against the mock Claude CLI.
 
 ## Build / run / test
 
@@ -253,6 +306,8 @@ blood build -o ./graviton-blood
 # serves ./web-dist (vendored kept UI) at http://127.0.0.1:3456
 # ACP/streaming smoke against the mock agent (port 3461):
 python3 tests/smoke.py
+# Claude/SSH/secrets smoke against the mock Claude CLI (port 3466):
+python3 tests/smoke-css.py
 # Rebuild the vendored frontend from the read-only original:
 scripts/build-web.sh ~/workspace/graviton ~/workspace/.tmp-ui-build ./web-dist
 ```

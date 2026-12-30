@@ -76,6 +76,8 @@ pub struct Session {
     mode: str = "default"
     cwd: str = ""
     workspace_id: str = "default"
+    provider: str = ""
+    claude_session_id: str = ""
     pinned: bool = false
     archived: bool = false
     num_turns: u64 = 0
@@ -96,6 +98,7 @@ pub struct PendingPrompt {
     prompt: str
     // queued | waiting_ready | waiting_session | running | cancelling
     stage: str = "queued"
+    provider: str = ""
     rpc_id: u64 = 0
     cancel_deadline_ms: u64 = 0
 }
@@ -204,6 +207,23 @@ pub struct State {
     signin: SigninSlot = SigninSlot {}
     claude_enabled: bool = true
     claude_models: Vec<str> = []
+    // Wave-2 B (css.blood): Claude accounts/sign-in/chat, SSH hosts, secrets.
+    claude_accounts: Vec<ClaudeAccount> = []
+    claude_active: str = "default"
+    claude_env: Vec<ClaudeEnvVar> = []
+    claude_fast: bool = false
+    claude_binary: str = ""
+    claude_loaded: bool = false
+    claude_status_cache: str = ""
+    claude_signin: ClaudeSigninSlot = ClaudeSigninSlot {}
+    claude_runs: Vec<ClaudeRun> = []
+    ssh_hosts: Vec<SshHostRec> = []
+    ssh_loaded: bool = false
+    secret_pending: Vec<SecretPending> = []
+    secret_saved: Vec<SavedSecret> = []
+    secret_leases: Vec<SecretLease> = []
+    secrets_loaded: bool = false
+    next_css: u64 = 1
     acp: AcpState = AcpState {}
     events: Vec<EventRec> = []
     next_seq: u64 = 1
@@ -667,6 +687,9 @@ fn session_json(cfg: Config, session: Session, perms: Vec<PermReq>, elics: Vec<E
     if !acp_session.is_empty() {
         out.push(",\"cliConversationId\":${json_str(acp_session)}")
     }
+    if !session.provider.is_empty() {
+        out.push(",\"provider\":${json_str(session.provider)}")
+    }
     out.push(",\"workspaceId\":${json_str(session.workspace_id)},\"cwd\":${json_str(cwd)},\"title\":${json_str(session.title)},\"pinned\":${session.pinned},\"archived\":${session.archived},\"model\":${json_str(model)},\"effort\":${json_str(session.effort)},\"mode\":${json_str(session.mode)},\"status\":${json_str(session.status)},\"turns\":[$turns],\"pendingPermissions\":[$perm_list],\"pendingElicitations\":[$elic_list],\"queuedPrompts\":[]")
     if session.context_size > 0 {
         out.push(",\"contextUsage\":{\"used\":${session.context_used},\"size\":${session.context_size},\"source\":\"acp\"}")
@@ -728,6 +751,7 @@ fn session_snapshot_json(state: std.sync.Shared<std.sync.Mutex<State>>, session_
 pub struct SessionSpec {
     title: str = "",
     model: str = "",
+    provider: str = "",
     effort: str = "",
     mode: str = "",
     cwd: str = "",
@@ -754,6 +778,7 @@ fn create_session(state: std.sync.Shared<std.sync.Mutex<State>>, spec: SessionSp
             effort: if effort.is_empty() { "medium" } else { effort.clone() },
             mode: if mode.is_empty() { "default" } else { mode.clone() },
             cwd: cwd.clone(),
+            provider: spec.provider.clone(),
             workspace_id: if workspace_id.is_empty() { "default" } else { workspace_id.clone() },
             created_at: now,
             updated_at: now,
@@ -775,6 +800,7 @@ fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
         let made = create_session(state, SessionSpec {
             title: body_field(req, "title"),
             model: body_field(req, "model"),
+            provider: body_field(req, "provider"),
             effort: body_field(req, "effort"),
             mode: body_field(req, "mode"),
             cwd,
@@ -846,6 +872,7 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
     if req.method() == http.Method.Patch {
         let title = body_field(req, "title")
         let model = body_field(req, "model")
+        let provider = body_field(req, "provider")
         let effort = body_field(req, "effort")
         let mode = body_field(req, "mode")
         let pinned = body_field_bool(req, "pinned")
@@ -862,6 +889,9 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
                     }
                     if !model.is_empty() {
                         st.sessions[i].model = model.clone()
+                    }
+                    if !provider.is_empty() {
+                        st.sessions[i].provider = provider.clone()
                     }
                     if !effort.is_empty() {
                         st.sessions[i].effort = effort.clone()
@@ -938,6 +968,9 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
             out.push(",\"gcpLocation\":${json_str(gemini.location)}")
         }
         out.push(",\"openaiProvider\":$openai")
+        if !st.claude_status_cache.is_empty() {
+            out.push(",\"claudeProvider\":${st.claude_status_cache}")
+        }
         if !installed {
             out.push(",\"authHint\":${json_str("Antigravity CLI ('${cfg.agy_bin}') was not found. Install agy (>= 1.5.1) or pass --agy-bin <path> to its location.")}")
         }
@@ -956,9 +989,10 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
             }
         }
         out.push("],\"minAgyVersion\":\"1.5.1\",\"recommendedAgyVersion\":\"1.5.25\",\"authRequired\":${!cfg.password.is_empty()}")
-        // Model discovery from ACP config options is not ported yet:
-        // honest empty list rather than invented models.
-        out.push(",\"availableModels\":[],\"availableModes\":[\"default\",\"accept-edits\",\"auto\",\"plan\",\"turbo\"],\"serverPort\":${cfg.port},\"hostname\":${json_str(cfg.host)},\"platform\":\"linux\"}")
+        // Model discovery from ACP config options is not ported yet.
+        // Claude custom models + CLI aliases (when enabled) are listed so
+        // claude: sessions are selectable; see css.blood.
+        out.push(",\"availableModels\":[${claude_models_json(st)}],\"availableModes\":[\"default\",\"accept-edits\",\"auto\",\"plan\",\"turbo\"],\"serverPort\":${cfg.port},\"hostname\":${json_str(cfg.host)},\"platform\":\"linux\"}")
         out
     })
 }
@@ -1277,7 +1311,8 @@ fn start_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, pr
         st.sessions[idx].num_turns += 1
         st.sessions[idx].status = "running"
         st.sessions[idx].updated_at = now
-        st.acp.pending.push(PendingPrompt { session_id, turn_id: assistant_id.clone(), prompt: prompt.clone(), stage: "queued" })
+        let turn_provider = if st.sessions[idx].provider == "claude" || st.sessions[idx].model.starts_with("claude:") { "claude" } else { "" }
+        st.acp.pending.push(PendingPrompt { session_id, turn_id: assistant_id.clone(), prompt: prompt.clone(), stage: "queued", provider: turn_provider })
         .Some((assistant_id, user_turn, assistant_turn, st.sessions[idx].num_turns, title))
     })
     if made is .None {
@@ -1290,8 +1325,21 @@ fn start_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, pr
     }
     broadcast_ws(state, "{\"type\":\"turn:added\",\"sessionId\":\"$session_id\",\"turns\":[${turn_json(info.1)},${turn_json(info.2)}],\"status\":\"running\",\"numTurns\":${info.3}$title_part,\"updatedAt\":$now}")
     save_sessions(state)
-    ensure_acp(state)
-    activate_pending(state)
+    let is_claude = std.sync.Shared.with_mutex(state, { st =>
+        let found = false
+        for pending in st.acp.pending {
+            if pending.turn_id == info.0 && pending.provider == "claude" {
+                found = true
+            }
+        }
+        found
+    })
+    if is_claude {
+        claude_start_turn(state, session_id, info.0.clone(), prompt)
+    } else {
+        ensure_acp(state)
+        activate_pending(state)
+    }
     .Some(info.0)
 }
 
@@ -1305,7 +1353,7 @@ fn activate_pending(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
             let waiting = std.sync.Shared.with_mutex(state, { st =>
                 let out: Vec<PendingPrompt> = []
                 for pending in st.acp.pending {
-                    if pending.stage == "queued" || pending.stage == "waiting_ready" {
+                    if pending.provider != "claude" && (pending.stage == "queued" || pending.stage == "waiting_ready") {
                         out.push(pending.clone())
                     }
                 }
@@ -1321,7 +1369,7 @@ fn activate_pending(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
     let queued = std.sync.Shared.with_mutex(state, { st =>
         let out: Vec<PendingPrompt> = []
         for pending in st.acp.pending {
-            if pending.stage == "queued" || pending.stage == "waiting_ready" {
+            if pending.provider != "claude" && (pending.stage == "queued" || pending.stage == "waiting_ready") {
                 out.push(pending.clone())
             }
         }
@@ -1557,6 +1605,11 @@ fn cancel_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -
         resolve_elicitation(state, elic_id, "cancel", "")
     }
     if item.stage == "queued" || item.stage == "waiting_ready" {
+        finish_turn(state, TurnFinish { turn_id: item.turn_id.clone(), status: "canceled", stop_reason: "cancelled", error_message: "" })
+        return true
+    }
+    if item.provider == "claude" {
+        claude_cancel_turn(state, item.turn_id.clone())
         finish_turn(state, TurnFinish { turn_id: item.turn_id.clone(), status: "canceled", stop_reason: "cancelled", error_message: "" })
         return true
     }
@@ -2996,6 +3049,7 @@ fn chat_result_json(state: std.sync.Shared<std.sync.Mutex<State>>, flight: Fligh
 
 fn flight_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net } {
     acp_pump(state, 30000000)
+    css_pump(state)
     ws_pump(state)
     let flight = std.sync.Shared.with_mutex(state, { st =>
         let found: Option<Flight> = .None
@@ -3253,18 +3307,18 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
         159 => http.Outcome.Reply(ws_runtime_openai(state, req)),
         160 => http.Outcome.Reply(ws_openai_models(state, req)),
         161 => http.Outcome.Reply(ws_providers_list(state)),
-        162 => reply_error(501, "claude install not ported yet"),
-        163 => reply_error(501, "claude install not ported yet"),
-        164 => reply_error(501, "claude accounts not ported yet"),
-        165 => reply_error(501, "claude accounts not ported yet"),
-        166 => reply_error(501, "claude accounts not ported yet"),
-        167 => reply_error(501, "claude accounts not ported yet"),
-        168 => reply_error(501, "claude accounts not ported yet"),
-        169 => reply_error(501, "claude accounts not ported yet"),
-        170 => reply(200, "{\"phase\":\"idle\"}"),
-        171 => reply_error(501, "claude sign-in not ported yet"),
-        172 => reply_error(501, "claude sign-in not ported yet"),
-        173 => reply(200, "{\"phase\":\"idle\"}"),
+        162 => http.Outcome.Reply(css_claude_install(state, req)),
+        163 => http.Outcome.Reply(css_claude_install_cancel(state, req)),
+        164 => http.Outcome.Reply(css_claude_account_create(state, req)),
+        165 => http.Outcome.Reply(css_claude_account_rename(state, req)),
+        166 => http.Outcome.Reply(css_claude_account_delete(state, req)),
+        167 => http.Outcome.Reply(css_claude_account_activate(state, req)),
+        168 => http.Outcome.Reply(css_claude_account_signout(state, req)),
+        169 => http.Outcome.Reply(css_claude_account_env(state, req)),
+        170 => http.Outcome.Reply(css_claude_signin_status(state)),
+        171 => http.Outcome.Reply(css_claude_signin_start(state, req)),
+        172 => http.Outcome.Reply(css_claude_signin_submit(state, req)),
+        173 => http.Outcome.Reply(css_claude_signin_cancel(state)),
         200 => http.Outcome.Reply(handle_notes_contract(state, req)),
         201 => handle_workspaces(state, req),
         202 => handle_workspace_delete(state, req),
@@ -3272,7 +3326,7 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
         204 => handle_workspaces_mkdir(state, req),
         205 => http.Outcome.Reply(handle_cli_settings(state, req)),
         206 => http.Outcome.Reply(handle_cli_settings(state, req)),
-        207 => reply(200, "[]"),
+        207 => http.Outcome.Reply(css_secrets_pending(state, req)),
         208 => reply(200, stats_json(state, req)),
         209 => handle_runtime(state, true),
         210 => handle_runtime_agy(state, req),
@@ -3309,14 +3363,17 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
         241 => reply_error(501, "swarm workers not ported yet"),
         242 => reply_error(501, "swarm workers not ported yet"),
         243 => reply_error(501, "swarm workers not ported yet"),
-        244 => reply_error(404, "Secret request not found"),
-        245 => reply_error(404, "Secret request not found"),
-        246 => reply(200, "[]"),
-        247 => reply_error(501, "ssh hosts not ported yet"),
-        248 => reply_error(501, "ssh hosts not ported yet"),
-        249 => reply_error(501, "ssh hosts not ported yet"),
-        250 => reply_error(501, "ssh hosts not ported yet"),
-        251 => reply(200, "[]"),
+        244 => http.Outcome.Reply(css_secret_answer(state, req)),
+        245 => http.Outcome.Reply(css_secret_forget_saved(state, req)),
+        246 => http.Outcome.Reply(css_ssh_list(state)),
+        247 => http.Outcome.Reply(css_ssh_create(state, req)),
+        248 => http.Outcome.Reply(css_ssh_update(state, req)),
+        249 => http.Outcome.Reply(css_ssh_delete(state, req)),
+        250 => http.Outcome.Reply(css_ssh_test(state, req)),
+        251 => http.Outcome.Reply(css_ssh_discover(state)),
+        260 => http.Outcome.Reply(css_secret_create(state, req)),
+        261 => http.Outcome.Reply(css_secret_result(state, req)),
+        262 => http.Outcome.Reply(css_secret_create(state, req)),
         _ => reply_error(404, "not found"),
     }
 }
@@ -3553,6 +3610,9 @@ pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.
         b.add(.Delete, "/api/ssh-hosts/{id}", 249)?
         b.add(.Post, "/api/ssh-hosts/{id}/test", 250)?
         b.add(.Get, "/api/ssh-hosts/discover-config", 251)?
+        b.add(.Post, "/api/secrets/request", 260)?
+        b.add(.Get, "/api/secrets/requests/{rid}", 261)?
+        b.add(.Post, "/api/secrets/bridge/{action}", 262)?
         b.add(.Head, "/", 252)?
     }
 
@@ -3604,6 +3664,7 @@ pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.
             return http.TickAction.Stop
         }
         acp_pump(state, 0)
+        css_pump(state)
         ws_pump(state)
         terminal_pump(state)
         http.TickAction.Continue
