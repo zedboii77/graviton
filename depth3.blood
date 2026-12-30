@@ -1,6 +1,6 @@
 namespace graviton_blood
 
-// Wave-3 depth: swarm worktree isolation + native board.jsonl ingestion,
+// Wave-3 depth: worktrees of swarm workers,
 // compaction fallback tiers (native /compact -> bridge-trimmed history ->
 // deterministic session handoff), context-overflow recovery with one
 // retry, pre-turn compaction guard, provider-switch recap carry-over
@@ -161,268 +161,124 @@ fn worktree_root(cfg: Config, parent_cwd: str) -> str {
     "$parent_cwd/.graviton-worktrees"
 }
 
-// Returns (child_cwd, worktree_path, branch, error). Git argv only, path
-// contained under <data-dir>/worktrees, branch graviton/swarm/<...>.
-fn create_worker_worktree(state: std.sync.Shared<std.sync.Mutex<State>>, parent: Session, worker_id: str, name: str) -> (str, str, str, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+@derive(Eq, Show)
+pub struct Worktree {
+    // Folder of the worker: the parent's own folder inside the copy.
+    cwd: str = ""
+    path: str = ""
+    branch: str = ""
+    commit: str = ""
+    dirty: bool = false
+    error: str = ""
+}
+
+fn create_worker_worktree(state: std.sync.Shared<std.sync.Mutex<State>>, parent: Session, name: str) -> Worktree needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    let parent_cwd = if parent.cwd.is_empty() { cfg.dir.clone() } else { parent.cwd.clone() }
-    let top_run = run_capture("git", ["-C", parent_cwd.clone(), "rev-parse", "--show-toplevel"], parent_cwd, 10, [])
-    if !top_run.ok || top_run.code != 0 {
-        return ("", "", "", "workspace is not a git repository; worktree isolation unavailable")
+    let home = if parent.cwd.is_empty() { cfg.dir.clone() } else { parent.cwd.clone() }
+    let inside = run_capture("git", ["-C", home.clone(), "rev-parse", "--show-toplevel"], home, 10, [])
+    if !inside.ok || inside.code != 0 {
+        return Worktree { error: "Workspace is not a git repository; re-spawn this worker with workspace: 'inherit'." }
     }
-    let top = top_run.stdout.trim()
-    let root = worktree_root(cfg, parent_cwd)
-    std.sys.Fs.make_dir_all(root) ?? ()
-    let resolved_root = resolve_path(root) ?? root.clone()
-    let slug = slugify(name)
-    let leaf = "${parent.id}-$worker_id"
-    if !slug.is_empty() {
-        leaf = "$leaf-$slug"
+    let top = slash_path(inside.stdout.trim())
+    let head = run_capture("git", ["-C", top.clone(), "rev-parse", "--verify", "HEAD"], top, 10, [])
+    if !head.ok || head.code != 0 {
+        return Worktree { error: "Git repository has no HEAD commit yet; create an initial commit or use workspace: 'inherit'." }
     }
-    let path = "$resolved_root/$leaf"
-    if !path_under(path, resolved_root) {
-        return ("", "", "", "worktree path escapes the data directory")
-    }
+    let root = worktree_root(cfg, home)
+    let dir = "$root/session-${parent.id}"
+    std.sys.Fs.make_dir_all(dir) ?? return Worktree { error: "Could not create the worktree folder." }
+    let id = fresh_token(state, "worktree")[0..6].clone()
+    let path = "${resolve_path(dir) ?? dir}/$name"
     if std.sys.Fs.exists(path) ?? false {
-        return ("", "", "", "worktree path already exists: $path")
+        path = "$path-$id"
     }
-    let branch = "graviton/swarm/$leaf"
-    let add = run_capture("git", ["-C", top.clone(), "worktree", "add", "-b", branch.clone(), path.clone(), "HEAD"], top, 30, [])
+    let branch = "graviton/sub-$name-$id"
+    let add = run_capture("git", ["-C", top.clone(), "worktree", "add", "-b", branch.clone(), path.clone(), "HEAD"], top, 60, [])
     if !add.ok || add.code != 0 {
-        return ("", "", "", "git worktree add failed: ${cap_text(add.stderr.trim(), 300)}")
+        return Worktree { error: "Failed to create git worktree: ${cap_text(add.stderr.trim(), 300)}" }
     }
-    // Preserve the parent's subdirectory offset inside the repo.
-    let resolved_parent = resolve_path(parent_cwd) ?? parent_cwd.clone()
-    let child_cwd = path.clone()
-    if resolved_parent.starts_with("$top/") {
-        child_cwd = "$path${resolved_parent[top.len()..resolved_parent.len()]}"
-    }
-    (child_cwd, path, branch, "")
-}
-
-// Remove a worker worktree (and optionally its branch). Only paths under
-// the worktree root are ever removed. Returns a human note.
-fn remove_worker_worktree(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec, delete_branch: bool) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    if worker.worktree_path.is_empty() {
-        return "no worktree to remove"
-    }
-    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    let root = worktree_root(cfg, worker.base_cwd)
-    let resolved_root = resolve_path(root) ?? root.clone()
-    if !path_under(worker.worktree_path, resolved_root) && !path_under(worker.worktree_path, root) {
-        return "refusing to remove worktree outside the data directory: ${worker.worktree_path}"
-    }
-    let base = if worker.base_cwd.is_empty() { cfg.dir.clone() } else { worker.base_cwd.clone() }
-    let removed = run_capture("git", ["-C", base.clone(), "worktree", "remove", "--force", worker.worktree_path.clone()], base, 30, [])
-    let note = "removed worktree ${worker.worktree_path}"
-    if !removed.ok || removed.code != 0 {
-        std.sys.Fs.remove_tree(worker.worktree_path) ?? ()
-        run_capture("git", ["-C", base.clone(), "worktree", "prune"], base, 10, [])
-        note = "removed worktree directory ${worker.worktree_path} (git worktree remove failed; pruned)"
-    }
-    if delete_branch && !worker.branch.is_empty() {
-        let del = run_capture("git", ["-C", base.clone(), "branch", "-D", worker.branch.clone()], base, 10, [])
-        if del.ok && del.code == 0 {
-            note = "$note; deleted branch ${worker.branch}"
-        } else {
-            note = "$note; branch ${worker.branch} not deleted: ${cap_text(del.stderr.trim(), 200)}"
-        }
-    }
-    note
-}
-
-// Diff summary of a worker's worktree changes for detail/inspect views.
-fn worker_diff_json(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec) -> str needs { std.sys.Process, std.sys.Env } {
-    if worker.worktree_path.is_empty() {
-        return "{\"hasWorktree\":false,\"changedFiles\":[],\"diffStat\":\"\"}"
-    }
-    let path = worker.worktree_path.clone()
-    let status = run_capture("git", ["-C", path.clone(), "status", "--porcelain=v1"], path, 10, [])
-    let stat = run_capture("git", ["-C", path.clone(), "diff", "--stat", "HEAD"], path, 10, [])
-    let files: Vec<str> = []
-    if status.ok {
-        for entry in parse_porcelain(status.stdout) {
-            files.push(entry.0.clone())
-        }
-    }
-    let diff_stat = if stat.ok { cap_text(stat.stdout.trim(), 4000) } else { "" }
-    "{\"hasWorktree\":true,\"worktreePath\":${json_str(path)},\"branch\":${json_str(worker.branch)},\"changedFiles\":${std.json.encode(files)},\"diffStat\":${json_str(diff_stat)},\"clean\":${files.len() == 0}}"
-}
-
-// --- native board.jsonl ingestion ---
-
-// One board.jsonl line -> (author, text, kind, created_at_ms); .None for
-// blank/invalid/textless lines. Field aliases mirror native-swarm shapes.
-pub fn parse_board_line(line: str) -> Option<(str, str, str, u64)> {
-    let trimmed = line.trim()
-    if trimmed.is_empty() || trimmed.len() > 65536 {
-        return .None
-    }
-    let value = std.json.Value.parse(trimmed) ?? return .None
-    let text = jstr(value, "message")
-    if text.is_empty() {
-        text = jstr(value, "text")
-    }
-    if text.is_empty() {
-        text = jstr(value, "content")
-    }
-    if text.is_empty() {
-        text = jstr(value, "body")
-    }
-    if text.trim().is_empty() {
-        return .None
-    }
-    let author = jstr(value, "author")
-    if author.is_empty() {
-        author = jstr(value, "from")
-    }
-    if author.is_empty() {
-        author = jstr(value, "name")
-    }
-    if author.is_empty() {
-        author = jstr(value, "worker")
-    }
-    if author.is_empty() {
-        author = "swarm"
-    }
-    let kind = jstr(value, "kind")
-    if kind.is_empty() {
-        kind = jstr(value, "type")
-    }
-    if kind.is_empty() {
-        kind = "post"
-    }
-    let created = ju64(value, "createdAt")
-    if created == 0 {
-        created = ju64(value, "timestamp")
-    }
-    if created > 0 && created < 100000000000 {
-        created = created * 1000
-    }
-    .Some((author, cap_text(text, 8000), kind, created))
-}
-
-@overflow(wrap)
-fn board_line_id(parent: u64, line: str) -> str {
-    let hash: u64 = 1469598103934665603
-    let i: u64 = 0
-    while i < line.len() {
-        hash = (hash ^ line.byte(i).to_u64()) * 1099511628211
-        i += 1
-    }
-    "board-$parent-${hex_u64(hash)}"
-}
-
-fn board_candidates(state: std.sync.Shared<std.sync.Mutex<State>>, session: Session) -> Vec<str> needs { std.sys.Env } {
-    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.active_profile.clone(), session_map_get(st.acp.session_map, session.id) ?? "") })
-    let out: Vec<str> = []
-    let env_dir = std.sys.Env.var("GRAVITON_SWARM_BOARD_DIR") ?? ""
-    if !env_dir.is_empty() {
-        out.push("$env_dir/${session.id}/board.jsonl")
-    }
-    if !snapshot.0.data_dir.is_empty() {
-        out.push("${snapshot.0.data_dir}/swarm-board/${session.id}/board.jsonl")
-    }
-    if !snapshot.2.is_empty() {
-        // Original native-swarm location under the agy profile brain dir.
-        out.push("${profile_dir(snapshot.0, snapshot.1)}/brain/${snapshot.2}/.system_generated/swarm/board.jsonl")
+    link_node_modules(top, path)
+    let out = Worktree { cwd: path.clone(), path: path.clone(), branch, commit: head.stdout.trim(), dirty: !run_capture("git", ["-C", top.clone(), "status", "--porcelain"], top, 20, []).stdout.trim().is_empty() }
+    let real = resolve_path(home) ?? home.clone()
+    let real_top = resolve_path(top) ?? top.clone()
+    if real != real_top && path_within(real_top, real) {
+        out.cwd = "$path${real[real_top.len()..real.len()]}"
     }
     out
 }
 
-// Poll board files (throttled), ingest only complete new lines, dedupe by
-// deterministic id so restarts do not re-post, broadcast WS on change.
-fn board_ingest_tick(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
-    let now = now_ms()
-    let due = std.sync.Shared.with_mutex(state, { mut st =>
-        if now < st.board_last_ms + 500 {
-            return false
-        }
-        st.board_last_ms = now
-        true
-    })
-    if !due {
+// Tests and builds in the copy need the packages, which git ignores.
+fn link_node_modules(top: str, path: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let from = "$top/node_modules"
+    let to = "$path/node_modules"
+    if !(std.sys.Fs.exists(from) ?? false) || (std.sys.Fs.exists(to) ?? false) {
         return
     }
-    load_sessions(state)
-    load_swarm(state)
-    let sessions = std.sync.Shared.with_mutex(state, { st => st.sessions.clone() })
-    for session in sessions {
-        let added = false
-        for path in board_candidates(state, session) {
-            let text = std.sys.Fs.read_text(path) ?? continue
-            let offset = std.sync.Shared.with_mutex(state, { st =>
-                let found: u64 = 0
-                for entry in st.board_offsets {
-                    if entry.0 == session.id && entry.1 == path {
-                        found = entry.2
-                    }
-                }
-                found
-            })
-            if text.len() < offset {
-                offset = 0
-            }
-            if text.len() == offset {
-                continue
-            }
-            let chunk = text[offset..text.len()].clone()
-            // Only complete lines; a partial tail waits for its newline.
-            let complete_len: u64 = 0
-            let i: u64 = 0
-            while i < chunk.len() {
-                if chunk.byte(i) == 10 {
-                    complete_len = i + 1
-                }
-                i += 1
-            }
-            if complete_len == 0 {
-                continue
-            }
-            std.sync.Shared.with_mutex(state, { mut st =>
-                let kept: Vec<(u64, str, u64)> = []
-                for entry in st.board_offsets {
-                    if !(entry.0 == session.id && entry.1 == path) {
-                        kept.push(entry.clone())
-                    }
-                }
-                kept.push((session.id, path.clone(), offset + complete_len))
-                st.board_offsets = kept
-            })
-            for line in chunk[0..complete_len].lines() {
-                if parse_board_line(line) is .Some(parsed) {
-                    let id = board_line_id(session.id, line.trim())
-                    let inserted = std.sync.Shared.with_mutex(state, { mut st =>
-                        let exists = false
-                        for msg in st.swarm_messages {
-                            if msg.id == id {
-                                exists = true
-                            }
-                        }
-                        if exists {
-                            return false
-                        }
-                        st.swarm_messages.push(SwarmMsgRec {
-                            id: id.clone(),
-                            parent_session: session.id,
-                            author: parsed.0.clone(),
-                            text: parsed.1.clone(),
-                            kind: parsed.2.clone(),
-                            created_at: if parsed.3 > 0 { parsed.3 } else { now },
-                        })
-                        true
-                    })
-                    if inserted {
-                        added = true
-                    }
-                }
-            }
+    let ignored = run_capture("git", ["-C", top.clone(), "check-ignore", "-q", "node_modules"], top, 10, [])
+    if ignored.code != 0 {
+        return
+    }
+    if on_windows() {
+        // A junction needs no special rights, unlike a symbolic link.
+        let _ = run_capture("cmd", ["/c", "mklink", "/J", to.replace("/", "\\"), from.replace("/", "\\")], top, 10, [])
+    } else {
+        std.sys.Fs.symlink(from, to) ?? ()
+    }
+}
+
+// Only the link may go, never the packages behind it. False = still there.
+fn unlink_node_modules(path: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let link = "$path/node_modules"
+    let stat = std.sys.Fs.stat(link) ?? return true
+    if stat.kind != std.sys.FileKind.Symlink {
+        return true
+    }
+    if on_windows() {
+        let _ = run_capture("cmd", ["/c", "rmdir", link.replace("/", "\\")], path, 10, [])
+    } else {
+        std.sys.Fs.remove(link) ?? ()
+    }
+    !(std.sys.Fs.exists(link) ?? false)
+}
+
+// (removed the folder, deleted the branch). Only folders under the
+// worktree root are ever removed.
+fn remove_worker_worktree(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec, delete_branch: bool) -> (bool, bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let root = worktree_root(cfg, worker.base_cwd)
+    let real_root = resolve_path(root) ?? root.clone()
+    let path = worker.worktree_path.clone()
+    if path.is_empty() || (!path_under(path, real_root) && !path_under(path, root)) {
+        return (false, false)
+    }
+    if std.sys.Fs.exists(path) ?? false {
+        if !unlink_node_modules(path) {
+            return (false, false)
         }
-        if added {
-            save_swarm(state)
-            broadcast_swarm(state, session.id)
+        // A program that just ended may hold its files for a moment.
+        let tries: u64 = 0
+        while tries < 10 {
+            let run = run_capture("git", ["-C", worker.base_cwd.clone(), "worktree", "remove", "--force", path.clone()], worker.base_cwd, 30, [])
+            if run.ok && run.code == 0 {
+                break
+            }
+            sleep_ms(200)
+            tries += 1
+        }
+        if std.sys.Fs.exists(path) ?? false {
+            std.sys.Fs.remove_tree(path) ?? ()
+        }
+        let _ = run_capture("git", ["-C", worker.base_cwd.clone(), "worktree", "prune"], worker.base_cwd, 10, [])
+        if std.sys.Fs.exists(path) ?? false {
+            return (false, false)
         }
     }
+    let deleted = false
+    if delete_branch && !worker.branch.is_empty() {
+        let run = run_capture("git", ["-C", worker.base_cwd.clone(), "branch", "-D", worker.branch.clone()], worker.base_cwd, 10, [])
+        deleted = run.ok && run.code == 0
+    }
+    (true, deleted)
 }
 
 // --- compaction fallback tiers / overflow recovery / pre-turn guard ---
@@ -1092,16 +948,3 @@ test "handoff summary and bridge prompt are bounded" {
     assert session_provider(claude_session) == "claude"
 }
 
-test "board line parse and path containment" {
-    let parsed = parse_board_line("{\"author\":\"alpha\",\"message\":\"hello board\",\"kind\":\"post\",\"createdAt\":1700000000000}") ?? fail std.NotFound {}
-    assert parsed.0 == "alpha" && parsed.1 == "hello board" && parsed.3 == 1700000000000
-    let alt = parse_board_line("{\"from\":\"beta\",\"text\":\"hi\",\"type\":\"status\"}") ?? fail std.NotFound {}
-    assert alt.0 == "beta" && alt.2 == "status"
-    assert parse_board_line("not json").is_none()
-    assert parse_board_line("{\"author\":\"x\"}").is_none()
-    assert path_under("/data/worktrees/a", "/data/worktrees")
-    assert !path_under("/data/worktrees-evil/a", "/data/worktrees")
-    assert !path_under("/data/worktrees/../etc", "/data/worktrees")
-    assert mcp_shim_url("graviton-search", "7", "", "3469") == "http://127.0.0.1:3469/mcp/graviton-search/s-7"
-    assert mcp_shim_url("graviton-search", "7", "http://x/mcp", "1") == "http://x/mcp"
-}

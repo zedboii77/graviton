@@ -88,7 +88,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       send({ id: msg.id, result: {
         protocolVersion: 1,
         agentInfo: { name: 'Mock Antigravity ACP', version: '0.0.0-mock' },
-        agentCapabilities: { loadSession: false, mcpCapabilities: { http: process.env.MOCK_AGY_MCP_HTTP !== '0', sse: false, stdio: true } },
+        agentCapabilities: { loadSession: false, mcpCapabilities: { http: process.env.MOCK_AGY_MCP_HTTP !== '0', sse: false, stdio: true }, ...(process.env.MOCK_AGY_APPEND ? { _meta: { antigravity: { systemPrompt: { append: true } } }, sessionCapabilities: { resume: {}, fork: {}, close: {} } } : {}) },
         authMethods: [{ id: 'oauth-personal', name: 'Google' }],
       } });
       break;
@@ -120,6 +120,13 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       }, 15);
       break;
     }
+    case 'session/resume': case 'session/close':
+      send({ id: msg.id, result: {} });
+      break;
+    case 'session/fork':
+      sessionState.set(`${msg.params.sessionId}-copy`, { ...sessionState.get(msg.params.sessionId) });
+      send({ id: msg.id, result: { sessionId: `${msg.params.sessionId}-copy` } });
+      break;
     case 'session/set_mode': {
       const st = sessionState.get(msg.params.sessionId);
       if (!st || !MODES.some((m) => m.id === msg.params.modeId)) {
@@ -232,6 +239,13 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
           ],
         } });
         break;
+      }
+      if (text.includes('[subagent]')) {
+        update(sessionId, { sessionUpdate: 'subagent_update', sessionId: 'child-1', typeName: 'research', role: 'Look around', status: 'running' });
+        update(sessionId, { sessionUpdate: 'subagent_update', sessionId: 'child-1', status: 'completed', summary: 'Found it' });
+        chunk(sessionId, 'agent_message_chunk', 'subagent done');
+        send({ id: msg.id, result: { stopReason: 'end_turn' } });
+        return;
       }
       if (text.includes('elicit')) {
         pendingElicitation = { reqId: '778', promptId: msg.id, sessionId };

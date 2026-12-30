@@ -106,6 +106,7 @@ def main():
         check("server up", bool(wait_for(lambda: req("GET", "/api/health", auth=False)[0] == 200)))
         code, _, body = raw("GET", "/", headers={"Accept-Encoding": "gzip"})
         check("index gzip", code == 200 and gzip.decompress(body).find(b"<") >= 0)
+        req("PUT", "/api/runtime/subagents", {"enabled": True, "defaultModel": "mock-model", "defaultWorkspace": "inherit"})
         code, sess = req("POST", "/api/sessions", {"title": "mcp parent"})
         sid = sess["id"]
         req("POST", f"/api/sessions/{sid}/prompt", {"prompt": "hello mcp"})
@@ -257,9 +258,9 @@ def main():
                                {"names": ["alpha", "beta"], "timeoutMs": 60000}, timeout=90)
         doc = json.loads(text) if text.startswith("{") else {}
         check("subagent_wait done", not err and doc.get("stillRunning") == []
-              and len(doc.get("workers", [])) == 2, text[:400])
+              and len(doc.get("results", [])) == 2 and all(r["status"] == "waiting" and r["response"] for r in doc["results"]), text[:400])
         code, text, err = tool("graviton-subagents", "subagent_inspect", {"name": "alpha"})
-        check("subagent_inspect", not err and "alpha" in text and "turns" in text, text[:300])
+        check("subagent_inspect", not err and "alpha" in text and "responseTail" in text, text[:300])
         code, text, err = tool("graviton-subagents", "subagent_board",
                                {"action": "post", "message": "decision: ship it"})
         check("subagent_board post", not err and "ship it" in text, text[:300])
@@ -267,12 +268,15 @@ def main():
                                {"name": "alpha", "message": "follow up please", "timeoutMs": 60000},
                                timeout=90)
         doc = json.loads(text) if text.startswith("{") else {}
-        check("subagent_message waits", not err and doc.get("stillRunning") == [], text[:300])
+        check("subagent_message waits", not err and doc.get("name") == "alpha" and doc.get("turnCount") == 2 and doc.get("timedOut") is False, text[:300])
 
         # Worker recursion guard: worker session scope gets no secrets.
         code, snap = req("GET", f"/api/sessions/{sid}/swarm")
         workers = snap.get("workers", [])
-        child = workers[0]["conversationId"] if workers else ""
+        # Worker chats are hidden; they come right after their parent.
+        listed = [x["id"] for x in req("GET", "/api/sessions")[1]]
+        child = str(int(max(listed, key=int)) + 1)
+        check("worker chats are not listed", len(workers) == 2 and child not in listed, str(listed))
         check("swarm snapshot child", bool(child), str(snap)[:300])
         code, _, data = raw("POST", f"/mcp/graviton-secrets/s-{child}",
                             {"jsonrpc": "2.0", "id": 9, "method": "tools/call",

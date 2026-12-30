@@ -210,3 +210,54 @@ fn agent_idle_sweep(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
         agent_focus(state, back)
     }
 }
+
+// Copy a chat's conversation for a fork, when its agent is there and can.
+// The fork starts from a recap until the copy is ready.
+fn agent_fork(state: std.sync.Shared<std.sync.Mutex<State>>, source: Session, fork: Session) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let cwd = std.sync.Shared.with_mutex(state, { st =>
+        let host = agent_host_of(st, source.id)
+        if source.acp_session.is_empty() || host >= st.acp.hosts.len() || st.acp.hosts[host].stage != "ready" || !st.acp.hosts[host].can_fork {
+            return ""
+        }
+        if source.cwd.is_empty() { st.cfg.dir.clone() } else { source.cwd.clone() }
+    })
+    if cwd.is_empty() {
+        return
+    }
+    let rpc = next_rpc_id(state)
+    std.sync.Shared.with_mutex(state, { mut st => st.acp.fork_rpc.push((rpc, fork.id)) })
+    let _ = acp_write_to(state, source.id, acp_request(rpc, "session/fork", "{\"sessionId\":${json_str(source.acp_session)},\"cwd\":${json_str(cwd)},\"mcpServers\":${mcp_specs_json(state, fork.id)}}"))
+}
+
+fn agent_fork_answer(state: std.sync.Shared<std.sync.Mutex<State>>, rpc: u64, failed: bool, result: std.json.Value) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let id = v_str(result, "sessionId")
+    let mine = std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<(u64, u64)> = []
+        let fork: u64 = 0
+        for pair in st.acp.fork_rpc {
+            if pair.0 == rpc {
+                fork = pair.1
+            } else {
+                kept.push(pair)
+            }
+        }
+        st.acp.fork_rpc = kept
+        if fork > 0 && !failed && !id.is_empty() {
+            if session_index(st, fork) is .Some(idx) {
+                // Not when the fork went on already, from the recap.
+                if st.sessions[idx].acp_session.is_empty() && !st.sessions[idx].handoff_seed.is_empty() {
+                    st.sessions[idx].acp_session = id.clone()
+                    st.sessions[idx].handoff_seed = ""
+                    st.sessions[idx].handoff_provider = ""
+                }
+            }
+        }
+        fork > 0
+    })
+    if mine && !id.is_empty() {
+        // Saved on disk; the fork opens it with its first message.
+        let _ = acp_write(state, acp_request(next_rpc_id(state), "session/close", "{\"sessionId\":${json_str(id)}}"))
+        save_sessions(state)
+    }
+    mine
+}

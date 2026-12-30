@@ -45,6 +45,8 @@ pub struct ToolCall {
     output: str = ""
     diff: str = ""
     file_path: str = ""
+    // What the agent's own reviewer decided, as JSON.
+    review: str = ""
     started_at: u64 = 0
     finished_at: u64 = 0
 }
@@ -106,6 +108,8 @@ pub struct SubRec {
     tools: u64 = 0
     started_at: u64 = 0
     finished_at: u64 = 0
+    // Ready JSON of a worker of ours, instead of the fields above.
+    managed: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -148,6 +152,8 @@ pub struct Session {
     claude_session_id: str = ""
     // agy conversation, reopened after a restart.
     acp_session: str = ""
+    // A swarm worker: its chat is only shown through its parent.
+    hidden: bool = false
     pinned: bool = false
     archived: bool = false
     num_turns: u64 = 0
@@ -250,10 +256,15 @@ pub struct PermReq {
     diff_preview: str = ""
     // (optionId, label, kind)
     options: Vec<(str, str, str)> = []
+    // (optionId, what makes it risky)
+    warnings: Vec<(str, str)> = []
+    review: str = ""
     created_at: u64 = 0
     deadline_ms: u64 = 0
     resolved: bool = false
     resolved_option: str = ""
+    // The chat whose agent asks; a worker's is shown in its parent.
+    agent_session: u64 = 0
     // "" = agy | claude
     agent: str = ""
     // Claude's request, needed to answer it.
@@ -332,6 +343,8 @@ pub struct AcpHost {
     mcp_stdio: bool = true
     // Accepts a system-prompt extension on session/new.
     prompt_append: bool = false
+    // Can copy a conversation (1.5.23+).
+    can_fork: bool = false
     // session/resume | session/load | "" (cannot reopen conversations)
     reopen: str = ""
     last_used_ms: u64 = 0
@@ -349,6 +362,8 @@ pub struct AcpState {
     session_new_rpc: Vec<(u64, u64)> = []
     // rpc id -> Graviton session id for an in-flight reopen.
     reopen_rpc: Vec<(u64, u64)> = []
+    // rpc id -> chat that gets the copied conversation
+    fork_rpc: Vec<(u64, u64)> = []
     pending: Vec<PendingPrompt> = []
     perms: Vec<PermReq> = []
     elics: Vec<ElicReq> = []
@@ -468,6 +483,13 @@ pub struct State {
     swarm_workers: Vec<SwarmWorkerRec> = []
     swarm_messages: Vec<SwarmMsgRec> = []
     swarm_loaded: bool = false
+    swarm_titles: Vec<SwarmTitleRec> = []
+    // Chats whose panel has to be sent again.
+    swarm_dirty: Vec<u64> = []
+    // Card last sent, by worker.
+    swarm_sent: Vec<(str, str)> = []
+    swarm_tick_ms: u64 = 0
+    native_watches: Vec<NativeWatch> = []
     next_worker: u64 = 1
     subagents_config_json: str = ""
     runtime_settings_loaded: bool = false
@@ -485,8 +507,6 @@ pub struct State {
     mcp_token: str = ""
     mcp_waits: Vec<McpWaitRec> = []
     // Wave-3 depth (depth3.blood).
-    board_offsets: Vec<(u64, str, u64)> = []
-    board_last_ms: u64 = 0
     ext_loaded: bool = false
     ext_disabled_skills: Vec<str> = []
     ext_disabled_mcp: Vec<str> = []
@@ -805,6 +825,9 @@ fn tool_json_mode(tool: ToolCall, compact: bool) -> str {
     if !tool.file_path.is_empty() {
         out.push(",\"filePath\":${json_str(tool.file_path)}")
     }
+    if !tool.review.is_empty() {
+        out.push(",\"autoReview\":${tool.review}")
+    }
     out.push(",\"startedAt\":${tool.started_at}")
     if tool.finished_at > 0 {
         out.push(",\"finishedAt\":${tool.finished_at}")
@@ -999,7 +1022,13 @@ fn permission_json(perm: PermReq) -> str {
             options.push(",")
         }
         first = false
-        options.push("{\"optionId\":${json_str(opt.0)},\"label\":${json_str(opt.1)},\"kind\":${json_str(opt.2)}}")
+        let line = "{\"optionId\":${json_str(opt.0)},\"label\":${json_str(opt.1)},\"kind\":${json_str(opt.2)}"
+        for warning in perm.warnings {
+            if warning.0 == opt.0 {
+                put_str(mut line, "warning", warning.1)
+            }
+        }
+        options.push("$line}")
     }
     let out = "{\"id\":${json_str(perm.id)},\"sessionId\":\"${perm.session_id}\""
     if !perm.tool_call_id.is_empty() {
@@ -1014,6 +1043,9 @@ fn permission_json(perm: PermReq) -> str {
     }
     if !perm.diff_preview.is_empty() {
         out.push(",\"diffPreview\":${json_str(perm.diff_preview)}")
+    }
+    if !perm.review.is_empty() {
+        out.push(",\"autoReview\":${perm.review}")
     }
     if perm.user_input {
         out.push(",\"isUserInput\":true")
@@ -1183,6 +1215,7 @@ pub struct SessionSpec {
     cwd: str = "",
     workspace_id: str = "",
     inject_ui: bool = false,
+    hidden: bool = false,
 }
 
 fn create_session(state: std.sync.Shared<std.sync.Mutex<State>>, spec: SessionSpec) -> Session needs { std.sys.Clock } {
@@ -1206,6 +1239,7 @@ fn create_session(state: std.sync.Shared<std.sync.Mutex<State>>, spec: SessionSp
             mode: if mode.is_empty() { "default" } else { mode.clone() },
             cwd: cwd.clone(),
             inject_ui: spec.inject_ui,
+            hidden: spec.hidden,
             provider: spec.provider.clone(),
             workspace_id: if workspace_id.is_empty() { "default" } else { workspace_id.clone() },
             created_at: now,
@@ -1265,7 +1299,7 @@ fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
         let first = true
         let i: u64 = 0
         while i < st.sessions.len() {
-            if filter_workspace.is_empty() || st.sessions[i].workspace_id == filter_workspace {
+            if !st.sessions[i].hidden && (filter_workspace.is_empty() || st.sessions[i].workspace_id == filter_workspace) {
                 if !first {
                     out.push(",")
                 }
@@ -1302,7 +1336,7 @@ fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
     reply(200, body)
 }
 
-fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     load_sessions(state)
     // Literal routes win in the router, but guard anyway: a param capture
     // of "search"/"export" must never be treated as a session id.
@@ -1314,26 +1348,7 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
     }
     let session_id = parse_u64_or(req.param(0) ?? "", 0)
     if req.method() == http.Method.Delete {
-        let removed = std.sync.Shared.with_mutex(state, { mut st =>
-            let kept: Vec<Session> = []
-            let found = false
-            for session in st.sessions {
-                if session.id == session_id {
-                    found = true
-                } else {
-                    kept.push(session.clone())
-                }
-            }
-            st.sessions = kept
-            st.acp.session_map = session_map_remove(st.acp.session_map, session_id)
-            found
-        })
-        if removed {
-            save_sessions(state)
-            broadcast_ws(state, "{\"type\":\"session:deleted\",\"sessionId\":\"$session_id\"}")
-            return reply(200, "{\"ok\":true}")
-        }
-        return reply_error(404, "Session not found")
+        return http.Outcome.Reply(ws_session_delete(state, session_id))
     }
     if req.method() == http.Method.Patch {
         let title = body_field(req, "title")
@@ -1461,6 +1476,12 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
             apply_session_options(state, session_id, SessionOptions { effort: effort.clone(), mode: mode.clone(), prev_model: previous.0.clone(), prev_effort: previous.1.clone(), prev_mode: previous.2.clone() })
         }
         claude_apply(state, session_id)
+        if !mode.is_empty() {
+            swarm_parent_mode(state, session_id, mode)
+            if mode == "turbo" {
+                approve_waiting(state, session_id)
+            }
+        }
         let patch = "{\"updatedAt\":$now"
         if !title.is_empty() {
             patch.push(",\"title\":${json_str(title)}")
@@ -1520,9 +1541,7 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { st
         }
         out.push(",\"openaiProvider\":${provider_json(st.custom)}")
         out.push(",\"claudeProvider\":${claude_status_of(st)}")
-        if !st.subagents_config_json.is_empty() {
-            out.push(",\"subagentBridge\":${st.subagents_config_json}")
-        }
+        out.push(",\"subagentBridge\":${sub_config_json(read_sub_config(parsed(st.subagents_config_json)).0)}")
         if !installed {
             out.push(",\"authHint\":${json_str("Antigravity CLI ('${cfg.agy_bin}') was not found. Install agy (>= 1.5.1) or pass --agy-bin <path> to its location.")}")
         } else if !issue.is_empty() {
@@ -1665,7 +1684,23 @@ fn emit_event(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, js
 
 // Queue a ServerEvent JSON text frame to every connected /ws client.
 // Actual socket writes happen in the tick pump (ws_pump).
+// Is this message about a chat the page does not know?
+fn about_hidden(st: State, json: str) -> bool {
+    let head = clip(json, 160)
+    let mark = "\"sessionId\":\""
+    let at = std.text.find(head, mark) ?? return false
+    let end = std.text.find_from(head, "\"", at + mark.len()) ?? return false
+    let id = parse_u64_or(head[at + mark.len()..end].clone(), 0)
+    if session_index(st, id) is .Some(idx) {
+        return st.sessions[idx].hidden
+    }
+    false
+}
+
 fn broadcast_ws(state: std.sync.Shared<std.sync.Mutex<State>>, json: str) {
+    if std.sync.Shared.with_mutex(state, { st => st.ws.len() == 0 || about_hidden(st, json) }) {
+        return
+    }
     let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(json), .None)
     let bytes: Vec<u8> = []
     for b in frame.view_of() {
@@ -2351,6 +2386,27 @@ fn cancel_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -
 
 // --- Permission / elicitation resolution ---
 
+fn session_has_pending(st: State, session_id: u64) -> bool {
+    for item in st.acp.pending {
+        if item.session_id == session_id {
+            return true
+        }
+    }
+    false
+}
+
+// Where a request is shown, with its title and description: a worker's in
+// the parent chat, saying who asks.
+fn perm_home(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, title: str, description: str) -> (u64, str, str) {
+    std.sync.Shared.with_mutex(state, { st =>
+        if worker_of_session(st, session_id) is .Some(worker) {
+            let where_at = if worker.worktree_path.is_empty() { "shared workspace: ${worker.child_cwd}" } else { "isolated worktree: ${worker.worktree_path}" }
+            return (worker.parent_session, "[${worker.name} · ${worker.model}] $title", "$description ($where_at)")
+        }
+        (session_id, title.clone(), description.clone())
+    })
+}
+
 // option_id .None answers ACP `cancelled` (timeout, cancel, reject with no
 // reject option). Returns false when the id is unknown/already resolved.
 fn resolve_permission(state: std.sync.Shared<std.sync.Mutex<State>>, perm_id: str, option_id: Option<str>) -> bool needs { std.sys.Process, std.sys.Clock } {
@@ -2381,7 +2437,7 @@ fn resolve_permission(state: std.sync.Shared<std.sync.Mutex<State>>, perm_id: st
             }
             if session_index(st, perm.session_id) is .Some(idx) {
                 if st.sessions[idx].status == "waiting_permission" {
-                    st.sessions[idx].status = if still { "waiting_permission" } else { "running" }
+                    st.sessions[idx].status = if still { "waiting_permission" } else if session_has_pending(st, st.sessions[idx].id) { "running" } else { "idle" }
                     st.sessions[idx].updated_at = now
                 }
             }
@@ -2401,7 +2457,7 @@ fn resolve_permission(state: std.sync.Shared<std.sync.Mutex<State>>, perm_id: st
         "{\"jsonrpc\":\"2.0\",\"id\":${perm.rpc_id},\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n"
     }
     if perm.agent != "claude" {
-        acp_write_to(state, perm.session_id, answer)
+        acp_write_to(state, perm.agent_session, answer)
     }
     broadcast_ws(state, "{\"type\":\"permission:resolved\",\"sessionId\":\"${perm.session_id}\",\"permissionId\":${json_str(perm.id)},\"optionId\":${json_str(option_id ?? "")}}")
     let patch = std.sync.Shared.with_mutex(state, { st =>
@@ -2441,7 +2497,7 @@ fn resolve_elicitation(state: std.sync.Shared<std.sync.Mutex<State>>, elic_id: s
             }
             if session_index(st, elic.session_id) is .Some(idx) {
                 if st.sessions[idx].status == "waiting_permission" {
-                    st.sessions[idx].status = if still { "waiting_permission" } else { "running" }
+                    st.sessions[idx].status = if still { "waiting_permission" } else if session_has_pending(st, st.sessions[idx].id) { "running" } else { "idle" }
                     st.sessions[idx].updated_at = now
                 }
             }
@@ -2713,7 +2769,7 @@ fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
                             }
                         }
                         if jobj(update, "rawInput") is .Some(raw) {
-                            st.sessions[idx].turns[t].tool_calls[c].parameters_json = raw.encode()
+                            st.sessions[idx].turns[t].tool_calls[c].parameters_json = cap_params(raw)
                             let path = jstr(raw, "TargetFile")
                             if path.is_empty() {
                                 path = jstr(raw, "path")
@@ -2725,12 +2781,16 @@ fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
                         if jobj(update, "content") is .Some(content) {
                             let text = acp_content_text(content)
                             if !text.is_empty() {
-                                st.sessions[idx].turns[t].tool_calls[c].output = text
+                                st.sessions[idx].turns[t].tool_calls[c].output = cap_output(text)
                             }
                             let diff = acp_content_diff(content)
                             if !diff.is_empty() {
-                                st.sessions[idx].turns[t].tool_calls[c].diff = diff
+                                st.sessions[idx].turns[t].tool_calls[c].diff = cap_diff(diff)
                             }
+                        }
+                        let review = auto_review(update.get_view("_meta") ?? std.json.Value.Null)
+                        if !review.is_empty() {
+                            st.sessions[idx].turns[t].tool_calls[c].review = review
                         }
                         out = .Some(st.sessions[idx].turns[t].tool_calls[c].clone())
                     }
@@ -2745,6 +2805,10 @@ fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
             broadcast_ws(state, "{\"type\":\"tool:update\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"toolCall\":${tool_json_mode(tool, true)}}")
             emit_event(state, session_id, "{\"type\":\"tool\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"tool_call\":$tool_str,\"toolCall\":$tool_str}")
         }
+        return
+    }
+    if kind == "subagent_update" {
+        agent_subagent(state, session_id, turn_id, update)
         return
     }
     if kind == "plan" {
@@ -2785,6 +2849,101 @@ fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
     }
 }
 
+// The choice that lets a tool run, preferring just this once.
+fn allow_option(options: Vec<(str, str, str)>) -> str {
+    for kind in ["allow_once", "allow_always"] {
+        for option in options {
+            if option.2 == kind {
+                return option.0.clone()
+            }
+        }
+    }
+    if options.len() > 0 { options[0].0.clone() } else { "" }
+}
+
+// Switching to turbo also answers what is waiting, but no questions.
+fn approve_waiting(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) needs { std.sys.Process, std.sys.Clock } {
+    let open = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<(str, str)> = []
+        for perm in st.acp.perms {
+            if perm.session_id == session_id && !perm.resolved && !perm.user_input {
+                out.push((perm.id.clone(), allow_option(perm.options)))
+            }
+        }
+        out
+    })
+    for item in open {
+        let _ = resolve_permission(state, item.0, .Some(item.1.clone()))
+    }
+}
+
+fn security_warning(meta: std.json.Value) -> str {
+    let raw = meta.get_view("agy.security.warning") ?? return ""
+    let text = raw.as_str() ?? v_str(raw, "message")
+    if text.trim().is_empty() {
+        text = v_str(raw, "title")
+    }
+    text = text.trim()
+    if text.len() > 512 { "${clip(text, 511)}…" } else { text }
+}
+
+fn review_decision(value: std.json.Value) -> str {
+    if value.as_bool() is .Some(yes) {
+        return if yes { "auto_approved" } else { "denied" }
+    }
+    match std.text.ascii_lower_str((value.as_str() ?? "").trim()) {
+        "auto_approved" | "auto-approved" | "auto_approve" | "approve" | "approved" | "allow" | "allowed" | "pass" => "auto_approved",
+        "deny" | "denied" | "reject" | "rejected" | "block" | "blocked" => "denied",
+        "escalate" | "escalated" | "ask" | "prompt" | "review" | "require_approval" | "needs_review" => "escalated",
+        _ => "unknown",
+    }
+}
+
+// What agy's reviewer decided about a tool, "" when it said nothing.
+pub fn auto_review(meta: std.json.Value) -> str {
+    let own = meta.get_view("antigravity") ?? std.json.Value.Null
+    let raw = own.get_view("autoReview") ?? meta.get_view("autoReview") ?? return ""
+    if raw.is_str() {
+        return "{\"decision\":\"${review_decision(raw)}\"}"
+    }
+    if !raw.is_object() {
+        return ""
+    }
+    let decision = "unknown"
+    for key in ["decision", "outcome", "verdict", "status", "approved"] {
+        if raw.get_view(key) is .Some(field) {
+            decision = review_decision(field)
+            break
+        }
+    }
+    let out = "{\"decision\":\"$decision\""
+    let reason = v_str(raw, "reason")
+    for key in ["explanation", "summary", "message"] {
+        if reason.is_empty() {
+            reason = v_str(raw, key)
+        }
+    }
+    put_str(mut out, "reason", clip(reason.trim(), 512))
+    for key in ["trigger", "mode"] {
+        put_str(mut out, key, v_str(raw, key).trim())
+    }
+    for key in ["model", "reviewerModel", "modelId"] {
+        if !v_str(raw, key).trim().is_empty() {
+            put_str(mut out, "model", v_str(raw, key).trim())
+            break
+        }
+    }
+    out.push("}")
+    out
+}
+
+test "review and warnings" {
+    assert auto_review(parsed("{\"antigravity\":{\"autoReview\":{\"verdict\":\"ask\",\"explanation\":\" risky \",\"modelId\":\"m\"}}}")) == "{\"decision\":\"escalated\",\"reason\":\"risky\",\"model\":\"m\"}"
+    assert auto_review(parsed("{\"autoReview\":\"approved\"}")).contains("auto_approved") && auto_review(parsed("{}")).is_empty()
+    assert security_warning(parsed("{\"agy.security.warning\":{\"title\":\"T\"}}")) == "T"
+    assert allow_option([("a", "", "reject_once"), ("b", "", "allow_always"), ("c", "", "allow_once")]) == "c"
+}
+
 fn handle_permission_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_id: str, params: std.json.Value) needs { std.sys.Process, std.sys.Clock } {
     let now = now_ms()
     let acp_session = jstr(params, "sessionId")
@@ -2802,6 +2961,7 @@ fn handle_permission_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_
     let turn_id = (pending ?? return).turn_id
     let tool_call = jobj(params, "toolCall") ?? std.json.Value.Null
     let options: Vec<(str, str, str)> = []
+    let warnings: Vec<(str, str)> = []
     if jobj(params, "options") is .Some(list) {
         let i: u64 = 0
         while i < list.len() {
@@ -2822,6 +2982,10 @@ fn handle_permission_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_
                 if label.is_empty() {
                     label = kind.clone()
                 }
+                let warning = security_warning(item.get_view("_meta") ?? std.json.Value.Null)
+                if !warning.is_empty() {
+                    warnings.push((option_id.clone(), warning))
+                }
                 options.push((option_id, label, kind))
             }
             i += 1
@@ -2831,6 +2995,17 @@ fn handle_permission_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_
         options.push(("allow_once", "Allow once", "allow_once"))
         options.push(("allow_always", "Always allow", "allow_always"))
         options.push(("reject_once", "Deny", "reject_once"))
+    }
+    // A question of the agent's, not a tool: only the user can answer it.
+    let user_input = jstr(tool_call, "toolCallId").starts_with("interaction_")
+    let mode = if find_session(state, session_id) is .Some(session) { session.mode } else { "" }
+    if mode == "turbo" && !user_input {
+        acp_write(state, "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${json_str(allow_option(options))}}}}\n")
+        return
+    }
+    let review = auto_review(params.get_view("_meta") ?? std.json.Value.Null)
+    if review.is_empty() {
+        review = auto_review(tool_call.get_view("_meta") ?? std.json.Value.Null)
     }
     let raw_input = jobj(tool_call, "rawInput") ?? std.json.Value.Null
     let command = jstr(raw_input, "CommandLine")
@@ -2852,22 +3027,28 @@ fn handle_permission_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_
     if jobj(tool_call, "content") is .Some(content) {
         diff_preview = acp_content_diff(content)
     }
+    let agent_session = session_id
+    let shown = perm_home(state, session_id, if jstr(tool_call, "title").is_empty() { "Permission required" } else { jstr(tool_call, "title") }, description)
+    session_id = shown.0
     let perm = std.sync.Shared.with_mutex(state, { mut st =>
         let made = PermReq {
             id: "perm-${st.next_perm}",
             session_id,
+            agent_session,
             turn_id: turn_id.clone(),
             rpc_id: rpc_id.clone(),
             tool_call_id: jstr(tool_call, "toolCallId"),
             tool_name: if jstr(tool_call, "kind").is_empty() { "tool" } else { jstr(tool_call, "kind") },
-            title: if jstr(tool_call, "title").is_empty() { "Permission required" } else { jstr(tool_call, "title") },
-            description: description.clone(),
+            title: shown.1.clone(),
+            description: shown.2.clone(),
             command: command.clone(),
             file_path: file_path.clone(),
-            diff_preview: diff_preview.clone(),
+            diff_preview: cap_diff(diff_preview),
             options: options.clone(),
+            warnings,
+            review,
+            user_input,
             created_at: now,
-            deadline_ms: now + 120000,
         }
         st.next_perm += 1
         st.acp.perms.push(made.clone())
@@ -3007,7 +3188,6 @@ fn handle_elicitation_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc
             url: jstr(params, "url"),
             fields_json: elicitation_fields_json(params),
             created_at: now,
-            deadline_ms: now + 120000,
         }
         st.next_elic += 1
         st.acp.elics.push(made.clone())
@@ -3127,8 +3307,10 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
                         }
                     }
                 }
+                let can_fork = false
                 let reopen = if load || jbool(caps, "load_session") { "session/load" } else { "" }
                 if jobj(caps.clone(), "sessionCapabilities") is .Some(session_caps) {
+                    can_fork = acp_has_cap(session_caps, "fork")
                     if acp_has_cap(session_caps, "resume") {
                         reopen = "session/resume"
                     } else if acp_has_cap(session_caps, "load") {
@@ -3137,6 +3319,7 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
                 }
                 std.sync.Shared.with_mutex(state, { mut st =>
                     st.acp.hosts[st.acp.cur].prompt_append = append
+                    st.acp.hosts[st.acp.cur].can_fork = can_fork
                     st.acp.hosts[st.acp.cur].reopen = reopen.clone()
                     st.acp.hosts[st.acp.cur].mcp_http = mcp_http
                     st.acp.hosts[st.acp.cur].mcp_stdio = mcp_stdio
@@ -3194,6 +3377,9 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
             }
             broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
         }
+        return
+    }
+    if agent_fork_answer(state, rpc_id, msg.is_error, jobj(value, "result") ?? std.json.Value.Null) {
         return
     }
     // A reopened conversation keeps its id; one agy no longer has falls
@@ -3832,6 +4018,7 @@ fn handle_cancel(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64)
     if !cancel_turn(state, session_id) {
         return reply_error(404, "Session not found")
     }
+    swarm_parent_canceled(state, session_id)
     reply(200, "{\"ok\":true,\"session_id\":$session_id,\"sessionId\":\"$session_id\"}")
 }
 
@@ -4362,17 +4549,7 @@ fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.R
         230 => handle_telemetry_put2(state, req),
         231 => reply(200, subagents_status(state)),
         232 => handle_subagents_put(state, req),
-        233 => handle_subagents_list(state, req),
-        234 => handle_subagent_detail(state, req),
-        235 => handle_subagent_kill(state, req),
-        236 => handle_swarm_snapshot(state, req),
-        237 => handle_swarm_detail(state, req),
-        238 => handle_swarm_board(state, req),
-        239 => handle_swarm_spawn(state, req),
-        240 => handle_swarm_message(state, req),
-        241 => handle_swarm_kill(state, req),
-        242 => handle_swarm_respawn(state, req),
-        243 => handle_swarm_kill_all(state, req),
+        233 | 234 | 235 | 236 | 237 | 238 | 239 | 240 | 241 | 242 | 243 => handle_swarm(state, req, rid),
         244 => http.Outcome.Reply(css_secret_answer(state, req)),
         245 => http.Outcome.Reply(css_secret_forget_saved(state, req)),
         246 => http.Outcome.Reply(css_ssh_list(state)),
@@ -4709,7 +4886,7 @@ pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.
         terminal_pump(state)
         resources_tick(state)
         telemetry_tick(state)
-        board_ingest_tick(state)
+        swarm_tick(state)
         http.TickAction.Continue
     }
 }

@@ -30,6 +30,13 @@ pub struct McpWaitRec {
     names: Vec<str> = []
     mode: str = "all"
     deadline_ms: u64 = 0
+    // Workers: the time asked for, members put before the results, a flat
+    // answer about one worker, and whether its running turn was steered.
+    asked_ms: u64 = 0
+    extra: str = ""
+    single: bool = false
+    steered: bool = false
+    canceled: bool = false
 }
 
 fn mcp_token(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -59,12 +66,12 @@ fn mcp_is_worker(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64)
     } })
 }
 
-fn mcp_server_names(worker: bool) -> Vec<str> {
+fn mcp_server_names(worker: bool, swarm: bool) -> Vec<str> {
     if worker {
         // Recursion guard: workers never get secrets/subagents tools.
         return ["graviton-search", "graviton-ssh"]
     }
-    ["graviton-search", "graviton-ssh", "graviton-secrets", "graviton-subagents"]
+    if swarm { ["graviton-search", "graviton-ssh", "graviton-secrets", "graviton-subagents"] } else { ["graviton-search", "graviton-ssh", "graviton-secrets"] }
 }
 
 fn mcp_url(cfg: Config, server: str, session_id: u64) -> str {
@@ -80,9 +87,10 @@ fn mcp_specs_json(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64
     }
     let token = mcp_token(state)
     let worker = mcp_is_worker(state, session_id)
+    let swarm = subagents_available(state)
     let out = "["
     let first = true
-    for server in mcp_server_names(worker) {
+    for server in mcp_server_names(worker, swarm) {
         if !first {
             out.push(",")
         }
@@ -105,9 +113,10 @@ fn mcp_claude_config_json(state: std.sync.Shared<std.sync.Mutex<State>>, session
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let token = mcp_token(state)
     let worker = mcp_is_worker(state, session_id)
+    let swarm = subagents_available(state)
     let out = "{\"mcpServers\":{"
     let first = true
-    for server in mcp_server_names(worker) {
+    for server in mcp_server_names(worker, swarm) {
         if server == "graviton-search" {
             continue
         }
@@ -446,32 +455,6 @@ fn mcp_wait_outcome(state: std.sync.Shared<std.sync.Mutex<State>>, wait: McpWait
     http.Outcome.Pull { head: pull_head("application/json"), flight: http.FlightId.new(flight_id) }
 }
 
-fn mcp_workers_json(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, names: Vec<str>) -> (str, Vec<str>) needs { std.sys.Fs } {
-    load_swarm(state)
-    let workers = std.sync.Shared.with_mutex(state, { st => st.swarm_workers.clone() })
-    let out = "["
-    let first = true
-    let still: Vec<str> = []
-    for worker in workers {
-        if worker.parent_session != parent {
-            continue
-        }
-        if names.len() > 0 && !str_list_contains(names, worker.name) && !str_list_contains(names, worker.id) {
-            continue
-        }
-        if !first {
-            out.push(",")
-        }
-        first = false
-        out.push(swarm_worker_json(state, worker))
-        if worker_live_status(state, worker) == "running" {
-            still.push(worker.name.clone())
-        }
-    }
-    out.push("]")
-    (out, still)
-}
-
 fn mcp_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let wait = std.sync.Shared.with_mutex(state, { st => {
         let found: Option<McpWaitRec> = .None
@@ -521,18 +504,8 @@ fn mcp_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, mut o
             done = true
         }
     } else {
-        // workers wait
-        let snapshot = mcp_workers_json(state, record.parent, record.names)
-        let total = snapshot.1.len()
-        let finished_any = false
-        if record.names.len() > 0 {
-            finished_any = total < record.names.len()
-        }
-        let complete = if record.mode == "any" { finished_any || total == 0 } else { total == 0 }
-        if complete || now >= record.deadline_ms {
-            text = "{\"workers\":${snapshot.0},\"stillRunning\":${std.json.encode(snapshot.1)},\"timedOut\":${!complete}}"
-            done = true
-        }
+        text = worker_wait_answer(state, record)
+        done = !text.is_empty()
     }
     if !done {
         return http.PullStep.Wait
@@ -549,135 +522,6 @@ fn mcp_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, mut o
     } })
     remove_flight(state, flight_id)
     http.PullStep.Done
-}
-
-fn mcp_wait_deadline(args: std.json.Value, default_ms: u64) -> u64 needs { std.sys.Clock } {
-    let timeout = arg_u64(args, "timeoutMs")
-    if timeout == 0 {
-        timeout = default_ms
-    }
-    if timeout > 110000 {
-        timeout = 110000
-    }
-    if timeout < 1000 {
-        timeout = 1000
-    }
-    now_ms() + timeout
-}
-
-// --- subagent tools ---
-
-fn mcp_subagent_tool(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, name: str, args: std.json.Value, rpc_id_json: str) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    load_swarm(state)
-    if name == "subagent_spawn" {
-        let spawned: Vec<str> = []
-        let errors: Vec<str> = []
-        if jobj(args, "workers") is .Some(list) {
-            let i: u64 = 0
-            while i < list.len() {
-                if list.at_view(i) is .Some(entry) {
-                    let spec = entry.to_owned()
-                    let base_name = arg_str(spec, "name")
-                    let brief = arg_str(spec, "brief")
-                    let tasks = arg_str_list(spec, "tasks")
-                    if tasks.len() == 0 {
-                        let result = spawn_worker(state, parent, base_name, brief, arg_str(spec, "preset"), arg_str(spec, "role"), "", arg_str(spec, "workspace"))
-                        if result.0 == 200 {
-                            spawned.push(base_name.clone())
-                        } else {
-                            errors.push("$base_name: ${result.1}")
-                        }
-                    } else {
-                        let t: u64 = 0
-                        while t < tasks.len() {
-                            let shard_name = "$base_name-${t + 1}"
-                            let result = spawn_worker(state, parent, shard_name, "$brief\n\nSlice: ${tasks[t]}", arg_str(spec, "preset"), arg_str(spec, "role"), "", arg_str(spec, "workspace"))
-                            if result.0 == 200 {
-                                spawned.push(shard_name.clone())
-                            } else {
-                                errors.push("$shard_name: ${result.1}")
-                            }
-                            t += 1
-                        }
-                    }
-                }
-                i += 1
-            }
-        }
-        if spawned.len() == 0 {
-            return reply(200, mcp_text_result(rpc_id_json, "no workers spawned: ${std.json.encode(errors)}", true))
-        }
-        if arg_bool(args, "wait") {
-            return mcp_wait_outcome(state, McpWaitRec { rpc_id_json: rpc_id_json.clone(), kind: "workers", parent, names: spawned, mode: "all", deadline_ms: mcp_wait_deadline(args, 110000) })
-        }
-        let snapshot = mcp_workers_json(state, parent, spawned)
-        return reply(200, mcp_text_result(rpc_id_json, "{\"spawned\":${std.json.encode(spawned)},\"errors\":${std.json.encode(errors)},\"workers\":${snapshot.0}}", errors.len() > 0))
-    }
-    if name == "subagent_wait" {
-        let mode = arg_str(args, "mode")
-        return mcp_wait_outcome(state, McpWaitRec { rpc_id_json: rpc_id_json.clone(), kind: "workers", parent, names: arg_str_list(args, "names"), mode: if mode == "any" { "any" } else { "all" }, deadline_ms: mcp_wait_deadline(args, 110000) })
-    }
-    if name == "subagent_inspect" {
-        let worker = find_worker(state, parent, arg_str(args, "name")) ?? return reply(200, mcp_text_result(rpc_id_json, "worker not found: ${arg_str(args, "name")}", true))
-        return reply(200, mcp_text_result(rpc_id_json, "{\"worker\":${swarm_worker_json(state, worker)},\"turns\":${worker_turns_json(state, worker)},\"diff\":${worker_diff_json(state, worker)}}", false))
-    }
-    if name == "subagent_message" {
-        let worker = find_worker(state, parent, arg_str(args, "name")) ?? return reply(200, mcp_text_result(rpc_id_json, "worker not found: ${arg_str(args, "name")}", true))
-        let message = arg_str(args, "message").trim()
-        if message.is_empty() {
-            return reply(200, mcp_text_result(rpc_id_json, "message is required", true))
-        }
-        if arg_bool(args, "interrupt") && worker_live_status(state, worker) == "running" {
-            cancel_turn(state, worker.child_session)
-        }
-        let updated = message_worker(state, worker, message)
-        let wait = true
-        if jobj(args, "wait") is .Some(field) {
-            wait = field.as_bool() ?? true
-        }
-        if wait {
-            return mcp_wait_outcome(state, McpWaitRec { rpc_id_json: rpc_id_json.clone(), kind: "workers", parent, names: [updated.name.clone()], mode: "all", deadline_ms: mcp_wait_deadline(args, 110000) })
-        }
-        return reply(200, mcp_text_result(rpc_id_json, swarm_action_result(state, parent, .Some(updated), "prompted", ""), false))
-    }
-    if name == "subagent_board" {
-        let action = arg_str(args, "action")
-        if action == "post" {
-            let message = arg_str(args, "message").trim()
-            if message.is_empty() {
-                return reply(200, mcp_text_result(rpc_id_json, "message is required for post", true))
-            }
-            post_board(state, parent, "coordinator", message, "post")
-            broadcast_swarm(state, parent)
-        } else if action == "title" {
-            let title = arg_str(args, "title").trim()
-            if !title.is_empty() {
-                post_board(state, parent, "coordinator", "Swarm title: $title", "title")
-                broadcast_swarm(state, parent)
-            }
-        } else if action != "status" && action != "read" {
-            return reply(200, mcp_text_result(rpc_id_json, "action must be status, read, post, or title", true))
-        }
-        return reply(200, mcp_text_result(rpc_id_json, "{\"snapshot\":${swarm_snapshot(state, parent)},\"entries\":${board_entries_json(state, parent)}}", false))
-    }
-    if name == "subagent_kill" {
-        let target = arg_str(args, "name")
-        if target == "all" {
-            let workers = std.sync.Shared.with_mutex(state, { st => st.swarm_workers.clone() })
-            let killed: Vec<str> = []
-            for worker in workers {
-                if worker.parent_session == parent && worker_live_status(state, worker) == "running" {
-                    kill_worker_cleanup(state, worker, arg_bool(args, "removeWorktree"), arg_bool(args, "deleteBranch"))
-                    killed.push(worker.name.clone())
-                }
-            }
-            return reply(200, mcp_text_result(rpc_id_json, "{\"killed\":${std.json.encode(killed)}}", false))
-        }
-        let worker = find_worker(state, parent, target) ?? return reply(200, mcp_text_result(rpc_id_json, "worker not found: $target", true))
-        let result = kill_worker_cleanup(state, worker, arg_bool(args, "removeWorktree"), arg_bool(args, "deleteBranch"))
-        return reply(200, mcp_text_result(rpc_id_json, swarm_action_result(state, parent, .Some(result.0), "direct", result.1), false))
-    }
-    reply(200, mcp_text_result(rpc_id_json, "Unknown tool: $name", true))
 }
 
 // --- endpoint ---
@@ -783,8 +627,8 @@ test "mcp tool catalog" {
         let doc = std.json.Value.parse(mcp_tools_json(server)) ?? fail std.NotFound {}
         assert doc.len() == mcp_tool_names(server).len()
     }
-    assert mcp_server_names(true).len() == 2
-    assert mcp_server_names(false).len() == 4
+    assert mcp_server_names(true, true).len() == 2
+    assert mcp_server_names(false, true).len() == 4 && mcp_server_names(false, false).len() == 3
 }
 
 test "mcp rpc id and result shapes" {

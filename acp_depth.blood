@@ -1104,6 +1104,72 @@ fn handle_session_image(state: std.sync.Shared<std.sync.Mutex<State>>, req: http
     http.Outcome.Reply(response)
 }
 
+// Add a message to the running turn. False = it cannot take one.
+fn steer_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session: Session, payload: PromptPayload, now: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if claude_steer_message(state, session, payload, now) {
+        return true
+    }
+    let session_id = session.id
+    // True mid-turn steer: concurrent session/prompt on the same ACP
+    // session (original acp-driver semantics). If the agent rejects
+    // it, handle_steer_rpc_response queues the message to run next.
+    let active = std.sync.Shared.with_mutex(state, { st => active_pending_for(st, session_id) })
+    let acp_session = std.sync.Shared.with_mutex(state, { st => session_map_get(st.acp.session_map, session_id) ?? "" })
+    if active is .Some(pending) && !acp_session.is_empty() {
+        let cwd = if session.cwd.is_empty() {
+            std.sync.Shared.with_mutex(state, { st => st.cfg.dir.clone() })
+        } else {
+            session.cwd.clone()
+        }
+        let blocks = prompt_blocks_json(cwd, payload)
+        let steer = std.sync.Shared.with_mutex(state, { mut st =>
+            let record = SteerRec {
+                id: "steer-${st.next_turn}",
+                content: payload.prompt.clone(),
+                attachments: payload.attachments.clone(),
+                images: payload.images.clone(),
+                quotes: payload.quotes.clone(),
+                created_at: now,
+                status: "pending_permission",
+            }
+            st.next_turn += 1
+            if session_index(st, session_id) is .Some(idx) {
+                let t: u64 = 0
+                while t < st.sessions[idx].turns.len() {
+                    if st.sessions[idx].turns[t].id == pending.turn_id {
+                        st.sessions[idx].turns[t].steered.push(record.clone())
+                    }
+                    t += 1
+                }
+                st.sessions[idx].updated_at = now
+            }
+            record
+        })
+        let rpc = next_rpc_id(state)
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.acp.steer_rpcs.push(SteerRpc {
+                rpc_id: rpc,
+                session_id,
+                turn_id: pending.turn_id.clone(),
+                steer_id: steer.id.clone(),
+                prompt: payload.prompt.clone(),
+                blocks_json: blocks.clone(),
+                attachments: payload.attachments.clone(),
+                images: payload.images.clone(),
+                quotes: payload.quotes.clone(),
+            })
+        })
+        save_sessions(state)
+        let list: Vec<SteerRec> = [steer]
+        let one = steered_json(session_id, list, true)
+        let inner = one[1..one.len() - 1].clone()
+        broadcast_ws(state, "{\"type\":\"turn:steered\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(pending.turn_id)},\"steeredMessage\":$inner,\"updatedAt\":$now}")
+        acp_write_to(state, session_id, acp_request(rpc, "session/prompt", "{\"sessionId\":${json_str(acp_session)},\"prompt\":$blocks}"))
+        return true
+    }
+    false
+}
+
 // --- Prompt / queue / steer entry point ---
 
 fn handle_prompt_mode(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, mode: str) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -1123,65 +1189,7 @@ fn handle_prompt_mode(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.R
     }
     let busy = session_busy(state, session_id)
     if mode == "steer" && busy && session.status == "running" {
-        if claude_steer_message(state, session, payload, now) {
-            let body = session_snapshot_json_mode(state, session_id, compact_requested(req)) ?? "{}"
-            return reply(200, body)
-        }
-        // True mid-turn steer: concurrent session/prompt on the same ACP
-        // session (original acp-driver semantics). If the agent rejects
-        // it, handle_steer_rpc_response queues the message to run next.
-        let active = std.sync.Shared.with_mutex(state, { st => active_pending_for(st, session_id) })
-        let acp_session = std.sync.Shared.with_mutex(state, { st => session_map_get(st.acp.session_map, session_id) ?? "" })
-        if active is .Some(pending) && !acp_session.is_empty() {
-            let cwd = if session.cwd.is_empty() {
-                std.sync.Shared.with_mutex(state, { st => st.cfg.dir.clone() })
-            } else {
-                session.cwd.clone()
-            }
-            let blocks = prompt_blocks_json(cwd, payload)
-            let steer = std.sync.Shared.with_mutex(state, { mut st =>
-                let record = SteerRec {
-                    id: "steer-${st.next_turn}",
-                    content: payload.prompt.clone(),
-                    attachments: payload.attachments.clone(),
-                    images: payload.images.clone(),
-                    quotes: payload.quotes.clone(),
-                    created_at: now,
-                    status: "pending_permission",
-                }
-                st.next_turn += 1
-                if session_index(st, session_id) is .Some(idx) {
-                    let t: u64 = 0
-                    while t < st.sessions[idx].turns.len() {
-                        if st.sessions[idx].turns[t].id == pending.turn_id {
-                            st.sessions[idx].turns[t].steered.push(record.clone())
-                        }
-                        t += 1
-                    }
-                    st.sessions[idx].updated_at = now
-                }
-                record
-            })
-            let rpc = next_rpc_id(state)
-            std.sync.Shared.with_mutex(state, { mut st =>
-                st.acp.steer_rpcs.push(SteerRpc {
-                    rpc_id: rpc,
-                    session_id,
-                    turn_id: pending.turn_id.clone(),
-                    steer_id: steer.id.clone(),
-                    prompt: payload.prompt.clone(),
-                    blocks_json: blocks.clone(),
-                    attachments: payload.attachments.clone(),
-                    images: payload.images.clone(),
-                    quotes: payload.quotes.clone(),
-                })
-            })
-            save_sessions(state)
-            let list: Vec<SteerRec> = [steer]
-            let one = steered_json(session_id, list, true)
-            let inner = one[1..one.len() - 1].clone()
-            broadcast_ws(state, "{\"type\":\"turn:steered\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(pending.turn_id)},\"steeredMessage\":$inner,\"updatedAt\":$now}")
-            acp_write_to(state, session_id, acp_request(rpc, "session/prompt", "{\"sessionId\":${json_str(acp_session)},\"prompt\":$blocks}"))
+        if steer_turn(state, session, payload, now) {
             let body = session_snapshot_json_mode(state, session_id, compact_requested(req)) ?? "{}"
             return reply(200, body)
         }

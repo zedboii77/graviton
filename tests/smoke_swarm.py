@@ -121,29 +121,31 @@ def main():
         # subagent settings PUT persisted shape
         s, cfg, _, _ = req("PUT", "/api/runtime/subagents",
                            {"enabled": True, "defaultModel": "mock-model",
-                            "maxConcurrent": 99, "presets": [
+                            "maxConcurrent": 8, "defaultWorkspace": "inherit", "presets": [
                                 {"id": "coder", "label": "Coder", "model": "mock-model"}]})
-        check("subagents PUT clamps+runtime", s == 200 and cfg["config"]["enabled"] is True
+        bad = req("PUT", "/api/runtime/subagents", {"enabled": True, "defaultModel": "mock-model", "maxConcurrent": 99})
+        check("subagents PUT refuses bad limits", bad[0] == 400 and "between 1 and 8" in bad[1]["error"], str(bad[1]))
+        check("subagents PUT+runtime", s == 200 and cfg["config"]["enabled"] is True
               and cfg["config"]["maxConcurrent"] == 8 and "runtime" in cfg, str(cfg)[:300])
         s, cfg, _, _ = req("GET", "/api/runtime/subagents")
         check("subagents GET persisted", cfg["config"]["defaultModel"] == "mock-model")
 
         # spawn two workers (multi-session ACP on one mock child)
         s, r1, _, _ = req("POST", f"/api/sessions/{pid}/swarm/workers",
-                          {"source": "swarm", "name": "coder-1", "brief": "do the thing",
+                          {"source": "cswarm", "name": "coder-1", "brief": "do the thing",
                            "preset": "coder", "role": "coder"})
         w1 = (r1.get("worker") or {}).get("id")
-        check("spawn worker1", s == 200 and r1.get("ok") and w1, str(r1)[:300])
+        check("spawn worker1", s == 201 and r1.get("ok") and w1, str(r1)[:300])
         s, r2, _, _ = req("POST", f"/api/sessions/{pid}/swarm/workers",
-                          {"source": "swarm", "name": "long-1", "brief": "slow please"})
+                          {"source": "cswarm", "name": "long-1", "brief": "slow please"})
         w2 = (r2.get("worker") or {}).get("id")
-        check("spawn worker2", s == 200 and w2 and w2 != w1, str(r2)[:300])
+        check("spawn worker2", s == 201 and w2 and w2 != w1, str(r2)[:300])
 
-        done = wait_worker(pid, w1, "done")
+        done = wait_worker(pid, w1, "waiting")
         check("worker1 done w/ summary", done and "from mock" in (done.get("summary") or ""),
               str(done)[:300])
         s, snap, _, _ = req("GET", f"/api/sessions/{pid}/swarm")
-        check("snapshot shape", snap["totalWorkers"] == 2 and snap["sources"] == ["swarm"]
+        check("snapshot shape", snap["totalWorkers"] == 2 and snap["sources"] == ["cswarm"]
               and snap["cswarmAvailable"] is True and len(snap["messages"]) >= 2
               and snap["totalTokens"] > 0, str(snap)[:300])
         s, subs, _, _ = req("GET", f"/api/sessions/{pid}/subagents")
@@ -158,26 +160,26 @@ def main():
 
         # board post + message worker (new turn)
         s, r, _, _ = req("POST", f"/api/sessions/{pid}/swarm/board",
-                         {"source": "swarm", "message": "status?", "targetWorker": w1})
+                         {"source": "cswarm", "message": "status?", "targetWorker": w1})
         check("board post", s == 200 and r["ok"], str(r)[:200])
-        done = wait_worker(pid, w1, "done")
-        check("board target messaged", done and done["turnCount"] >= 2, str(done))
+        check("board post addressed", r["snapshot"]["messages"][-1]["text"] == f"@{w1} status?" and w1 in r["snapshot"]["messages"][-1]["mentions"], str(r["snapshot"]["messages"][-1]))
         s, r, _, _ = req("POST", f"/api/sessions/{pid}/swarm/workers/{w1}/message",
-                         {"source": "swarm", "message": "again"})
+                         {"source": "cswarm", "message": "again"})
         check("worker message", s == 200 and r["ok"])
-        wait_worker(pid, w1, "done")
+        wait_worker(pid, w1, "waiting")
 
         # kill slow worker, respawn it, kill-all
         s, r, _, _ = req("POST", f"/api/sessions/{pid}/swarm/workers/{w2}/kill",
-                         {"source": "swarm"})
+                         {"source": "cswarm"})
         check("kill slow worker", s == 200 and r["worker"]["status"] == "killed", str(r)[:300])
         s, r, _, _ = req("POST", f"/api/sessions/{pid}/swarm/workers/{w2}/respawn",
                          {"brief": "quick now"})
         check("respawn worker", s == 200 and r["worker"]["status"] == "running", str(r)[:300])
-        done = wait_worker(pid, w2, "done")
-        check("respawned done", done is not None and done["status"] == "done", str(done))
+        w2 = r["worker"]["id"]
+        done = wait_worker(pid, w2, "waiting")
+        check("respawned done", done is not None and done["status"] == "waiting", str(done))
         s, r, _, _ = req("POST", f"/api/sessions/{pid}/subagents/{w1}/kill", {})
-        check("subagent kill", s == 200 and r["worker"]["status"] == "canceled", str(r)[:200])
+        check("subagent kill", s == 200 and r["worker"]["status"] == "done", str(r)[:200])
         s, r, _, _ = req("POST", f"/api/sessions/{pid}/swarm/kill-all", {})
         check("kill-all", s == 200 and r["ok"])
         s, r, _, _ = req("GET", f"/api/sessions/{pid}/swarm/workers/nope")
@@ -186,7 +188,7 @@ def main():
         # persisted swarm state file
         swarm_file = os.path.join(tmp, "data", "swarm.json")
         check("swarm.json persisted", os.path.exists(swarm_file)
-              and len(json.load(open(swarm_file))["workers"]) == 2)
+              and len(json.load(open(swarm_file))["workers"]) == 3)
 
         # updates: check against stub, settings persisted, apply 501
         s, upd, _, _ = req("POST", "/api/runtime/updates/check", {})
@@ -264,7 +266,7 @@ def main():
             pass
         check("ws system:resources", b"system:resources" in buf)
         req("POST", f"/api/sessions/{pid}/swarm/board",
-            {"source": "swarm", "message": "ping board"})
+            {"source": "cswarm", "message": "ping board"})
         buf = b""
         try:
             while b"swarm:updated" not in buf or b"subagent:board" not in buf:

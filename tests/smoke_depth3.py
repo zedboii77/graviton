@@ -105,17 +105,19 @@ def main():
         # --- worktree isolation ---
         s, parent = req(3469, "POST", "/api/sessions", {"title": "coord", "cwd": ws})
         pid = parent["id"]
+        s, conf = req(3469, "PUT", "/api/runtime/subagents", {"enabled": True, "defaultModel": "mock-model"})
+        check("subagents on", s == 200 and conf["config"]["defaultWorkspace"] == "worktree", str(conf)[:300])
         s, spawned = req(3469, "POST", f"/api/sessions/{pid}/swarm/workers",
                          {"name": "alpha", "brief": "inspect hello",
                           "workspace": "worktree"})
         worker = spawned.get("worker", {})
-        check("worktree spawn", s == 200 and worker.get("hasWorktree") is True,
+        check("worktree spawn", s == 201 and worker.get("hasWorktree") is True,
               str(spawned)[:300])
         wt = worker.get("worktreePath", "")
         check("worktree under data-dir", os.path.realpath(wt).startswith(os.path.realpath(os.path.join(data, "worktrees"))),
               wt)
         check("worktree branch naming",
-              worker.get("branch", "").startswith("graviton/swarm/"), str(worker))
+              worker.get("worktreeBranch", "").startswith("graviton/sub-alpha-"), str(worker))
         check("worktree dir exists", os.path.isdir(wt) and
               os.path.exists(os.path.join(wt, "hello.txt")))
         wid = worker["id"]
@@ -125,41 +127,15 @@ def main():
         with open(os.path.join(wt, "new.txt"), "w") as f:
             f.write("new\n")
         s, detail = req(3469, "GET", f"/api/sessions/{pid}/swarm/workers/{wid}")
-        diff = detail.get("diff", {})
+        diff = detail.get("gitSummary", {})
         check("worker diff summary",
               "hello.txt" in diff.get("changedFiles", []) and
               "new.txt" in diff.get("changedFiles", []) and
-              "hello.txt" in diff.get("diffStat", ""), str(diff)[:300])
+              "hello.txt" in diff.get("diffStat", "") and "+worker change" in diff.get("diff", ""), str(diff)[:300])
         check("parent workspace untouched",
               open(os.path.join(ws, "hello.txt")).read() == "hello\n")
-        # board.jsonl ingestion
-        board_dir = os.path.join(data, "swarm-board", str(pid))
-        os.makedirs(board_dir)
-        with open(os.path.join(board_dir, "board.jsonl"), "w") as f:
-            f.write(json.dumps({"author": "native-alpha",
-                                "message": "board hello one", "kind": "post"}) + "\n")
-            f.write("not json\n")
-        snap = None
-        for _ in range(50):
-            _, snap = req(3469, "GET", f"/api/sessions/{pid}/swarm")
-            if any("board hello one" in m.get("text", "")
-                   for m in snap.get("messages", [])):
-                break
-            time.sleep(0.2)
-        check("board.jsonl ingested",
-              any(m.get("author") == "native-alpha" for m in snap["messages"]),
-              str(snap.get("messages"))[:300])
-        with open(os.path.join(board_dir, "board.jsonl"), "a") as f:
-            f.write(json.dumps({"from": "native-beta", "text": "board two"}) + "\n")
-        for _ in range(50):
-            _, snap = req(3469, "GET", f"/api/sessions/{pid}/swarm")
-            if any("board two" in m.get("text", "") for m in snap.get("messages", [])):
-                break
-            time.sleep(0.2)
-        check("board.jsonl append ingested",
-              any("board two" in m.get("text", "") for m in snap["messages"]))
         # kill with cleanup
-        branch = worker["branch"]
+        branch = worker["worktreeBranch"]
         s, killed = req(3469, "POST", f"/api/sessions/{pid}/swarm/workers/{wid}/kill",
                         {"removeWorktree": True, "deleteBranch": True})
         check("kill removes worktree", s == 200 and not os.path.exists(wt),
@@ -326,7 +302,7 @@ def main():
                 if specs:  # the first one is the empty discovery probe
                     break
         check("stdio shim specs for pre-1.6 agy",
-              len(specs) == 4 and all(
+              len(specs) == 3 and all(
                   sp.get("args", [None])[0] == "mcp-shim" and
                   os.path.basename(sp.get("command", "")) == os.path.basename(SERVER) and
                   any(e["name"] == "GRAVITON_MCP_TOKEN" for e in sp.get("env", []))

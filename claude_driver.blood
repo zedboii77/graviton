@@ -841,6 +841,9 @@ fn put_turn_tool(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
 }
 
 pub fn subagent_json(sub: SubRec) -> str {
+    if !sub.managed.is_empty() {
+        return sub.managed.clone()
+    }
     let out = "{\"id\":${json_str(sub.id)},\"typeName\":${json_str(sub.type_name)},\"role\":${json_str(sub.role)},\"status\":${json_str(sub.status)},\"startedAt\":${sub.started_at}"
     put_str(mut out, "model", sub.model)
     put_str(mut out, "conversationId", sub.conversation)
@@ -1497,8 +1500,14 @@ fn claude_on_result(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: Cla
 
 // --- Claude asks ---
 
-fn claude_perm(state: std.sync.Shared<std.sync.Mutex<State>>, perm: PermReq) {
-    let session_id = perm.session_id
+fn claude_perm(state: std.sync.Shared<std.sync.Mutex<State>>, given: PermReq) {
+    let perm = given.clone()
+    perm.agent_session = given.session_id
+    let shown = perm_home(state, given.session_id, given.title, given.description)
+    let session_id = shown.0
+    perm.session_id = session_id
+    perm.title = shown.1
+    perm.description = shown.2
     let now = perm.created_at
     let made = std.sync.Shared.with_mutex(state, { mut st =>
         let made = perm.clone()
@@ -1624,7 +1633,7 @@ fn claude_on_request(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: Cl
 
 // The user decided; "" = the turn was stopped.
 fn claude_answer_permission(state: std.sync.Shared<std.sync.Mutex<State>>, perm: PermReq, option: str) needs { std.sys.Process } {
-    let slot = claude_slot(state, perm.session_id) ?? return
+    let slot = claude_slot(state, perm.agent_session) ?? return
     let ask = parsed(perm.ask)
     let tool_use = v_str(ask, "tool_use_id")
     let input = (ask.get_view("input") ?? std.json.Value.Null).encode()
@@ -1649,9 +1658,9 @@ fn claude_answer_permission(state: std.sync.Shared<std.sync.Mutex<State>>, perm:
         extra = ",\"updatedPermissions\":[{\"type\":\"setMode\",\"mode\":\"${claude_mode_arg(mode, slot.root, true)}\",\"destination\":\"session\"}]"
     } else {
         extra = if kind == "allow_always" { ",\"updatedPermissions\":${session_rules(perm.tool_name, ask.get_view("permission_suggestions") ?? std.json.Value.Null)},\"decisionClassification\":\"user_permanent\"" } else { ",\"decisionClassification\":\"user_temporary\"" }
-        if turn_tool(state, perm.session_id, perm.turn_id, tool_use) is .Some(tool) {
+        if turn_tool(state, perm.agent_session, perm.turn_id, tool_use) is .Some(tool) {
             tool.status = "running"
-            put_turn_tool(state, perm.session_id, perm.turn_id, tool)
+            put_turn_tool(state, perm.agent_session, perm.turn_id, tool)
         }
     }
     claude_reply(state, slot, perm.rpc_id, "{\"behavior\":\"allow\",\"updatedInput\":$input$extra,\"toolUseID\":${json_str(tool_use)}}")
@@ -1684,7 +1693,7 @@ fn claude_withdraw(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u6
         let perm = ""
         let elic = ""
         for item in st.acp.perms {
-            if item.session_id == session_id && item.rpc_id == request_id && !item.resolved {
+            if item.agent_session == session_id && item.rpc_id == request_id && !item.resolved {
                 perm = item.id.clone()
             }
         }

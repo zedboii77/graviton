@@ -1,0 +1,2168 @@
+namespace graviton_blood
+
+// Graviton's own swarm (`/cswarm`): workers a chat starts through the
+// graviton-subagents tools or the Swarm panel. A worker is a hidden chat
+// with its own agent conversation; its approvals show up in the parent.
+
+@derive(Eq, Show)
+pub struct SubPreset {
+    id: str
+    label: str
+    model: str
+    // google | openai-compatible | "" = look it up
+    provider: str = ""
+    effort: str = ""
+    workspace: str = ""
+    prompt: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SubConfig {
+    enabled: bool = false
+    model: str = ""
+    provider: str = ""
+    effort: str = ""
+    workspace: str = "worktree"
+    presets: Vec<SubPreset> = []
+    max: u64 = 4
+    timeout_ms: u64 = 300000
+    cleanup: bool = true
+}
+
+@derive(Eq, Show)
+pub struct SubModel {
+    id: str
+    label: str
+    provider: str
+    efforts: Vec<str> = []
+    effort: str = "medium"
+}
+
+// The models a worker can use, and why a side has none.
+@derive(Eq, Show)
+pub struct SubModels {
+    google: Vec<SubModel> = []
+    google_issue: str = ""
+    custom: Vec<SubModel> = []
+    custom_issue: str = ""
+    custom_name: str = ""
+    custom_model: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SubPlan {
+    preset: str = "default"
+    role: str = "Worker"
+    model: str = ""
+    provider: str = ""
+    provider_name: str = ""
+    effort: str = "medium"
+    workspace: str = "inherit"
+    prompt: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SpawnSpec {
+    name: str
+    brief: str
+    preset: str = ""
+    role: str = ""
+    workspace: str = ""
+}
+
+const MAX_WORKERS: u64 = 8
+const MAX_BOARD: u64 = 60
+const MCP_WAIT_MS: u64 = 110000
+
+// --- settings ---
+
+fn sub_slug(id: str, max: u64) -> bool {
+    if id.is_empty() || id.len() > max || id.byte(0) == 45 || id.byte(0) == 95 {
+        return false
+    }
+    for b in std.bytes.of_str(id) {
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95) {
+            return false
+        }
+    }
+    true
+}
+
+fn low_str(value: std.json.Value, key: str) -> str {
+    std.text.ascii_lower_str(v_str(value, key).trim())
+}
+
+fn is_workspace(text: str) -> bool {
+    text == "worktree" || text == "inherit"
+}
+
+// Reads the settings. The second part says what is wrong: used for a
+// change by the user, ignored for what is on disk.
+pub fn read_sub_config(raw: std.json.Value) -> (SubConfig, str) {
+    let out = SubConfig {}
+    let wrong = ""
+    if !raw.is_object() {
+        return (out, "Subagent configuration must be a JSON object.")
+    }
+    out.enabled = v_bool(raw, "enabled") ?? false
+    out.model = clip(bare_model(v_str(raw, "defaultModel").trim()), 200)
+    out.cleanup = v_bool(raw, "autoCleanup") ?? true
+    let provider = low_str(raw, "defaultProvider")
+    if provider == "google" || provider == "openai-compatible" {
+        out.provider = provider
+    } else if !provider.is_empty() {
+        wrong = "Invalid defaultProvider '$provider'. Must be 'google' or 'openai-compatible'."
+    }
+    let effort = low_str(raw, "defaultEffort")
+    if list_has(EFFORTS, effort) {
+        out.effort = effort
+    } else if !effort.is_empty() {
+        wrong = "Invalid defaultEffort '$effort'."
+    }
+    let space = low_str(raw, "defaultWorkspace")
+    if is_workspace(space) {
+        out.workspace = space
+    } else if raw.get_view("defaultWorkspace") is .Some(_) {
+        wrong = "defaultWorkspace must be 'worktree' or 'inherit'."
+    }
+    if raw.get_view("maxConcurrent") is .Some(field) {
+        let n = field.as_u64() ?? 0
+        if n < 1 || n > MAX_WORKERS {
+            wrong = "maxConcurrent must be an integer between 1 and 8."
+        }
+        out.max = if n < 1 { 1 } else if n > MAX_WORKERS { MAX_WORKERS } else { n }
+    }
+    if raw.get_view("defaultTimeoutMs") is .Some(field) {
+        let n = field.as_u64() ?? 0
+        if n < 5000 || n > 1800000 {
+            wrong = "defaultTimeoutMs must be an integer between 5000 and 1800000."
+        }
+        out.timeout_ms = if n < 5000 { 5000 } else if n > 1800000 { 1800000 } else { n }
+    }
+    let presets = raw.get_view("presets") ?? std.json.Value.Null
+    if presets.len() > 24 {
+        wrong = "At most 24 presets are supported."
+    }
+    let i: u64 = 0
+    while i < presets.len() && out.presets.len() < 24 {
+        let item = presets.at_view(i) ?? break
+        let id = low_str(item, "id")
+        let issue = ""
+        for known in out.presets {
+            if known.id == id {
+                issue = "Duplicate preset ID '$id'."
+            }
+        }
+        let preset = SubPreset { id: id.clone(), label: clip(v_str(item, "label").trim(), 64), model: clip(bare_model(v_str(item, "model").trim()), 200), provider: low_str(item, "provider"), effort: low_str(item, "effort"), workspace: low_str(item, "workspace"), prompt: clip(v_str(item, "systemPrompt").trim(), 2000) }
+        if !sub_slug(id, 32) {
+            issue = "presets[$i].id '$id' must be a lowercase slug (a-z, 0-9, -, _)."
+        } else if id == "default" || id == "all" {
+            issue = "presets[$i].id '$id' is reserved."
+        } else if preset.model.is_empty() {
+            issue = "presets[$i].model is required."
+        }
+        if !issue.is_empty() {
+            wrong = issue
+            i += 1
+            continue
+        }
+        if preset.label.is_empty() {
+            wrong = "presets[$i].label is required."
+            preset.label = id
+        }
+        if !preset.provider.is_empty() && preset.provider != "google" && preset.provider != "openai-compatible" {
+            wrong = "presets[$i].provider '${preset.provider}' must be 'google' or 'openai-compatible'."
+            preset.provider = ""
+        }
+        if !preset.effort.is_empty() && !list_has(EFFORTS, preset.effort) {
+            wrong = "presets[$i].effort '${preset.effort}' is invalid."
+            preset.effort = ""
+        }
+        if !preset.workspace.is_empty() && !is_workspace(preset.workspace) {
+            wrong = "presets[$i].workspace must be 'worktree', 'inherit', or omitted to use defaultWorkspace."
+            preset.workspace = ""
+        }
+        out.presets.push(preset)
+        i += 1
+    }
+    (out, wrong)
+}
+
+pub fn sub_config_json(cfg: SubConfig) -> str {
+    let out = "{\"enabled\":${cfg.enabled},\"defaultModel\":${json_str(cfg.model)}"
+    put_str(mut out, "defaultProvider", cfg.provider)
+    put_str(mut out, "defaultEffort", cfg.effort)
+    let presets: Vec<str> = []
+    for preset in cfg.presets {
+        let line = "{\"id\":${json_str(preset.id)},\"label\":${json_str(preset.label)},\"model\":${json_str(preset.model)}"
+        put_str(mut line, "provider", preset.provider)
+        put_str(mut line, "effort", preset.effort)
+        put_str(mut line, "workspace", preset.workspace)
+        put_str(mut line, "systemPrompt", preset.prompt)
+        presets.push("$line}")
+    }
+    out.push(",\"defaultWorkspace\":${json_str(cfg.workspace)},\"presets\":[${std.text.join(presets, ",")}],\"maxConcurrent\":${cfg.max},\"defaultTimeoutMs\":${cfg.timeout_ms},\"autoCleanup\":${cfg.cleanup}}")
+    out
+}
+
+fn sub_config(state: std.sync.Shared<std.sync.Mutex<State>>) -> SubConfig needs { std.sys.Fs, std.sys.Clock } {
+    load_runtime_settings(state)
+    read_sub_config(parsed(std.sync.Shared.with_mutex(state, { st => st.subagents_config_json.clone() }))).0
+}
+
+fn read_sub_models(list: std.json.Value, provider: str) -> Vec<SubModel> {
+    let out: Vec<SubModel> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(item) {
+            let id = v_str(item, "id")
+            let efforts = string_items(item.get_view("efforts") ?? std.json.Value.Null)
+            let effort = v_str(item, "defaultEffort")
+            let label = v_str(item, "label")
+            out.push(SubModel { id: id.clone(), label: if label.is_empty() { id } else { label }, provider: provider.clone(), efforts: if efforts.len() == 0 { ["low", "medium", "high"] } else { efforts }, effort: if effort.is_empty() { "medium" } else { effort } })
+        }
+        i += 1
+    }
+    out
+}
+
+fn sub_models(st: State) -> SubModels {
+    let out = SubModels { custom_name: provider_name(st.custom), custom_model: bare_model(st.custom.model) }
+    let own = agent_auth_of(st).method == "openai-compatible"
+    out.google_issue = if !st.agy_installed && st.acp.hosts[0].pid == 0 { "Antigravity CLI is not installed." } else if own { "Primary auth method is set to OpenAI-compatible." } else if st.acp.auth_required { "Sign in with your Google account in Settings → Account to use Google models." } else { "" }
+    if out.google_issue.is_empty() {
+        out.google = read_sub_models(parsed(if st.acp.models_json == "[]" { FALLBACK_MODELS.clone() } else { st.acp.models_json.clone() }), "google")
+    }
+    out.custom_issue = if st.custom.base_url.is_empty() || !st.custom.enabled { "Enable and configure a Custom Provider in Settings → Custom provider." } else { provider_issue(st.custom) }
+    if out.custom_issue.is_empty() {
+        out.custom = read_sub_models(parsed("[${provider_models_json(st.custom, false)}]"), "openai-compatible")
+    }
+    out
+}
+
+fn sub_find(list: Vec<SubModel>, id: str) -> Option<SubModel> {
+    for model in list {
+        if model.id == id {
+            return .Some(model.clone())
+        }
+    }
+    .None
+}
+
+fn sub_provider(models: SubModels, model: str, given: str) -> str {
+    if !given.is_empty() {
+        return given.clone()
+    }
+    if sub_find(models.custom, model) is .None {
+        if sub_find(models.google, model) is .Some(_) {
+            return "google"
+        }
+    }
+    "openai-compatible"
+}
+
+fn sub_provider_name(models: SubModels, provider: str) -> str {
+    if provider == "google" { "Google" } else if models.custom_name.is_empty() { "Custom Provider" } else { models.custom_name.clone() }
+}
+
+fn sub_default_model(cfg: SubConfig, models: SubModels) -> str {
+    if !cfg.model.is_empty() {
+        return cfg.model.clone()
+    }
+    if models.custom_issue.is_empty() && !models.custom_model.is_empty() {
+        return models.custom_model.clone()
+    }
+    if models.google.len() > 0 { models.google[0].id.clone() } else { "" }
+}
+
+fn sub_available(cfg: SubConfig, models: SubModels) -> bool {
+    cfg.enabled && (models.google.len() > 0 || (models.custom_issue.is_empty() && !(cfg.model.is_empty() && models.custom_model.is_empty() && cfg.presets.len() == 0)))
+}
+
+fn subagents_available(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let cfg = sub_config(state)
+    cfg.enabled && sub_available(cfg, std.sync.Shared.with_mutex(state, { st => sub_models(st) }))
+}
+
+fn subagents_status(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let cfg = sub_config(state)
+    let models = std.sync.Shared.with_mutex(state, { st => sub_models(st) })
+    let google = models.google.len() > 0
+    let custom = models.custom_issue.is_empty()
+    let list: Vec<str> = []
+    for side in [models.google.clone(), models.custom.clone()] {
+        for model in side {
+            list.push("{\"id\":${json_str(model.id)},\"label\":${json_str(model.label)},\"provider\":\"${model.provider}\",\"providerLabel\":${json_str(sub_provider_name(models, model.provider))},\"efforts\":${std.json.encode(model.efforts)},\"defaultEffort\":${json_str(model.effort)}}")
+        }
+    }
+    let out = "{\"config\":${sub_config_json(cfg)},\"providerReady\":${google || custom}"
+    put_str(mut out, "providerName", models.custom_name)
+    if !google && !custom {
+        put_str(mut out, "providerIssue", models.custom_issue)
+    }
+    out.push(",\"googleReady\":$google,\"googleProviderLabel\":\"Google\",\"customProviderReady\":$custom,\"availableModels\":[${std.text.join(list, ",")}]}")
+    out
+}
+
+// Is the model one that can be used? "" = yes.
+fn sub_model_issue(models: SubModels, model: str, provider: str, what: str) -> str {
+    let google = sub_find(models.google, model) is .Some(_)
+    let custom = sub_find(models.custom, model) is .Some(_) || model == models.custom_model
+    if provider == "google" {
+        if models.google.len() == 0 {
+            return "$what uses Google model '$model', but primary Google sign-in is not ready."
+        }
+        return if google { "" } else { "$what Google model '$model' is not in the available primary Google models." }
+    }
+    if custom || (provider.is_empty() && google) || (models.custom.len() == 0 && (models.google.len() == 0 || !provider.is_empty())) {
+        return ""
+    }
+    "$what model '$model' is not in the configured Custom Provider catalog${if models.google.len() > 0 && provider.is_empty() { " or primary Google models" } else { "" }}."
+}
+
+fn handle_subagents_put(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let before = subagents_available(state)
+    let read = read_sub_config(body_value(req))
+    if !read.1.is_empty() {
+        return reply_error(400, read.1)
+    }
+    let cfg = read.0
+    let models = std.sync.Shared.with_mutex(state, { st => sub_models(st) })
+    if cfg.enabled {
+        if cfg.model.is_empty() {
+            cfg.model = sub_default_model(cfg, models)
+            cfg.provider = if cfg.model.is_empty() { "" } else { sub_provider(models, cfg.model, "") }
+        }
+        if cfg.model.is_empty() && cfg.presets.len() == 0 {
+            return reply_error(400, "Choose a default model or add a preset before enabling swarm agents.")
+        }
+        let issue = if cfg.model.is_empty() { "" } else { sub_model_issue(models, cfg.model, cfg.provider, "Default") }
+        for preset in cfg.presets {
+            if issue.is_empty() {
+                issue = sub_model_issue(models, preset.model, preset.provider, "Preset '${preset.id}'")
+            }
+        }
+        if !issue.is_empty() {
+            return reply_error(400, issue)
+        }
+    }
+    std.sync.Shared.with_mutex(state, { mut st => st.subagents_config_json = sub_config_json(cfg) })
+    save_runtime_settings(state)
+    if before != subagents_available(state) {
+        // Conversations get the tools when they are opened.
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let idle: Vec<u64> = []
+            for session in st.sessions {
+                if session.status == "idle" {
+                    idle.push(session.id)
+                }
+            }
+            for id in idle {
+                st.acp.session_map = session_map_drop(st.acp.session_map, id)
+            }
+        })
+        claude_close_idle(state)
+    }
+    broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
+    let status = subagents_status(state)
+    reply(200, "${status[0..status.len() - 1]},\"runtime\":${runtime_json(state)}}")
+}
+
+fn session_map_drop(map: Vec<(u64, str)>, id: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for item in map {
+        if item.0 != id {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+// What a worker will run with, or why it cannot.
+fn sub_plan(cfg: SubConfig, models: SubModels, spec: SpawnSpec) -> (SubPlan, str) {
+    let out = SubPlan {}
+    if !cfg.enabled {
+        return (out, "Custom Subagent Bridge is disabled in Settings → Swarm agents.")
+    }
+    if models.google.len() == 0 && !models.custom_issue.is_empty() {
+        return (out, models.custom_issue.clone())
+    }
+    let space = std.text.ascii_lower_str(spec.workspace.trim())
+    if !space.is_empty() && !is_workspace(space) {
+        return (out, "workspace must be 'inherit' or 'worktree'.")
+    }
+    out.model = sub_default_model(cfg, models)
+    out.effort = cfg.effort.clone()
+    out.workspace = cfg.workspace.clone()
+    let given = cfg.provider.clone()
+    let slug = std.text.ascii_lower_str(spec.preset.trim())
+    if !slug.is_empty() {
+        let ids: Vec<str> = []
+        let found = false
+        for preset in cfg.presets {
+            ids.push(preset.id.clone())
+            if preset.id == slug {
+                found = true
+                out = SubPlan { preset: slug.clone(), role: preset.label.clone(), model: preset.model.clone(), effort: preset.effort.clone(), workspace: if preset.workspace.is_empty() { cfg.workspace.clone() } else { preset.workspace.clone() }, prompt: preset.prompt.clone() }
+                given = preset.provider.clone()
+            }
+        }
+        if !found {
+            return (out, if ids.len() > 0 { "Unknown preset '${spec.preset}'. Valid presets: ${std.text.join(ids, ", ")} (or omit preset to use default '${out.model}')." } else { "Unknown preset '${spec.preset}'. No presets are configured; omit preset to use the default model." })
+        }
+    }
+    if out.model.is_empty() {
+        return (out, "No default worker model configured in Settings → Swarm agents.")
+    }
+    out.provider = sub_provider(models, out.model, given)
+    if out.provider == "google" && models.google.len() == 0 {
+        return (out, "Model '${out.model}' uses Google, but primary Google sign-in is not ready.")
+    }
+    if out.provider != "google" && !models.custom_issue.is_empty() {
+        return (out, models.custom_issue.clone())
+    }
+    out.provider_name = sub_provider_name(models, out.provider)
+    if out.effort.is_empty() {
+        out.effort = "medium"
+        if sub_find(if out.provider == "google" { models.google } else { models.custom }, out.model) is .Some(model) {
+            out.effort = model.effort
+        }
+        if !slug.is_empty() && !cfg.effort.is_empty() && out.effort.is_empty() {
+            out.effort = cfg.effort.clone()
+        }
+    }
+    if !spec.role.trim().is_empty() {
+        out.role = clip(spec.role.trim(), 80)
+    }
+    if !space.is_empty() {
+        out.workspace = space
+    }
+    (out, "")
+}
+
+// --- what a worker is doing ---
+
+fn worker_busy(st: State, worker: SwarmWorkerRec) -> bool {
+    if !worker.redirect.is_empty() {
+        return true
+    }
+    for item in st.acp.pending {
+        if item.session_id == worker.child_session {
+            return true
+        }
+    }
+    false
+}
+
+// running | waiting | done | error | canceled | stopped
+fn worker_state(st: State, worker: SwarmWorkerRec) -> str {
+    if worker.killed || !worker_busy(st, worker) {
+        return worker.status.clone()
+    }
+    for perm in st.acp.perms {
+        if perm.agent_session == worker.child_session && !perm.resolved {
+            return "waiting"
+        }
+    }
+    "running"
+}
+
+fn worker_session(st: State, worker: SwarmWorkerRec) -> Session {
+    if session_index(st, worker.child_session) is .Some(idx) {
+        return st.sessions[idx].clone()
+    }
+    Session { id: 0, title: "" }
+}
+
+fn tool_param(tool: ToolCall, keys: Vec<str>) -> str {
+    let params = parsed(tool.parameters_json)
+    for key in keys {
+        let text = v_str(params, key).trim()
+        if !text.is_empty() {
+            return text
+        }
+    }
+    ""
+}
+
+pub fn tool_step(tool: ToolCall) -> str {
+    let file = if tool.file_path.is_empty() { tool_param(tool, ["Path", "TargetFile", "path"]) } else { tool.file_path.clone() }
+    let name = leaf_of(file.replace("\\", "/"))
+    let command = tool_param(tool, ["CommandLine", "command"])
+    let query = tool_param(tool, ["Query", "query"])
+    let out = if tool.title.is_empty() { tool.name.clone() } else { tool.title.clone() }
+    if tool.kind == "command" && !command.is_empty() {
+        out = "Running ${clip(command, 72)}"
+    } else if tool.kind == "edit" && !file.is_empty() {
+        out = "Editing $name"
+    } else if tool.kind == "read" && !file.is_empty() {
+        out = "Reading $name"
+    } else if tool.kind == "search" {
+        out = if query.is_empty() { "Searching workspace" } else { "Searching \"${clip(query, 48)}\"" }
+    }
+    if out.len() > 96 { "${clip(out, 95)}…" } else { out }
+}
+
+fn recent_tools(session: Session, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if session.turns.len() == 0 {
+        return out
+    }
+    let tools = session.turns[session.turns.len() - 1].tool_calls.clone()
+    let i: u64 = if tools.len() > limit { tools.len() - limit } else { 0 }
+    while i < tools.len() {
+        let tool = tools[i].clone()
+        let line = "{\"name\":${json_str(tool.name)},\"title\":${json_str(if tool.title.is_empty() { tool.name.clone() } else { tool.title.clone() })},\"kind\":${json_str(tool.kind)},\"status\":${json_str(tool.status)}"
+        put_str(mut line, "target", if tool.file_path.is_empty() { clip(tool_param(tool, ["CommandLine", "command", "Query"]), 80) } else { tool.file_path.clone() })
+        out.push("$line}")
+        i += 1
+    }
+    out
+}
+
+fn worker_step(st: State, worker: SwarmWorkerRec, session: Session) -> str {
+    if worker.killed || !worker_busy(st, worker) {
+        return ""
+    }
+    if !worker.redirect.is_empty() {
+        return "Steering worker…"
+    }
+    if worker_state(st, worker) == "waiting" {
+        return "Waiting for permission approval…"
+    }
+    if session.turns.len() == 0 {
+        return "Starting worker…"
+    }
+    let turn = session.turns[session.turns.len() - 1].clone()
+    if turn.tool_calls.len() > 0 {
+        let last = turn.tool_calls[turn.tool_calls.len() - 1].clone()
+        if last.status == "running" || turn.content.is_empty() {
+            return tool_step(last)
+        }
+    }
+    if !turn.content.is_empty() {
+        return "Writing response…"
+    }
+    if !turn.thinking.is_empty() {
+        return "Reasoning…"
+    }
+    if session.num_turns > 1 { "Processing follow-up…" } else { "Starting worker…" }
+}
+
+// [text](address) as text.
+fn plain_links(text: str) -> str {
+    let out = text.clone()
+    let from: u64 = 0
+    while from < out.len() {
+        let mid = std.text.find_from(out, "](", from) ?? break
+        let end = std.text.find_from(out, ")", mid) ?? break
+        let start = std.text.rfind(out[0..mid].clone(), "[") ?? {
+            from = end
+            continue
+        }
+        let label = out[start + 1..mid].clone()
+        out = "${out[0..start]}$label${out[end + 1..out.len()]}"
+        from = start + label.len()
+    }
+    out
+}
+
+// The last telling line of a reply.
+pub fn reply_summary(text: str) -> str {
+    let lines: Vec<str> = []
+    let code = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("```") {
+            code = !code
+            continue
+        }
+        if code || line.starts_with("|") || line.starts_with("---") || line.starts_with("***") || line.starts_with("___") {
+            continue
+        }
+        while line.starts_with("#") || line.starts_with(">") {
+            line = line[1..line.len()].trim()
+        }
+        for mark in ["- ", "* ", "• "] {
+            if line.starts_with(mark) {
+                line = line[mark.len()..line.len()].trim()
+            }
+        }
+        line = one_line(plain_links(line).replace("*", "").replace("_", " "), 160)
+        if line.len() >= 4 {
+            lines.push(line)
+        }
+    }
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        if (lines[i].len() >= 12 || i == 0) && !lines[i].ends_with(":") {
+            return lines[i].clone()
+        }
+    }
+    if lines.len() > 0 { lines[lines.len() - 1].clone() } else { "" }
+}
+
+fn worker_counts(session: Session) -> (u64, u64) {
+    let tools: u64 = 0
+    let turns: u64 = 0
+    for turn in session.turns {
+        tools += turn.tool_calls.len()
+        if turn.role == "assistant" {
+            turns += 1
+        }
+    }
+    (turns, tools)
+}
+
+fn worker_tokens(session: Session) -> str {
+    usage_json_full(session.in_tokens, session.out_tokens, session.think_tokens, session.cache_tokens, session.total_tokens)
+}
+
+// Members both shapes share.
+fn put_worker(mut out: str, worker: SwarmWorkerRec, session: Session, step: str) {
+    put_str(mut out, "model", worker.model)
+    put_str(mut out, "modelProvider", worker.provider)
+    put_str(mut out, "providerName", worker.provider_name)
+    put_str(mut out, "presetId", worker.preset)
+    put_str(mut out, "effort", worker.effort)
+    put_str(mut out, "workspaceMode", worker.workspace_mode)
+    put_str(mut out, "worktreePath", worker.worktree_path)
+    put_str(mut out, "worktreeBranch", worker.branch)
+    put_str(mut out, "currentStep", step)
+    put_str(mut out, "summary", worker.summary)
+    put_str(mut out, "error", worker.error)
+    out.push(",\"startedAt\":${worker.created_at}")
+    put_int(mut out, "finishedAt", worker.finished_at)
+    if session.total_tokens > 0 {
+        out.push(",\"usage\":${worker_tokens(session)}")
+    }
+}
+
+fn swarm_worker_json(st: State, worker: SwarmWorkerRec) -> str {
+    let session = worker_session(st, worker)
+    let status = worker_state(st, worker)
+    let counts = worker_counts(session)
+    let out = "{\"id\":${json_str(worker.id)},\"source\":\"cswarm\",\"name\":${json_str(worker.name)},\"role\":${json_str(worker.role)},\"status\":\"${if worker.killed && status != "stopped" { "killed" } else { status.clone() }}\""
+    put_worker(mut out, worker, session, worker_step(st, worker, session))
+    put_str(mut out, "brief", clip(worker.brief, 4000))
+    out.push(",\"toolCallCount\":${counts.1},\"turnCount\":${counts.0}")
+    if session.context_size > 0 {
+        out.push(",\"contextUsage\":{\"used\":${session.context_used},\"size\":${session.context_size},\"updatedAt\":${session.context_updated_at}}")
+    }
+    let compactions: u64 = 0
+    for turn in session.turns {
+        if turn.role == "system" && !turn.compaction_json.is_empty() && turn.status == "done" {
+            compactions += 1
+        }
+    }
+    put_int(mut out, "compactionCount", compactions)
+    let tree = !worker.worktree_path.is_empty()
+    out.push(",\"canMessage\":${!worker.killed && (status == "waiting" || status == "running")},\"canKill\":${!worker.killed},\"canRespawn\":${worker.killed || (status != "waiting" && status != "running")},\"canInspectTranscript\":true,\"canInspectDiff\":$tree,\"hasWorktree\":$tree}")
+    out
+}
+
+fn subagent_activity_json(st: State, worker: SwarmWorkerRec) -> str {
+    let session = worker_session(st, worker)
+    let status = worker_state(st, worker)
+    let out = "{\"id\":${json_str(worker.id)},\"typeName\":\"graviton-custom-worker\",\"role\":${json_str(worker.role)},\"conversationId\":${json_str(worker.id)},\"status\":\"${if status == "stopped" { "canceled" } else { status }}\",\"managed\":true,\"workerName\":${json_str(worker.name)}"
+    put_worker(mut out, worker, session, worker_step(st, worker, session))
+    out.push(",\"toolCallCount\":${worker_counts(session).1},\"hasTranscript\":true}")
+    out
+}
+
+fn board_json(st: State, parent: u64) -> str {
+    let out: Vec<str> = []
+    for msg in st.swarm_messages {
+        if msg.parent_session == parent {
+            out.push("{\"id\":${json_str(msg.id)},\"author\":${json_str(msg.author)},\"message\":${json_str(msg.text)},\"createdAt\":${msg.created_at},\"seq\":${msg.seq},\"kind\":${json_str(msg.kind)}}")
+        }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn board_title(st: State, parent: u64) -> str {
+    for item in st.swarm_titles {
+        if item.parent_session == parent {
+            return item.title.clone()
+        }
+    }
+    ""
+}
+
+fn worker_turns_json(st: State, worker: SwarmWorkerRec) -> str {
+    let session = worker_session(st, worker)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < session.turns.len() {
+        let asked = session.turns[i].clone()
+        let reply = session.turns[i + 1].clone()
+        i += 1
+        if asked.role != "user" || reply.role != "assistant" {
+            continue
+        }
+        let tools: Vec<str> = []
+        for tool in reply.tool_calls {
+            tools.push(tool_json(tool))
+        }
+        let line = "{\"prompt\":${json_str(asked.content)},\"response\":${json_str(reply.content)}"
+        put_str(mut line, "thinking", reply.thinking)
+        line.push(",\"toolCalls\":[${std.text.join(tools, ",")}],\"startedAt\":${reply.created_at},\"status\":\"${if reply.status == "streaming" { "running" } else { reply.status.clone() }}\"")
+        put_int(mut line, "finishedAt", reply.finished_at)
+        put_str(mut line, "error", reply.error)
+        if !reply.usage_json.is_empty() {
+            line.push(",\"usage\":${reply.usage_json}")
+        }
+        if reply.steered.len() > 0 {
+            line.push(",\"steeredMessages\":${steered_json(session.id, reply.steered, true)}")
+        }
+        out.push("$line}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+// --- git ---
+
+pub fn status_files(text: str) -> (Vec<str>, Vec<str>) {
+    let changed: Vec<str> = []
+    let fresh: Vec<str> = []
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue
+        }
+        let file = line[3..line.len()].trim()
+        let arrow = std.text.find(file, " -> ") ?? file.len()
+        if arrow < file.len() {
+            file = file[arrow + 4..file.len()].trim()
+        }
+        if file.len() > 1 && file.starts_with("\"") && file.ends_with("\"") {
+            file = file[1..file.len() - 1].clone()
+        }
+        if file.is_empty() || (line.starts_with("??") && file == "node_modules") {
+            continue
+        }
+        changed.push(file.clone())
+        if line.starts_with("??") {
+            fresh.push(file)
+        }
+    }
+    (changed, fresh)
+}
+
+// What a worker changed in its worktree since it started, committed or not.
+fn worker_git_json(worker: SwarmWorkerRec, with_diff: bool) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let path = worker.worktree_path.clone()
+    if path.is_empty() {
+        return ""
+    }
+    let base = if worker.base_commit.is_empty() { "HEAD" } else { worker.base_commit.clone() }
+    let out = "{"
+    if !worker.branch.is_empty() {
+        out.push("\"branch\":${json_str(worker.branch)},")
+    }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return "$out\"changedFiles\":[]}"
+    }
+    let files: Vec<str> = []
+    for line in run_capture("git", ["-C", path.clone(), "diff", "--name-only", base.clone()], path, 20, []).stdout.lines() {
+        if !line.trim().is_empty() {
+            files.push(line.trim())
+        }
+    }
+    let status = status_files(run_capture("git", ["-C", path.clone(), "status", "--porcelain"], path, 20, []).stdout)
+    for file in status.0 {
+        if !list_has(files, file) {
+            files.push(file.clone())
+        }
+    }
+    let stat = run_capture("git", ["-C", path.clone(), "diff", "--stat", base.clone()], path, 20, []).stdout.trim()
+    let fresh = status.1
+    if fresh.len() > 0 {
+        let some = if fresh.len() > 12 { fresh.slice(0, 12) } else { fresh.clone() }
+        stat.push("${if stat.is_empty() { "" } else { "\n" }}Untracked (${fresh.len()}): ${std.text.join(some, ", ")}${if fresh.len() > 12 { "…" } else { "" }}")
+    }
+    out.push("\"changedFiles\":${std.json.encode(files)}")
+    put_str(mut out, "diffStat", stat)
+    if with_diff {
+        let diff = run_capture("git", ["-C", path.clone(), "diff", base.clone()], path, 20, []).stdout.trim_end()
+        if fresh.len() > 0 {
+            let some = if fresh.len() > 24 { fresh.slice(0, 24) } else { fresh.clone() }
+            diff.push("${if diff.is_empty() { "" } else { "\n\n" }}Untracked files:\n- ${std.text.join(some, "\n- ")}${if fresh.len() > 24 { "\n- … ${fresh.len() - 24} more" } else { "" }}")
+        }
+        put_str(mut out, "diff", if diff.len() > 64000 { "${clip(diff, 64000)}\n... (diff truncated)" } else { diff })
+    }
+    out.push("}")
+    out
+}
+
+// A subagent agy started by itself.
+fn agent_subagent(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, update: std.json.Value) needs { std.sys.Clock } {
+    let id = v_str(update, "sessionId")
+    if id.is_empty() {
+        id = v_str(update, "id")
+    }
+    if id.is_empty() {
+        return
+    }
+    let now = now_ms()
+    let sub = turn_subagent(state, session_id, turn_id, id) ?? SubRec { id: id.clone(), type_name: "subagent", role: "Subagent Worker", started_at: now, conversation: id.clone() }
+    for key in ["typeName", "title", "role", "model", "summary"] {
+        let text = v_str(update, key)
+        if text.is_empty() {
+            continue
+        }
+        match key {
+            "typeName" => sub.type_name = text,
+            "model" => sub.model = text,
+            "summary" => sub.summary = text,
+            // `role` comes after `title` and wins.
+            _ => sub.role = text,
+        }
+    }
+    sub.status = match v_str(update, "status") {
+        "done" | "completed" => "done",
+        "error" | "failed" => "error",
+        "canceled" | "cancelled" => "canceled",
+        "waiting" => "waiting",
+        _ => "running",
+    }
+    sub.finished_at = if sub.status == "running" || sub.status == "waiting" { 0 } else { now }
+    put_turn_subagent(state, session_id, turn_id, sub)
+    swarm_changed(state, session_id)
+}
+
+// --- the panel ---
+
+fn swarm_snapshot(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let cfg = sub_config(state)
+    let session = find_session(state, parent) ?? Session { id: 0, title: "" }
+    let native = native_load(state, session.acp_session, session_active(session))
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { st =>
+        let models = sub_models(st)
+        let workers: Vec<str> = []
+        let running: u64 = 0
+        let waiting: u64 = 0
+        let tokens: u64 = 0
+        let ours = false
+        for worker in st.swarm_workers {
+            if worker.parent_session == parent {
+                let status = worker_state(st, worker)
+                if status == "running" {
+                    running += 1
+                } else if status == "waiting" {
+                    waiting += 1
+                }
+                tokens += worker_session(st, worker).total_tokens
+                workers.push(swarm_worker_json(st, worker))
+                ours = true
+            }
+        }
+        let posts: Vec<(u64, u64, str)> = []
+        for msg in st.swarm_messages {
+            if msg.parent_session == parent {
+                let names = if msg.kind == "post" || msg.kind == "brief" { ",\"mentions\":${std.json.encode(board_mentions(msg.text))}" } else { "" }
+                posts.push((msg.created_at, msg.seq, "{\"id\":${json_str(msg.id)},\"source\":\"cswarm\",\"seq\":${msg.seq},\"author\":${json_str(msg.author)},\"text\":${json_str(msg.text)},\"createdAt\":${msg.created_at},\"kind\":${json_str(msg.kind)}$names}"))
+            }
+        }
+        let own_posts = posts.len()
+        let channels: Vec<str> = []
+        let titles: Vec<str> = []
+        let title = board_title(st, parent)
+        if !title.is_empty() {
+            titles.push("\"cswarm\":${json_str(title)}")
+        }
+        let plan = ""
+        let known: Vec<str> = []
+        let theirs = false
+        let main = false
+        if native is .Some(swarm) {
+            for worker in swarm.workers {
+                workers.push(worker.0.clone())
+                known.push(std.text.ascii_lower_str(worker.1))
+                known.push(worker.2.clone())
+                if worker.3 == "running" {
+                    running += 1
+                } else if worker.3 == "waiting" {
+                    waiting += 1
+                }
+            }
+            for post in swarm.messages {
+                posts.push(post.clone())
+            }
+            for channel in swarm.channels {
+                if channel.starts_with("{\"name\":\"main\"") {
+                    main = true
+                    let count = ju64(parsed(channel), "messageCount") + own_posts
+                    channels.push(with_member(channel, "messageCount", "$count"))
+                } else {
+                    channels.push(channel.clone())
+                }
+            }
+            tokens += swarm.tokens
+            plan = swarm.plan.clone()
+            theirs = swarm.workers.len() > 0 || swarm.messages.len() > 0 || !plan.is_empty()
+            if !swarm.title.is_empty() {
+                titles.push("\"swarm\":${json_str(swarm.title)}")
+                if title.is_empty() {
+                    title = swarm.title.clone()
+                }
+            }
+        }
+        if own_posts > 0 && !main {
+            channels.push("{\"name\":\"main\",\"messageCount\":$own_posts}")
+        }
+        // Subagents the agent started by itself, outside of any swarm.
+        let seen: Vec<str> = []
+        for turn in session.turns {
+            for sub in turn.subagents {
+                if !sub.managed.is_empty() || list_has(seen, sub.id) || list_has(known, sub.id) || (!sub.conversation.is_empty() && list_has(known, sub.conversation)) {
+                    continue
+                }
+                seen.push(sub.id.clone())
+                theirs = true
+                if sub.status == "running" {
+                    running += 1
+                } else if sub.status == "waiting" {
+                    waiting += 1
+                }
+                let name = if sub.role.is_empty() { sub.type_name.clone() } else { sub.role.clone() }
+                let line = "{\"id\":${json_str(sub.id)},\"source\":\"swarm\",\"name\":${json_str(name)},\"role\":${json_str(name)},\"status\":${json_str(sub.status)}"
+                put_str(mut line, "model", sub.model)
+                put_str(mut line, "conversationId", sub.conversation)
+                put_str(mut line, "currentStep", sub.step)
+                put_str(mut line, "summary", sub.summary)
+                put_str(mut line, "error", sub.error)
+                line.push(",\"startedAt\":${sub.started_at}")
+                put_int(mut line, "finishedAt", sub.finished_at)
+                put_int(mut line, "toolCallCount", sub.tools)
+                workers.push("$line,\"canMessage\":false,\"canKill\":false,\"canRespawn\":false,\"canInspectTranscript\":${!sub.conversation.is_empty()},\"canInspectDiff\":false,\"hasWorktree\":false}")
+            }
+        }
+        posts.sort_by(|a, b| if a.0 != b.0 { if a.0 < b.0 { std.Ordering.Less } else { std.Ordering.Greater } } else if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal })
+        let messages: Vec<str> = []
+        for post in posts {
+            messages.push(post.2.clone())
+        }
+        let sources: Vec<str> = []
+        if ours || own_posts > 0 || !board_title(st, parent).is_empty() {
+            sources.push("cswarm")
+        }
+        if theirs {
+            sources.push("swarm")
+        }
+        let out = "{\"sessionId\":\"$parent\",\"sources\":${std.json.encode(sources)}"
+        put_str(mut out, "title", title)
+        if titles.len() > 0 {
+            out.push(",\"titles\":{${std.text.join(titles, ",")}}")
+        }
+        out.push(",\"runningCount\":$running,\"waitingCount\":$waiting,\"totalWorkers\":${workers.len()},\"cswarmAvailable\":${sub_available(cfg, models)}")
+        let google = models.google.len() > 0
+        put_str(mut out, "cswarmProviderName", if models.custom_issue.is_empty() && google { "${models.custom_name} + Google" } else if models.custom_issue.is_empty() { models.custom_name.clone() } else if google { "Google" } else { "" })
+        out.push(",\"cswarmPresets\":${sub_presets_json(cfg, models, false)}")
+        let model = sub_default_model(cfg, models)
+        if !model.is_empty() {
+            let provider = sub_provider(models, model, cfg.provider)
+            out.push(",\"cswarmDefaultModel\":${json_str(model)},\"cswarmDefaultProvider\":\"$provider\",\"cswarmDefaultProviderName\":${json_str(sub_provider_name(models, provider))}")
+        }
+        out.push(",\"cswarmDefaultWorkspace\":\"${cfg.workspace}\",\"workers\":[${std.text.join(workers, ",")}],\"messages\":[${std.text.join(messages, ",")}],\"channels\":[${std.text.join(channels, ",")}]")
+        if !plan.is_empty() {
+            out.push(",\"plan\":$plan")
+        }
+        out.push(",\"totalTokens\":$tokens,\"updatedAt\":$now}")
+        out
+    })
+}
+
+fn sub_presets_json(cfg: SubConfig, models: SubModels, notes: bool) -> str {
+    let out: Vec<str> = []
+    for preset in cfg.presets {
+        let provider = sub_provider(models, preset.model, preset.provider)
+        let line = "{\"id\":${json_str(preset.id)},\"label\":${json_str(preset.label)},\"model\":${json_str(preset.model)},\"provider\":\"$provider\",\"providerName\":${json_str(sub_provider_name(models, provider))}"
+        put_str(mut line, "effort", preset.effort)
+        line.push(",\"workspace\":\"${if preset.workspace.is_empty() { cfg.workspace.clone() } else { preset.workspace.clone() }}\"${if notes && preset.workspace.is_empty() { ",\"usesDefaultWorkspace\":true" } else { "" }}}")
+        out.push(line)
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+pub fn board_mentions(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let low = std.text.ascii_lower_str(text)
+    let from: u64 = 0
+    while from < low.len() {
+        let at = std.text.find_from(low, "@", from) ?? break
+        let end = at + 1
+        while end < low.len() && (css_is_alnum(low.byte(end)) || low.byte(end) == 45 || low.byte(end) == 95) {
+            end += 1
+        }
+        let free = at == 0 || low.byte(at - 1) == 32 || low.byte(at - 1) == 40 || low.byte(at - 1) == 10
+        if free && end > at + 1 && end - at <= 25 && !list_has(out, low[at + 1..end].clone()) {
+            out.push(low[at + 1..end].clone())
+        }
+        from = end
+    }
+    out
+}
+
+// --- telling the page ---
+
+fn swarm_changed(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        for id in st.swarm_dirty {
+            if id == parent {
+                return
+            }
+        }
+        st.swarm_dirty.push(parent)
+    })
+}
+
+// The worker's card in the parent's turn, sent when it changed.
+fn emit_worker(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) {
+    let info = std.sync.Shared.with_mutex(state, { mut st =>
+        let out: Option<(SwarmWorkerRec, str)> = .None
+        for worker in st.swarm_workers {
+            if worker.id == id {
+                out = .Some((worker.clone(), subagent_activity_json(st, worker)))
+            }
+        }
+        if out is .Some(made) {
+            let i: u64 = 0
+            while i < st.swarm_sent.len() && st.swarm_sent[i].0 != id {
+                i += 1
+            }
+            if i < st.swarm_sent.len() {
+                if st.swarm_sent[i].1 == made.1 {
+                    return Option<(SwarmWorkerRec, str)>.None
+                }
+                st.swarm_sent[i] = (id.clone(), made.1.clone())
+            } else {
+                st.swarm_sent.push((id.clone(), made.1.clone()))
+            }
+        }
+        out
+    })
+    let made = info ?? return
+    swarm_changed(state, made.0.parent_session)
+    if !made.0.parent_turn.is_empty() {
+        put_turn_subagent(state, made.0.parent_session, made.0.parent_turn, SubRec { id: id.clone(), status: made.0.status.clone(), managed: made.1 })
+    }
+}
+
+fn broadcast_board(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64) {
+    let info = std.sync.Shared.with_mutex(state, { st => (board_title(st, parent), board_json(st, parent)) })
+    broadcast_ws(state, "{\"type\":\"subagent:board\",\"sessionId\":\"$parent\"${if info.0.is_empty() { "" } else { ",\"title\":${json_str(info.0)}" }},\"entries\":${info.1}}")
+    swarm_changed(state, parent)
+}
+
+fn swarm_tick(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let due = std.sync.Shared.with_mutex(state, { mut st =>
+        let busy: Vec<str> = []
+        if now < st.swarm_tick_ms + 300 {
+            return (busy.clone(), busy, false)
+        }
+        st.swarm_tick_ms = now
+        for worker in st.swarm_workers {
+            if !worker.killed && worker_busy(st, worker) {
+                busy.push(worker.id.clone())
+            }
+        }
+        let dirty: Vec<str> = []
+        for id in st.swarm_dirty {
+            dirty.push("$id")
+        }
+        st.swarm_dirty = []
+        (busy, dirty, true)
+    })
+    if !due.2 {
+        return
+    }
+    for id in due.0 {
+        emit_worker(state, id)
+    }
+    native_tick(state, now)
+    for id in due.1 {
+        let parent = parse_u64_or(id, 0)
+        if find_session(state, parent) is .Some(_) {
+            broadcast_ws(state, "{\"type\":\"swarm:updated\",\"sessionId\":\"$parent\",\"snapshot\":${swarm_snapshot(state, parent)}}")
+        }
+    }
+}
+
+// --- actions ---
+
+fn find_worker(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, wanted: str) -> Option<SwarmWorkerRec> {
+    std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<SwarmWorkerRec> = .None
+        for worker in st.swarm_workers {
+            // The newest of a name wins; older ones were replaced by it.
+            if worker.parent_session == parent && (worker.id == wanted || worker.name == std.text.ascii_lower_str(wanted.trim())) {
+                out = .Some(worker.clone())
+            }
+        }
+        out
+    })
+}
+
+fn update_worker(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.swarm_workers.len() {
+            if st.swarm_workers[i].id == worker.id {
+                st.swarm_workers[i] = worker.clone()
+            }
+            i += 1
+        }
+    })
+}
+
+fn post_board(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, author: str, text: str, kind: str) -> SwarmMsgRec needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let made = std.sync.Shared.with_mutex(state, { mut st =>
+        let seq: u64 = 0
+        let count: u64 = 0
+        for msg in st.swarm_messages {
+            if msg.parent_session == parent {
+                seq = std.num.max<u64>(seq, msg.seq)
+                count += 1
+            }
+        }
+        let made = SwarmMsgRec { id: "brd-$parent-${seq + 1}", parent_session: parent, author: author.clone(), text: text.clone(), kind: kind.clone(), created_at: now, seq: seq + 1 }
+        let kept: Vec<SwarmMsgRec> = []
+        for msg in st.swarm_messages {
+            if msg.parent_session == parent && count >= MAX_BOARD {
+                count -= 1
+                continue
+            }
+            kept.push(msg.clone())
+        }
+        kept.push(made.clone())
+        st.swarm_messages = kept
+        made
+    })
+    save_swarm(state)
+    broadcast_board(state, parent)
+    made
+}
+
+fn set_board_title(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, title: str) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<SwarmTitleRec> = []
+        for item in st.swarm_titles {
+            if item.parent_session != parent {
+                kept.push(item.clone())
+            }
+        }
+        kept.push(SwarmTitleRec { parent_session: parent, title: title.clone() })
+        st.swarm_titles = kept
+    })
+    save_swarm(state)
+    broadcast_board(state, parent)
+}
+
+fn parent_turn_of(st: State, parent: u64) -> str {
+    for item in st.acp.pending {
+        if item.session_id == parent {
+            return item.turn_id.clone()
+        }
+    }
+    ""
+}
+
+// Standing instructions of a worker's conversation.
+fn worker_guidance(st: State, worker: SwarmWorkerRec) -> str {
+    let cwd = worker_session(st, worker).cwd
+    let parts: Vec<str> = ["You are custom subagent worker \"${worker.name}\" (role: ${worker.role}, preset: ${worker.preset}, model: ${worker.model}) working under a coordinator in Graviton."]
+    parts.push(if worker.worktree_path.is_empty() { "Workspace mode: You share the parent workspace at `$cwd`. Stay strictly within your assigned scope and avoid interfering with unrelated files." } else { "Workspace isolation: You are working in an isolated git worktree at `$cwd` on branch `${worker.branch}`. Make all edits inside this working directory and verify your changes." })
+    if !worker.prompt.is_empty() {
+        parts.push("Role instructions:\n${worker.prompt}")
+    }
+    let board: Vec<str> = []
+    for msg in st.swarm_messages {
+        if msg.parent_session == worker.parent_session && msg.kind == "post" {
+            board.push("- [${msg.author}] ${msg.text}")
+        }
+    }
+    if board.len() > 10 {
+        board = board.slice(board.len() - 10, board.len())
+    }
+    let title = board_title(st, worker.parent_session)
+    if board.len() > 0 || !title.is_empty() {
+        parts.push("Shared swarm board:\n${if title.is_empty() { "" } else { "Swarm title: $title\n" }}${std.text.join(board, "\n")}")
+    }
+    parts.push("Execution rules: Do NOT spawn nested subagents. Complete the assigned brief directly and return a concise, verified report (changed files, key findings, and test/command output).")
+    std.text.join(parts, "\n\n")
+}
+
+fn worker_of_session(st: State, session_id: u64) -> Option<SwarmWorkerRec> {
+    for worker in st.swarm_workers {
+        if worker.child_session == session_id {
+            return .Some(worker.clone())
+        }
+    }
+    .None
+}
+
+// Start (or continue) a worker.
+fn run_worker(state: std.sync.Shared<std.sync.Mutex<State>>, given: SwarmWorkerRec, prompt: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let mode = std.sync.Shared.with_mutex(state, { mut st =>
+        let mode = "auto"
+        if session_index(st, given.parent_session) is .Some(at) {
+            mode = st.sessions[at].mode.clone()
+        }
+        let turn = parent_turn_of(st, given.parent_session)
+        let i: u64 = 0
+        while i < st.swarm_workers.len() {
+            if st.swarm_workers[i].id == given.id {
+                st.swarm_workers[i].status = "running"
+                st.swarm_workers[i].error = ""
+                st.swarm_workers[i].finished_at = 0
+                st.swarm_workers[i].redirect = ""
+                if !turn.is_empty() {
+                    st.swarm_workers[i].parent_turn = turn.clone()
+                }
+            }
+            i += 1
+        }
+        mode
+    })
+    set_worker_mode(state, given.child_session, mode)
+    let _ = start_turn(state, given.child_session, prompt)
+    emit_worker(state, given.id)
+    save_swarm(state)
+}
+
+fn set_worker_mode(state: std.sync.Shared<std.sync.Mutex<State>>, child: u64, mode: str) needs { std.sys.Process } {
+    let old = std.sync.Shared.with_mutex(state, { mut st =>
+        let old = mode.clone()
+        if session_index(st, child) is .Some(at) {
+            old = st.sessions[at].mode.clone()
+            st.sessions[at].mode = mode.clone()
+        }
+        old
+    })
+    if old != mode {
+        apply_session_options(state, child, SessionOptions { mode: mode.clone(), prev_mode: old })
+    }
+}
+
+// Workers do what the parent is allowed to.
+fn swarm_parent_mode(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, mode: str) needs { std.sys.Process } {
+    let ids = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<u64> = []
+        for worker in st.swarm_workers {
+            if worker.parent_session == parent && !worker.killed {
+                out.push(worker.child_session)
+            }
+        }
+        out
+    })
+    for id in ids {
+        set_worker_mode(state, id, mode)
+    }
+}
+
+fn busy_workers(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64) -> u64 {
+    std.sync.Shared.with_mutex(state, { st =>
+        let out: u64 = 0
+        for worker in st.swarm_workers {
+            if worker.parent_session == parent && !worker.killed && worker_busy(st, worker) {
+                out += 1
+            }
+        }
+        out
+    })
+}
+
+// (status, error, ids). Nothing is started unless all of them can be.
+fn spawn_workers(state: std.sync.Shared<std.sync.Mutex<State>>, parent_id: u64, specs: Vec<SpawnSpec>) -> (u16, str, Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let none: Vec<str> = []
+    let parent = find_session(state, parent_id) ?? return (404, "Session not found", none)
+    if parent.hidden {
+        return (403, "Nested custom subagents are not allowed.", none)
+    }
+    if specs.len() > MAX_WORKERS {
+        return (400, "Cannot spawn ${specs.len()} workers at once; maximum is 8.", none)
+    }
+    let cfg = sub_config(state)
+    let running = busy_workers(state, parent_id)
+    if cfg.enabled && running + specs.len() > cfg.max {
+        return (429, "Concurrency limit exceeded: $running worker(s) running, spawning ${specs.len()} would exceed maxConcurrent (${cfg.max}).", none)
+    }
+    let models = std.sync.Shared.with_mutex(state, { st => sub_models(st) })
+    let plans: Vec<SubPlan> = []
+    let names: Vec<str> = []
+    for spec in specs {
+        if !sub_slug(spec.name, 24) || spec.name == "all" || spec.name == "coordinator" {
+            return (400, "Invalid worker name '${spec.name}'. Must match ^[a-z0-9][a-z0-9_-]{0,23}$$ and not be 'all' or 'coordinator'.", none)
+        }
+        if spec.brief.trim().is_empty() {
+            return (400, "Worker brief is required.", none)
+        }
+        if list_has(names, spec.name) {
+            return (400, "Duplicate worker name '${spec.name}' in spawn batch.", none)
+        }
+        names.push(spec.name.clone())
+        if find_worker(state, parent_id, spec.name) is .Some(old) {
+            let status = std.sync.Shared.with_mutex(state, { st => worker_state(st, old) })
+            if !old.killed && (status == "running" || status == "waiting") {
+                return (409, "Worker '${spec.name}' already exists (status: $status). Use subagent_message to continue it or subagent_kill first.", none)
+            }
+        }
+        let plan = sub_plan(cfg, models, spec)
+        if !plan.1.is_empty() {
+            return (400, plan.1, none)
+        }
+        plans.push(plan.0)
+    }
+    let home = if parent.cwd.is_empty() { std.sync.Shared.with_mutex(state, { st => st.cfg.dir.clone() }) } else { parent.cwd.clone() }
+    let made: Vec<SwarmWorkerRec> = []
+    let i: u64 = 0
+    while i < specs.len() {
+        let plan = plans[i].clone()
+        let id = std.sync.Shared.with_mutex(state, { mut st =>
+            st.next_worker += 1
+            "worker-${st.next_worker - 1}"
+        })
+        let worker = SwarmWorkerRec { id, parent_session: parent_id, name: specs[i].name.clone(), role: plan.role, brief: specs[i].brief.clone(), preset: plan.preset, model: plan.model, provider: plan.provider, provider_name: plan.provider_name, effort: plan.effort, prompt: plan.prompt, workspace_mode: plan.workspace.clone(), base_cwd: home.clone(), created_at: now_ms() }
+        let cwd = home.clone()
+        if plan.workspace == "worktree" {
+            let tree = create_worker_worktree(state, parent, worker.name)
+            if !tree.error.is_empty() {
+                for item in made {
+                    let _ = remove_worker_worktree(state, item, true)
+                }
+                return (400, tree.error, none)
+            }
+            cwd = tree.cwd
+            worker.worktree_path = tree.path
+            worker.branch = tree.branch
+            worker.base_commit = tree.commit
+            worker.base_dirty = tree.dirty
+        }
+        worker.child_cwd = cwd
+        made.push(worker)
+        i += 1
+    }
+    let ids: Vec<str> = []
+    for worker in made {
+        let child = create_session(state, SessionSpec { title: worker.name.clone(), model: if worker.provider == "google" { worker.model.clone() } else { "openai:${worker.model}" }, effort: worker.effort.clone(), mode: parent.mode.clone(), cwd: worker.child_cwd.clone(), workspace_id: parent.workspace_id.clone(), hidden: true })
+        let next = worker.clone()
+        next.child_session = child.id
+        ids.push(next.id.clone())
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let i: u64 = 0
+            while i < st.swarm_workers.len() {
+                if st.swarm_workers[i].parent_session == parent_id && st.swarm_workers[i].name == next.name {
+                    st.swarm_workers[i].killed = true
+                }
+                i += 1
+            }
+            st.swarm_workers.push(next.clone())
+        })
+        let _ = post_board(state, parent_id, "coordinator", "@${next.name} ${clip(next.brief, 1200)}", "brief")
+        run_worker(state, next, next.brief)
+    }
+    save_sessions(state)
+    (200, "", ids)
+}
+
+// (status, error)
+fn message_worker(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec, message: str, steer: bool, interrupt: bool) -> (u16, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if worker.killed {
+        return (409, "Worker '${worker.name}' has been killed and cannot receive messages.")
+    }
+    let busy = std.sync.Shared.with_mutex(state, { st => worker_busy(st, worker) })
+    if busy && !steer {
+        return (409, "Worker '${worker.name}' is still running. Call subagent_wait first, or pass steer: true to guide its active turn.")
+    }
+    let max = sub_config(state).max
+    let others = busy_workers(state, worker.parent_session) - if busy { 1 } else { 0 }
+    if others + 1 > max {
+        return (429, "Concurrency limit exceeded: $others worker(s) running (maxConcurrent=$max).")
+    }
+    if !busy {
+        run_worker(state, worker, message)
+        return (200, "")
+    }
+    let child = find_session(state, worker.child_session) ?? return (404, "Unknown worker '${worker.name}'.")
+    let payload = PromptPayload { prompt: message.clone() }
+    if !interrupt {
+        if child.status != "running" || !steer_turn(state, child, payload, now_ms()) {
+            // Waiting for an approval: it reads the message right after.
+            enqueue_payload(state, child.id, payload)
+        }
+        emit_worker(state, worker.id)
+        return (200, "")
+    }
+    let next = worker.clone()
+    next.redirect = message.clone()
+    update_worker(state, next)
+    let _ = cancel_turn(state, worker.child_session)
+    emit_worker(state, worker.id)
+    (200, "")
+}
+
+// Kill, with or without its worktree and branch.
+// (status, removed worktree, deleted branch)
+fn kill_worker(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec, remove_tree: bool, delete_branch: bool) -> (str, bool, bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let busy = std.sync.Shared.with_mutex(state, { st => worker_busy(st, worker) })
+    let next = worker.clone()
+    next.killed = true
+    next.redirect = ""
+    if busy {
+        next.status = "canceled"
+        next.summary = "Stopped"
+    } else if next.status != "error" {
+        next.status = "done"
+    }
+    if next.finished_at == 0 {
+        next.finished_at = now_ms()
+    }
+    update_worker(state, next)
+    if busy {
+        stop_session(state, worker.child_session)
+    }
+    claude_close(state, worker.child_session)
+    std.sync.Shared.with_mutex(state, { mut st => forget_agent_session(mut st, worker.child_session) })
+    let removed = (false, false)
+    if remove_tree && !next.worktree_path.is_empty() {
+        removed = remove_worker_worktree(state, next, delete_branch)
+        if removed.0 {
+            next.worktree_path = ""
+        }
+        update_worker(state, next)
+    }
+    save_swarm(state)
+    emit_worker(state, next.id)
+    (next.status, removed.0, removed.1)
+}
+
+fn live_workers(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64) -> Vec<SwarmWorkerRec> {
+    std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<SwarmWorkerRec> = []
+        for worker in st.swarm_workers {
+            if worker.parent_session == parent && !worker.killed {
+                out.push(worker.clone())
+            }
+        }
+        out
+    })
+}
+
+// A finished turn in a worker's chat.
+fn swarm_on_turn_finished(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let worker = std.sync.Shared.with_mutex(state, { st => worker_of_session(st, session_id) }) ?? return
+    if worker.killed {
+        return
+    }
+    if !worker.redirect.is_empty() {
+        run_worker(state, worker, worker.redirect)
+        return
+    }
+    let session = find_session(state, session_id) ?? return
+    if session.turns.len() == 0 {
+        return
+    }
+    let turn = session.turns[session.turns.len() - 1].clone()
+    let next = worker.clone()
+    match turn.status {
+        "canceled" => {
+            next.status = "canceled"
+            next.summary = "Canceled"
+            next.finished_at = now_ms()
+        },
+        "error" => {
+            next.status = "error"
+            next.error = if turn.error.is_empty() { "Worker turn failed" } else { turn.error.clone() }
+            next.summary = one_line(next.error, 140)
+            next.finished_at = now_ms()
+        },
+        _ => {
+            next.status = "waiting"
+            next.summary = reply_summary(turn.content)
+            if next.summary.is_empty() {
+                next.summary = "Turn completed (waiting for follow-up)"
+            }
+        },
+    }
+    update_worker(state, next)
+    save_swarm(state)
+    emit_worker(state, next.id)
+}
+
+// The parent's turn was stopped, and its workers with it.
+fn swarm_parent_canceled(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.mcp_waits.len() {
+            if st.mcp_waits[i].parent == parent && st.mcp_waits[i].kind == "workers" {
+                st.mcp_waits[i].canceled = true
+            }
+            i += 1
+        }
+    })
+    for worker in live_workers(state, parent) {
+        if std.sync.Shared.with_mutex(state, { st => worker_busy(st, worker) }) {
+            stop_session(state, worker.child_session)
+            if find_worker(state, parent, worker.id) is .Some(now) {
+                let next = now.clone()
+                next.summary = "Canceled with parent turn"
+                update_worker(state, next)
+                emit_worker(state, next.id)
+            }
+        }
+    }
+}
+
+// The parent chat is gone.
+fn swarm_parent_deleted(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let cleanup = sub_config(state).cleanup
+    for worker in live_workers(state, parent) {
+        let _ = kill_worker(state, worker, cleanup, false)
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let gone: Vec<u64> = []
+        let workers: Vec<SwarmWorkerRec> = []
+        for worker in st.swarm_workers {
+            if worker.parent_session == parent {
+                gone.push(worker.child_session)
+            } else {
+                workers.push(worker.clone())
+            }
+        }
+        st.swarm_workers = workers
+        let messages: Vec<SwarmMsgRec> = []
+        for msg in st.swarm_messages {
+            if msg.parent_session != parent {
+                messages.push(msg.clone())
+            }
+        }
+        st.swarm_messages = messages
+        let sessions: Vec<Session> = []
+        for session in st.sessions {
+            let mine = false
+            for id in gone {
+                mine = mine || id == session.id
+            }
+            if !mine {
+                sessions.push(session.clone())
+            }
+        }
+        st.sessions = sessions
+    })
+    save_swarm(state)
+}
+
+// --- instructions for the coordinator ---
+
+fn coordinator_guidance(cfg: SubConfig, models: SubModels) -> str {
+    let model = sub_default_model(cfg, models)
+    let provider = sub_provider(models, model, cfg.provider)
+    let sides: Vec<str> = []
+    if models.custom_issue.is_empty() {
+        sides.push("Custom Provider: **${sub_provider_name(models, "openai-compatible")}**")
+    }
+    if models.google.len() > 0 {
+        sides.push("Primary: **Google**")
+    }
+    let presets: Vec<str> = []
+    for preset in cfg.presets {
+        presets.push("- `${preset.id}` (${preset.label}): [${sub_provider_name(models, sub_provider(models, preset.model, preset.provider))}] model `${preset.model}`${if preset.effort.is_empty() { "" } else { ", effort `${preset.effort}`" }}, workspace `${if preset.workspace.is_empty() { cfg.workspace.clone() } else { preset.workspace.clone() }}`${if preset.workspace.is_empty() { " (default)" } else { "" }}")
+    }
+    if presets.len() == 0 {
+        presets.push("- (No named presets configured — omit `preset` to use the default model.)")
+    }
+    "<graviton_custom_swarm>\nGraviton's custom swarm (`/cswarm`) is enabled via the `graviton-subagents` MCP server (${std.text.join(sides, " · ")}, max concurrent workers: ${cfg.max}).\nAvailable tools: `subagent_spawn`, `subagent_wait`, `subagent_inspect`, `subagent_message`, `subagent_board`, `subagent_kill`.\nDefault worker model (when `preset` is omitted): [${sub_provider_name(models, provider)}] `$model`${if cfg.effort.is_empty() { "" } else { " (effort `${cfg.effort}`)" }}, default workspace `${cfg.workspace}`.\nConfigured presets (Presets + Default only — arbitrary model IDs are rejected):\n${std.text.join(presets, "\n")}\nRules:\n- When the user invokes `/cswarm` or asks to delegate work to custom-provider subagents, ALWAYS use the `graviton-subagents` MCP tools (never built-in `invoke_subagent` or `swarm`).\n- Only pass configured preset IDs (or omit `preset` for default). Spawn independent workers in one parallel `subagent_spawn` call (or use `tasks[]` to shard), then collect results with `subagent_wait` (`mode: \"any\"` or `\"all\"`). Single waits safely chunk at <=110s and return live `runningDetails`.\n- Use `subagent_inspect(name)` to peek at a running worker's recent tool calls/progress, or `subagent_message(name, message, steer: true)` to inject mid-turn guidance without interrupting in-flight tool calls (read at the worker's next step; pass `interrupt: true` only to hard-cancel a stuck turn).\n- Use `workspace: \"worktree\"` for parallel code-editing workers so each gets an isolated git branch (gitignored `node_modules` is auto-linked); use `workspace: \"inherit\"` for read-only research/review. Inspect diffs and merge/cherry-pick before calling `subagent_kill(name, removeWorktree: true, deleteBranch: true)`.\n- Keep workers alive across follow-ups with `subagent_message` while they are `waiting`, and use `subagent_board(action: \"status\")` to inspect authoritative live defaults, presets, and roster state (especially if Subagent Settings changed mid-session).\n</graviton_custom_swarm>"
+}
+
+// --- the agent's tools ---
+
+fn worker_result_json(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let git = worker_git_json(worker, false)
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { st =>
+        let session = worker_session(st, worker)
+        let turn = if session.turns.len() > 0 { session.turns[session.turns.len() - 1].clone() } else { Turn {} }
+        let counts = worker_counts(session)
+        let out = worker_head_json(st, worker)
+        if worker.base_dirty {
+            out.push(",\"baseDirty\":true")
+        }
+        out.push(",\"response\":${json_str(if turn.role == "assistant" { clip(turn.content, 48000) } else { "" })}")
+        put_str(mut out, "error", worker.error)
+        put_git(mut out, git)
+        out.push(",\"toolCallCount\":${counts.1},\"usage\":${worker_tokens(session)},\"durationMs\":${worker_duration(turn, now)},\"turnCount\":${counts.0}}")
+        out
+    })
+}
+
+fn worker_duration(turn: Turn, now: u64) -> u64 {
+    let end = if turn.finished_at > 0 { turn.finished_at } else { now }
+    if turn.created_at > 0 && end > turn.created_at { end - turn.created_at } else { 0 }
+}
+
+fn worker_head_json(st: State, worker: SwarmWorkerRec) -> str {
+    let out = "{\"name\":${json_str(worker.name)},\"id\":${json_str(worker.id)},\"preset\":${json_str(worker.preset)},\"role\":${json_str(worker.role)},\"provider\":${json_str(worker.provider_name)},\"modelProvider\":${json_str(worker.provider)},\"model\":${json_str(worker.model)}"
+    put_str(mut out, "effort", worker.effort)
+    out.push(",\"status\":\"${worker_state(st, worker)}\",\"workspaceMode\":${json_str(worker.workspace_mode)}")
+    put_str(mut out, "branch", worker.branch)
+    put_str(mut out, "worktreePath", worker.worktree_path)
+    out
+}
+
+fn put_git(mut out: str, git: str) {
+    let doc = parsed(git)
+    out.push(",\"changedFiles\":${(doc.get_view("changedFiles") ?? std.json.Value.Null).encode().replace("null", "[]")}")
+    put_str(mut out, "diffStat", v_str(doc, "diffStat"))
+}
+
+fn worker_live_json(st: State, worker: SwarmWorkerRec, now: u64) -> str {
+    let session = worker_session(st, worker)
+    let turn = if session.turns.len() > 0 { session.turns[session.turns.len() - 1].clone() } else { Turn {} }
+    let out = "{\"name\":${json_str(worker.name)},\"status\":\"${worker_state(st, worker)}\",\"provider\":${json_str(worker.provider_name)},\"model\":${json_str(worker.model)}"
+    put_str(mut out, "currentStep", worker_step(st, worker, session))
+    out.push(",\"toolCallCount\":${worker_counts(session).1},\"tokens\":${session.total_tokens},\"durationMs\":${worker_duration(turn, now)},\"recentTools\":[${std.text.join(recent_tools(session, 3), ",")}]}")
+    out
+}
+
+// The answer of a wait that is over, "" while it is not.
+fn worker_wait_answer(state: std.sync.Shared<std.sync.Mutex<State>>, wait: McpWaitRec) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let late = now >= wait.deadline_ms
+    let info = std.sync.Shared.with_mutex(state, { mut st =>
+        let done: Vec<SwarmWorkerRec> = []
+        let busy: u64 = 0
+        let live: Vec<str> = []
+        let names: Vec<str> = []
+        let i: u64 = 0
+        while i < st.swarm_workers.len() {
+            let worker = st.swarm_workers[i].clone()
+            if worker.parent_session == wait.parent {
+                let running = !worker.killed && worker_busy(st, worker)
+                if running {
+                    names.push(worker.name.clone())
+                    live.push(worker_live_json(st, worker, now))
+                }
+                if list_has(wait.names, worker.id) {
+                    if running {
+                        busy += 1
+                    } else {
+                        done.push(worker)
+                    }
+                }
+            }
+            i += 1
+        }
+        let over = busy == 0 || (wait.mode == "any" && done.len() > 0)
+        if !over && !late && !wait.canceled {
+            return (done, names, live, false, false)
+        }
+        i = 0
+        while i < st.swarm_workers.len() {
+            for worker in done {
+                if worker.id == st.swarm_workers[i].id {
+                    st.swarm_workers[i].collected = worker_counts(worker_session(st, worker)).0
+                }
+            }
+            i += 1
+        }
+        (done, names, live, true, over)
+    })
+    if !info.3 {
+        return ""
+    }
+    let results: Vec<str> = []
+    for worker in info.0 {
+        results.push(worker_result_json(state, worker))
+    }
+    let timed_out = !info.4 && !wait.canceled
+    if wait.single {
+        // One worker's answer, flat.
+        let body = if results.len() > 0 { results[0].clone() } else if info.2.len() > 0 { info.2[0].clone() } else { "{}" }
+        let out = with_member(body, "timedOut", "$timed_out")
+        return if wait.steered { with_member(out, "steered", "true") } else { out }
+    }
+    let out = "{${wait.extra}\"results\":[${std.text.join(results, ",")}],\"stillRunning\":${std.json.encode(info.1)}"
+    if info.2.len() > 0 {
+        out.push(",\"runningDetails\":[${std.text.join(info.2, ",")}]")
+    }
+    out.push(",\"timedOut\":$timed_out")
+    if timed_out && wait.asked_ms > MCP_WAIT_MS {
+        out.push(",\"cappedTimeoutMs\":$MCP_WAIT_MS")
+    }
+    if wait.canceled {
+        out.push(",\"canceled\":true")
+    }
+    out.push("}")
+    out
+}
+
+fn mcp_subagent_tool(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, name: str, args: std.json.Value, rpc: str) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let cfg = sub_config(state)
+    let now = now_ms()
+    let asked = cfg.timeout_ms
+    if args.get_view("timeoutMs") is .Some(field) {
+        asked = field.as_u64() ?? 0
+        if asked < 5000 || asked > 1800000 {
+            return mcp_fail(rpc, "timeoutMs must be an integer between 5000 and 1800000.")
+        }
+    }
+    let wait = McpWaitRec { rpc_id_json: rpc.clone(), kind: "workers", parent, asked_ms: asked, deadline_ms: now + std.num.min<u64>(asked, MCP_WAIT_MS) }
+    let wanted = arg_str(args, "name").trim()
+    match name {
+        "subagent_spawn" => {
+            let read = read_specs(args)
+            if !read.1.is_empty() {
+                return mcp_fail(rpc, read.1)
+            }
+            let made = spawn_workers(state, parent, read.0)
+            if made.0 != 200 {
+                return mcp_fail(rpc, made.1)
+            }
+            let heads = std.sync.Shared.with_mutex(state, { st =>
+                let out: Vec<str> = []
+                for worker in st.swarm_workers {
+                    if list_has(made.2, worker.id) {
+                        let line = worker_head_json(st, worker)
+                        out.push("$line${if worker.base_dirty { ",\"baseDirty\":true,\"warning\":\"Parent repository had uncommitted changes; worktree started from HEAD.\"" } else { "" }}}")
+                    }
+                }
+                std.text.join(out, ",")
+            })
+            if arg_bool(args, "wait") {
+                wait.names = made.2
+                wait.extra = "\"workers\":[$heads],"
+                return mcp_wait_outcome(state, wait)
+            }
+            mcp_ok(rpc, "{\"workers\":[$heads]}")
+        },
+        "subagent_wait" => {
+            let mode = arg_str(args, "mode")
+            if !mode.is_empty() && mode != "all" && mode != "any" {
+                return mcp_fail(rpc, "mode must be 'all' or 'any'.")
+            }
+            wait.mode = if mode == "any" { "any" } else { "all" }
+            for item in arg_str_list(args, "names") {
+                let worker = find_worker(state, parent, item) ?? return mcp_fail(rpc, "Unknown worker '$item'.")
+                wait.names.push(worker.id)
+            }
+            if wait.names.len() == 0 {
+                let live = live_workers(state, parent)
+                wait.names = std.sync.Shared.with_mutex(state, { st =>
+                    let fresh: Vec<str> = []
+                    for worker in live {
+                        if worker_busy(st, worker) || worker_counts(worker_session(st, worker)).0 > worker.collected {
+                            fresh.push(worker.id.clone())
+                        }
+                    }
+                    fresh
+                })
+                if wait.names.len() == 0 {
+                    for worker in live {
+                        wait.names.push(worker.id.clone())
+                    }
+                }
+            }
+            mcp_wait_outcome(state, wait)
+        },
+        "subagent_inspect" => {
+            let worker = find_worker(state, parent, wanted) ?? return mcp_fail(rpc, "Unknown worker '$wanted'.")
+            let most = arg_u64(args, "maxTools")
+            mcp_ok(rpc, inspect_worker(state, worker, if most == 0 { 8 } else { std.num.min<u64>(most, 20) }))
+        },
+        "subagent_message" => {
+            let message = arg_str(args, "message").trim()
+            if wanted.is_empty() || message.is_empty() {
+                return mcp_fail(rpc, "name and message are required.")
+            }
+            let worker = find_worker(state, parent, wanted) ?? return mcp_fail(rpc, "Unknown worker '$wanted'.")
+            let steered = arg_bool(args, "steer") && std.sync.Shared.with_mutex(state, { st => worker_busy(st, worker) })
+            let sent = message_worker(state, worker, message, arg_bool(args, "steer"), arg_bool(args, "interrupt"))
+            if sent.0 != 200 {
+                return mcp_fail(rpc, sent.1)
+            }
+            if !(v_bool(args, "wait") ?? true) {
+                let status = std.sync.Shared.with_mutex(state, { st => worker_state(st, worker) })
+                return mcp_ok(rpc, "{\"name\":${json_str(worker.name)},\"id\":${json_str(worker.id)},\"status\":\"$status\"${if steered { ",\"steered\":true" } else { "" }}}")
+            }
+            wait.names = [worker.id.clone()]
+            wait.single = true
+            wait.steered = steered
+            mcp_wait_outcome(state, wait)
+        },
+        "subagent_board" => mcp_board(state, parent, args, rpc, cfg),
+        "subagent_kill" => {
+            let remove = arg_bool(args, "removeWorktree")
+            let branch = arg_bool(args, "deleteBranch")
+            let targets = live_workers(state, parent)
+            if std.text.ascii_lower_str(wanted) != "all" {
+                targets = [find_worker(state, parent, wanted) ?? return mcp_fail(rpc, "Unknown worker '$wanted'.")]
+            }
+            let out: Vec<str> = []
+            for worker in targets {
+                let done = kill_worker(state, worker, remove, branch)
+                out.push("{\"name\":${json_str(worker.name)},\"id\":${json_str(worker.id)},\"status\":\"${done.0}\",\"removedWorktree\":${done.1},\"deletedBranch\":${done.2}}")
+            }
+            mcp_ok(rpc, "{\"killed\":[${std.text.join(out, ",")}]}")
+        },
+        _ => mcp_fail(rpc, "Unknown tool: $name"),
+    }
+}
+
+fn mcp_ok(rpc: str, text: str) -> http.Outcome {
+    reply(200, mcp_text_result(rpc, text, false))
+}
+
+fn mcp_fail(rpc: str, text: str) -> http.Outcome {
+    reply(200, mcp_text_result(rpc, text, true))
+}
+
+fn read_specs(args: std.json.Value) -> (Vec<SpawnSpec>, str) {
+    let out: Vec<SpawnSpec> = []
+    let list = args.get_view("workers") ?? std.json.Value.Null
+    if !list.is_array() || list.len() == 0 {
+        return (out, "workers must be a non-empty array.")
+    }
+    let i: u64 = 0
+    while i < list.len() {
+        let item = list.at_view(i) ?? break
+        if item.get_view("model") is .Some(_) {
+            return (out, "Arbitrary 'model' selection is disabled (Presets + Default only). Specify a configured 'preset' ID or omit 'preset' to use the default model.")
+        }
+        let spec = SpawnSpec { name: low_str(item, "name"), brief: v_str(item, "brief").trim(), preset: v_str(item, "preset"), role: v_str(item, "role"), workspace: v_str(item, "workspace") }
+        if spec.name.is_empty() || spec.brief.is_empty() {
+            return (out, "workers[$i].${if spec.name.is_empty() { "name" } else { "brief" }} is required.")
+        }
+        let tasks = string_items(item.get_view("tasks") ?? std.json.Value.Null)
+        if tasks.len() == 0 {
+            out.push(spec)
+        } else {
+            let t: u64 = 0
+            while t < tasks.len() {
+                let shard = spec.clone()
+                shard.name = "${spec.name}-${t + 1}"
+                shard.brief = "${spec.brief}\n\nAssigned slice (${t + 1}/${tasks.len()}): ${tasks[t].trim()}"
+                out.push(shard)
+                t += 1
+            }
+        }
+        i += 1
+    }
+    (out, "")
+}
+
+fn text_tail(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let from = text.len() - max
+    while from < text.len() && !char_edge(text, from) {
+        from += 1
+    }
+    text[from..text.len()].clone()
+}
+
+fn inspect_worker(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec, tools: u64) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let git = worker_git_json(worker, false)
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { st =>
+        let session = worker_session(st, worker)
+        let turn = if session.turns.len() > 0 { session.turns[session.turns.len() - 1].clone() } else { Turn {} }
+        let counts = worker_counts(session)
+        let out = worker_head_json(st, worker)
+        put_str(mut out, "currentStep", worker_step(st, worker, session))
+        put_str(mut out, "summary", worker.summary)
+        put_str(mut out, "error", worker.error)
+        out.push(",\"durationMs\":${worker_duration(turn, now)},\"toolCallCount\":${counts.1},\"turnCount\":${counts.0},\"tokens\":${session.total_tokens},\"usage\":${worker_tokens(session)},\"recentTools\":[${std.text.join(recent_tools(session, tools), ",")}]")
+        if turn.steered.len() > 0 {
+            out.push(",\"steeredMessages\":${steered_json(session.id, turn.steered, true)}")
+        }
+        put_git(mut out, git)
+        if turn.role == "assistant" {
+            put_str(mut out, "responseTail", text_tail(turn.content, 2000))
+            put_str(mut out, "thinkingTail", text_tail(turn.thinking, 1200))
+        }
+        out.push("}")
+        out
+    })
+}
+
+fn mcp_board(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, args: std.json.Value, rpc: str, cfg: SubConfig) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    match low_str(args, "action") {
+        "post" => {
+            let message = clip(arg_str(args, "message").trim(), 4000)
+            if message.is_empty() {
+                return mcp_fail(rpc, "message is required when action is 'post'.")
+            }
+            let made = post_board(state, parent, "coordinator", message, "post")
+            let total = std.sync.Shared.with_mutex(state, { st => parsed(board_json(st, parent)).len() })
+            mcp_ok(rpc, "{\"ok\":true,\"entry\":{\"id\":${json_str(made.id)},\"author\":\"coordinator\",\"message\":${json_str(message)},\"createdAt\":${made.created_at},\"seq\":${made.seq},\"kind\":\"post\"},\"totalEntries\":$total}")
+        },
+        "title" => {
+            let title = clip(arg_str(args, "title").trim(), 120)
+            if title.is_empty() {
+                return mcp_fail(rpc, "title is required when action is 'title'.")
+            }
+            set_board_title(state, parent, title)
+            mcp_ok(rpc, "{\"ok\":true,\"title\":${json_str(title)}}")
+        },
+        "read" => mcp_ok(rpc, std.sync.Shared.with_mutex(state, { st =>
+            let title = board_title(st, parent)
+            "{${if title.is_empty() { "" } else { "\"title\":${json_str(title)}," }}\"entries\":${board_json(st, parent)}}"
+        })),
+        "status" => mcp_ok(rpc, std.sync.Shared.with_mutex(state, { st =>
+            let models = sub_models(st)
+            let model = sub_default_model(cfg, models)
+            let workers: Vec<str> = []
+            let running: u64 = 0
+            for worker in st.swarm_workers {
+                if worker.parent_session != parent {
+                    continue
+                }
+                if worker_state(st, worker) == "running" {
+                    running += 1
+                }
+                let session = worker_session(st, worker)
+                let turn = if session.turns.len() > 0 { session.turns[session.turns.len() - 1].clone() } else { Turn {} }
+                let counts = worker_counts(session)
+                let line = worker_head_json(st, worker)
+                put_str(mut line, "currentStep", worker_step(st, worker, session))
+                put_str(mut line, "summary", worker.summary)
+                workers.push("$line,\"toolCallCount\":${counts.1},\"tokens\":${session.total_tokens},\"durationMs\":${worker_duration(turn, now)},\"recentTools\":[${std.text.join(recent_tools(session, 3), ",")}],\"turns\":${counts.0},\"killed\":${worker.killed}}")
+            }
+            let title = board_title(st, parent)
+            let out = "{\"maxConcurrent\":${cfg.max},\"runningCount\":$running"
+            put_str(mut out, "title", title)
+            put_str(mut out, "provider", models.custom_name)
+            if models.google.len() > 0 {
+                out.push(",\"googleReady\":true,\"googleProvider\":\"Google\"")
+            }
+            out.push(",\"defaultModel\":${json_str(model)},\"defaultProvider\":\"${sub_provider(models, model, cfg.provider)}\"")
+            put_str(mut out, "defaultEffort", cfg.effort)
+            let board = parsed(board_json(st, parent))
+            let last: Vec<str> = []
+            let i: u64 = if board.len() > 15 { board.len() - 15 } else { 0 }
+            while i < board.len() {
+                if board.at_view(i) is .Some(entry) {
+                    last.push(entry.encode())
+                }
+                i += 1
+            }
+            out.push(",\"defaultWorkspace\":\"${cfg.workspace}\",\"presets\":${sub_presets_json(cfg, models, true)},\"workers\":[${std.text.join(workers, ",")}],\"boardEntries\":[${std.text.join(last, ",")}]}")
+            out
+        })),
+        _ => mcp_fail(rpc, "action must be 'status', 'read', 'post', or 'title'."),
+    }
+}
+
+// --- routes ---
+
+fn swarm_result(state: std.sync.Shared<std.sync.Mutex<State>>, status: u16, parent: u64, worker: str, routed: str, mode: str, note: str) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let out = "{\"ok\":true,\"routedVia\":\"$routed\",\"mode\":\"$mode\""
+    if find_worker(state, parent, worker) is .Some(found) {
+        out.push(",\"worker\":${std.sync.Shared.with_mutex(state, { st => swarm_worker_json(st, found) })}")
+    }
+    put_str(mut out, "note", note)
+    let snapshot = swarm_snapshot(state, parent)
+    broadcast_ws(state, "{\"type\":\"swarm:updated\",\"sessionId\":\"$parent\",\"snapshot\":$snapshot}")
+    out.push(",\"snapshot\":$snapshot}")
+    reply(status, out)
+}
+
+// agy's own swarm is changed by asking its coordinator.
+fn swarm_directive(state: std.sync.Shared<std.sync.Mutex<State>>, status: u16, session: Session, text: str, note: str) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    native_watch(state, session)
+    let payload = PromptPayload { prompt: text.clone() }
+    let steered = session_active(session)
+    if steered {
+        if session.status != "running" || !steer_turn(state, session, payload, now_ms()) {
+            enqueue_payload(state, session.id, payload)
+        }
+    } else {
+        let _ = start_turn(state, session.id, text)
+    }
+    swarm_result(state, status, session.id, "", "coordinator", if steered { "steered" } else { "prompted" }, if note.is_empty() { if steered { "Steered active coordinator." } else { "Sent directive to coordinator." } } else { note.clone() })
+}
+
+fn handle_swarm(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, rid: u32) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let parent = parse_u64_or(req.param(0) ?? "", 0)
+    let session = find_session(state, parent) ?? return reply_error(404, "Session not found")
+    let wanted = req.param(1) ?? ""
+    let get = req.method() == http.Method.Get
+    let source = if get { qparam(req, "source") } else { body_field(req, "source") }
+    if !source.is_empty() && source != "swarm" && source != "cswarm" {
+        return reply_error(400, "source must be 'cswarm' or 'swarm'.")
+    }
+    let native = source == "swarm"
+    let remove = body_field_bool(req, "removeWorktree") ?? false
+    let branch = body_field_bool(req, "deleteBranch") ?? false
+    let who = body_field(req, "workerName").trim()
+    if native && who.is_empty() {
+        who = wanted.clone()
+        if native_load(state, session.acp_session, false) is .Some(swarm) {
+            if native_find(swarm, wanted) is .Some(worker) {
+                who = worker.1
+            }
+        }
+    }
+    if who.starts_with("@") {
+        who = who[1..who.len()].clone()
+    }
+    let unknown = "Unknown worker '$wanted'."
+    match rid {
+        233 => reply(200, std.sync.Shared.with_mutex(state, { st =>
+            let out: Vec<str> = []
+            for worker in st.swarm_workers {
+                if worker.parent_session == parent {
+                    out.push(subagent_activity_json(st, worker))
+                }
+            }
+            let title = board_title(st, parent)
+            "{${if title.is_empty() { "" } else { "\"title\":${json_str(title)}," }}\"entries\":${board_json(st, parent)},\"workers\":[${std.text.join(out, ",")}]}"
+        })),
+        234 | 237 => {
+            let full = rid == 237
+            if !native {
+                if find_worker(state, parent, wanted) is .Some(worker) {
+                    let git = worker_git_json(worker, full)
+                    return reply(200, std.sync.Shared.with_mutex(state, { st => "{\"worker\":${if full { swarm_worker_json(st, worker) } else { subagent_activity_json(st, worker) }},\"turns\":${worker_turns_json(st, worker)}${if git.is_empty() { "" } else { ",\"gitSummary\":$git" }}}" }))
+                }
+            }
+            let detail = if full && source != "cswarm" { native_detail(state, session, wanted) } else { "" }
+            if detail.is_empty() { reply_error(404, if full { "Swarm worker not found" } else { "Subagent worker not found" }) } else { reply(200, detail) }
+        },
+        235 => {
+            let worker = find_worker(state, parent, wanted) ?? return reply_error(404, "Subagent worker not found")
+            let _ = kill_worker(state, worker, remove, branch)
+            let after = find_worker(state, parent, worker.id) ?? worker
+            reply(200, "{\"ok\":true,\"worker\":${std.sync.Shared.with_mutex(state, { st => subagent_activity_json(st, after) })}}")
+        },
+        236 => {
+            native_watch(state, session)
+            reply(200, swarm_snapshot(state, parent))
+        },
+        238 => {
+            let message = body_field(req, "message").trim()
+            let title = body_field(req, "title").trim()
+            let target = body_field(req, "targetWorker").trim()
+            if target.starts_with("@") {
+                target = target[1..target.len()].clone()
+            }
+            if message.is_empty() && title.is_empty() {
+                return reply_error(400, "Either message or title is required.")
+            }
+            if native {
+                return swarm_directive(state, 200, session, if !target.is_empty() && !message.is_empty() { "[Swarm Board] On the swarm board, deliver this message to @$target: $message" } else if message.is_empty() { "[Swarm Board] Set the swarm title to: $title" } else { "[Swarm Board] Post this message to the swarm board: $message" }, "")
+            }
+            if message.len() > 4000 {
+                return reply_error(400, "Board message must be at most 4000 characters.")
+            }
+            if !title.is_empty() {
+                set_board_title(state, parent, clip(title, 160))
+            }
+            if !message.is_empty() {
+                let _ = post_board(state, parent, "user", if target.is_empty() { message.clone() } else { "@$target $message" }, "post")
+            }
+            swarm_result(state, 200, parent, "", "bridge", "direct", "")
+        },
+        239 => {
+            let spec = SpawnSpec { name: std.text.ascii_lower_str(body_field(req, "name").trim()), brief: body_field(req, "brief").trim(), preset: body_field(req, "preset"), role: body_field(req, "role"), workspace: body_field(req, "workspace") }
+            if spec.name.is_empty() || spec.brief.is_empty() {
+                return reply_error(400, "Worker name and brief are required.")
+            }
+            if native {
+                let space = if spec.workspace == "share" || spec.workspace == "branch" { spec.workspace.clone() } else { "inherit" }
+                let model = body_field(req, "model").trim()
+                return swarm_directive(state, 202, session, "[Swarm Board] Add a new worker named \"${body_field(req, "name").trim()}\" (workspace: $space${if model.is_empty() { "" } else { ", model: $model" }}) to the swarm with this brief:\n${spec.brief}", "Sent spawn directive to coordinator.")
+            }
+            let made = spawn_workers(state, parent, [spec])
+            if made.0 != 200 {
+                return reply_error(made.0, made.1)
+            }
+            swarm_result(state, 201, parent, made.2[0], "bridge", "direct", "")
+        },
+        240 => {
+            let message = body_field(req, "message").trim()
+            if message.is_empty() {
+                return reply_error(400, "message is required.")
+            }
+            if native {
+                return swarm_directive(state, 200, session, "[Swarm Board] On the swarm board, message @$who: $message", "Routed message to @$who via coordinator.")
+            }
+            let worker = find_worker(state, parent, wanted) ?? return reply_error(404, unknown)
+            let status = std.sync.Shared.with_mutex(state, { st => (worker_state(st, worker), worker_busy(st, worker)) })
+            if worker.killed || (!status.1 && status.0 != "waiting") {
+                return reply_error(400, "Worker '${worker.name}' is not ${if worker.killed { "running" } else { "waiting" }} (${status.0}). Respawn it to continue work.")
+            }
+            let steer = body_field_bool(req, "steer") ?? false
+            if status.1 && !steer {
+                return reply_error(409, "Worker '${worker.name}' is still running. Wait for it to finish or steer it.")
+            }
+            let sent = message_worker(state, worker, message, steer, false)
+            if sent.0 != 200 {
+                return reply_error(sent.0, sent.1)
+            }
+            swarm_result(state, 200, parent, worker.id, "bridge", if status.1 { "steered" } else { "direct" }, "")
+        },
+        241 => {
+            if native {
+                return swarm_directive(state, 200, session, "[Swarm Board] Land any needed work from @$who and kill worker $who.", "Requested coordinator to stop @$who.")
+            }
+            let worker = find_worker(state, parent, wanted) ?? return reply_error(404, unknown)
+            let _ = kill_worker(state, worker, remove, branch)
+            swarm_result(state, 200, parent, worker.id, "bridge", "direct", "")
+        },
+        242 => {
+            let worker = find_worker(state, parent, wanted) ?? return reply_error(404, unknown)
+            if !worker.killed && std.sync.Shared.with_mutex(state, { st => worker_busy(st, worker) }) {
+                return reply_error(409, "Worker '${worker.name}' is still running. Kill it before respawning.")
+            }
+            let brief = body_field(req, "brief").trim()
+            let preset = if body_has(req, "preset") { body_field(req, "preset") } else { worker.preset.clone() }
+            let space = body_field(req, "workspace")
+            if !worker.killed {
+                let _ = kill_worker(state, worker, false, false)
+            }
+            let made = spawn_workers(state, parent, [SpawnSpec { name: worker.name.clone(), brief: if brief.is_empty() { worker.brief.clone() } else { brief }, preset: if preset == "default" { "" } else { preset }, role: worker.role.clone(), workspace: if space.is_empty() { worker.workspace_mode.clone() } else { space } }])
+            if made.0 != 200 {
+                return reply_error(made.0, made.1)
+            }
+            swarm_result(state, 200, parent, made.2[0], "bridge", "direct", "")
+        },
+        _ => {
+            for worker in live_workers(state, parent) {
+                let _ = kill_worker(state, worker, remove, branch)
+            }
+            swarm_result(state, 200, parent, "", "bridge", "direct", "")
+        },
+    }
+}
+
+test "subagent settings" {
+    let read = read_sub_config(parsed("{\"enabled\":true,\"defaultModel\":\"openai:m\",\"maxConcurrent\":3,\"presets\":[{\"id\":\"Coder\",\"label\":\"Coder\",\"model\":\"m\",\"effort\":\"high\"}]}"))
+    assert read.1.is_empty() && read.0.model == "m" && read.0.presets[0].id == "coder" && read.0.workspace == "worktree"
+    assert read_sub_config(parsed(sub_config_json(read.0))).0 == read.0
+    assert read_sub_config(parsed("{\"maxConcurrent\":99}")).1.contains("between 1 and 8") && read_sub_config(parsed("{\"presets\":[{\"id\":\"all\",\"model\":\"m\"}]}")).1.contains("reserved")
+    let models = SubModels { custom: [SubModel { id: "m", label: "M", provider: "openai-compatible", effort: "low" }], custom_name: "Prov" }
+    let plan = sub_plan(read.0, models, SpawnSpec { name: "a", brief: "b", preset: "coder", workspace: "inherit" })
+    assert plan.1.is_empty() && plan.0.effort == "high" && plan.0.workspace == "inherit" && plan.0.role == "Coder" && plan.0.provider_name == "Prov"
+    assert sub_plan(read.0, models, SpawnSpec { name: "a", brief: "b" }).0.effort == "low" && sub_plan(read.0, models, SpawnSpec { name: "a", brief: "b", preset: "x" }).1.contains("Valid presets: coder")
+    assert !sub_model_issue(models, "zz", "", "Default").is_empty() && sub_model_issue(models, "m", "", "Default").is_empty()
+}
+
+test "subagent helpers" {
+    assert reply_summary("# Done\n\n```\ncode\n```\n- **Fixed** the login bug in [`a.ts`](file:///a.ts)\n\nOk") == "Fixed the login bug in a.ts"
+    assert board_mentions("@Coder-1 go (@b) x@c") == ["coder-1", "b"]
+    let files = status_files(" M a.txt\n?? new.txt\n?? node_modules\nR  old -> b.txt\n")
+    assert files.0 == ["a.txt", "new.txt", "b.txt"] && files.1 == ["new.txt"]
+    assert tool_step(ToolCall { id: "1", name: "x", kind: "read", file_path: "C:\\a\\b.txt" }) == "Reading b.txt"
+}

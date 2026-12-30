@@ -1,0 +1,890 @@
+namespace graviton_blood
+
+// agy's own `/swarm`, shown read-only. agy keeps one under the
+// coordinator's conversation:
+//   <profile>/brain/<conversation>/.system_generated/swarm/{swarm,members,plan}.json, board.jsonl
+//   <profile>/brain/<member>/.system_generated/logs/transcript.jsonl
+// Changes to it always go through the coordinator, as chat messages.
+
+const NATIVE_TAIL: u64 = 524288
+const NATIVE_BOARD_TAIL: u64 = 2097152
+
+@derive(Eq, Show)
+pub struct NativeUsage {
+    input: u64 = 0
+    output: u64 = 0
+    thinking: u64 = 0
+    cached: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct NativeSwarm {
+    title: str = ""
+    // JSON of each worker with its name, conversation and status.
+    workers: Vec<(str, str, str, str)> = []
+    // (time, seq, JSON) of each post.
+    messages: Vec<(u64, u64, str)> = []
+    channels: Vec<str> = []
+    plan: str = ""
+    tokens: u64 = 0
+    profile: str = ""
+}
+
+// A swarm being followed for a chat, with the state of its files.
+@derive(Eq, Show)
+pub struct NativeWatch {
+    session_id: u64
+    conversation: str
+    mark: str = ""
+    last_ms: u64 = 0
+    since: u64 = 0
+}
+
+fn conversation_ok(id: str) -> bool {
+    if id.len() < 4 || id.len() > 128 {
+        return false
+    }
+    for b in std.bytes.of_str(id) {
+        if !(css_is_alnum(b) || b == 95 || b == 45) {
+            return false
+        }
+    }
+    true
+}
+
+fn trimmed(value: std.json.Value, key: str) -> str {
+    v_str(value, key).trim()
+}
+
+fn number(value: std.json.Value, key: str) -> Option<u64> {
+    let field = value.get_view(key) ?? return .None
+    if field.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    let text = (field.as_str() ?? return .None).trim()
+    if text.is_empty() || !all_digits(text) { .None } else { .Some(parse_u64_or(text, 0)) }
+}
+
+// The end of a file that may be very long, whole lines only.
+fn read_tail(path: str, max: u64) -> str needs { std.sys.Fs } {
+    let size = file_size(path)
+    if size <= max {
+        return std.sys.Fs.read_text(path) ?? ""
+    }
+    let file = std.sys.Fs.open(path, .Read) ?? return ""
+    let bytes = std.bytes.Bytes.new()
+    let at = size - max
+    while at < size {
+        let n = std.sys.Fs.read_at(file, at, std.num.min<u64>(size - at, 262144), mut bytes) ?? 0
+        if n == 0 {
+            break
+        }
+        at += n
+    }
+    std.sys.Fs.close(move file) ?? ()
+    let start: u64 = 0
+    let view = bytes.view_of()
+    while start < view.len() && view[start] != 10 {
+        start += 1
+    }
+    if start >= view.len() { "" } else { std.text.from_utf8_lossy(view[start + 1..view.len()]) }
+}
+
+// Board times are local, transcripts use ISO, some writers use numbers.
+fn native_time(value: std.json.Value, now: u64) -> u64 needs { std.sys.Clock } {
+    if value.as_f64() is .Some(raw) {
+        if raw > 0.0 {
+            return (if raw < 100000000000.0 { raw * 1000.0 } else { raw }).to_u64()
+        }
+        return now
+    }
+    let text = (value.as_str() ?? return now).trim()
+    if !text.is_empty() && all_digits(text) {
+        let n = parse_u64_or(text, now)
+        return if n < 100000000000 { n * 1000 } else { n }
+    }
+    if text.len() >= 19 && (text.len() == 19 || text.byte(19) == 46) && !text.ends_with("Z") {
+        let plain = std.time.parse_rfc3339("${text[0..10]}T${text[11..19]}Z") ?? return now
+        let zone = std.sys.Clock.zone_offset(plain) ?? 0
+        return ((plain.ns - zone) / 1000000).to_u64()
+    }
+    let at = std.time.parse_rfc3339(text) ?? return now
+    (at.ns / 1000000).to_u64()
+}
+
+fn one_line(text: str, max: u64) -> str {
+    let flat: Vec<str> = []
+    for word in text.replace("`", "").replace("**", "").replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
+        if !word.is_empty() {
+            flat.push(word.clone())
+        }
+    }
+    let line = std.text.join(flat, " ")
+    if line.len() > max { "${clip(line, max - 1).trim()}…" } else { line }
+}
+
+fn first_line(text: str) -> str {
+    for line in text.lines() {
+        if !line.trim().is_empty() {
+            return line.trim()
+        }
+    }
+    ""
+}
+
+// Tool arguments are JSON-quoted strings inside JSON strings.
+fn unquoted(value: std.json.Value, key: str) -> str {
+    let text = trimmed(value, key)
+    if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") {
+        let inner = std.json.Value.parse(text) ?? return text[1..text.len() - 1].clone()
+        return inner.as_str() ?? text
+    }
+    text
+}
+
+// --- mentions ---
+
+fn name_byte(b: u8) -> bool {
+    // Bytes of non-ASCII letters count as part of a name.
+    css_is_alnum(b) || b == 95 || b == 45 || b >= 128
+}
+
+fn mentions_name(low: str, name: str) -> bool {
+    let from: u64 = 0
+    while from < low.len() {
+        let at = std.text.find_from(low, "@", from) ?? return false
+        from = at + 1
+        if at > 0 && name_byte(low.byte(at - 1)) {
+            continue
+        }
+        let end = from + name.len()
+        if end <= low.len() && low[from..low.len()].starts_with(name) && (end == low.len() || !name_byte(low.byte(end))) {
+            return true
+        }
+    }
+    false
+}
+
+// Who a post calls on: @name, @coder for coder-1 and coder-2, and @all.
+pub fn swarm_mentions(text: str, names: Vec<str>) -> Vec<str> {
+    let low = std.text.ascii_lower_str(text)
+    let out: Vec<str> = []
+    if !low.contains("@") {
+        return out
+    }
+    for name in names {
+        let want = std.text.ascii_lower_str(name.trim())
+        if want.is_empty() || list_has(out, name) {
+            continue
+        }
+        let hit = mentions_name(low, want)
+        if !hit {
+            let cut = std.text.rfind(want, "-") ?? 0
+            if cut > 0 && cut + 1 < want.len() && all_digits(want[cut + 1..want.len()].clone()) {
+                hit = mentions_name(low, want[0..cut].clone())
+            }
+        }
+        if hit {
+            out.push(name.clone())
+        }
+    }
+    if !list_has(out, "all") && mentions_name(low, "all") {
+        out.push("all")
+    }
+    out
+}
+
+// --- transcripts ---
+
+fn step_text(step: std.json.Value) -> str {
+    let text = v_str(step, "content")
+    if text.is_empty() {
+        text = v_str(step, "text")
+    }
+    if text.trim().is_empty() { "" } else { text }
+}
+
+fn step_usage(step: std.json.Value) -> NativeUsage {
+    let cached = number(step, "cache_read_tokens") ?? number(step, "cached_read_tokens") ?? 0
+    NativeUsage { input: number(step, "input_tokens") ?? 0, output: number(step, "output_tokens") ?? 0, thinking: number(step, "thinking_tokens") ?? number(step, "thought_tokens") ?? 0, cached }
+}
+
+fn native_usage_json(u: NativeUsage) -> str {
+    // Cached tokens are already part of the input.
+    usage_json_full(u.input, u.output, u.thinking, u.cached, u.input + u.output + u.thinking)
+}
+
+fn native_used(u: NativeUsage) -> bool {
+    u.input + u.output + u.thinking + u.cached > 0
+}
+
+fn add_native(mut sum: NativeUsage, more: NativeUsage) {
+    sum.input += more.input
+    sum.output += more.output
+    sum.thinking += more.thinking
+    sum.cached += more.cached
+}
+
+pub fn native_tool_label(call: std.json.Value) -> str {
+    let name = trimmed(call, "name")
+    match name {
+        "swarm_wait" => return "Waiting for posts",
+        "read_board" => return "Reading the board",
+        "post_message" => return "Posting to the board",
+        _ => (),
+    }
+    let args = call.get_view("args") ?? return one_line(name, 96)
+    for key in ["toolSummary", "toolAction"] {
+        let summary = unquoted(args, key)
+        if !summary.is_empty() {
+            return one_line(summary, 96)
+        }
+    }
+    let verb = match name {
+        "read_file" => "Read",
+        "write_file" => "Write",
+        "edit_file" => "Edit",
+        _ => "",
+    }
+    if !verb.is_empty() {
+        for key in ["Path", "AbsolutePath", "TargetFile"] {
+            let file = unquoted(args, key)
+            if !file.is_empty() {
+                return "$verb ${leaf_of(file.replace("\\", "/"))}"
+            }
+        }
+    }
+    if name == "code_search" && !unquoted(args, "Query").is_empty() {
+        return one_line("Search ${unquoted(args, "Query")}", 96)
+    }
+    if name == "swarm" && !unquoted(args, "action").is_empty() {
+        return one_line("swarm ${unquoted(args, "action")} ${unquoted(args, "name")}", 96)
+    }
+    one_line(name, 96)
+}
+
+// The last **heading** alone on its line.
+fn thinking_heading(text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        let one = line.trim()
+        if one.len() > 7 && one.starts_with("**") && one.ends_with("**") && !one[2..one.len() - 2].contains("*") {
+            out = one_line(one, 96)
+        }
+    }
+    out
+}
+
+fn step_activity(step: std.json.Value) -> str {
+    if v_str(step, "type") != "PLANNER_RESPONSE" {
+        return ""
+    }
+    let calls = step.get_view("tool_calls") ?? std.json.Value.Null
+    let i = calls.len()
+    while i > 0 {
+        i -= 1
+        if calls.at_view(i) is .Some(call) {
+            let label = native_tool_label(call)
+            if !label.is_empty() {
+                return label
+            }
+        }
+    }
+    let heading = thinking_heading(v_str(step, "thinking"))
+    if heading.is_empty() { one_line(first_line(step_text(step)), 96) } else { heading }
+}
+
+fn step_status(raw: str, turn: bool) -> str {
+    match std.text.ascii_upper_str(raw) {
+        "RUNNING" | "PENDING" | "IN_PROGRESS" => "running",
+        "ERROR" | "FAILED" | "INVALID" => "error",
+        "DENIED" => if turn { "done" } else { "denied" },
+        "WAITING_PERMISSION" => if turn { "done" } else { "waiting_permission" },
+        "CANCELED" | "CANCELLED" => if turn { "canceled" } else { "done" },
+        _ => "done",
+    }
+}
+
+fn drop_tag(text: str, tag: str) -> str {
+    let out = text.clone()
+    while true {
+        let from = std.text.find(out, "<$tag>") ?? break
+        let end = std.text.find_from(out, "</$tag>", from) ?? break
+        out = "${out[0..from]}${out[end + tag.len() + 3..out.len()]}"
+    }
+    out
+}
+
+pub fn native_prompt(text: str) -> str {
+    let out = drop_tag(drop_tag(text, "ADDITIONAL_METADATA"), "USER_SETTINGS_CHANGE").replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "").trim()
+    if out.is_empty() { text.trim() } else { out }
+}
+
+fn transcript_steps(text: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let step = std.json.Value.parse(line) ?? continue
+        if step.is_object() {
+            out.push(step)
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+struct NativeTurn {
+    prompt: str = ""
+    response: Vec<str> = []
+    thinking: Vec<str> = []
+    tools: Vec<str> = []
+    started: u64 = 0
+    finished: u64 = 0
+    status: str = "done"
+    error: str = ""
+    usage: NativeUsage = NativeUsage {}
+}
+
+fn native_turn_json(turn: NativeTurn) -> str {
+    let out = "{\"prompt\":${json_str(turn.prompt)},\"response\":${json_str(std.text.join(turn.response, "\n\n"))}"
+    put_str(mut out, "thinking", std.text.join(turn.thinking, "\n\n"))
+    out.push(",\"toolCalls\":[${std.text.join(turn.tools, ",")}],\"startedAt\":${turn.started},\"status\":${json_str(turn.status)}")
+    put_int(mut out, "finishedAt", turn.finished)
+    put_str(mut out, "error", turn.error)
+    if native_used(turn.usage) {
+        out.push(",\"usage\":${native_usage_json(turn.usage)}")
+    }
+    out.push("}")
+    out
+}
+
+fn native_turns(steps: Vec<std.json.Value>, now: u64) -> str needs { std.sys.Clock } {
+    let out: Vec<str> = []
+    let open = false
+    let turn = NativeTurn {}
+    let index: u64 = 0
+    for step in steps {
+        let kind = v_str(step, "type")
+        let at = native_time(step.get_view("created_at") ?? step.get_view("time") ?? std.json.Value.Null, now)
+        index += 1
+        if kind == "USER_INPUT" || (!open && kind == "SYSTEM_MESSAGE") {
+            if open {
+                out.push(native_turn_json(turn))
+            }
+            open = true
+            turn = NativeTurn { prompt: native_prompt(step_text(step)), started: at }
+            continue
+        }
+        if !open {
+            open = true
+            turn = NativeTurn { prompt: "(autonomous)", started: at }
+        }
+        if kind == "SYSTEM_MESSAGE" {
+            continue
+        }
+        let status = trimmed(step, "status")
+        if kind == "PLANNER_RESPONSE" {
+            let text = step_text(step).trim()
+            if !text.is_empty() {
+                turn.response.push(text)
+            }
+            let thinking = trimmed(step, "thinking")
+            if !thinking.is_empty() {
+                turn.thinking.push(thinking)
+            }
+            let calls = step.get_view("tool_calls") ?? std.json.Value.Null
+            let i: u64 = 0
+            while i < calls.len() {
+                if calls.at_view(i) is .Some(call) {
+                    let name = trimmed(call, "name")
+                    if name.is_empty() {
+                        name = "tool"
+                    }
+                    let line = "{\"id\":${json_str("${number(step, "step_index") ?? index}-$i-$name")},\"name\":${json_str(name)},\"kind\":${json_str(infer_tool_kind(name))},\"status\":${json_str(step_status(status, false))},\"title\":${json_str(native_tool_label(call))}"
+                    if call.get_view("args") is .Some(args) {
+                        if args.is_object() {
+                            line.push(",\"parameters\":${cap_params(args)},\"hasParameters\":true")
+                        }
+                    }
+                    line.push(",\"startedAt\":$at")
+                    if !status.is_empty() {
+                        line.push(",\"finishedAt\":$at")
+                    }
+                    turn.tools.push("$line}")
+                }
+                i += 1
+            }
+        }
+        if !status.is_empty() {
+            turn.status = step_status(status, true)
+            if turn.status == "error" && !trimmed(step, "error").is_empty() {
+                turn.error = one_line(trimmed(step, "error"), 500)
+            }
+        }
+        add_native(mut turn.usage, step_usage(step))
+        turn.finished = at
+    }
+    if open {
+        out.push(native_turn_json(turn))
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn native_step_json(step: std.json.Value, fallback: u64) -> str {
+    let out = "{\"index\":${number(step, "step_index") ?? fallback},\"type\":${json_str(v_str(step, "type"))}"
+    for pair in [("source", "source"), ("status", "status"), ("created_at", "createdAt"), ("model", "model")] {
+        put_str(mut out, pair.1, trimmed(step, pair.0))
+    }
+    put_str(mut out, "thinking", clip(trimmed(step, "thinking"), 8000))
+    put_str(mut out, "content", clip(step_text(step), 8000))
+    let calls = step.get_view("tool_calls") ?? std.json.Value.Null
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < calls.len() {
+        if calls.at_view(i) is .Some(call) {
+            let name = trimmed(call, "name")
+            let line = "{\"name\":${json_str(if name.is_empty() { "tool" } else { name })}"
+            put_str(mut line, "title", native_tool_label(call))
+            if call.get_view("args") is .Some(args) {
+                put_str(mut line, "args", clip(args.encode(), 4000))
+            }
+            let status = trimmed(call, "status")
+            put_str(mut line, "status", if status.is_empty() { trimmed(step, "status") } else { status })
+            parts.push("$line}")
+        }
+        i += 1
+    }
+    if parts.len() > 0 {
+        out.push(",\"toolCalls\":[${std.text.join(parts, ",")}]")
+    }
+    let usage = step_usage(step)
+    if native_used(usage) {
+        out.push(",\"usage\":${native_usage_json(usage)}")
+    }
+    out.push("}")
+    out
+}
+
+// --- the swarm ---
+
+fn native_profiles(state: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<str> = []
+        let ids: Vec<str> = [st.active_profile.clone()]
+        for profile in st.profiles {
+            ids.push(profile.id.clone())
+        }
+        for id in ids {
+            let dir = profile_dir(st.cfg, id)
+            for path in ["$dir/antigravity-acp", dir] {
+                if !list_has(out, path) {
+                    out.push(path.clone())
+                }
+            }
+        }
+        out
+    })
+}
+
+// (profile, swarm folder), both "" when there is none.
+fn native_swarm_dir(state: std.sync.Shared<std.sync.Mutex<State>>, conversation: str) -> (str, str) needs { std.sys.Fs } {
+    if conversation_ok(conversation) {
+        for profile in native_profiles(state) {
+            let dir = "$profile/brain/$conversation/.system_generated/swarm"
+            if std.sys.Fs.exists(dir) ?? false {
+                return (profile.clone(), dir)
+            }
+        }
+    }
+    ("", "")
+}
+
+fn native_transcript(profile: str, conversation: str) -> str {
+    if conversation_ok(conversation) { "$profile/brain/$conversation/.system_generated/logs/transcript.jsonl" } else { "" }
+}
+
+fn native_plan(raw: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if raw.get_view("goal") is .Some(goal) {
+        let line = "{"
+        for key in ["title", "line"] {
+            let text = trimmed(goal, key)
+            if !text.is_empty() {
+                line.push("${if line.len() > 1 { "," } else { "" }}\"$key\":${json_str(text)}")
+            }
+        }
+        if line.len() > 1 {
+            parts.push("\"goal\":$line}")
+        }
+    }
+    if raw.get_view("tasks") is .Some(tasks) {
+        if tasks is .Object { keys, values } {
+            let items: Vec<str> = []
+            let i: u64 = 0
+            while i < keys.len() {
+                let text = (values[i].as_str() ?? "").trim()
+                if !text.is_empty() {
+                    items.push("${json_str(keys[i])}:${json_str(text)}")
+                }
+                i += 1
+            }
+            if items.len() > 0 {
+                parts.push("\"tasks\":{${std.text.join(items, ",")}}")
+            }
+        }
+    }
+    let threads = raw.get_view("threads") ?? std.json.Value.Null
+    let items: Vec<str> = []
+    let i: u64 = 0
+    while i < threads.len() {
+        if threads.at_view(i) is .Some(thread) {
+            if !trimmed(thread, "id").is_empty() && !trimmed(thread, "title").is_empty() {
+                let line = "{\"id\":${json_str(trimmed(thread, "id"))},\"title\":${json_str(trimmed(thread, "title"))}"
+                put_str(mut line, "goal", trimmed(thread, "goal"))
+                items.push("$line,\"tasks\":${std.json.encode(string_items(thread.get_view("tasks") ?? std.json.Value.Null))}}")
+            }
+        }
+        i += 1
+    }
+    if items.len() > 0 {
+        parts.push("\"threads\":[${std.text.join(items, ",")}]")
+    }
+    if parts.len() == 0 { "" } else { "{${std.text.join(parts, ",")}}" }
+}
+
+pub fn native_role(name: str, stored: str) -> str {
+    if !stored.is_empty() && stored != "worker" {
+        return stored.clone()
+    }
+    for role in ["coordinator", "narrator", "monitor"] {
+        if name == role || (name.starts_with("$role-") && all_digits(name[role.len() + 1..name.len()].clone())) {
+            return role.clone()
+        }
+    }
+    "worker"
+}
+
+fn native_load(state: std.sync.Shared<std.sync.Mutex<State>>, conversation: str, running: bool) -> Option<NativeSwarm> needs { std.sys.Fs, std.sys.Clock } {
+    let found = native_swarm_dir(state, conversation)
+    if found.1.is_empty() {
+        return .None
+    }
+    let now = now_ms()
+    let none = std.json.Value.Null
+    let dir = found.1
+    let info = parsed(std.sys.Fs.read_text("$dir/swarm.json") ?? "")
+    let roster = parsed(std.sys.Fs.read_text("$dir/members.json") ?? "")
+    let plan = parsed(std.sys.Fs.read_text("$dir/plan.json") ?? "")
+    let out = NativeSwarm { title: trimmed(info, "title"), plan: native_plan(plan), profile: found.0.clone() }
+    if out.title.is_empty() {
+        out.title = trimmed(roster, "title")
+    }
+    let members = roster.get_view("members") ?? none
+    let names: Vec<str> = []
+    if members is .Object { keys, values: _ } {
+        let i: u64 = 0
+        while i < keys.len() {
+            names.push(keys[i].clone())
+            i += 1
+        }
+    }
+    // The board: posts and channel changes.
+    let channels: Vec<(str, str, bool, u64)> = []
+    let listed = roster.get_view("channels") ?? none
+    let i: u64 = 0
+    while i < listed.len() {
+        if listed.at_view(i) is .Some(item) {
+            native_channel(mut channels, trimmed(item, "name"), trimmed(item, "topic"), v_bool(item, "archived"), 0)
+        }
+        i += 1
+    }
+    let posts: Vec<(str, u64)> = []
+    let index: u64 = 0
+    for post in transcript_steps(read_tail("$dir/board.jsonl", NATIVE_BOARD_TAIL)) {
+        let seq = number(post, "seq")
+        let author = trimmed(post, "agent")
+        if author.is_empty() {
+            author = "system"
+        }
+        let channel = trimmed(post, "channel")
+        if channel.is_empty() {
+            channel = "main"
+        }
+        let text = v_str(post, "text")
+        let at = native_time(post.get_view("time") ?? post.get_view("created_at") ?? none, now)
+        let kind = if v_str(post, "kind") == "brief" { "brief" } else { "post" }
+        let extra = ""
+        if post.get_view("control") is .Some(control) {
+            if control.is_object() {
+                kind = "control"
+                let op = trimmed(control, "op")
+                let where_to = trimmed(control, "channel")
+                extra = ",\"control\":{\"op\":${json_str(op)}"
+                put_str(mut extra, "channel", where_to)
+                put_str(mut extra, "topic", trimmed(control, "topic"))
+                let who = string_items(control.get_view("members") ?? none)
+                if who.len() > 0 {
+                    extra.push(",\"members\":${std.json.encode(who)}")
+                }
+                extra.push("}")
+                if op == "create" || op == "archive" {
+                    native_channel(mut channels, where_to, trimmed(control, "topic"), .Some(op == "archive"), 0)
+                }
+            }
+        }
+        native_channel(mut channels, channel, "", .None, 1)
+        let low = std.text.ascii_lower_str(author)
+        let k: u64 = 0
+        while k < posts.len() && posts[k].0 != low {
+            k += 1
+        }
+        if k < posts.len() {
+            posts[k] = (low, posts[k].1 + 1)
+        } else {
+            posts.push((low, 1))
+        }
+        let line = "{\"id\":\"native-${seq ?? index}\",\"source\":\"swarm\""
+        if seq is .Some(n) {
+            line.push(",\"seq\":$n")
+        }
+        out.messages.push((at, seq ?? 0, "$line,\"author\":${json_str(author)},\"text\":${json_str(text)},\"createdAt\":$at,\"kind\":\"$kind\",\"channel\":${json_str(channel)},\"mentions\":${std.json.encode(swarm_mentions(text, names))}$extra}"))
+        index += 1
+    }
+    for channel in channels {
+        let line = "{\"name\":${json_str(channel.0)}"
+        put_str(mut line, "topic", channel.1)
+        out.channels.push("$line,\"messageCount\":${channel.3}${if channel.2 { ",\"archived\":true" } else { "" }}}")
+    }
+    // The roster: coordinator first, then who is working.
+    let ranked: Vec<(u64, (str, str, str, str))> = []
+    let tasks = plan.get_view("tasks") ?? none
+    for name in names {
+        let member = members.get_view(name) ?? continue
+        let count: u64 = 0
+        for post in posts {
+            if post.0 == std.text.ascii_lower_str(name) {
+                count = post.1
+            }
+        }
+        let made = native_worker(state, found.0, name, member, trimmed(tasks, name), count, running)
+        out.tokens += made.1
+        let role = native_role(name, trimmed(member, "role"))
+        let rank: u64 = if role == "coordinator" { 0 } else if made.2 == "running" { 1 } else if made.2 == "waiting" { 2 } else { 3 }
+        ranked.push((rank, (made.0, name.clone(), v_str(member, "conversation_id"), made.2)))
+    }
+    ranked.sort_by(|a, b| if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.text.cmp(a.1.1, b.1.1) })
+    for item in ranked {
+        out.workers.push(item.1.clone())
+    }
+    .Some(out)
+}
+
+fn native_channel(mut list: Vec<(str, str, bool, u64)>, name: str, topic: str, archived: Option<bool>, posts: u64) {
+    if name.is_empty() {
+        return
+    }
+    let i: u64 = 0
+    while i < list.len() && list[i].0 != name {
+        i += 1
+    }
+    if i == list.len() {
+        list.push((name.clone(), "", false, 0))
+    }
+    let old = list[i].clone()
+    list[i] = (name.clone(), if old.1.is_empty() { topic.clone() } else { old.1 }, archived ?? old.2, old.3 + posts)
+}
+
+// (JSON, tokens, status)
+fn native_worker(state: std.sync.Shared<std.sync.Mutex<State>>, profile: str, name: str, member: std.json.Value, task: str, posts: u64, running: bool) -> (str, u64, str) needs { std.sys.Fs } {
+    let conversation = v_str(member, "conversation_id")
+    if !conversation_ok(conversation) {
+        conversation = ""
+    }
+    let phase = trimmed(member, "phase")
+    let big = std.text.ascii_upper_str(phase)
+    let wake = trimmed(member, "wake_mode")
+    let killed = (v_bool(member, "killed") ?? false) || trimmed(member, "desired_state") == "KILLED" || big == "KILLED"
+    let usage = NativeUsage {}
+    let tools: u64 = 0
+    let turns: u64 = 0
+    let activity = ""
+    let last = ""
+    let model = ""
+    let latest = ""
+    let file = native_transcript(profile, conversation)
+    let known = !file.is_empty() && is_file(file)
+    if known {
+        let steps = transcript_steps(read_tail(file, NATIVE_TAIL))
+        for step in steps {
+            add_native(mut usage, step_usage(step))
+            tools += (step.get_view("tool_calls") ?? std.json.Value.Null).len()
+            let kind = v_str(step, "type")
+            if kind == "USER_INPUT" {
+                turns += 1
+            } else if kind == "PLANNER_RESPONSE" {
+                model = trimmed(step, "model")
+                let text = one_line(first_line(step_text(step)), 200)
+                if !text.is_empty() {
+                    last = text
+                }
+            }
+        }
+        if steps.len() > 0 {
+            activity = step_activity(steps[steps.len() - 1])
+            latest = step_status(if trimmed(steps[steps.len() - 1], "status").is_empty() { "x" } else { trimmed(steps[steps.len() - 1], "status") }, true)
+        }
+    }
+    let status = if killed { "killed" } else if big == "STOPPED" { "stopped" } else if latest == "running" || (running && (wake == "working" || big == "WORKING")) { "running" } else { "waiting" }
+    for key in ["model", "desired_model", "applied_model"] {
+        let given = trimmed(member, key)
+        if !given.is_empty() {
+            model = given
+        }
+    }
+    if activity.is_empty() {
+        activity = match wake {
+            "working" => "Working",
+            "mentions" => "Waiting for mentions",
+            "anything" => "Waiting for posts",
+            _ => phase.clone(),
+        }
+    }
+    let role = native_role(name, trimmed(member, "role"))
+    let space = trimmed(member, "workspace_mode")
+    let isolated = space == "share" || space == "branch"
+    let path = trimmed(member, "worktree_path")
+    if path.is_empty() {
+        path = trimmed(member, "workspace_path")
+    }
+    let out = "{\"id\":${json_str(name)},\"source\":\"swarm\",\"name\":${json_str(name)},\"role\":${json_str(role)},\"status\":\"$status\""
+    put_str(mut out, "model", model)
+    put_str(mut out, "workspaceMode", if isolated || space == "inherit" { space } else { "" })
+    put_str(mut out, "worktreePath", path)
+    put_str(mut out, "conversationId", conversation)
+    put_str(mut out, "currentStep", if killed { "" } else { activity })
+    put_str(mut out, "summary", last)
+    put_str(mut out, "task", task)
+    if known {
+        out.push(",\"toolCallCount\":$tools,\"turnCount\":$turns,\"usage\":${native_usage_json(usage)}")
+    }
+    out.push(",\"postCount\":$posts")
+    put_str(mut out, "phase", phase)
+    put_str(mut out, "wakeMode", wake)
+    if number(member, "last_read_seq") is .Some(seq) {
+        out.push(",\"lastReadSeq\":$seq")
+    }
+    let channels = string_items(member.get_view("channels") ?? std.json.Value.Null)
+    if channels.len() > 0 {
+        out.push(",\"channels\":${std.json.encode(channels)}")
+    }
+    let open = !killed && role != "coordinator"
+    out.push(",\"canMessage\":$open,\"canKill\":$open,\"canRespawn\":false,\"canInspectTranscript\":${!conversation.is_empty()},\"canInspectDiff\":false,\"hasWorktree\":$isolated}")
+    (out, usage.input + usage.output + usage.thinking, status)
+}
+
+fn native_find(swarm: NativeSwarm, wanted: str) -> Option<(str, str, str, str)> {
+    for worker in swarm.workers {
+        if worker.1 == wanted || std.text.ascii_lower_str(worker.1) == std.text.ascii_lower_str(wanted) || worker.2 == wanted {
+            return .Some(worker.clone())
+        }
+    }
+    .None
+}
+
+// A member with what it did, "" when unknown.
+fn native_detail(state: std.sync.Shared<std.sync.Mutex<State>>, session: Session, wanted: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let swarm = native_load(state, session.acp_session, session_active(session)) ?? return ""
+    let worker = native_find(swarm, wanted) ?? return ""
+    let file = native_transcript(swarm.profile, worker.2)
+    let steps = if file.is_empty() { [] } else { transcript_steps(read_tail(file, NATIVE_TAIL)) }
+    let recent: Vec<str> = []
+    let i: u64 = if steps.len() > 150 { steps.len() - 150 } else { 0 }
+    while i < steps.len() {
+        recent.push(native_step_json(steps[i], recent.len()))
+        i += 1
+    }
+    "{\"worker\":${worker.0},\"turns\":${native_turns(steps, now_ms())},\"recentSteps\":[${std.text.join(recent, ",")}]}"
+}
+
+fn session_active(session: Session) -> bool {
+    session.status == "running" || session.status == "waiting_permission"
+}
+
+// --- following it ---
+
+fn native_watch(state: std.sync.Shared<std.sync.Mutex<State>>, session: Session) needs { std.sys.Clock } {
+    if !conversation_ok(session.acp_session) {
+        return
+    }
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<NativeWatch> = []
+        let next = NativeWatch { session_id: session.id, conversation: session.acp_session.clone(), since: now }
+        for item in st.native_watches {
+            if item.session_id != session.id {
+                kept.push(item.clone())
+            } else if item.conversation == session.acp_session {
+                next.mark = item.mark.clone()
+            }
+        }
+        kept.push(next)
+        st.native_watches = kept
+    })
+}
+
+// Size and time of each file: any change shows.
+fn native_mark(dir: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    for name in ["swarm.json", "members.json", "board.jsonl", "plan.json"] {
+        let stat = std.sys.Fs.stat("$dir/$name") ?? continue
+        out.push("$name:${stat.len}:${stat.modified.ns};")
+    }
+    out
+}
+
+fn native_tick(state: std.sync.Shared<std.sync.Mutex<State>>, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let watches = std.sync.Shared.with_mutex(state, { st => st.native_watches.clone() })
+    if watches.len() == 0 {
+        return
+    }
+    let kept: Vec<NativeWatch> = []
+    for item in watches {
+        let next = item.clone()
+        let dir = native_swarm_dir(state, item.conversation).1
+        // Five quiet minutes, or a minute without a swarm, end it.
+        if now > item.since + if dir.is_empty() { 60000 } else { 300000 } {
+            continue
+        }
+        if !dir.is_empty() {
+            let mark = native_mark(dir)
+            if mark != item.mark {
+                next.mark = mark
+                next.since = now
+                swarm_changed(state, item.session_id)
+            }
+        }
+        kept.push(next)
+    }
+    std.sync.Shared.with_mutex(state, { mut st => st.native_watches = kept })
+}
+
+test "native swarm labels" {
+    assert native_tool_label(parsed("{\"name\":\"swarm_wait\"}")) == "Waiting for posts"
+    assert native_tool_label(parsed("{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"/a/b.ts\\\"\"}}")) == "Read b.ts"
+    assert native_role("monitor-2", "worker") == "monitor" && native_role("coder-1", "") == "worker" && native_role("x", "lead") == "lead"
+    assert native_prompt("<USER_REQUEST>\nhi\n</USER_REQUEST><ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>") == "hi"
+    assert thinking_heading("a\n**Reading files**\nb") == "Reading files"
+}
+
+test "native swarm mentions" {
+    let names: Vec<str> = ["coder-1", "coder-2", "review"]
+    assert swarm_mentions("@coder go, mail@review.x", names) == ["coder-1", "coder-2"]
+    assert swarm_mentions("(@Review) and @all", names) == ["review", "all"] && swarm_mentions("@reviewer", names).len() == 0
+}
+
+test "native plan" {
+    assert native_plan(parsed("{\"goal\":{\"title\":\"T\"},\"tasks\":{\"a\":\"x\",\"b\":\" \"},\"threads\":[{\"id\":\"1\",\"title\":\"t\",\"tasks\":[\"q\"]}]}")) == "{\"goal\":{\"title\":\"T\"},\"tasks\":{\"a\":\"x\"},\"threads\":[{\"id\":\"1\",\"title\":\"t\",\"tasks\":[\"q\"]}]}"
+    assert native_plan(std.json.Value.Null).is_empty()
+}

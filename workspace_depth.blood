@@ -388,8 +388,10 @@ fn ws_session_patch(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Req
     ws_handle_session_get(state, id)
 }
 
-fn ws_session_delete(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> http.Response needs { std.sys.Fs } {
+// Delete a chat with everything it runs.
+fn ws_session_delete(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     load_sessions(state)
+    stop_session(state, id)
     let found = std.sync.Shared.with_mutex(state, { mut st =>
         let kept: Vec<Session> = []
         let hit = false
@@ -401,17 +403,19 @@ fn ws_session_delete(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> 
             }
         }
         st.sessions = kept
+        forget_agent_session(mut st, id)
         hit
     })
     if !found {
         return error_response(404, "session not found")
     }
+    swarm_parent_deleted(state, id)
     save_sessions(state)
     broadcast_ws(state, "{\"type\":\"session:deleted\",\"sessionId\":\"$id\"}")
     json_response(200, "{\"ok\":true,\"id\":$id}")
 }
 
-fn ws_session_fork(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+fn ws_session_fork(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     load_sessions(state)
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let source = find_session(state, id) ?? return error_response(404, "session not found")
@@ -488,6 +492,9 @@ fn ws_session_fork(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, req: 
         made
     })
     save_sessions(state)
+    if !cut {
+        agent_fork(state, source, forked)
+    }
     let body = session_snapshot_json_mode(state, forked.id, compact_requested(req)) ?? legacy_session_json(cfg, forked)
     json_response(201, body)
 }
@@ -506,7 +513,7 @@ fn ws_sessions_search(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.R
         if hits >= 100 {
             break
         }
-        if !session_matches(session, q) {
+        if session.hidden || !session_matches(session, q) {
             continue
         }
         if contains_ci(session.title, q) {
