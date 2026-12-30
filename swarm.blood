@@ -1,0 +1,1322 @@
+namespace graviton_blood
+
+// Wave-2 workstream C: subagents/swarm, updates, telemetry, system
+// resources. A swarm worker is a real Graviton session multiplexed on the
+// one persistent ACP child (its own ACP session via start_turn), so spawn /
+// message / kill / respawn have the same streaming, permission and cancel
+// semantics as a normal chat. Worker + board state persists to
+// <data-dir>/swarm.json; runtime settings (subagent bridge config, update
+// toggles, telemetry opt-in + install id) persist to
+// <data-dir>/runtime-settings.json.
+//
+// Honest subsets vs the original (subagent-bridge.ts 4.3k lines,
+// native-swarm-service.ts): no MCP shim/coordinator tools, no git worktree
+// isolation (workspace modes other than inherit run in the parent cwd and
+// say so in the action note), no native /swarm board.jsonl ingestion.
+// Workers are source "swarm" and also listed as subagents.
+
+@derive(std.Json, Eq, Show)
+pub struct SwarmWorkerRec {
+    id: str
+    parent_session: u64 = 0
+    child_session: u64 = 0
+    name: str = ""
+    role: str = ""
+    brief: str = ""
+    preset: str = ""
+    model: str = ""
+    workspace_mode: str = "inherit"
+    // running | done | error | killed | stopped
+    status: str = "running"
+    created_at: u64 = 0
+    finished_at: u64 = 0
+    turn_count: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SwarmMsgRec {
+    id: str
+    parent_session: u64 = 0
+    author: str = ""
+    text: str = ""
+    kind: str = "post"
+    created_at: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SwarmPersist {
+    workers: Vec<SwarmWorkerRec> = []
+    messages: Vec<SwarmMsgRec> = []
+    next_worker: u64 = 1
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RuntimeSettingsPersist {
+    auto_update_agy: bool = false
+    auto_update_graviton: bool = false
+    telemetry_enabled: bool = false
+    telemetry_install_id: str = ""
+    subagents_config_json: str = ""
+}
+
+// --- persistence ---
+
+fn load_swarm(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let already = std.sync.Shared.with_mutex(state, { st => st.swarm_loaded })
+    if already {
+        return
+    }
+    let text = load_blob(state, "swarm.json")
+    let loaded = std.json.decode<SwarmPersist>(text) ?? SwarmPersist {}
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if !st.swarm_loaded {
+            st.swarm_workers = loaded.workers.clone()
+            st.swarm_messages = loaded.messages.clone()
+            st.next_worker = if loaded.next_worker == 0 { 1 } else { loaded.next_worker }
+            // A worker cannot still be running after a restart.
+            let i: u64 = 0
+            while i < st.swarm_workers.len() {
+                if st.swarm_workers[i].status == "running" {
+                    st.swarm_workers[i].status = "stopped"
+                }
+                i += 1
+            }
+            st.swarm_loaded = true
+        }
+    })
+}
+
+fn save_swarm(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st =>
+        SwarmPersist { workers: st.swarm_workers.clone(), messages: st.swarm_messages.clone(), next_worker: st.next_worker }
+    })
+    save_blob(state, "swarm.json", std.json.encode(snapshot))
+}
+
+fn default_subagents_config() -> str {
+    "{\"enabled\":false,\"defaultModel\":\"\",\"defaultWorkspace\":\"worktree\",\"presets\":[],\"maxConcurrent\":4,\"defaultTimeoutMs\":300000,\"autoCleanup\":true}"
+}
+
+fn load_runtime_settings(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock } {
+    let already = std.sync.Shared.with_mutex(state, { st => st.runtime_settings_loaded })
+    if already {
+        return
+    }
+    let text = load_blob(state, "runtime-settings.json")
+    let loaded = std.json.decode<RuntimeSettingsPersist>(text) ?? RuntimeSettingsPersist {}
+    let install_id = loaded.telemetry_install_id.clone()
+    if install_id.is_empty() {
+        let seed = std.rand.splitmix_mix(now_ms() ^ 88172645463325252)
+        let a = hex_u64(std.rand.splitmix_mix(seed))
+        let b = hex_u64(std.rand.splitmix_mix(seed + 7))
+        install_id = "${a[0..8]}-${a[8..12]}-4${a[13..16]}-a${b[1..4]}-${b[4..16]}"
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if !st.runtime_settings_loaded {
+            st.updates_settings_json = "{\"autoUpdateAgy\":${loaded.auto_update_agy},\"autoUpdateGraviton\":${loaded.auto_update_graviton}}"
+            st.telemetry_enabled = loaded.telemetry_enabled
+            st.telemetry_install_id = install_id.clone()
+            st.subagents_config_json = if loaded.subagents_config_json.is_empty() { default_subagents_config() } else { loaded.subagents_config_json.clone() }
+            st.runtime_settings_loaded = true
+        }
+    })
+    if loaded.telemetry_install_id.is_empty() {
+        save_runtime_settings(state)
+    }
+}
+
+fn save_runtime_settings(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st =>
+        let value = std.json.Value.parse(st.updates_settings_json) ?? std.json.Value.Null
+        let auto_agy = false
+        let auto_graviton = false
+        if value.get_view("autoUpdateAgy") is .Some(field) {
+            auto_agy = field.as_bool() ?? false
+        }
+        if value.get_view("autoUpdateGraviton") is .Some(field) {
+            auto_graviton = field.as_bool() ?? false
+        }
+        RuntimeSettingsPersist {
+            auto_update_agy: auto_agy,
+            auto_update_graviton: auto_graviton,
+            telemetry_enabled: st.telemetry_enabled,
+            telemetry_install_id: st.telemetry_install_id.clone(),
+            subagents_config_json: st.subagents_config_json.clone(),
+        }
+    })
+    save_blob(state, "runtime-settings.json", std.json.encode(snapshot))
+}
+
+// --- worker status / projections ---
+
+// Derive live status from the child session (killed/stopped are sticky).
+fn worker_live_status(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec) -> str {
+    if worker.status == "killed" || worker.status == "stopped" {
+        return worker.status.clone()
+    }
+    let child = find_session(state, worker.child_session)
+    if child is .None {
+        return "stopped"
+    }
+    let session = child ?? return "stopped"
+    if session.status == "running" || session.status == "waiting_permission" || session.status == "compacting" {
+        return "running"
+    }
+    if session.status == "error" {
+        return "error"
+    }
+    if session.num_turns > 0 {
+        return "done"
+    }
+    worker.status.clone()
+}
+
+fn worker_summary(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec) -> str {
+    let child = find_session(state, worker.child_session)
+    if child is .None {
+        return ""
+    }
+    let session = child ?? return ""
+    let i = session.turns.len()
+    while i > 0 {
+        i -= 1
+        if session.turns[i].role == "assistant" && !session.turns[i].content.is_empty() {
+            return cap_text(session.turns[i].content, 400)
+        }
+    }
+    ""
+}
+
+fn swarm_worker_json(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec) -> str {
+    let status = worker_live_status(state, worker)
+    let summary = worker_summary(state, worker)
+    let child = find_session(state, worker.child_session)
+    let tool_calls: u64 = 0
+    let tokens: u64 = 0
+    if child is .Some(session) {
+        tokens = session.total_tokens
+        for turn in session.turns {
+            tool_calls += turn.tool_calls.len()
+        }
+    }
+    let alive = status == "running"
+    let out = "{\"id\":${json_str(worker.id)},\"source\":\"swarm\",\"name\":${json_str(worker.name)},\"role\":${json_str(worker.role)},\"status\":${json_str(status)}"
+    if !worker.model.is_empty() {
+        out.push(",\"model\":${json_str(worker.model)}")
+    }
+    if !worker.preset.is_empty() {
+        out.push(",\"presetId\":${json_str(worker.preset)}")
+    }
+    out.push(",\"workspaceMode\":${json_str(worker.workspace_mode)},\"conversationId\":\"${worker.child_session}\"")
+    if !summary.is_empty() {
+        out.push(",\"summary\":${json_str(summary)},\"currentStep\":${json_str(if alive { "Working" } else { summary })}")
+    }
+    out.push(",\"task\":${json_str(worker.brief)},\"brief\":${json_str(worker.brief)},\"startedAt\":${worker.created_at}")
+    if worker.finished_at > 0 && !alive {
+        out.push(",\"finishedAt\":${worker.finished_at}")
+    }
+    out.push(",\"toolCallCount\":$tool_calls,\"turnCount\":${worker.turn_count},\"usage\":${usage_json(0, 0, tokens)},\"canMessage\":true,\"canKill\":$alive,\"canRespawn\":true,\"canInspectTranscript\":true,\"canInspectDiff\":false,\"hasWorktree\":false}")
+    out
+}
+
+fn subagent_activity_json(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec) -> str {
+    let status = worker_live_status(state, worker)
+    let mapped = if status == "killed" || status == "stopped" { "canceled" } else { status.clone() }
+    let summary = worker_summary(state, worker)
+    let out = "{\"id\":${json_str(worker.id)},\"typeName\":\"swarm\",\"role\":${json_str(worker.role)},\"status\":${json_str(mapped)},\"managed\":true,\"workerName\":${json_str(worker.name)},\"conversationId\":\"${worker.child_session}\",\"startedAt\":${worker.created_at},\"hasTranscript\":true"
+    if !worker.model.is_empty() {
+        out.push(",\"model\":${json_str(worker.model)}")
+    }
+    if !worker.preset.is_empty() {
+        out.push(",\"presetId\":${json_str(worker.preset)}")
+    }
+    if !summary.is_empty() {
+        out.push(",\"summary\":${json_str(summary)}")
+    }
+    if worker.finished_at > 0 {
+        out.push(",\"finishedAt\":${worker.finished_at}")
+    }
+    out.push("}")
+    out
+}
+
+fn board_entries_json(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64) -> str {
+    let messages = std.sync.Shared.with_mutex(state, { st => st.swarm_messages.clone() })
+    let out = "["
+    let first = true
+    for msg in messages {
+        if msg.parent_session != parent {
+            continue
+        }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"id\":${json_str(msg.id)},\"author\":${json_str(msg.author)},\"message\":${json_str(msg.text)},\"createdAt\":${msg.created_at},\"kind\":${json_str(msg.kind)}}")
+    }
+    out.push("]")
+    out
+}
+
+fn swarm_snapshot(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    load_runtime_settings(state)
+    let workers = std.sync.Shared.with_mutex(state, { st => st.swarm_workers.clone() })
+    let messages = std.sync.Shared.with_mutex(state, { st => st.swarm_messages.clone() })
+    let config = std.sync.Shared.with_mutex(state, { st => st.subagents_config_json.clone() })
+    let parent_title = ""
+    if find_session(state, parent) is .Some(session) {
+        parent_title = session.title.clone()
+    }
+    let running: u64 = 0
+    let total: u64 = 0
+    let total_tokens: u64 = 0
+    let workers_json = "["
+    let first = true
+    for worker in workers {
+        if worker.parent_session != parent {
+            continue
+        }
+        total += 1
+        if worker_live_status(state, worker) == "running" {
+            running += 1
+        }
+        if find_session(state, worker.child_session) is .Some(session) {
+            total_tokens += session.total_tokens
+        }
+        if !first {
+            workers_json.push(",")
+        }
+        first = false
+        workers_json.push(swarm_worker_json(state, worker))
+    }
+    workers_json.push("]")
+    let messages_json = "["
+    let msg_first = true
+    let msg_count: u64 = 0
+    for msg in messages {
+        if msg.parent_session != parent {
+            continue
+        }
+        msg_count += 1
+        if !msg_first {
+            messages_json.push(",")
+        }
+        msg_first = false
+        messages_json.push("{\"id\":${json_str(msg.id)},\"source\":\"swarm\",\"author\":${json_str(msg.author)},\"text\":${json_str(msg.text)},\"createdAt\":${msg.created_at},\"kind\":${json_str(msg.kind)}}")
+    }
+    messages_json.push("]")
+    let sources = if total > 0 || msg_count > 0 { "[\"swarm\"]" } else { "[]" }
+    let channels = if msg_count > 0 { "[{\"name\":\"board\",\"messageCount\":$msg_count}]" } else { "[]" }
+    let presets = "[]"
+    let default_model = ""
+    let cfg_value = std.json.Value.parse(config) ?? std.json.Value.Null
+    if cfg_value.get_view("presets") is .Some(field) {
+        presets = field.encode()
+    }
+    if cfg_value.get_view("defaultModel") is .Some(field) {
+        default_model = field.as_str() ?? ""
+    }
+    "{\"sessionId\":\"$parent\",\"sources\":$sources,\"title\":${json_str(parent_title)},\"runningCount\":$running,\"waitingCount\":0,\"totalWorkers\":$total,\"cswarmAvailable\":true,\"cswarmPresets\":$presets,\"cswarmDefaultModel\":${json_str(default_model)},\"workers\":$workers_json,\"messages\":$messages_json,\"channels\":$channels,\"totalTokens\":$total_tokens,\"updatedAt\":${now_ms()}}"
+}
+
+fn broadcast_swarm(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64) needs { std.sys.Fs, std.sys.Clock } {
+    broadcast_ws(state, "{\"type\":\"swarm:updated\",\"sessionId\":\"$parent\",\"snapshot\":${swarm_snapshot(state, parent)}}")
+    broadcast_ws(state, "{\"type\":\"subagent:board\",\"sessionId\":\"$parent\",\"entries\":${board_entries_json(state, parent)}}")
+}
+
+fn broadcast_worker(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec) {
+    broadcast_ws(state, "{\"type\":\"subagent:update\",\"sessionId\":\"${worker.parent_session}\",\"turnId\":\"\",\"subagent\":${subagent_activity_json(state, worker)}}")
+}
+
+fn find_worker(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, worker_id: str) -> Option<SwarmWorkerRec> {
+    std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<SwarmWorkerRec> = .None
+        for worker in st.swarm_workers {
+            if worker.parent_session == parent && (worker.id == worker_id || worker.name == worker_id) {
+                out = .Some(worker.clone())
+            }
+        }
+        out
+    })
+}
+
+fn update_worker(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.swarm_workers.len() {
+            if st.swarm_workers[i].id == worker.id {
+                st.swarm_workers[i] = worker.clone()
+            }
+            i += 1
+        }
+    })
+}
+
+fn worker_turns_json(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec) -> str {
+    let child = find_session(state, worker.child_session)
+    if child is .None {
+        return "[]"
+    }
+    let session = child ?? return "[]"
+    let out = "["
+    let first = true
+    let i: u64 = 0
+    while i < session.turns.len() {
+        let turn = session.turns[i].clone()
+        if turn.role == "user" {
+            let response = ""
+            let thinking = ""
+            let tools = "[]"
+            let status = "done"
+            let started = turn.created_at
+            let finished = turn.finished_at
+            if i + 1 < session.turns.len() && session.turns[i + 1].role == "assistant" {
+                let reply = session.turns[i + 1].clone()
+                response = reply.content.clone()
+                thinking = reply.thinking.clone()
+                status = reply.status.clone()
+                finished = reply.finished_at
+                let tool_parts = "["
+                let tool_first = true
+                for tool in reply.tool_calls {
+                    if !tool_first {
+                        tool_parts.push(",")
+                    }
+                    tool_first = false
+                    tool_parts.push(tool_json(tool))
+                }
+                tool_parts.push("]")
+                tools = tool_parts
+                i += 1
+            }
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push("{\"prompt\":${json_str(turn.content)},\"response\":${json_str(response)},\"thinking\":${json_str(thinking)},\"toolCalls\":$tools,\"startedAt\":$started,\"status\":${json_str(status)}")
+            if finished > 0 {
+                out.push(",\"finishedAt\":$finished")
+            }
+            out.push("}")
+        }
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn swarm_action_result(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, worker: Option<SwarmWorkerRec>, mode: str, note: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let out = "{\"ok\":true,\"routedVia\":\"bridge\",\"mode\":${json_str(mode)}"
+    if worker is .Some(found) {
+        out.push(",\"worker\":${swarm_worker_json(state, found)}")
+    }
+    if !note.is_empty() {
+        out.push(",\"note\":${json_str(note)}")
+    }
+    out.push(",\"snapshot\":${swarm_snapshot(state, parent)}}")
+    out
+}
+
+// --- subagent bridge settings ---
+
+fn subagents_config(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    load_runtime_settings(state)
+    std.sync.Shared.with_mutex(state, { st => st.subagents_config_json.clone() })
+}
+
+fn subagents_status(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let config = subagents_config(state)
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.agy_installed, st.acp.pid) })
+    let ready = snapshot.0 || snapshot.1 > 0
+    let issue = if ready { "" } else { ",\"providerIssue\":\"agy not installed; workers need the ACP agent\"" }
+    "{\"config\":$config,\"providerReady\":$ready,\"providerName\":\"agy (ACP)\"$issue,\"googleReady\":$ready,\"availableModels\":[]}"
+}
+
+fn handle_subagents_put(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    load_runtime_settings(state)
+    let current = std.json.Value.parse(subagents_config(state)) ?? std.json.Value.Null
+    let patch = body_value(req)
+    // Accept either the config itself or {config: {...}}.
+    let source = patch.clone()
+    if patch.get_view("config") is .Some(inner) {
+        source = inner.to_owned()
+    }
+    let keys = ["enabled", "defaultModel", "defaultProvider", "defaultEffort", "defaultWorkspace", "presets", "maxConcurrent", "defaultTimeoutMs", "autoCleanup"]
+    let out = "{"
+    let first = true
+    for key in keys {
+        let encoded = ""
+        if source.get_view(key) is .Some(field) {
+            encoded = field.encode()
+        } else if current.get_view(key) is .Some(field) {
+            encoded = field.encode()
+        }
+        if !encoded.is_empty() {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push("${json_str(key)}:$encoded")
+        }
+    }
+    out.push("}")
+    // Clamp maxConcurrent to the original 1..8 range.
+    let parsed = std.json.Value.parse(out) ?? std.json.Value.Null
+    let max_concurrent: u64 = 4
+    if parsed.get_view("maxConcurrent") is .Some(field) {
+        max_concurrent = field.as_u64() ?? 4
+    }
+    if max_concurrent < 1 {
+        max_concurrent = 1
+    }
+    if max_concurrent > 8 {
+        max_concurrent = 8
+    }
+    let rebuilt = "{"
+    let rebuilt_first = true
+    for key in keys {
+        let encoded = ""
+        if key == "maxConcurrent" {
+            encoded = "$max_concurrent"
+        } else if parsed.get_view(key) is .Some(field) {
+            encoded = field.encode()
+        }
+        if !encoded.is_empty() {
+            if !rebuilt_first {
+                rebuilt.push(",")
+            }
+            rebuilt_first = false
+            rebuilt.push("${json_str(key)}:$encoded")
+        }
+    }
+    rebuilt.push("}")
+    std.sync.Shared.with_mutex(state, { mut st => st.subagents_config_json = rebuilt.clone() })
+    save_runtime_settings(state)
+    let status = subagents_status(state)
+    reply(200, "${status[0..status.len() - 1]},\"runtime\":${runtime_json(state)}}")
+}
+
+fn config_max_concurrent(state: std.sync.Shared<std.sync.Mutex<State>>) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let value = std.json.Value.parse(subagents_config(state)) ?? return 4
+    if value.get_view("maxConcurrent") is .Some(field) {
+        let n = field.as_u64() ?? 4
+        if n < 1 {
+            return 1
+        }
+        if n > 8 {
+            return 8
+        }
+        return n
+    }
+    4
+}
+
+fn config_preset_model(state: std.sync.Shared<std.sync.Mutex<State>>, preset: str) -> (str, str) needs { std.sys.Fs, std.sys.Clock } {
+    let value = std.json.Value.parse(subagents_config(state)) ?? return ("", "")
+    let default_model = ""
+    if value.get_view("defaultModel") is .Some(field) {
+        default_model = field.as_str() ?? ""
+    }
+    if !preset.is_empty() {
+        if value.get_view("presets") is .Some(presets) {
+            let i: u64 = 0
+            while i < presets.len() {
+                if presets.at_view(i) is .Some(entry) {
+                    let id = ""
+                    if entry.get_view("id") is .Some(field) {
+                        id = field.as_str() ?? ""
+                    }
+                    if id == preset {
+                        let model = default_model.clone()
+                        let prompt = ""
+                        if entry.get_view("model") is .Some(field) {
+                            model = field.as_str() ?? model
+                        }
+                        if entry.get_view("systemPrompt") is .Some(field) {
+                            prompt = field.as_str() ?? ""
+                        }
+                        return (model, prompt)
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    (default_model, "")
+}
+
+// --- swarm / subagent handlers ---
+
+fn handle_subagents_list(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+    load_swarm(state)
+    let parent = parse_u64_or(req.param(0) ?? "", 0)
+    let session = find_session(state, parent) ?? return reply_error(404, "Session not found")
+    let workers = std.sync.Shared.with_mutex(state, { st => st.swarm_workers.clone() })
+    let out = "["
+    let first = true
+    for worker in workers {
+        if worker.parent_session != parent {
+            continue
+        }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(subagent_activity_json(state, worker))
+    }
+    out.push("]")
+    reply(200, "{\"title\":${json_str(session.title)},\"entries\":${board_entries_json(state, parent)},\"workers\":$out}")
+}
+
+fn handle_subagent_detail(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+    load_swarm(state)
+    let parent = parse_u64_or(req.param(0) ?? "", 0)
+    let worker = find_worker(state, parent, req.param(1) ?? "") ?? return reply_error(404, "Subagent worker not found")
+    reply(200, "{\"worker\":${subagent_activity_json(state, worker)},\"turns\":${worker_turns_json(state, worker)}}")
+}
+
+fn kill_worker(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec) -> SwarmWorkerRec needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    cancel_turn(state, worker.child_session)
+    let updated = worker.clone()
+    updated.status = "killed"
+    updated.finished_at = now_ms()
+    update_worker(state, updated)
+    save_swarm(state)
+    broadcast_worker(state, updated)
+    broadcast_swarm(state, updated.parent_session)
+    updated
+}
+
+fn handle_subagent_kill(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let parent = parse_u64_or(req.param(0) ?? "", 0)
+    let worker = find_worker(state, parent, req.param(1) ?? "") ?? return reply_error(404, "Subagent worker not found")
+    let killed = kill_worker(state, worker)
+    reply(200, "{\"ok\":true,\"worker\":${subagent_activity_json(state, killed)}}")
+}
+
+fn handle_swarm_snapshot(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let parent = parse_u64_or(req.param(0) ?? "", 0)
+    if find_session(state, parent).is_none() {
+        return reply_error(404, "Session not found")
+    }
+    reply(200, swarm_snapshot(state, parent))
+}
+
+fn handle_swarm_detail(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+    load_swarm(state)
+    let parent = parse_u64_or(req.param(0) ?? "", 0)
+    let worker = find_worker(state, parent, req.param(1) ?? "") ?? return reply_error(404, "Swarm worker not found")
+    reply(200, "{\"worker\":${swarm_worker_json(state, worker)},\"turns\":${worker_turns_json(state, worker)},\"recentSteps\":[]}")
+}
+
+fn post_board(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, author: str, text: str, kind: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let id = "msg-${st.swarm_messages.len() + 1}-$now"
+        st.swarm_messages.push(SwarmMsgRec { id, parent_session: parent, author: author.clone(), text: text.clone(), kind: kind.clone(), created_at: now })
+        if st.swarm_messages.len() > 500 {
+            let kept: Vec<SwarmMsgRec> = []
+            let i: u64 = st.swarm_messages.len() - 500
+            while i < st.swarm_messages.len() {
+                kept.push(st.swarm_messages[i].clone())
+                i += 1
+            }
+            st.swarm_messages = kept
+        }
+    })
+    save_swarm(state)
+}
+
+fn handle_swarm_board(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let parent = parse_u64_or(req.param(0) ?? "", 0)
+    if find_session(state, parent).is_none() {
+        return reply_error(404, "Session not found")
+    }
+    let message = body_field(req, "message").trim()
+    let title = body_field(req, "title").trim()
+    if message.is_empty() && title.is_empty() {
+        return reply_error(400, "message or title is required")
+    }
+    let author = body_field(req, "source")
+    let text = if title.is_empty() { message.clone() } else if message.is_empty() { title.clone() } else { "$title\n$message" }
+    post_board(state, parent, if author.is_empty() { "coordinator" } else { author }, text, "post")
+    let target = body_field(req, "targetWorker")
+    let note = ""
+    if !target.is_empty() && !message.is_empty() {
+        if find_worker(state, parent, target) is .Some(worker) {
+            message_worker(state, worker, message)
+            note = "also delivered to worker $target"
+        } else {
+            note = "target worker $target not found; board post kept"
+        }
+    }
+    broadcast_swarm(state, parent)
+    reply(200, swarm_action_result(state, parent, .None, "direct", note))
+}
+
+fn worker_prompt(name: str, role: str, brief: str, system_prompt: str) -> str {
+    let out = "You are swarm worker \"$name\""
+    if !role.is_empty() {
+        out.push(" (role: $role)")
+    }
+    out.push(", spawned by the coordinator session. Work autonomously on the brief below and report results concisely.\n\nBrief:\n$brief")
+    if !system_prompt.is_empty() {
+        out.push("\n\nStanding instructions:\n$system_prompt")
+    }
+    out
+}
+
+fn message_worker(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec, message: str) -> SwarmWorkerRec needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let updated = worker.clone()
+    if updated.status == "killed" || updated.status == "stopped" {
+        updated.status = "running"
+        updated.finished_at = 0
+    }
+    updated.turn_count += 1
+    update_worker(state, updated)
+    save_swarm(state)
+    start_turn(state, updated.child_session, message)
+    broadcast_worker(state, updated)
+    broadcast_swarm(state, updated.parent_session)
+    updated
+}
+
+fn handle_swarm_spawn(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let parent = parse_u64_or(req.param(0) ?? "", 0)
+    let parent_session = find_session(state, parent) ?? return reply_error(404, "Session not found")
+    let brief = body_field(req, "brief").trim()
+    if brief.is_empty() {
+        return reply_error(400, "brief is required")
+    }
+    let running: u64 = 0
+    let workers = std.sync.Shared.with_mutex(state, { st => st.swarm_workers.clone() })
+    for worker in workers {
+        if worker.parent_session == parent && worker_live_status(state, worker) == "running" {
+            running += 1
+        }
+    }
+    if running >= config_max_concurrent(state) {
+        return reply_error(409, "maxConcurrent workers already running for this session")
+    }
+    let preset = body_field(req, "preset")
+    let preset_info = config_preset_model(state, preset)
+    let model = body_field(req, "model")
+    if model.is_empty() {
+        model = preset_info.0.clone()
+    }
+    let role = body_field(req, "role")
+    let workspace_mode = body_field(req, "workspace")
+    if workspace_mode.is_empty() {
+        workspace_mode = "inherit"
+    }
+    let name = body_field(req, "name").trim()
+    let now = now_ms()
+    let worker_id = std.sync.Shared.with_mutex(state, { mut st =>
+        let id = "worker-${st.next_worker}"
+        st.next_worker += 1
+        id
+    })
+    if name.is_empty() {
+        name = worker_id.clone()
+    }
+    let child = create_session(state, SessionSpec {
+        title: "[swarm] $name",
+        model: model.clone(),
+        effort: "",
+        mode: "",
+        cwd: parent_session.cwd.clone(),
+        workspace_id: parent_session.workspace_id.clone(),
+    })
+    save_sessions(state)
+    let worker = SwarmWorkerRec {
+        id: worker_id,
+        parent_session: parent,
+        child_session: child.id,
+        name: name.clone(),
+        role: role.clone(),
+        brief: brief.clone(),
+        preset: preset.clone(),
+        model: model.clone(),
+        workspace_mode: workspace_mode.clone(),
+        status: "running",
+        created_at: now,
+        finished_at: 0,
+        turn_count: 1,
+    }
+    std.sync.Shared.with_mutex(state, { mut st => st.swarm_workers.push(worker.clone()) })
+    save_swarm(state)
+    post_board(state, parent, "coordinator", "Spawned worker $name: $brief", "brief")
+    start_turn(state, child.id, worker_prompt(name, role, brief, preset_info.1))
+    broadcast_worker(state, worker)
+    broadcast_swarm(state, parent)
+    let note = if workspace_mode == "inherit" || workspace_mode == "share" { "" } else { "workspace mode '$workspace_mode' not isolated in Blood port; worker runs in parent cwd" }
+    reply(200, swarm_action_result(state, parent, .Some(worker), "prompted", note))
+}
+
+fn handle_swarm_message(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let parent = parse_u64_or(req.param(0) ?? "", 0)
+    let worker = find_worker(state, parent, req.param(1) ?? "") ?? return reply_error(404, "Swarm worker not found")
+    let message = body_field(req, "message").trim()
+    if message.is_empty() {
+        return reply_error(400, "message is required")
+    }
+    let was_running = worker_live_status(state, worker) == "running"
+    let updated = message_worker(state, worker, message)
+    reply(200, swarm_action_result(state, parent, .Some(updated), if was_running { "steered" } else { "prompted" }, ""))
+}
+
+fn handle_swarm_kill(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let parent = parse_u64_or(req.param(0) ?? "", 0)
+    let worker = find_worker(state, parent, req.param(1) ?? "") ?? return reply_error(404, "Swarm worker not found")
+    let killed = kill_worker(state, worker)
+    let note = if body_field_bool(req, "removeWorktree") ?? false { "no worktree to remove in Blood port" } else { "" }
+    reply(200, swarm_action_result(state, parent, .Some(killed), "direct", note))
+}
+
+fn handle_swarm_respawn(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let parent = parse_u64_or(req.param(0) ?? "", 0)
+    let parent_session = find_session(state, parent) ?? return reply_error(404, "Session not found")
+    let worker = find_worker(state, parent, req.param(1) ?? "") ?? return reply_error(404, "Swarm worker not found")
+    if worker_live_status(state, worker) == "running" {
+        cancel_turn(state, worker.child_session)
+    }
+    let brief = body_field(req, "brief").trim()
+    if brief.is_empty() {
+        brief = worker.brief.clone()
+    }
+    let preset = body_field(req, "preset")
+    if preset.is_empty() {
+        preset = worker.preset.clone()
+    }
+    let preset_info = config_preset_model(state, preset)
+    let child = create_session(state, SessionSpec {
+        title: "[swarm] ${worker.name}",
+        model: worker.model.clone(),
+        effort: "",
+        mode: "",
+        cwd: parent_session.cwd.clone(),
+        workspace_id: parent_session.workspace_id.clone(),
+    })
+    save_sessions(state)
+    let updated = worker.clone()
+    updated.child_session = child.id
+    updated.brief = brief.clone()
+    updated.preset = preset.clone()
+    updated.status = "running"
+    updated.created_at = now_ms()
+    updated.finished_at = 0
+    updated.turn_count += 1
+    update_worker(state, updated)
+    save_swarm(state)
+    post_board(state, parent, "coordinator", "Respawned worker ${worker.name}: $brief", "brief")
+    start_turn(state, child.id, worker_prompt(worker.name, worker.role, brief, preset_info.1))
+    broadcast_worker(state, updated)
+    broadcast_swarm(state, parent)
+    reply(200, swarm_action_result(state, parent, .Some(updated), "prompted", ""))
+}
+
+fn handle_swarm_kill_all(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let parent = parse_u64_or(req.param(0) ?? "", 0)
+    if find_session(state, parent).is_none() {
+        return reply_error(404, "Session not found")
+    }
+    let workers = std.sync.Shared.with_mutex(state, { st => st.swarm_workers.clone() })
+    let killed: u64 = 0
+    for worker in workers {
+        if worker.parent_session == parent && worker_live_status(state, worker) == "running" {
+            cancel_turn(state, worker.child_session)
+            let updated = worker.clone()
+            updated.status = "killed"
+            updated.finished_at = now_ms()
+            update_worker(state, updated)
+            killed += 1
+        }
+    }
+    save_swarm(state)
+    broadcast_swarm(state, parent)
+    reply(200, swarm_action_result(state, parent, .None, "direct", "killed $killed running worker(s)"))
+}
+
+// Called from finish_turn: if the finished session is a swarm worker,
+// push subagent:update + swarm:updated so panels settle without polling.
+fn swarm_on_turn_finished(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) needs { std.sys.Fs, std.sys.Clock } {
+    load_swarm(state)
+    let worker = std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<SwarmWorkerRec> = .None
+        for item in st.swarm_workers {
+            if item.child_session == session_id {
+                out = .Some(item.clone())
+            }
+        }
+        out
+    })
+    if worker is .Some(found) {
+        let updated = found.clone()
+        if updated.status != "killed" && updated.status != "stopped" {
+            updated.status = worker_live_status(state, found)
+            if updated.status == "done" || updated.status == "error" {
+                updated.finished_at = now_ms()
+            }
+            update_worker(state, updated)
+            save_swarm(state)
+        }
+        broadcast_worker(state, updated)
+        broadcast_swarm(state, updated.parent_session)
+    }
+}
+
+// --- updates ---
+
+pub fn version_newer(latest: str, current: str) -> bool {
+    let a = version_parts(latest)
+    let b = version_parts(current)
+    let i: u64 = 0
+    while i < 3 {
+        if a[i] != b[i] {
+            return a[i] > b[i]
+        }
+        i += 1
+    }
+    false
+}
+
+fn version_parts(text: str) -> Vec<u64> {
+    let clean = text.trim()
+    if clean.starts_with("v") {
+        clean = clean[1..clean.len()].clone()
+    }
+    let parts: Vec<u64> = [0, 0, 0]
+    let idx: u64 = 0
+    for piece in clean.split(".") {
+        if idx >= 3 {
+            break
+        }
+        let digits = ""
+        let i: u64 = 0
+        while i < piece.len() {
+            let c = piece.byte(i)
+            if c >= 48 && c <= 57 {
+                digits.push(piece[i..i + 1].clone())
+            } else {
+                break
+            }
+            i += 1
+        }
+        parts[idx] = parse_u64_or(digits, 0)
+        idx += 1
+    }
+    parts
+}
+
+fn updates_status_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    load_runtime_settings(state)
+    let snapshot = std.sync.Shared.with_mutex(state, { st =>
+        (st.cfg.clone(), st.updates_settings_json.clone(), st.agy_installed, st.acp.agent_version.clone(), st.updates_last_checked_ms, st.updates_latest.clone(), st.updates_error.clone())
+    })
+    let settings = if snapshot.1.is_empty() { "{\"autoUpdateAgy\":false,\"autoUpdateGraviton\":false}" } else { snapshot.1.clone() }
+    let configured = !snapshot.0.update_url.is_empty()
+    let available = configured && !snapshot.5.is_empty() && version_newer(snapshot.5, VERSION)
+    let reason = if configured {
+        "Blood port never self-replaces its binary; download/build the new release manually"
+    } else {
+        "no update remote configured (set GRAVITON_UPDATE_URL to a release JSON URL); Blood repo has no remote yet"
+    }
+    let out = "{\"settings\":$settings,\"checking\":false"
+    if snapshot.4 > 0 {
+        out.push(",\"lastCheckedAt\":${snapshot.4}")
+    }
+    out.push(",\"agy\":{\"installed\":${snapshot.2}")
+    if !snapshot.3.is_empty() {
+        out.push(",\"currentVersion\":${json_str(snapshot.3)}")
+    }
+    out.push(",\"updateAvailable\":false,\"updating\":false},\"graviton\":{\"currentVersion\":${json_str(VERSION)}")
+    if !snapshot.5.is_empty() {
+        out.push(",\"latestVersion\":${json_str(snapshot.5)}")
+    }
+    out.push(",\"source\":\"package\",\"updateAvailable\":$available,\"canUpdate\":false,\"cannotUpdateReason\":${json_str(reason)},\"updating\":false")
+    if snapshot.4 > 0 {
+        out.push(",\"lastCheckedAt\":${snapshot.4}")
+    }
+    if !snapshot.6.is_empty() {
+        out.push(",\"error\":${json_str(snapshot.6)}")
+    }
+    out.push("}}")
+    out
+}
+
+fn broadcast_updates(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock } {
+    broadcast_ws(state, "{\"type\":\"updates:status\",\"updates\":${updates_status_json(state)}}")
+}
+
+fn handle_updates_check(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    load_runtime_settings(state)
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let now = now_ms()
+    if cfg.update_url.is_empty() {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.updates_last_checked_ms = now
+            st.updates_error = "no update remote configured (GRAVITON_UPDATE_URL unset)"
+        })
+        broadcast_updates(state)
+        return reply(200, updates_status_json(state))
+    }
+    // Accepts a GitHub-releases-style JSON ({tag_name}) or {version}/{latest}.
+    let request = http.ClientRequest.get(cfg.update_url.clone())
+        .with_max_response_bytes(1048576)
+        .with_timeout(http.ClientTimeout { total_ms: 10000 })
+    let result = try http.Client.execute(request)
+    let latest = ""
+    let error = ""
+    if result is .Ok(resp) {
+        if resp.status >= 200 && resp.status < 300 {
+            let body = std.text.from_utf8(resp.body) ?? ""
+            let value = std.json.Value.parse(body) ?? std.json.Value.Null
+            for key in ["tag_name", "version", "latest", "latestVersion"] {
+                if latest.is_empty() {
+                    if value.get_view(key) is .Some(field) {
+                        latest = field.as_str() ?? ""
+                    }
+                }
+            }
+            if latest.is_empty() {
+                error = "update endpoint returned no version field"
+            }
+        } else {
+            error = "update endpoint returned HTTP ${resp.status}"
+        }
+    } else {
+        error = "update check request failed"
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.updates_last_checked_ms = now
+        if !latest.is_empty() {
+            st.updates_latest = latest.clone()
+        }
+        st.updates_error = error.clone()
+    })
+    broadcast_updates(state)
+    reply(200, updates_status_json(state))
+}
+
+fn handle_updates_apply(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let target = body_field(req, "target")
+    broadcast_updates(state)
+    reply_error(501, "self-update apply is not implemented in the Blood port (target '${if target.is_empty() { "graviton" } else { target }}'): the binary never replaces itself; install the new release manually")
+}
+
+// --- telemetry ---
+// Default OFF in the Blood port (original defaults on with a baked-in
+// endpoint). Nothing is sent unless the user opts in via
+// PUT /api/runtime/telemetry AND GRAVITON_TELEMETRY_URL is configured;
+// DO_NOT_TRACK / GRAVITON_TELEMETRY=0 / CI always win. Payload is exactly
+// {installId, version, os, arch, node} like the original — no workspace,
+// user, prompt or hostname data. "node" is "" (no Node runtime here).
+
+fn telemetry_active(cfg: Config, enabled: bool) -> bool {
+    enabled && cfg.telemetry_optout.is_empty() && !cfg.telemetry_url.is_empty()
+}
+
+fn telemetry_payload(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    load_runtime_settings(state)
+    let install_id = std.sync.Shared.with_mutex(state, { st => st.telemetry_install_id.clone() })
+    "{\"installId\":${json_str(install_id)},\"version\":${json_str(VERSION)},\"os\":\"linux\",\"arch\":\"unknown\",\"node\":\"\"}"
+}
+
+fn telemetry_status_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    load_runtime_settings(state)
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.telemetry_enabled, st.telemetry_last_sent_ms) })
+    let active = telemetry_active(snapshot.0, snapshot.1)
+    let out = "{\"enabled\":${snapshot.1},\"active\":$active"
+    if !snapshot.0.telemetry_optout.is_empty() {
+        out.push(",\"disabledByEnv\":${json_str(snapshot.0.telemetry_optout)}")
+    }
+    out.push(",\"endpointConfigured\":${!snapshot.0.telemetry_url.is_empty()},\"previewPayload\":${telemetry_payload(state)}")
+    if snapshot.2 > 0 {
+        out.push(",\"lastSentAt\":${snapshot.2}")
+    }
+    out.push("}")
+    out
+}
+
+fn handle_telemetry_put2(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    load_runtime_settings(state)
+    let enabled = body_field_bool(req, "enabled") ?? false
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.telemetry_enabled = enabled
+        if enabled && st.telemetry_next_ms == 0 {
+            st.telemetry_next_ms = now_ms() + 30000
+        }
+    })
+    save_runtime_settings(state)
+    reply(200, telemetry_status_json(state))
+}
+
+// Tick hook: daily heartbeat, first attempt 30s after opt-in/start.
+fn telemetry_tick(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.telemetry_enabled, st.telemetry_next_ms, st.runtime_settings_loaded) })
+    if !snapshot.3 {
+        return
+    }
+    if !telemetry_active(snapshot.0, snapshot.1) {
+        return
+    }
+    let now = now_ms()
+    if snapshot.2 == 0 {
+        std.sync.Shared.with_mutex(state, { mut st => st.telemetry_next_ms = now + 30000 })
+        return
+    }
+    if now < snapshot.2 {
+        return
+    }
+    std.sync.Shared.with_mutex(state, { mut st => st.telemetry_next_ms = now + 86400000 })
+    let request = http.ClientRequest.post(snapshot.0.telemetry_url.clone())
+        .with_json_body(telemetry_payload(state))
+        .with_max_response_bytes(65536)
+        .with_timeout(http.ClientTimeout { total_ms: 3000 })
+    let result = try http.Client.execute(request)
+    if result is .Ok(resp) {
+        if resp.status >= 200 && resp.status < 300 {
+            std.sync.Shared.with_mutex(state, { mut st => st.telemetry_last_sent_ms = now })
+        }
+    }
+}
+
+// --- system resources (/proc) ---
+
+pub fn parse_proc_stat_cpu(text: str) -> (u64, u64) {
+    for line in text.lines() {
+        if line.starts_with("cpu ") {
+            let total: u64 = 0
+            let idle: u64 = 0
+            let idx: u64 = 0
+            for part in line.split(" ") {
+                if part.is_empty() || part == "cpu" {
+                    continue
+                }
+                let value = parse_u64_or(part, 0)
+                total += value
+                if idx == 3 || idx == 4 {
+                    idle += value
+                }
+                idx += 1
+            }
+            return (total, idle)
+        }
+    }
+    (0, 0)
+}
+
+pub fn cpu_percent(prev_total: u64, prev_idle: u64, total: u64, idle: u64) -> u64 {
+    if prev_total == 0 || total <= prev_total {
+        return 0
+    }
+    let total_delta = total - prev_total
+    let idle_delta = if idle > prev_idle { idle - prev_idle } else { 0 }
+    if idle_delta >= total_delta {
+        return 0
+    }
+    let busy = ((total_delta - idle_delta) * 100) / total_delta
+    if busy > 100 { 100 } else { busy }
+}
+
+fn storage_json(cfg: Config) -> str needs { std.sys.Process, std.sys.Env } {
+    // df -kP <dir>: POSIX one-line format; Blood std has no statfs.
+    let run = run_capture("df", ["-kP", cfg.dir.clone()], "", 5, [])
+    if !run.ok || run.code != 0 {
+        return ""
+    }
+    let lines = run.stdout.lines()
+    if lines.len() < 2 {
+        return ""
+    }
+    let fields: Vec<str> = []
+    for part in lines[1].split(" ") {
+        if !part.is_empty() {
+            fields.push(part.clone())
+        }
+    }
+    if fields.len() < 6 {
+        return ""
+    }
+    let total = parse_u64_or(fields[1], 0) * 1024
+    let used = parse_u64_or(fields[2], 0) * 1024
+    let available = parse_u64_or(fields[3], 0) * 1024
+    if total == 0 {
+        return ""
+    }
+    let percent = (used * 100) / total
+    ",\"storage\":{\"path\":${json_str(fields[5])},\"usedBytes\":$used,\"totalBytes\":$total,\"availableBytes\":$available,\"usagePercent\":$percent}"
+}
+
+fn resources_snapshot(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let meminfo = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    let total_mem = parse_kb(meminfo, "MemTotal:")
+    let available_mem = parse_kb(meminfo, "MemAvailable:")
+    let used_mem = if total_mem > available_mem { total_mem - available_mem } else { 0 }
+    let mem_percent = if total_mem > 0 { (used_mem * 100) / total_mem } else { 0 }
+    let cpuinfo = std.sys.Fs.read_text("/proc/cpuinfo") ?? ""
+    let cores: u64 = 0
+    for line in cpuinfo.lines() {
+        if line.starts_with("processor") {
+            cores += 1
+        }
+    }
+    if cores == 0 {
+        cores = 1
+    }
+    let loadavg = std.sys.Fs.read_text("/proc/loadavg") ?? ""
+    let load_text = ""
+    for part in loadavg.split(" ") {
+        if load_text.is_empty() {
+            load_text = part.clone()
+        }
+    }
+    let stat = std.sys.Fs.read_text("/proc/stat") ?? ""
+    let ticks = parse_proc_stat_cpu(stat)
+    let prev = std.sync.Shared.with_mutex(state, { mut st =>
+        let old = (st.cpu_prev_total, st.cpu_prev_idle)
+        st.cpu_prev_total = ticks.0
+        st.cpu_prev_idle = ticks.1
+        old
+    })
+    let percent = cpu_percent(prev.0, prev.1, ticks.0, ticks.1)
+    let load_part = if load_text.is_empty() { "" } else { ",\"loadAvg1m\":$load_text" }
+    "{\"cpu\":{\"usagePercent\":$percent,\"cores\":$cores$load_part},\"memory\":{\"usedBytes\":$used_mem,\"totalBytes\":$total_mem,\"availableBytes\":$available_mem,\"usagePercent\":$mem_percent}${storage_json(cfg)},\"sampledAt\":${now_ms()}}"
+}
+
+// Tick hook: system:resources every 5s, only while a WS client is attached.
+fn resources_tick(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st =>
+        let attached = false
+        for conn in st.ws {
+            if !conn.dead {
+                attached = true
+            }
+        }
+        (attached, st.resources_last_ms)
+    })
+    if !snapshot.0 {
+        return
+    }
+    let now = now_ms()
+    if snapshot.1 > 0 && now - snapshot.1 < 5000 {
+        return
+    }
+    std.sync.Shared.with_mutex(state, { mut st => st.resources_last_ms = now })
+    broadcast_ws(state, "{\"type\":\"system:resources\",\"resources\":${resources_snapshot(state)}}")
+}
+
+test "swarm persist round-trip" {
+    let data = SwarmPersist {
+        workers: [SwarmWorkerRec { id: "worker-1", parent_session: 3, child_session: 4, name: "coder-1", brief: "fix it", status: "done" }],
+        messages: [SwarmMsgRec { id: "msg-1", parent_session: 3, author: "coordinator", text: "hi" }],
+        next_worker: 2,
+    }
+    let decoded = std.json.decode<SwarmPersist>(std.json.encode(data))?
+    assert decoded.workers[0].name == "coder-1"
+    assert decoded.messages[0].text == "hi"
+    assert decoded.next_worker == 2
+}
+
+test "metrics parse and version compare" {
+    let ticks = parse_proc_stat_cpu("cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3\n")
+    assert ticks.0 == 1000
+    assert ticks.1 == 850
+    assert cpu_percent(1000, 850, 2000, 1600) == 25
+    assert cpu_percent(0, 0, 2000, 1600) == 0
+    assert version_newer("v0.2.0", "0.1.0")
+    assert version_newer("0.1.1", "0.1.0")
+    assert !version_newer("0.1.0", "0.1.0")
+    assert !version_newer("0.0.9", "0.1.0")
+}
+
+// --- per-IP auth rate limiting + cookie hardening ---
+// Blood 0.0.28 http.Request exposes no peer address, so the bucket key is
+// the first X-Forwarded-For hop when GRAVITON_TRUST_PROXY=1, else a single
+// "global" bucket (previous behavior). 5 failures -> 15s lockout, doubling
+// per extra failure, capped at 15min, per bucket.
+
+fn auth_bucket_key(cfg: Config, req: http.Request) -> str {
+    if cfg.trust_proxy {
+        let forwarded = req.header("x-forwarded-for") ?? ""
+        for part in forwarded.split(",") {
+            let hop = part.trim()
+            if !hop.is_empty() {
+                return hop
+            }
+        }
+    }
+    "global"
+}
+
+fn auth_lockout_until(state: std.sync.Shared<std.sync.Mutex<State>>, key: str) -> u64 {
+    std.sync.Shared.with_mutex(state, { st =>
+        let until: u64 = 0
+        for entry in st.auth_attempts {
+            if entry.0 == key {
+                until = entry.2
+            }
+        }
+        until
+    })
+}
+
+fn auth_record_failure(state: std.sync.Shared<std.sync.Mutex<State>>, key: str, now: u64) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let found = false
+        let i: u64 = 0
+        while i < st.auth_attempts.len() {
+            if st.auth_attempts[i].0 == key {
+                found = true
+                let failures = st.auth_attempts[i].1 + 1
+                let until = st.auth_attempts[i].2
+                if failures >= 5 {
+                    let shift = failures - 5
+                    if shift > 6 {
+                        shift = 6
+                    }
+                    let lock_ms = 15000 * (1 << shift)
+                    until = now + if lock_ms > 900000 { 900000 } else { lock_ms }
+                }
+                st.auth_attempts[i] = (key.clone(), failures, until)
+            }
+            i += 1
+        }
+        if !found {
+            if st.auth_attempts.len() > 256 {
+                st.auth_attempts = []
+            }
+            st.auth_attempts.push((key.clone(), 1, 0))
+        }
+    })
+}
+
+fn auth_record_success(state: std.sync.Shared<std.sync.Mutex<State>>, key: str) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<(str, u64, u64)> = []
+        for entry in st.auth_attempts {
+            if entry.0 != key {
+                kept.push(entry.clone())
+            }
+        }
+        st.auth_attempts = kept
+        st.auth_failures = 0
+        st.auth_lockout_until_ms = 0
+    })
+}
+
+fn cookie_secure_suffix(cfg: Config, req: http.Request) -> str {
+    if cfg.trust_proxy && std.text.ascii_lower_str((req.header("x-forwarded-proto") ?? "").trim()) == "https" {
+        return "; Secure"
+    }
+    ""
+}

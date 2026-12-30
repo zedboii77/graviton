@@ -907,13 +907,34 @@ fn search_walk(cfg: Config, rel: str, q: str, depth: u64, input: Vec<str>) -> Ve
     found
 }
 
-fn ws_files_search(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
+// GET /api/files/search?cwd=&q= -> string[] (@-mention file search).
+// ripgrep-backed when rg is on PATH (rg --files respects .gitignore, like
+// the original ripgrep-service), Blood walk fallback otherwise. No HTTP
+// route exists for web search / text grep in the contract (those are
+// builtin-MCP internals in the original), so none is invented here.
+fn ws_files_search(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if !cwd_ok(cfg, qparam(req, "cwd")) {
         return error_response(403, "cwd is not the configured workspace")
     }
     let q = qparam(req, "q")
     if q.is_empty() {
         return json_response(200, "[]")
+    }
+    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let run = run_capture("rg", ["--files", "--hidden", "-g", "!.git", root.clone()], root, 10, [])
+    if run.ok && run.code == 0 {
+        let prefix = "$root/"
+        let found: Vec<str> = []
+        for line in run.stdout.lines() {
+            let rel = line.trim()
+            if rel.starts_with(prefix) {
+                rel = rel[prefix.len()..rel.len()].clone()
+            }
+            if !rel.is_empty() && contains_ci(rel, q) && found.len() < 200 {
+                found.push(rel)
+            }
+        }
+        return json_response(200, std.json.encode(found))
     }
     let found = search_walk(cfg, "", q, 0, [])
     json_response(200, std.json.encode(found))

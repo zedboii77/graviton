@@ -12,6 +12,10 @@ pub struct Config {
     agy_bin: str = "agy"
     claude_bin: str = "claude"
     web_dir: str = "./web-dist"
+    trust_proxy: bool = false
+    update_url: str = ""
+    telemetry_url: str = ""
+    telemetry_optout: str = ""
     password: str = ""
     password_file: str = ""
     help: bool = false
@@ -28,7 +32,17 @@ pub fn default_config() -> Config {
 }
 
 pub fn usage() -> str {
-    "Graviton (Blood) — Antigravity WebUI\n\nUsage: graviton-blood [options]\n\n  --port <number>          HTTP server port (default 3456, env GRAVITON_PORT)\n  --host <address>         Bind address (default 127.0.0.1, env GRAVITON_HOST)\n  --dir <path>             Workspace directory (default ., env GRAVITON_CWD)\n  --data-dir <path>        Data directory (env GRAVITON_DATA_DIR)\n  --agy-bin <path>         Path to the agy binary (env GRAVITON_AGY_BIN)\n  --claude-bin <path>      Path to the claude binary (env GRAVITON_CLAUDE_BIN)\n  --web-dir <path>         Built frontend dist to serve (default ./web-dist, env GRAVITON_WEB_DIR)\n  --ui-password <secret>   Password gate for the WebUI (prefer GRAVITON_PASSWORD)\n  --ui-password-file <p>   Read the WebUI password from a file\n  -h, --help               Show this help\n  -V, --version            Show version\n"
+    "Graviton (Blood) — Antigravity WebUI\n\nUsage: graviton-blood [options]\n\n  --port <number>          HTTP server port (default 3456, env GRAVITON_PORT)\n  --host <address>         Bind address (default 127.0.0.1, env GRAVITON_HOST)\n  --dir <path>             Workspace directory (default ., env GRAVITON_CWD)\n  --data-dir <path>        Data directory (env GRAVITON_DATA_DIR)\n  --agy-bin <path>         Path to the agy binary (env GRAVITON_AGY_BIN)\n  --claude-bin <path>      Path to the claude binary (env GRAVITON_CLAUDE_BIN)\n  --web-dir <path>         Built frontend dist to serve (default ./web-dist, env GRAVITON_WEB_DIR)\n  --ui-password <secret>   Password gate for the WebUI (prefer GRAVITON_PASSWORD)\n  --ui-password-file <p>   Read the WebUI password from a file\n  env: GRAVITON_TRUST_PROXY=1 (honor X-Forwarded-For/-Proto),\n       GRAVITON_UPDATE_URL (release-check JSON URL), GRAVITON_TELEMETRY_URL\n  -h, --help               Show this help\n  -V, --version            Show version\n"
+}
+
+pub fn env_truthy(value: str) -> bool {
+    let v = std.text.ascii_lower_str(value.trim())
+    v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+pub fn env_falsy(value: str) -> bool {
+    let v = std.text.ascii_lower_str(value.trim())
+    v == "0" || v == "false" || v == "no" || v == "off"
 }
 
 fn bad(message: str) -> ConfigError {
@@ -66,6 +80,18 @@ pub fn apply_env(move cfg: Config, pairs: Vec<(str, str)>) -> Config fails { Con
             cfg.password = value.clone()
         } else if key == "GRAVITON_PASSWORD_FILE" {
             cfg.password_file = value.clone()
+        } else if key == "GRAVITON_TRUST_PROXY" {
+            cfg.trust_proxy = env_truthy(value)
+        } else if key == "GRAVITON_UPDATE_URL" {
+            cfg.update_url = value.clone()
+        } else if key == "GRAVITON_TELEMETRY_URL" {
+            cfg.telemetry_url = value.clone()
+        } else if key == "DO_NOT_TRACK" && env_truthy(value) {
+            cfg.telemetry_optout = "DO_NOT_TRACK=1"
+        } else if key == "GRAVITON_TELEMETRY" && env_falsy(value) {
+            cfg.telemetry_optout = "GRAVITON_TELEMETRY=0"
+        } else if key == "CI" && env_truthy(value) && cfg.telemetry_optout.is_empty() {
+            cfg.telemetry_optout = "CI"
         }
     }
     cfg

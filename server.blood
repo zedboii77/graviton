@@ -361,6 +361,23 @@ pub struct State {
     ws_terms: Vec<WsTerm> = []
     auth_failures: u64 = 0
     auth_lockout_until_ms: u64 = 0
+    // Wave-2: swarm/subagents, updates, telemetry, metrics, per-IP auth.
+    swarm_workers: Vec<SwarmWorkerRec> = []
+    swarm_messages: Vec<SwarmMsgRec> = []
+    swarm_loaded: bool = false
+    next_worker: u64 = 1
+    subagents_config_json: str = ""
+    runtime_settings_loaded: bool = false
+    telemetry_last_sent_ms: u64 = 0
+    telemetry_install_id: str = ""
+    telemetry_next_ms: u64 = 0
+    updates_last_checked_ms: u64 = 0
+    updates_latest: str = ""
+    updates_error: str = ""
+    cpu_prev_total: u64 = 0
+    cpu_prev_idle: u64 = 0
+    resources_last_ms: u64 = 0
+    auth_attempts: Vec<(str, u64, u64)> = []
 }
 
 fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -1356,6 +1373,9 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
         if !st.claude_status_cache.is_empty() {
             out.push(",\"claudeProvider\":${st.claude_status_cache}")
         }
+        if !st.subagents_config_json.is_empty() {
+            out.push(",\"subagentBridge\":${st.subagents_config_json}")
+        }
         if !installed {
             out.push(",\"authHint\":${json_str("Antigravity CLI ('${cfg.agy_bin}') was not found. Install agy (>= 1.5.1) or pass --agy-bin <path> to its location.")}")
         }
@@ -1415,6 +1435,13 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
 fn handle_auth(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, rid: u32) -> http.Outcome needs { std.sys.Clock } {
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     if rid == 31 {
+        let now = now_ms()
+        let lockout = auth_lockout_until(state, auth_bucket_key(cfg, req))
+        if !cfg.password.is_empty() && now < lockout {
+            let retry = (lockout - now + 999) / 1000
+            return http.Outcome.Reply(error_response(429, "Too many failed login attempts")
+                .with_header("retry-after", "$retry"))
+        }
         let required = !cfg.password.is_empty()
         let authenticated = authorized(state, cfg, req)
         return reply(200, "{\"required\":$required,\"authenticated\":$authenticated}")
@@ -1424,7 +1451,8 @@ fn handle_auth(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request,
             return reply(200, "{\"ok\":true}")
         }
         let now = now_ms()
-        let lockout = std.sync.Shared.with_mutex(state, { st => st.auth_lockout_until_ms })
+        let bucket = auth_bucket_key(cfg, req)
+        let lockout = auth_lockout_until(state, bucket)
         if now < lockout {
             let retry = (lockout - now + 999) / 1000
             return http.Outcome.Reply(error_response(429, "Too many failed login attempts")
@@ -1432,16 +1460,10 @@ fn handle_auth(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request,
         }
         let given = body_field(req, "password")
         if !secret_eq(given, cfg.password) {
-            std.sync.Shared.with_mutex(state, { mut st =>
-                st.auth_failures += 1
-                if st.auth_failures >= 5 {
-                    st.auth_failures = 0
-                    st.auth_lockout_until_ms = now + 15000
-                }
-            })
+            auth_record_failure(state, bucket, now)
             return reply_error(401, "Invalid UI password")
         }
-        std.sync.Shared.with_mutex(state, { mut st => st.auth_failures = 0 })
+        auth_record_success(state, bucket)
         let token = std.sync.Shared.with_mutex(state, { mut st =>
             let seed = std.rand.splitmix_mix(now_ms() ^ (st.auth_tokens.len() + 1))
             let made = "${hex_u64(std.rand.splitmix_mix(seed))}${hex_u64(std.rand.splitmix_mix(seed + 1))}"
@@ -1449,7 +1471,7 @@ fn handle_auth(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request,
             made
         })
         let response = json_response(200, "{\"ok\":true}")
-            .with_added_header("Set-Cookie", "graviton_auth=$token; HttpOnly; Path=/; SameSite=Strict; Max-Age=604800")
+            .with_added_header("Set-Cookie", "graviton_auth=$token; HttpOnly; Path=/; SameSite=Strict; Max-Age=604800${cookie_secure_suffix(cfg, req)}")
         return http.Outcome.Reply(response)
     }
     // logout
@@ -1470,7 +1492,7 @@ fn handle_auth(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request,
         }
     })
     let response = json_response(200, "{\"ok\":true}")
-        .with_added_header("Set-Cookie", "graviton_auth=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0")
+        .with_added_header("Set-Cookie", "graviton_auth=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0${cookie_secure_suffix(cfg, req)}")
     http.Outcome.Reply(response)
 }
 
@@ -2017,6 +2039,7 @@ fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: Turn
     })
     broadcast_ws(state, session_patch_json(session_id, "{\"status\":${json_str(info.2)},\"pendingPermissions\":[],\"pendingElicitations\":[]$patch_extra$context_part,\"updatedAt\":$now}"))
     save_sessions(state)
+    swarm_on_turn_finished(state, session_id)
     activate_pending(state)
     if info.0.kind == "compact" {
         if status == "done" {
@@ -3894,7 +3917,7 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
         209 => handle_runtime(state, true),
         210 => handle_runtime_agy(state, req),
         211 => handle_runtime_agy(state, req),
-        212 => reply(200, resources_json(state)),
+        212 => reply(200, resources_snapshot(state)),
         213 => http.Outcome.Reply(ws_files_download(cfg, req)),
         214 => http.Outcome.Reply(handle_files_preview(cfg, req)),
         215 => http.Outcome.Reply(handle_files_preview_raw(cfg, req)),
@@ -3907,25 +3930,25 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
         222 => handle_session_image(state, req),
         223 => http.Outcome.Reply(handle_compaction_settings(state, req)),
         224 => http.Outcome.Reply(handle_compaction_settings(state, req)),
-        225 => reply(200, updates_json(state)),
-        226 => reply(200, updates_json(state)),
+        225 => reply(200, updates_status_json(state)),
+        226 => handle_updates_check(state),
         227 => handle_updates_settings(state, req),
-        228 => reply_error(501, "self-update not ported yet"),
-        229 => reply(200, telemetry_json(state)),
-        230 => handle_telemetry_put(state, req),
-        231 => reply(200, subagents_status_json(state)),
+        228 => handle_updates_apply(state, req),
+        229 => reply(200, telemetry_status_json(state)),
+        230 => handle_telemetry_put2(state, req),
+        231 => reply(200, subagents_status(state)),
         232 => handle_subagents_put(state, req),
-        233 => reply(200, "{\"entries\":[],\"workers\":[]}"),
-        234 => reply_error(404, "Subagent worker not found"),
-        235 => reply_error(404, "Subagent worker not found"),
-        236 => reply(200, swarm_snapshot_json(req)),
-        237 => reply_error(404, "Swarm worker not found"),
-        238 => reply_error(501, "swarm board not ported yet"),
-        239 => reply_error(501, "swarm workers not ported yet"),
-        240 => reply_error(501, "swarm workers not ported yet"),
-        241 => reply_error(501, "swarm workers not ported yet"),
-        242 => reply_error(501, "swarm workers not ported yet"),
-        243 => reply_error(501, "swarm workers not ported yet"),
+        233 => handle_subagents_list(state, req),
+        234 => handle_subagent_detail(state, req),
+        235 => handle_subagent_kill(state, req),
+        236 => handle_swarm_snapshot(state, req),
+        237 => handle_swarm_detail(state, req),
+        238 => handle_swarm_board(state, req),
+        239 => handle_swarm_spawn(state, req),
+        240 => handle_swarm_message(state, req),
+        241 => handle_swarm_kill(state, req),
+        242 => handle_swarm_respawn(state, req),
+        243 => handle_swarm_kill_all(state, req),
         244 => http.Outcome.Reply(css_secret_answer(state, req)),
         245 => http.Outcome.Reply(css_secret_forget_saved(state, req)),
         246 => http.Outcome.Reply(css_ssh_list(state)),
@@ -4230,6 +4253,8 @@ pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.
         css_pump(state)
         ws_pump(state)
         terminal_pump(state)
+        resources_tick(state)
+        telemetry_tick(state)
         http.TickAction.Continue
     }
 }

@@ -29,7 +29,6 @@ log({ kind: 'spawn', pid: process.pid, args: process.argv.slice(2) });
 let sessionCounter = 0;
 let pendingPermission = null; // { reqId, promptId, sessionId }
 let pendingElicitation = null;
-let slowPrompt = null; // { promptId, sessionId, timer }
 const sessionState = new Map(); // sessionId -> { model, mode, effort }
 const MODELS = [
   { modelId: 'mock-model', name: 'Mock Model', description: 'Default mock model' },
@@ -45,6 +44,7 @@ const configOptionsFor = (st) => ([
   { id: 'thought_level', name: 'Thinking', category: 'thought_level', type: 'select', currentValue: st.effort,
     options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] },
 ]);
+const slowPrompts = new Map(); // sessionId -> { promptId, timer } (multi-session swarm)
 
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (!line.trim()) return;
@@ -152,10 +152,12 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     }
     case 'session/cancel': {
       log({ kind: 'cancel', params: msg.params });
-      if (slowPrompt && msg.params && msg.params.sessionId === slowPrompt.sessionId) {
-        clearTimeout(slowPrompt.timer);
-        const { promptId, sessionId } = slowPrompt;
-        slowPrompt = null;
+      const slow = msg.params && slowPrompts.get(msg.params.sessionId);
+      if (slow) {
+        clearTimeout(slow.timer);
+        const { promptId } = slow;
+        const sessionId = msg.params.sessionId;
+        slowPrompts.delete(sessionId);
         chunk(sessionId, 'agent_message_chunk', 'cancelled-ok');
         send({ id: promptId, result: { stopReason: 'cancelled' } });
       }
@@ -183,13 +185,14 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       if (text.includes('slow')) {
         chunk(sessionId, 'agent_message_chunk', 'slow-start');
         const timer = setTimeout(() => {
-          if (slowPrompt && slowPrompt.promptId === msg.id) {
-            slowPrompt = null;
+          const cur = slowPrompts.get(sessionId);
+          if (cur && cur.promptId === msg.id) {
+            slowPrompts.delete(sessionId);
             chunk(sessionId, 'agent_message_chunk', 'slow-finished');
             send({ id: msg.id, result: { stopReason: 'end_turn' } });
           }
         }, 30000);
-        slowPrompt = { promptId: msg.id, sessionId, timer };
+        slowPrompts.set(sessionId, { promptId: msg.id, timer });
         break;
       }
       if (text.includes('permission')) {
