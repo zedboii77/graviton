@@ -730,11 +730,7 @@ fn save_claude(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs
         by_account.push("}")
     }
     by_account.push("}")
-    if snapshot.7.len() == 0 {
-        std.sys.Fs.remove("$base/provider-credentials.json") ?? ()
-    } else {
-        let _ = css_write_secret_file("$base/provider-credentials.json", "{\"claudeEnv\":$by_account}\n")
-    }
+    let _ = save_credentials(snapshot.0, [("claudeEnv", if snapshot.7.len() == 0 { "" } else { by_account })])
 }
 
 fn claude_env_pairs(state: std.sync.Shared<std.sync.Mutex<State>>, account_id: str) -> Vec<(str, str)> {

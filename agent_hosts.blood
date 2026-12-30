@@ -16,20 +16,25 @@ fn agent_focus(state: std.sync.Shared<std.sync.Mutex<State>>, host: u64) -> u64 
     })
 }
 
-// Does this session run on the custom provider? (original
-// isOpenAiSessionModel)
-pub fn session_on_bridge(st: State, session: Session) -> bool {
-    if session.provider == "claude" || session.model.starts_with("claude:") {
+// Should the next turn of this session run on the custom provider?
+pub fn session_wants_bridge(st: State, session: Session) -> bool {
+    if session_provider(session) == "claude" {
         return false
     }
-    session.model.starts_with("openai:") || agent_auth_of(st).method == "openai-compatible"
+    if session.model.starts_with("openai:") || agent_auth_of(st).method == "openai-compatible" {
+        return true
+    }
+    // Chats saved without the prefix.
+    provider_enabled(st.custom) && catalog_find(st.custom.catalog, session.model) is .Some(_) && !st.acp.models_json.contains("\"id\":${json_str(session.model)}")
 }
 
 // Index of the host serving a session; hosts.len() when its own host does
 // not exist yet.
 pub fn agent_host_of(st: State, session_id: u64) -> u64 {
     let idx = session_index(st, session_id) ?? return 0
-    if !session_on_bridge(st, st.sessions[idx]) {
+    // Set when a turn starts, so choosing another model does not cut a
+    // running answer off from its process.
+    if st.sessions[idx].last_provider != "openai" {
         return 0
     }
     let i: u64 = 1

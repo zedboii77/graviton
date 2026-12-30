@@ -220,7 +220,8 @@ pub struct PermReq {
     id: str
     session_id: u64
     turn_id: str
-    rpc_id: u64
+    // Raw JSON id of the request.
+    rpc_id: str
     tool_call_id: str = ""
     tool_name: str = "tool"
     title: str = "Permission required"
@@ -241,7 +242,8 @@ pub struct ElicReq {
     id: str
     session_id: u64
     turn_id: str
-    rpc_id: u64
+    // Raw JSON id of the request.
+    rpc_id: str
     elicitation_id: str = ""
     mode: str = "form"
     message: str = ""
@@ -349,6 +351,14 @@ pub struct State {
     provider_keys: Vec<(str, str)> = []
     sessions_loaded: bool = false
     provider_configs: Vec<ProviderConfig> = []
+    // The custom provider and the calls agy makes through the bridge.
+    custom: CustomProvider = CustomProvider {}
+    custom_fetched: bool = false
+    custom_fetch: Option<(str, WebCall)> = .None
+    bridge_token: str = ""
+    bridge_calls: Vec<BridgeCall> = []
+    bridge_limits: Vec<(str, BridgeLimits)> = []
+    search_cache: Vec<(str, u64, SearchAnswer)> = []
     providers_loaded: bool = false
     active_profile: str = "default"
     profiles: Vec<ProfileRec> = [ProfileRec { id: "default", name: "Primary" }]
@@ -1441,7 +1451,6 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
 }
 
 fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
-    let openai = openai_public_json(state)
     std.sync.Shared.with_mutex(state, { st =>
         let cfg = st.cfg.clone()
         let profile = profile_dir(cfg, st.active_profile)
@@ -1463,7 +1472,7 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
         if !gemini.location.is_empty() {
             out.push(",\"gcpLocation\":${json_str(gemini.location)}")
         }
-        out.push(",\"openaiProvider\":$openai")
+        out.push(",\"openaiProvider\":${provider_json(st.custom)}")
         if !st.claude_status_cache.is_empty() {
             out.push(",\"claudeProvider\":${st.claude_status_cache}")
         }
@@ -1494,12 +1503,20 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
         // unioned with Claude custom models + CLI aliases when the
         // Claude provider is enabled (css.blood).
         let compaction = if st.compaction_json.is_empty() { compaction_default_json() } else { st.compaction_json.clone() }
-        let acp_models = if st.acp.models_json == "[]" { FALLBACK_MODELS.clone() } else { st.acp.models_json.clone() }
+        let own_models = gemini.method != "openai-compatible"
+        let acp_models = if !own_models { "[]" } else if st.acp.models_json == "[]" { FALLBACK_MODELS.clone() } else { st.acp.models_json.clone() }
+        let custom_models = if !own_models { provider_models_json(st.custom, false) } else if provider_enabled(st.custom) { provider_models_json(st.custom, true) } else { "" }
         let claude_models = claude_models_json(st)
         let all_models = "["
         if acp_models.len() > 2 {
             // strip surrounding [ ] from the discovered array
             all_models.push(acp_models[1..acp_models.len() - 1])
+        }
+        if !custom_models.is_empty() {
+            if all_models.len() > 1 {
+                all_models.push(",")
+            }
+            all_models.push(custom_models)
         }
         if !claude_models.is_empty() {
             if all_models.len() > 1 {
@@ -1510,7 +1527,9 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
         all_models.push("]")
         out.push(",\"autoCompaction\":$compaction,\"availableModels\":$all_models")
         out.push(",\"modelsSource\":${json_str(if st.acp.models_json == "[]" { "fallback" } else { "account" })}")
-        if !st.acp.default_model.is_empty() {
+        if !own_models && !st.custom.model.is_empty() {
+            out.push(",\"defaultModelId\":${json_str(st.custom.model)},\"currentModel\":${json_str(st.custom.model)}")
+        } else if !st.acp.default_model.is_empty() {
             out.push(",\"defaultModelId\":${json_str(st.acp.default_model)},\"currentModel\":${json_str(st.acp.default_model)}")
         }
         if !st.acp.capabilities_json.is_empty() {
@@ -1714,8 +1733,13 @@ fn ensure_acp(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std
     }
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     load_providers(state)
-    let auth = agent_auth(state)
+    let own = agent_auth(state)
+    let session_id = std.sync.Shared.with_mutex(state, { st => st.acp.hosts[st.acp.cur].session_id })
+    let auth = if session_id > 0 { AgentAuth { method: "openai-compatible", issue: provider_issue(custom_provider(state)) } } else { own.clone() }
     let issue = agent_auth_issue(auth)
+    if session_id == 0 && own.method == "openai-compatible" && issue.is_empty() {
+        issue = "Every chat on the custom provider has an agent of its own; it starts with the first message."
+    }
     if !issue.is_empty() {
         std.sync.Shared.with_mutex(state, { mut st =>
             st.acp.hosts[st.acp.cur].stage = "failed"
@@ -1724,7 +1748,14 @@ fn ensure_acp(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std
         return false
     }
     let profile = std.sync.Shared.with_mutex(state, { st => profile_dir(st.cfg, st.active_profile) })
-    let child = spawn_agy(cfg, profile, auth, ("", ""))
+    let bridge = ("", "")
+    if session_id > 0 {
+        bridge = (bridge_url(cfg, session_id), bridge_token(state))
+        if own.method != "openai-compatible" {
+            profile = bridge_profile(cfg, profile)
+        }
+    }
+    let child = spawn_agy(cfg, profile, auth, bridge)
     let owned = match move child {
         .Some(spawned) => spawned,
         .None => {
@@ -1791,7 +1822,7 @@ fn start_turn_payload(state: std.sync.Shared<std.sync.Mutex<State>>, session_id:
     // Provider switch since the last turn (any path, not just PATCH):
     // arm a recap seed for the new backend before building blocks.
     if find_session(state, session_id) is .Some(before) {
-        let current_provider = session_provider(before)
+        let current_provider = session_backend(state, before)
         if !before.last_provider.is_empty() && before.last_provider != current_provider {
             arm_provider_handoff(state, session_id, before.last_provider, current_provider)
         }
@@ -1803,7 +1834,7 @@ fn start_turn_payload(state: std.sync.Shared<std.sync.Mutex<State>>, session_id:
     }
     let seed_provider = "agy"
     if find_session(state, session_id) is .Some(current) {
-        seed_provider = session_provider(current)
+        seed_provider = session_backend(state, current)
     }
     let handoff_seed = take_handoff_seed(state, session_id, seed_provider)
     let agent_prompt = if handoff_seed.is_empty() { prompt.clone() } else { "$handoff_seed\n\n## User request\n$prompt" }
@@ -2168,7 +2199,7 @@ fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: Turn
             // means compacting again would loop; pause and say so.
             let settings = compaction_settings(state)
             if find_session(state, session_id) is .Some(session) {
-                let threshold = if session.auto_compaction_threshold > 0 { session.auto_compaction_threshold } else { settings.1 }
+                let threshold = if session.auto_compaction_threshold > 0 { session.auto_compaction_threshold } else { base_threshold(state, session, settings.1) }
                 if should_auto_compact(session.context_used, session.context_size, threshold) && session.compaction_paused.is_empty() {
                     std.sync.Shared.with_mutex(state, { mut st =>
                         if session_index(st, session_id) is .Some(idx) {
@@ -2441,6 +2472,19 @@ fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
                 size = ju64(ctx, "size")
             }
         }
+        // agy reports the window of the Gemini model it believes it uses.
+        let window = std.sync.Shared.with_mutex(state, { st =>
+            let out: u64 = 0
+            if session_index(st, session_id) is .Some(idx) {
+                if st.sessions[idx].last_provider == "openai" {
+                    out = provider_window(st.custom, st.sessions[idx].model)
+                }
+            }
+            out
+        })
+        if window > 0 && size > 0 {
+            size = window
+        }
         let live_part = ""
         if jobj(update, "usage") is .Some(usage) {
             live_part = ",\"liveUsage\":${usage_json_full(ju64(usage, "inputTokens"), ju64(usage, "outputTokens"), ju64(usage, "thinkingTokens"), ju64(usage, "cacheReadTokens"), ju64(usage, "totalTokens"))}"
@@ -2680,7 +2724,7 @@ fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
     }
 }
 
-fn handle_permission_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_id: u64, params: std.json.Value) needs { std.sys.Process, std.sys.Clock } {
+fn handle_permission_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_id: str, params: std.json.Value) needs { std.sys.Process, std.sys.Clock } {
     let now = now_ms()
     let acp_session = jstr(params, "sessionId")
     let session_id = graviton_session_for(state, acp_session)
@@ -2752,7 +2796,7 @@ fn handle_permission_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_
             id: "perm-${st.next_perm}",
             session_id,
             turn_id: turn_id.clone(),
-            rpc_id,
+            rpc_id: rpc_id.clone(),
             tool_call_id: jstr(tool_call, "toolCallId"),
             tool_name: if jstr(tool_call, "kind").is_empty() { "tool" } else { jstr(tool_call, "kind") },
             title: if jstr(tool_call, "title").is_empty() { "Permission required" } else { jstr(tool_call, "title") },
@@ -2790,85 +2834,93 @@ fn handle_permission_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_
     emit_event(state, session_id, "{\"type\":\"permission\",\"id\":${json_str(perm.id)},\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"title\":${json_str(perm.title)},\"options\":$invented_options,\"permission\":${permission_json(perm)}}")
 }
 
-fn elicitation_fields_json(params: std.json.Value) -> str {
-    let out = "["
-    let schema = jobj(params, "requestedSchema")
-    if schema is .None {
-        return "[]"
-    }
-    let required: Vec<str> = []
-    if jobj(schema ?? return "[]", "required") is .Some(list) {
-        let i: u64 = 0
-        while i < list.len() {
-            if list.at_view(i) is .Some(item) {
-                required.push(item.as_str() ?? "")
-            }
-            i += 1
+// Choices of a form field: `enum`, or titled `oneOf` / `anyOf` entries.
+fn field_options(prop: std.json.Value) -> str {
+    let none = std.json.Value.Null
+    let out: Vec<str> = []
+    let plain = prop.get_view("enum") ?? none
+    let names = prop.get_view("enumNames") ?? none
+    let titled = prop.get_view("oneOf") ?? prop.get_view("anyOf") ?? none
+    let i: u64 = 0
+    while i < plain.len() || (plain.is_null() && i < titled.len()) {
+        let value = plain.at_view(i) ?? none
+        let label = ""
+        if plain.is_null() {
+            let item = titled.at_view(i) ?? none
+            let first = item.get_view("enum") ?? none
+            value = item.get_view("const") ?? first.at_view(0) ?? none
+            label = v_str(item, "title")
+        } else if names.at_view(i) is .Some(name) {
+            label = name.as_str() ?? ""
         }
+        if value.is_str() || value.is_number() {
+            let text = value.as_str() ?? value.encode()
+            out.push("{\"value\":${json_str(text)}${if label.is_empty() { "" } else { ",\"label\":${json_str(label)}" }}}")
+        }
+        i += 1
     }
-    let props = jobj(schema ?? return "[]", "properties")
-    if props is .None {
-        return "[]"
-    }
-    let object = props ?? return "[]"
-    match object {
-        std.json.Value.Object { keys, values } => {
-            let first = true
-            let i: u64 = 0
-            while i < keys.len() {
-                let name = keys[i].clone()
-                let prop = values[i].clone()
-                let field_type = jstr(prop, "type")
-                if !first {
-                    out.push(",")
-                }
-                first = false
-                let is_required = false
-                for req in required {
-                    if req == name {
-                        is_required = true
-                    }
-                }
-                out.push("{\"name\":${json_str(name)},\"type\":${json_str(if field_type.is_empty() { "string" } else { field_type.clone() })}")
-                let title = jstr(prop, "title")
-                if !title.is_empty() {
-                    out.push(",\"title\":${json_str(title)}")
-                }
-                let description = jstr(prop, "description")
-                if !description.is_empty() {
-                    out.push(",\"description\":${json_str(description)}")
-                }
-                if is_required {
-                    out.push(",\"required\":true")
-                }
-                if jobj(prop, "enum") is .Some(choices) {
-                    let opts = "["
-                    let first_opt = true
-                    let c: u64 = 0
-                    while c < choices.len() {
-                        if choices.at_view(c) is .Some(choice) {
-                            if !first_opt {
-                                opts.push(",")
-                            }
-                            first_opt = false
-                            opts.push("{\"value\":${choice.encode()}}")
-                        }
-                        c += 1
-                    }
-                    opts.push("]")
-                    out.push(",\"options\":$opts")
-                }
-                out.push("}")
-                i += 1
-            }
-        },
-        _ => return "[]",
-    }
-    out.push("]")
-    out
+    if out.len() == 0 { "" } else { "[${std.text.join(out, ",")}]" }
 }
 
-fn handle_elicitation_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_id: u64, params: std.json.Value) needs { std.sys.Process, std.sys.Clock } {
+pub fn elicitation_fields_json(params: std.json.Value) -> str {
+    let schema = params.get_view("requestedSchema") ?? return "[]"
+    let required = string_items(schema.get_view("required") ?? std.json.Value.Null)
+    let props = schema.get_view("properties") ?? return "[]"
+    let out: Vec<str> = []
+    if props is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            let prop = values[i]
+            let name = keys[i].clone()
+            i += 1
+            if !prop.is_object() {
+                continue
+            }
+            let kind = std.text.ascii_lower_str(v_str(prop, "type"))
+            if !list_has(["boolean", "integer", "number", "array"], kind) {
+                kind = "string"
+            }
+            let options = ""
+            if kind == "array" {
+                if prop.get_view("items") is .Some(items) {
+                    options = field_options(items)
+                }
+            } else if kind == "string" {
+                options = field_options(prop)
+            }
+            let field = "{\"name\":${json_str(name)},\"type\":\"$kind\",\"required\":${list_has(required, name)}"
+            put_str(mut field, "title", v_str(prop, "title").trim())
+            put_str(mut field, "description", v_str(prop, "description").trim())
+            put_str(mut field, "format", v_str(prop, "format"))
+            if prop.get_view("default") is .Some(value) {
+                field.push(",\"defaultValue\":${value.encode()}")
+            }
+            if !options.is_empty() {
+                field.push(",\"options\":$options")
+            }
+            if kind == "array" {
+                field.push(",\"multiSelect\":true")
+            }
+            for limit in ["minLength", "maxLength", "minimum", "maximum"] {
+                if prop.get_view(limit) is .Some(value) {
+                    if value.is_number() {
+                        field.push(",\"$limit\":${value.encode()}")
+                    }
+                }
+            }
+            field.push("}")
+            out.push(field)
+        }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+test "form fields" {
+    let form = std.json.Value.parse("{\"requestedSchema\":{\"required\":[\"a\"],\"properties\":{\"a\":{\"type\":\"string\",\"oneOf\":[{\"const\":\"x\",\"title\":\"X\"},{\"const\":2}]},\"b\":{\"type\":\"array\",\"items\":{\"enum\":[\"p\",\"q\"]}},\"c\":{\"type\":\"integer\",\"minimum\":1,\"default\":3}}}}")?
+    assert elicitation_fields_json(form) == "[{\"name\":\"a\",\"type\":\"string\",\"required\":true,\"options\":[{\"value\":\"x\",\"label\":\"X\"},{\"value\":\"2\"}]},{\"name\":\"b\",\"type\":\"array\",\"required\":false,\"options\":[{\"value\":\"p\"},{\"value\":\"q\"}],\"multiSelect\":true},{\"name\":\"c\",\"type\":\"integer\",\"required\":false,\"defaultValue\":3,\"minimum\":1}]"
+}
+
+fn handle_elicitation_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_id: str, params: std.json.Value) needs { std.sys.Process, std.sys.Clock } {
     let now = now_ms()
     let session_id = graviton_session_for(state, jstr(params, "sessionId"))
     let pending: Option<PendingPrompt> = if session_id > 0 {
@@ -2887,7 +2939,7 @@ fn handle_elicitation_request(state: std.sync.Shared<std.sync.Mutex<State>>, rpc
             id: "elic-${st.next_elic}",
             session_id,
             turn_id: turn_id.clone(),
-            rpc_id,
+            rpc_id: rpc_id.clone(),
             elicitation_id: jstr(params, "elicitationId"),
             mode: if jstr(params, "mode") == "url" { "url" } else { "form" },
             message: if message.trim().is_empty() { "Additional information is needed to continue." } else { message.clone() },
@@ -2953,16 +3005,16 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
         return
     }
     if msg.method == "session/request_permission" {
-        handle_permission_request(state, msg.id ?? 0, jobj(value, "params") ?? value.clone())
+        handle_permission_request(state, msg.reply_id, jobj(value, "params") ?? value.clone())
         return
     }
     if msg.method == "elicitation/create" {
-        handle_elicitation_request(state, msg.id ?? 0, jobj(value, "params") ?? value.clone())
+        handle_elicitation_request(state, msg.reply_id, jobj(value, "params") ?? value.clone())
         return
     }
     if !msg.method.is_empty() {
-        if msg.id is .Some(rpc_id) {
-            acp_write(state, "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"error\":{\"code\":-32601,\"message\":\"Client method not implemented\"}}\n")
+        if !msg.reply_id.is_empty() {
+            acp_write(state, "{\"jsonrpc\":\"2.0\",\"id\":${msg.reply_id},\"error\":{\"code\":-32601,\"message\":\"Client method not implemented\"}}\n")
         }
         return
     }
@@ -3044,7 +3096,8 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
             st.agy_installed = true
             st.agy_probed = true
         })
-        let method = agent_wire_method(agent_auth(state).method)
+        let bridged = std.sync.Shared.with_mutex(state, { st => st.acp.cur > 0 })
+        let method = if bridged { "gemini-api-key" } else { agent_wire_method(agent_auth(state).method) }
         acp_write(state, acp_request(rpc, "authenticate", "{\"methodId\":${json_str(method)}}"))
         return
     }
@@ -3053,13 +3106,18 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
             agent_needs_signin(state)
             return
         }
-        agent_record_tier(state, value)
-        std.sync.Shared.with_mutex(state, { mut st =>
+        let own = std.sync.Shared.with_mutex(state, { mut st =>
             st.acp.hosts[st.acp.cur].stage = "ready"
             st.acp.hosts[st.acp.cur].detail = "agy acp initialize + authenticate succeeded"
-            st.acp.auth_required = false
+            if st.acp.cur == 0 {
+                st.acp.auth_required = false
+            }
+            st.acp.cur == 0
         })
-        agent_probe_session(state)
+        if own {
+            agent_record_tier(state, value)
+            agent_probe_session(state)
+        }
         activate_pending(state)
         return
     }
@@ -3228,8 +3286,8 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
         if jobj(result, "usage") is .Some(usage) {
             in_tokens = ju64(usage, "inputTokens")
             out_tokens = ju64(usage, "outputTokens")
-            think_tokens = ju64(usage, "thinkingTokens")
-            cache_tokens = ju64(usage, "cacheReadTokens")
+            think_tokens = ju64(usage, "thinkingTokens") + ju64(usage, "thoughtTokens")
+            cache_tokens = ju64(usage, "cacheReadTokens") + ju64(usage, "cachedReadTokens")
             total_tokens = ju64(usage, "totalTokens")
             if total_tokens == 0 {
                 total_tokens = in_tokens + out_tokens
@@ -3237,10 +3295,43 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
         }
         if stop_reason == "cancelled" || item.stage == "cancelling" {
             finish_turn_usage(state, TurnFinish { turn_id: item.turn_id.clone(), status: "canceled", stop_reason: "cancelled", thinking_tokens: think_tokens, cache_tokens }, in_tokens, out_tokens, total_tokens)
+        } else if turn_overflow(state, item) is .Some(message) {
+            finish_turn(state, TurnFinish { turn_id: item.turn_id.clone(), status: "error", error_message: message.clone() })
         } else {
             finish_turn_usage(state, TurnFinish { turn_id: item.turn_id.clone(), status: "done", stop_reason: if stop_reason.is_empty() { "end_turn" } else { stop_reason.clone() }, thinking_tokens: think_tokens, cache_tokens }, in_tokens, out_tokens, total_tokens)
         }
     }
+}
+
+// agy 1.6 reports a refused model request as plain text and a normal end.
+// When the reason is a full context the turn has to count as failed, or
+// compaction would never start.
+fn turn_overflow(state: std.sync.Shared<std.sync.Mutex<State>>, item: PendingPrompt) -> Option<str> {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let out: Option<str> = .None
+        if session_index(st, item.session_id) is .Some(idx) {
+            let i: u64 = 0
+            while i < st.sessions[idx].turns.len() {
+                if st.sessions[idx].turns[i].id == item.turn_id {
+                    let text = st.sessions[idx].turns[i].content.clone()
+                    let at = std.text.rfind(text, "agent executor error:") ?? text.len()
+                    let message = text[at..text.len()].trim()
+                    if at < text.len() && is_overflow_error(message) {
+                        // Now the turn's error; as text it would also be
+                        // taken for the outcome of the retry.
+                        let kept = text[0..at].trim_end()
+                        if kept.ends_with("⚠") {
+                            kept = kept[0..kept.len() - 3].trim_end()
+                        }
+                        st.sessions[idx].turns[i].content = kept
+                        out = .Some(message)
+                    }
+                }
+                i += 1
+            }
+        }
+        out
+    })
 }
 
 fn check_timeouts(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -3866,6 +3957,9 @@ fn chat_result_json(state: std.sync.Shared<std.sync.Mutex<State>>, flight: Fligh
 }
 
 fn flight_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    if bridge_has(state, flight_id) {
+        return bridge_pull(state, flight_id, mut out)
+    }
     acp_pump(state, 30000000)
     css_pump(state)
     ws_pump(state)
@@ -3966,7 +4060,7 @@ fn remove_flight(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64) 
 // routing (CONTRACT.md section 1), baseline security headers on every
 // Reply after routing (original index.ts). Pull/Upgrade heads get the
 // same headers in pull_head / handle_ws_upgrade.
-fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } {
+fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, http.Client } {
     let rid = req.route_id()
     if is_mutating(req) {
         let limit = body_limit_for(rid)
@@ -3984,7 +4078,7 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
     }
 }
 
-fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } {
+fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, http.Client } {
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let rid = req.route_id()
     let path = request_path(req)
@@ -4472,6 +4566,7 @@ pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.
         b.add(.Post, "/api/secrets/bridge/{action}", 262)?
         b.add(.Head, "/", 252)?
         b.add_stream(.Post, "/mcp/{server}/{scope}", 270)?
+        b.add(.Post, "/bridge/s/{sid}/v1beta/models/{call}", 290, http.RoutePolicy { max_body: .Some(134217728) })?
         b.add(.Get, "/mcp/{server}/{scope}", 271)?
         b.add(.Delete, "/mcp/{server}/{scope}", 272)?
         b.add(.Post, "/api/extensions/skills/install", 280)?
@@ -4483,6 +4578,10 @@ pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 290 {
+            // Token-checked inside; agy's requests outgrow the web limits.
+            return handle_bridge(state, req, meta.request_id)
+        }
         dispatch(state, mut req)
     }
 
@@ -4511,6 +4610,9 @@ pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        if meta.route_id == 290 {
+            bridge_closed(state, meta.request_id)
+        }
         // Flights clean themselves up on Done; a disconnected stream leaves
         // its flight record, which the tick prunes once the turn is done.
     }
@@ -4531,6 +4633,7 @@ pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.
         }
         self_path_tick(state)
         agent_probe_tick(state)
+        provider_fetch_tick(state)
         acp_pump(state, 0)
         css_pump(state)
         ws_pump(state)

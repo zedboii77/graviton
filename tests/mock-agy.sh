@@ -220,8 +220,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       if (text.includes('permission')) {
         update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'mock-perm-1', kind: 'execute',
           title: 'Run mock command', status: 'pending', rawInput: { CommandLine: 'echo mock' } });
-        pendingPermission = { reqId: 777, promptId: msg.id, sessionId };
-        send({ id: 777, method: 'session/request_permission', params: {
+        pendingPermission = { reqId: '777', promptId: msg.id, sessionId };
+        send({ id: '777', method: 'session/request_permission', params: {
           sessionId,
           toolCall: { toolCallId: 'mock-perm-1', kind: 'execute', title: 'Run mock command',
             rawInput: { CommandLine: 'echo mock' } },
@@ -234,8 +234,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         break;
       }
       if (text.includes('elicit')) {
-        pendingElicitation = { reqId: 778, promptId: msg.id, sessionId };
-        send({ id: 778, method: 'elicitation/create', params: {
+        pendingElicitation = { reqId: '778', promptId: msg.id, sessionId };
+        send({ id: '778', method: 'elicitation/create', params: {
           sessionId, elicitationId: 'mock-elic-1', mode: 'form',
           message: 'Mock needs a name',
           requestedSchema: { type: 'object', required: ['name'], properties: {

@@ -154,6 +154,9 @@ pub fn acp_initialize_params() -> str {
 @derive(std.Show)
 pub struct AcpMessage {
     id: Option<u64> = .None
+    // The id exactly as sent: agy numbers its own requests with text
+    // ("1"), and only takes an answer that repeats it.
+    reply_id: str = ""
     method: str = ""
     is_response: bool = false
     is_error: bool = false
@@ -165,6 +168,9 @@ pub fn acp_classify(line: str) -> Option<AcpMessage> {
     let msg = AcpMessage {}
     if value.get_view("id") is .Some(idv) {
         msg.id = idv.as_u64()
+        if idv.is_str() || idv.is_number() {
+            msg.reply_id = idv.encode()
+        }
     }
     if value.get_view("method") is .Some(mv) {
         msg.method = mv.as_str() ?? ""
@@ -172,6 +178,12 @@ pub fn acp_classify(line: str) -> Option<AcpMessage> {
     msg.is_response = msg.method.is_empty() && msg.id.is_some()
     msg.is_error = value.get_view("error").is_some()
     .Some(msg)
+}
+
+test "request ids are repeated as sent" {
+    let text = acp_classify("{\"id\":\"7\",\"method\":\"elicitation/create\"}") ?? AcpMessage {}
+    let number = acp_classify("{\"id\":7,\"method\":\"x\"}") ?? AcpMessage {}
+    assert text.reply_id == "\"7\"" && number.reply_id == "7" && !text.is_response
 }
 
 test "safe_relative rejects escapes" {

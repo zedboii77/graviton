@@ -1,0 +1,156 @@
+namespace graviton_blood
+
+// Find-and-replace with the rules of JavaScript's String.replace, which is
+// what users wrote their system prompt rules for. The matcher runs under a
+// step limit, so a bad pattern cannot hang the server.
+
+fn js_compile(pattern: str, ignore_case: bool) -> regex.PcreMatcher fails { regex.Refused } {
+    regex.compile_pcre_with(pattern, regex.PcreOptions { multi_line: true, case_insensitive: ignore_case })?
+}
+
+// Why a pattern cannot be used; "" = it can.
+pub fn pattern_issue(pattern: str) -> str {
+    try {
+        let _ = js_compile(pattern, false)?
+        ""
+    } catch {
+        regex.Refused { why, .. } => why.clone()
+    }
+}
+
+fn char_edge(text: str, at: u64) -> bool {
+    at >= text.len() || text.byte(at) < 128 || text.byte(at) >= 192
+}
+
+// Replace every match; the text comes back unchanged when the pattern is
+// refused or gives up.
+pub fn js_replace(text: str, pattern: str, ignore_case: bool, with: str) -> str {
+    let built = try js_compile(pattern, ignore_case)
+    let matcher = built.ok() ?? return text.clone()
+    let out = ""
+    let copied: u64 = 0
+    let from: u64 = 0
+    while from <= text.len() {
+        let groups = matcher.captures_at(text, from) ?? break
+        let whole = groups[0] ?? break
+        if whole.lo < copied || !char_edge(text, whole.lo) || !char_edge(text, whole.hi) {
+            return text.clone()
+        }
+        out.push(text[copied..whole.lo])
+        let spans: Vec<(u64, u64, bool)> = []
+        for group in groups {
+            if group is .Some(span) {
+                spans.push((span.lo, span.hi, true))
+            } else {
+                spans.push((0, 0, false))
+            }
+        }
+        out.push(js_expand(text, with, spans))
+        copied = whole.hi
+        from = whole.hi
+        if whole.hi == whole.lo {
+            from += 1
+            while from < text.len() && !char_edge(text, from) {
+                from += 1
+            }
+        }
+    }
+    out.push(text[copied..text.len()])
+    out
+}
+
+fn js_expand(text: str, with: str, spans: Vec<(u64, u64, bool)>) -> str {
+    let out = ""
+    let i: u64 = 0
+    let plain: u64 = 0
+    while i + 1 < with.len() {
+        if with.byte(i) != 36 {
+            i += 1
+            continue
+        }
+        let c = with.byte(i + 1)
+        let used: u64 = 0
+        let value = ""
+        if c == 36 {
+            used = 2
+            value = "$$"
+        } else if c == 38 {
+            used = 2
+            value = text[spans[0].0..spans[0].1].clone()
+        } else if c == 96 {
+            used = 2
+            value = text[0..spans[0].0].clone()
+        } else if c == 39 {
+            used = 2
+            value = text[spans[0].1..text.len()].clone()
+        } else if c >= 48 && c <= 57 {
+            let group = (c - 48).to_u64()
+            used = 2
+            if i + 2 < with.len() && with.byte(i + 2) >= 48 && with.byte(i + 2) <= 57 {
+                let two = group * 10 + (with.byte(i + 2) - 48).to_u64()
+                if two > 0 && two < spans.len() {
+                    group = two
+                    used = 3
+                }
+            }
+            if group == 0 || group >= spans.len() {
+                used = 0
+            } else if spans[group].2 && char_edge(text, spans[group].0) && char_edge(text, spans[group].1) {
+                value = text[spans[group].0..spans[group].1].clone()
+            }
+        }
+        if used == 0 {
+            i += 1
+            continue
+        }
+        out.push(with[plain..i])
+        out.push(value)
+        i += used
+        plain = i
+    }
+    out.push(with[plain..with.len()])
+    out
+}
+
+// Turn agy's system prompt into the user's version of it.
+pub fn change_prompt(base: str, change: PromptChange) -> str {
+    let custom = change.text.trim()
+    if change.mode == "replace" {
+        return custom
+    }
+    let current = base.clone()
+    if !current.is_empty() {
+        for rule in change.rules {
+            if !rule.enabled || rule.find.is_empty() {
+                continue
+            }
+            current = if rule.regex { js_replace(current, rule.find, false, rule.replace) } else { current.replace(rule.find, rule.replace) }
+        }
+    }
+    if custom.is_empty() || change.mode == "off" {
+        return current
+    }
+    if current.trim().is_empty() {
+        return custom
+    }
+    if change.mode == "append" {
+        return "${current.trim_end()}\n\n$custom"
+    }
+    "$custom\n\n${current.trim_start()}"
+}
+
+test "javascript replacement" {
+    assert js_replace("a1 b22", "([a-z])(\\d+)", false, "$$2-$$1$$$$ $$& $$9") == "1-a$$ a1 $$9 22-b$$ b22 $$9"
+    assert js_replace("one\ntwo", "^t(?=w)", false, "T") == "one\nTwo"
+    assert js_replace("Foo foo", "foo", true, "é") == "é é"
+    assert js_replace("ab", "", false, "-") == "-a-b-"
+    assert js_replace("x", "(", false, "y") == "x" && !pattern_issue("(").is_empty() && pattern_issue("(?<=a)b+?").is_empty()
+}
+
+test "prompt changes" {
+    let rule = PromptRule { find: "Google", replace: "ACME" }
+    let off = PromptRule { find: "You", replace: "No", enabled: false }
+    assert change_prompt("You, by Google.\n", PromptChange { mode: "append", text: " Be brief. ", rules: [rule, off] }) == "You, by ACME.\n\nBe brief."
+    assert change_prompt("\n A", PromptChange { mode: "prepend", text: "B" }) == "B\n\nA"
+    assert change_prompt("A", PromptChange { mode: "replace", text: "B" }) == "B" && change_prompt("A", PromptChange { text: "B" }) == "A"
+}

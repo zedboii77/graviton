@@ -29,23 +29,39 @@ did nothing. Where this section and the older text disagree, this one wins.
   original has no PTY either, so none is needed for parity.
 - Search uses Blood's `bgrep` (`scripts/build-search.sh`), else `rg`.
 
+- Custom (OpenAI-compatible) providers: each such chat has an `agy` of its
+  own (`agent_hosts.blood`) talking to a token-checked local route that
+  translates Gemini to OpenAI chat and back (`bridge.blood`). Every
+  provider setting works (`provider.blood`, `textrules.blood`), and so does
+  live web search (`websearch.blood`). Requests go out through the system's
+  `curl` (`webcall.blood`); keys reach it on stdin, never on a command line.
+- Answers to agy's permission requests and questions now arrive: agy uses
+  text request ids, and the port replied with numbers. Question cards show
+  their choices.
+- A context overflow behind agy 1.6 starts compaction and a retry.
+
 **Still missing**
 
-1. Custom (OpenAI-compatible) providers cannot chat: the Gemini-to-OpenAI
-   bridge, its second agent process and per-session model routing.
-2. Provider settings that are accepted but dropped: model catalog, max
-   tokens, extra headers, system prompt, web search, fast model.
-3. Live web search for custom models.
-4. Claude: interactive permission prompts and questions, model and quota
+1. Claude: interactive permission prompts and questions, model and quota
    discovery, installing the CLI.
-5. Subagent guidance in the system prompt, per-file worktree diffs, the
+2. Subagent guidance in the system prompt, per-file worktree diffs, the
    native `/swarm` view, and effort variants grouped per model.
-6. Smaller: folder download as zip, 600 s secret commands (30 s today),
+3. Smaller: folder download as zip, 600 s secret commands (30 s today),
    gzip for large JSON, stats by day, self-update apply.
-7. The web UI is a prebuilt bundle; its source is not in this repo yet.
+4. The web UI is a prebuilt bundle; its source is not in this repo yet.
 
-Not verified: a signed-in Google account, a real Claude chat, a rendered
-browser page, and Linux since the process layer changed.
+**Differs from the original on purpose**
+
+- The bridge answers 200 before the provider has, so provider errors travel
+  as an error event. The real agy 1.6.5 treats both the same.
+- "Fetch models" holds other web requests for up to 10 s; chats go on.
+- Compaction of an overflowed custom chat sends a trimmed recap to a fresh
+  conversation instead of trimming the `/compact` request.
+
+Verified on Windows with the real agy 1.6.5: `tests/smoke_provider.py` (a
+scripted provider) and a live OpenAI-compatible server. Not verified: a
+signed-in Google account, a real Claude chat, a rendered browser page, the
+search services that need a key, and Linux since the process layer changed.
 
 ## Ground rules
 

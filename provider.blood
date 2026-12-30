@@ -1,0 +1,1274 @@
+namespace graviton_blood
+
+// The custom (OpenAI-compatible) provider: its settings, its model
+// catalog and the /api/runtime/openai routes.
+
+@derive(Eq, Show)
+pub struct ModelEntry {
+    id: str = ""
+    label: str = ""
+    visible: bool = true
+    // 0 = unknown; the source is provider | custom | estimated | observed.
+    window: u64 = 0
+    window_source: str = ""
+    max_output: u64 = 0
+    efforts: Option<Vec<str>> = .None
+    default_effort: str = ""
+    reasoning: Option<bool> = .None
+    vision: Option<bool> = .None
+    tools: Option<bool> = .None
+    owned_by: str = ""
+    description: str = ""
+    // fetched | manual | ""
+    source: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PromptRule {
+    find: str
+    replace: str = ""
+    regex: bool = false
+    enabled: bool = true
+}
+
+// Changes to agy's own system prompt.
+@derive(Eq, Show)
+pub struct PromptChange {
+    // off | append | prepend | replace
+    mode: str = "off"
+    text: str = ""
+    rules: Vec<PromptRule> = []
+}
+
+@derive(Eq, Show)
+pub struct CustomProvider {
+    enabled: bool = true
+    name: str = ""
+    base_url: str = ""
+    model: str = ""
+    models: Vec<str> = []
+    catalog: Vec<ModelEntry> = []
+    auto_fetch: bool = true
+    fetched_at: u64 = 0
+    fast_model: str = ""
+    headers: Vec<(str, str)> = []
+    max_tokens: u64 = 0
+    send_effort: bool = false
+    prompt: PromptChange = PromptChange {}
+    search: str = "auto"
+    search_url: str = ""
+    // Secrets: only in provider-credentials.json, never sent to a browser.
+    api_key: str = ""
+    search_key: str = ""
+}
+
+const EFFORTS: [str; 5] = ["low", "medium", "high", "xhigh", "max"]
+const SEARCH_BACKENDS: [str; 7] = ["auto", "tavily", "brave", "serper", "exa", "searxng", "passthrough"]
+const MAX_PROMPT_TEXT: u64 = 32000
+const MAX_PROMPT_RULES: u64 = 30
+const MAX_RULE_FIND: u64 = 2000
+const MAX_RULE_REPLACE: u64 = 8000
+const MAX_OUTPUT_TOKENS: u64 = 10000000
+
+// --- small readers ---
+
+// At most `max` bytes, never splitting a character.
+pub fn clip(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let end = max
+    while end > 0 && text.byte(end) >= 128 && text.byte(end) < 192 {
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
+pub fn v_str(value: std.json.Value, key: str) -> str {
+    let field = value.get_view(key) ?? return ""
+    field.as_str() ?? ""
+}
+
+pub fn v_bool(value: std.json.Value, key: str) -> Option<bool> {
+    let field = value.get_view(key) ?? return .None
+    field.as_bool()
+}
+
+// A number (or digits in a string) rounded to an integer within limits.
+pub fn v_int(value: std.json.Value, key: str, min: u64, max: u64) -> Option<u64> {
+    let field = value.get_view(key) ?? return .None
+    let n: u64 = 0
+    if field.as_u64() is .Some(exact) {
+        n = exact
+    } else if field.as_f64() is .Some(x) {
+        if x < 0.0 || x > 100000000.0 {
+            return .None
+        }
+        n = (x + 0.5).to_u64()
+    } else {
+        n = std.text.parse_u64((field.as_str() ?? "").trim()) ?? return .None
+    }
+    if n < min || n > max { .None } else { .Some(n) }
+}
+
+fn first_int(value: std.json.Value, keys: Vec<str>, min: u64, max: u64) -> u64 {
+    for key in keys {
+        if v_int(value, key, min, max) is .Some(n) {
+            return n
+        }
+    }
+    0
+}
+
+fn list_has(list: [str], item: str) -> bool {
+    for have in list {
+        if have == item {
+            return true
+        }
+    }
+    false
+}
+
+// --- what a model's name tells ---
+
+@derive(Eq, Show)
+pub struct ModelGuess {
+    family: str = "Custom"
+    window: u64 = 128000
+    reasoning: bool = false
+    vision: bool = false
+    tools: bool = true
+}
+
+fn word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95
+}
+
+// `needle` followed by the end of a word.
+fn ends_word(text: str, needle: str) -> bool {
+    let at: u64 = 0
+    while true {
+        let hit = std.text.find_from(text, needle, at) ?? return false
+        let end = hit + needle.len()
+        if end >= text.len() || !word_byte(text.byte(end)) {
+            return true
+        }
+        at = hit + 1
+    }
+    false
+}
+
+fn has_any(text: str, needles: Vec<str>) -> bool {
+    for needle in needles {
+        if text.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+// `letter` + digit 1-9 as a part of its own: o1, openai/o3-mini, m2.5
+fn letter_digit(text: str, letter: u8, closed: bool) -> bool {
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        let before = i == 0 || text.byte(i - 1) == 47 || text.byte(i - 1) == 58 || text.byte(i - 1) == 45
+        let digit = text.byte(i + 1) >= 49 && text.byte(i + 1) <= 57
+        if before && digit && text.byte(i) == letter {
+            if !closed || i + 2 >= text.len() || text.byte(i + 2) == 45 || text.byte(i + 2) == 46 || text.byte(i + 2) == 95 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// GLM version as major * 10 + minor; 0 = not told.
+fn glm_version(text: str) -> u64 {
+    let at = std.text.find(text, "glm") ?? return 0
+    let i = at + 3
+    if i < text.len() && text.byte(i) == 45 {
+        i += 1
+    }
+    if i >= text.len() || text.byte(i) < 48 || text.byte(i) > 57 {
+        return 0
+    }
+    let out = (text.byte(i) - 48).to_u64() * 10
+    if i + 2 < text.len() && (text.byte(i + 1) == 46 || text.byte(i + 1) == 45) && text.byte(i + 2) >= 48 && text.byte(i + 2) <= 57 {
+        out += (text.byte(i + 2) - 48).to_u64()
+    }
+    out
+}
+
+fn glm_vision(text: str) -> bool {
+    let at = std.text.find(text, "glm") ?? return false
+    let i = at + 3
+    while i < text.len() && (text.byte(i) == 45 || text.byte(i) == 46 || (text.byte(i) >= 48 && text.byte(i) <= 57)) {
+        i += 1
+    }
+    i > at + 3 && i < text.len() && text.byte(i) == 118 && (i + 1 >= text.len() || !word_byte(text.byte(i + 1)))
+}
+
+pub fn guess_model(id: str) -> ModelGuess {
+    let low = std.text.ascii_lower_str(id)
+    let out = ModelGuess {}
+    let o_series = letter_digit(low, 111, true)
+    if low.contains("claude") {
+        out.family = "Claude"
+    } else if low.contains("gemini-4") || low.contains("gemini-helium") {
+        out.family = "Gemini 4"
+    } else if low.contains("gemini") {
+        out.family = "Gemini 3"
+    } else if low.contains("gpt") || o_series || low.contains("openai/") {
+        out.family = "OpenAI"
+    }
+    out.vision = has_any(low, ["vision", "-vl", "multimodal", "omni"]) || ends_word(low, "vl")
+    out.reasoning = has_any(low, ["think", "reason", "qwq"]) || ends_word(low, "r1") || ends_word(low, "o1") || ends_word(low, "o3") || ends_word(low, "o4")
+    if has_any(low, ["gemini-4", "gemini-helium", "gemini-3", "gemini-2", "gemini-1.5"]) {
+        out.window = 1048576
+        out.vision = true
+        out.reasoning = has_any(low, ["neon", "carbon", "argon", "hydrogen", "helium", "2.5", "gemini-3", "gemini-4", "thinking", "pro"])
+    } else if low.contains("claude") {
+        out.window = if low.contains("1m") || low.contains("1000k") { 1000000 } else { 200000 }
+        out.vision = true
+        out.reasoning = has_any(low, ["3.7", "3-7", "4.", "4-", "5.", "5-", "thinking", "opus", "sonnet"])
+    } else if low.contains("gpt-5") {
+        out.window = 400000
+        out.vision = true
+        out.reasoning = true
+    } else if low.contains("gpt-4.1") {
+        out.window = 1047576
+        out.vision = true
+    } else if low.contains("gpt-4o") || low.contains("gpt-4-turbo") {
+        out.vision = true
+    } else if o_series {
+        out.window = 200000
+        out.vision = !low.contains("o1-mini") && !low.contains("o3-mini")
+        out.reasoning = true
+    } else if low.contains("gpt-oss") {
+        out.reasoning = true
+    } else if low.contains("deepseek") {
+        out.window = 131072
+        out.reasoning = has_any(low, ["r1", "reasoner", "v4", "think"])
+    } else if low.contains("qwen") || low.contains("qwq") {
+        out.window = 131072
+        out.reasoning = has_any(low, ["qwq", "qwen3", "qwen-3", "thinking"])
+    } else if low.contains("llama-4") || low.contains("llama4") {
+        out.window = if low.contains("scout") { 1000000 } else { 131072 }
+        out.vision = true
+    } else if low.contains("llama-3") || low.contains("llama3") {
+        out.window = 131072
+    } else if low.contains("grok") {
+        let four = low.contains("grok4") || low.contains("grok-4")
+        let newer = four || low.contains("grok3") || low.contains("grok-3")
+        out.window = if four { 256000 } else { 131072 }
+        out.vision = newer || low.contains("vision")
+        out.reasoning = newer || low.contains("mini") || low.contains("thinking")
+    } else if low.contains("codestral") || low.contains("devstral") {
+        out.window = 256000
+    } else if low.contains("mistral") || low.contains("pixtral") {
+        out.vision = low.contains("pixtral")
+        out.reasoning = low.contains("magistral")
+    } else if low.contains("kimi") || low.contains("moonshot") {
+        out.window = 131072
+        out.reasoning = low.contains("k2") || low.contains("thinking")
+    } else if low.contains("glm") {
+        let version = glm_version(low)
+        out.window = if version >= 46 { 200000 } else { 128000 }
+        out.vision = out.vision || glm_vision(low)
+        out.reasoning = version >= 45 || has_any(low, ["z1", "thinking", "reason"])
+    } else if low.contains("minimax") {
+        out.window = if low.contains("m2") { 204800 } else { 128000 }
+        out.reasoning = letter_digit(low, 109, false) || low.contains("minimaxm") || has_any(low, ["thinking", "reason"])
+    } else if low == "auto" {
+        out.window = 200000
+        out.vision = true
+        out.reasoning = true
+    }
+    out
+}
+
+fn guess_efforts(reasoning: bool) -> Vec<str> {
+    if reasoning { ["low", "medium", "high"] } else { [] }
+}
+
+// --- catalog ---
+
+fn read_efforts(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for effort in EFFORTS {
+        let i: u64 = 0
+        let found = false
+        while i < value.len() {
+            if value.at_view(i) is .Some(item) {
+                found = found || std.text.ascii_lower_str(item.as_str() ?? "") == effort
+            }
+            i += 1
+        }
+        if found {
+            out.push(effort.clone())
+        }
+    }
+    out
+}
+
+pub fn read_model_entry(value: std.json.Value) -> Option<ModelEntry> {
+    let out = ModelEntry { id: clip(v_str(value, "id").trim(), 200) }
+    if out.id.is_empty() {
+        return .None
+    }
+    let label = v_str(value, "label").trim()
+    if label != out.id {
+        out.label = clip(label, 120)
+    }
+    out.visible = v_bool(value, "visible") ?? true
+    out.window = v_int(value, "contextWindow", 256, 100000000) ?? 0
+    let source = v_str(value, "contextWindowSource")
+    if list_has(["provider", "custom", "estimated", "observed"], source) {
+        out.window_source = source
+    }
+    out.max_output = v_int(value, "maxOutputTokens", 1, MAX_OUTPUT_TOKENS) ?? 0
+    if value.get_view("efforts") is .Some(list) {
+        if list.is_array() {
+            out.efforts = .Some(read_efforts(list))
+        }
+    }
+    let effort = std.text.ascii_lower_str(v_str(value, "defaultEffort"))
+    if list_has(EFFORTS, effort) {
+        out.default_effort = effort
+    }
+    if value.get_view("capabilities") is .Some(caps) {
+        out.reasoning = v_bool(caps, "reasoning")
+        out.vision = v_bool(caps, "vision")
+        out.tools = v_bool(caps, "tools")
+    }
+    out.owned_by = clip(v_str(value, "ownedBy").trim(), 80)
+    out.description = clip(v_str(value, "description").trim(), 300)
+    let origin = v_str(value, "source")
+    if origin == "fetched" || origin == "manual" {
+        out.source = origin
+    }
+    .Some(out)
+}
+
+pub fn read_catalog(value: std.json.Value) -> Vec<ModelEntry> {
+    let out: Vec<ModelEntry> = []
+    let seen: std.Map<str, bool> = std.Map.new()
+    let i: u64 = 0
+    while i < value.len() {
+        if value.at_view(i) is .Some(item) {
+            if read_model_entry(item) is .Some(entry) {
+                if !seen.contains(entry.id) {
+                    seen.insert(entry.id.clone(), true)
+                    out.push(entry)
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// Fill what the user or the provider left open.
+fn complete_entry(entry: ModelEntry) -> ModelEntry {
+    let guess = guess_model(entry.id)
+    let out = entry.clone()
+    if out.window == 0 {
+        out.window = guess.window
+    }
+    if out.window_source.is_empty() {
+        out.window_source = "estimated"
+    }
+    if out.efforts is .None {
+        out.efforts = .Some(guess_efforts(guess.reasoning))
+    }
+    if out.default_effort.is_empty() {
+        out.default_effort = "medium"
+    }
+    out.reasoning = .Some(out.reasoning ?? guess.reasoning)
+    out.vision = .Some(out.vision ?? guess.vision)
+    out.tools = .Some(out.tools ?? guess.tools)
+    out
+}
+
+pub fn complete_catalog(catalog: Vec<ModelEntry>, model: str, models: Vec<str>) -> Vec<ModelEntry> {
+    let out: Vec<ModelEntry> = []
+    if catalog.len() > 0 {
+        for entry in catalog {
+            out.push(complete_entry(entry))
+        }
+        return out
+    }
+    let ids: Vec<str> = [model.trim()]
+    for id in models {
+        ids.push(id.trim())
+    }
+    for id in ids {
+        if !id.is_empty() && catalog_find(out, id) is .None {
+            out.push(complete_entry(ModelEntry { id: id.clone(), source: "manual" }))
+        }
+    }
+    out
+}
+
+pub fn catalog_find(catalog: Vec<ModelEntry>, id: str) -> Option<ModelEntry> {
+    for entry in catalog {
+        if entry.id == id {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+fn visible_ids(catalog: Vec<ModelEntry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in catalog {
+        if entry.visible {
+            out.push(entry.id.clone())
+        }
+    }
+    out
+}
+
+fn put_str(mut out: str, key: str, value: str) {
+    if !value.is_empty() {
+        out.push(",\"$key\":${json_str(value)}")
+    }
+}
+
+fn put_int(mut out: str, key: str, value: u64) {
+    if value > 0 {
+        out.push(",\"$key\":$value")
+    }
+}
+
+fn caps_json(entry: ModelEntry) -> str {
+    let parts: Vec<str> = []
+    if entry.reasoning is .Some(on) { parts.push("\"reasoning\":$on") }
+    if entry.vision is .Some(on) { parts.push("\"vision\":$on") }
+    if entry.tools is .Some(on) { parts.push("\"tools\":$on") }
+    std.text.join(parts, ",")
+}
+
+pub fn model_entry_json(entry: ModelEntry) -> str {
+    let out = "{\"id\":${json_str(entry.id)},\"visible\":${entry.visible}"
+    put_str(mut out, "label", entry.label)
+    put_int(mut out, "contextWindow", entry.window)
+    put_str(mut out, "contextWindowSource", entry.window_source)
+    put_int(mut out, "maxOutputTokens", entry.max_output)
+    if entry.efforts is .Some(list) {
+        out.push(",\"efforts\":${std.json.encode(list)}")
+    }
+    put_str(mut out, "defaultEffort", entry.default_effort)
+    let caps = caps_json(entry)
+    if !caps.is_empty() {
+        out.push(",\"capabilities\":{$caps}")
+    }
+    put_str(mut out, "ownedBy", entry.owned_by)
+    put_str(mut out, "description", entry.description)
+    put_str(mut out, "source", entry.source)
+    out.push("}")
+    out
+}
+
+fn catalog_json(catalog: Vec<ModelEntry>) -> str {
+    let parts: Vec<str> = []
+    for entry in catalog {
+        parts.push(model_entry_json(entry))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+// One entry of a provider's /models answer.
+pub fn read_listed_model(item: std.json.Value) -> Option<ModelEntry> {
+    let id = v_str(item, "id").trim()
+    let name = v_str(item, "name").trim()
+    if id.is_empty() {
+        id = name.clone()
+    }
+    if id.is_empty() {
+        return .None
+    }
+    let none = std.json.Value.Null
+    let guess = guess_model(id)
+    let out = ModelEntry { id: clip(id, 200), visible: false, default_effort: "medium", source: "fetched" }
+    let top = item.get_view("top_provider") ?? none
+    let limits = item.get_view("limits") ?? item.get_view("limit") ?? none
+    let meta = item.get_view("meta") ?? none
+    let caps = item.get_view("capabilities") ?? none
+    let arch = item.get_view("architecture") ?? none
+    let most: u64 = 100000000
+    let window = first_int(item, ["context_length", "context_window", "max_model_len", "max_context_length", "input_token_limit", "n_ctx"], 256, most)
+    if window == 0 { window = first_int(top, ["context_length"], 256, most) }
+    if window == 0 { window = first_int(limits, ["context"], 256, most) }
+    if window == 0 { window = first_int(meta, ["n_ctx_train"], 256, most) }
+    out.window = if window > 0 { window } else { guess.window }
+    out.window_source = if window > 0 { "provider" } else { "estimated" }
+    out.max_output = first_int(item, ["max_output_tokens", "max_completion_tokens", "output_token_limit"], 1, MAX_OUTPUT_TOKENS)
+    if out.max_output == 0 { out.max_output = first_int(top, ["max_completion_tokens"], 1, MAX_OUTPUT_TOKENS) }
+    if out.max_output == 0 { out.max_output = first_int(limits, ["output"], 1, MAX_OUTPUT_TOKENS) }
+
+    let params: Vec<str> = []
+    if item.get_view("supported_parameters") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(param) {
+                params.push(std.text.ascii_lower_str(param.as_str() ?? ""))
+            }
+            i += 1
+        }
+    }
+    let vision = guess.vision
+    if v_bool(caps, "vision") is .Some(on) {
+        vision = on
+    } else if v_bool(item, "vision") is .Some(on) {
+        vision = on
+    } else if arch.get_view("input_modalities") is .Some(kinds) {
+        let text = std.text.ascii_lower_str(kinds.encode())
+        vision = text.contains("image") || text.contains("vision")
+    } else if !v_str(arch, "modality").is_empty() {
+        vision = std.text.ascii_lower_str(v_str(arch, "modality")).contains("image")
+    }
+    let reasoning = guess.reasoning
+    if v_bool(caps, "reasoning") is .Some(on) {
+        reasoning = on
+    } else if v_bool(caps, "thinking") is .Some(on) {
+        reasoning = on
+    } else if list_has(params, "reasoning") || list_has(params, "reasoning_effort") || list_has(params, "include_reasoning") {
+        reasoning = true
+    }
+    let tools = guess.tools
+    if v_bool(caps, "tools") is .Some(on) {
+        tools = on
+    } else if v_bool(caps, "function_calling") is .Some(on) {
+        tools = on
+    } else if v_bool(caps, "tool_use") is .Some(on) {
+        tools = on
+    } else if params.len() > 0 {
+        tools = list_has(params, "tools") || list_has(params, "tool_choice")
+    }
+    out.vision = .Some(vision)
+    out.reasoning = .Some(reasoning)
+    out.tools = .Some(tools)
+    out.efforts = .Some(guess_efforts(reasoning))
+    let label = v_str(item, "display_name").trim()
+    if label.is_empty() || label == out.id {
+        label = name.clone()
+    }
+    if label != out.id {
+        out.label = clip(label, 120)
+    }
+    let owner = v_str(item, "owned_by").trim()
+    if owner.is_empty() {
+        owner = v_str(item, "provider").trim()
+    }
+    out.owned_by = clip(owner, 80)
+    out.description = clip(v_str(item, "description").trim(), 300)
+    .Some(out)
+}
+
+pub fn read_model_list(text: str) -> Option<Vec<ModelEntry>> {
+    let doc = std.json.Value.parse(text) ?? return .None
+    let list = doc.get_view("data") ?? doc.get_view("models") ?? return .Some([])
+    if !list.is_array() {
+        return .Some([])
+    }
+    let out: Vec<ModelEntry> = []
+    let seen: std.Map<str, bool> = std.Map.new()
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(item) {
+            if read_listed_model(item) is .Some(entry) {
+                if !seen.contains(entry.id) {
+                    seen.insert(entry.id.clone(), true)
+                    out.push(entry)
+                }
+            }
+        }
+        i += 1
+    }
+    out.sort_by(|a, b| std.text.cmp(std.text.ascii_lower_str(a.id), std.text.ascii_lower_str(b.id)))
+    .Some(out)
+}
+
+// New facts from the provider; the user's order, choices and overrides stay.
+pub fn merge_models(existing: Vec<ModelEntry>, fetched: Vec<ModelEntry>) -> Vec<ModelEntry> {
+    let show_new = existing.len() == 0 && fetched.len() <= 12
+    let out: Vec<ModelEntry> = []
+    for cur in existing {
+        let next = cur.clone()
+        if catalog_find(fetched, cur.id) is .Some(live) {
+            let custom = cur.window_source == "custom" && cur.window > 0
+            if !custom && live.window_source == "provider" {
+                next.window = live.window
+                next.window_source = "provider"
+            } else if cur.window == 0 {
+                next.window = live.window
+                next.window_source = live.window_source.clone()
+            }
+            if cur.label.is_empty() { next.label = live.label.clone() }
+            if cur.max_output == 0 { next.max_output = live.max_output }
+            if cur.owned_by.is_empty() { next.owned_by = live.owned_by.clone() }
+            if cur.description.is_empty() { next.description = live.description.clone() }
+            if cur.reasoning is .None { next.reasoning = live.reasoning }
+            if cur.vision is .None { next.vision = live.vision }
+            if cur.tools is .None { next.tools = live.tools }
+            if cur.efforts is .None { next.efforts = live.efforts.clone() }
+            if cur.default_effort.is_empty() { next.default_effort = live.default_effort.clone() }
+            if cur.source.is_empty() { next.source = "fetched" }
+        }
+        out.push(next)
+    }
+    for live in fetched {
+        if catalog_find(existing, live.id) is .None {
+            let next = live.clone()
+            next.visible = show_new
+            out.push(next)
+        }
+    }
+    out
+}
+
+// --- provider record ---
+
+pub fn provider_name(p: CustomProvider) -> str {
+    if !p.name.trim().is_empty() {
+        return p.name.trim()
+    }
+    let url = parse_web_url(p.base_url) ?? return "OpenAI-compatible"
+    "${url.host}${if url.port.is_empty() { "" } else { ":${url.port}" }}"
+}
+
+// Why the provider cannot be used yet; "" = ready.
+pub fn provider_issue(p: CustomProvider) -> str {
+    if p.base_url.is_empty() {
+        return "Enter an OpenAI-compatible Base URL in Settings → Custom provider."
+    }
+    if p.model.is_empty() && p.models.len() == 0 && p.catalog.len() == 0 {
+        return "Enter at least one model ID in Settings → Custom provider."
+    }
+    ""
+}
+
+pub fn provider_enabled(p: CustomProvider) -> bool {
+    p.enabled && !p.base_url.is_empty() && visible_ids(p.catalog).len() > 0
+}
+
+pub fn provider_window(p: CustomProvider, model: str) -> u64 {
+    let id = bare_model(model)
+    if catalog_find(p.catalog, id) is .Some(entry) {
+        if entry.window > 0 {
+            return entry.window
+        }
+    }
+    guess_model(id).window
+}
+
+pub fn bare_model(model: str) -> str {
+    let id = model.trim()
+    if id.starts_with("openai:") { id[7..id.len()].clone() } else { id }
+}
+
+fn prompt_change_json(change: PromptChange) -> str {
+    let out = "{\"mode\":${json_str(change.mode)}"
+    put_str(mut out, "text", change.text)
+    if change.rules.len() > 0 {
+        let parts: Vec<str> = []
+        for rule in change.rules {
+            let item = "{\"find\":${json_str(rule.find)},\"replace\":${json_str(rule.replace)}"
+            if rule.regex {
+                item.push(",\"regex\":true")
+            }
+            if !rule.enabled {
+                item.push(",\"enabled\":false")
+            }
+            parts.push("$item}")
+        }
+        out.push(",\"replacements\":[${std.text.join(parts, ",")}]")
+    }
+    out.push("}")
+    out
+}
+
+fn prompt_change_empty(change: PromptChange) -> bool {
+    change.mode == "off" && change.text.is_empty() && change.rules.len() == 0
+}
+
+// What browsers see, and what the settings file holds. No secrets.
+pub fn provider_json(p: CustomProvider) -> str {
+    let shown = visible_ids(p.catalog)
+    let model = p.model.clone()
+    if model.is_empty() && shown.len() > 0 {
+        model = shown[0].clone()
+    } else if model.is_empty() && p.catalog.len() > 0 {
+        model = p.catalog[0].id.clone()
+    }
+    let out = "{\"enabled\":${p.enabled},\"baseUrl\":${json_str(p.base_url)},\"model\":${json_str(model)},\"models\":${std.json.encode(if shown.len() > 0 { shown.clone() } else { p.models.clone() })},\"modelCatalog\":${catalog_json(p.catalog)},\"autoFetchModels\":${p.auto_fetch},\"hasApiKey\":${!p.api_key.is_empty()}"
+    put_str(mut out, "name", p.name)
+    put_int(mut out, "lastFetchedAt", p.fetched_at)
+    put_str(mut out, "fastModel", p.fast_model)
+    if p.headers.len() > 0 {
+        let parts: Vec<str> = []
+        for pair in p.headers {
+            parts.push("${json_str(pair.0)}:${json_str(pair.1)}")
+        }
+        out.push(",\"extraHeaders\":{${std.text.join(parts, ",")}}")
+    }
+    put_int(mut out, "maxTokens", p.max_tokens)
+    if p.send_effort {
+        out.push(",\"sendReasoningEffort\":true")
+    }
+    if !prompt_change_empty(p.prompt) {
+        out.push(",\"systemPrompt\":${prompt_change_json(p.prompt)}")
+    }
+    let search = "{\"provider\":${json_str(p.search)},\"hasApiKey\":${!p.search_key.is_empty()}"
+    put_str(mut search, "baseUrl", p.search_url)
+    out.push(",\"webSearch\":$search}}")
+    out
+}
+
+pub fn provider_models_json(p: CustomProvider, namespaced: bool) -> str {
+    let parts: Vec<str> = []
+    let badge = if p.name.is_empty() { "OpenAI" } else { p.name.clone() }
+    for raw in p.catalog {
+        if !raw.visible {
+            continue
+        }
+        let entry = complete_entry(raw)
+        let efforts = entry.efforts ?? []
+        let effort = entry.default_effort.clone()
+        if efforts.len() > 0 && !list_has(efforts, effort) {
+            effort = if list_has(efforts, "medium") { "medium" } else { efforts[0].clone() }
+        }
+        let note = if entry.description.is_empty() { "OpenAI-compatible model via ${if p.name.is_empty() { p.base_url.clone() } else { p.name.clone() }}" } else { entry.description.clone() }
+        let out = "{\"id\":${json_str(if namespaced { "openai:${entry.id}" } else { entry.id.clone() })},\"upstreamModelId\":${json_str(entry.id)},\"label\":${json_str(if entry.label.is_empty() { entry.id.clone() } else { entry.label.clone() })},\"family\":${json_str(guess_model(entry.id).family)},\"provider\":\"openai-compatible\",\"providerName\":${json_str(provider_name(p))},\"contextWindow\":${entry.window},\"contextWindowSource\":${json_str(entry.window_source)}"
+        put_int(mut out, "maxOutputTokens", entry.max_output)
+        put_str(mut out, "ownedBy", entry.owned_by)
+        out.push(",\"capabilities\":{${caps_json(entry)}},\"efforts\":${std.json.encode(efforts)},\"defaultEffort\":${json_str(effort)},\"description\":${json_str(note)},\"badge\":${json_str(badge)}}")
+        parts.push(out)
+    }
+    std.text.join(parts, ",")
+}
+
+// --- reading settings (from the browser and from disk) ---
+
+fn header_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false
+    }
+    for b in std.bytes.of_str(name) {
+        if b == 95 || (!word_byte(b) && b != 45) {
+            return false
+        }
+    }
+    let low = std.text.ascii_lower_str(name)
+    low != "authorization" && low != "x-goog-api-key"
+}
+
+pub fn read_headers(value: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if value is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            let name = keys[i].trim()
+            let text = values[i].as_str() ?? ""
+            if header_name_ok(name) && !text.trim().is_empty() && !text.contains("\n") && !text.contains("\r") {
+                out.push((name, clip(text.trim(), 512)))
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn read_model_ids(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < value.len() {
+        if value.at_view(i) is .Some(item) {
+            let id = (item.as_str() ?? "").trim()
+            if !id.is_empty() && id.len() <= 200 && !list_has(out, id) {
+                out.push(id)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// (settings, error). Loading from disk ignores the error and keeps the rest.
+pub fn read_prompt_change(value: std.json.Value) -> (PromptChange, str) {
+    let out = PromptChange {}
+    let issue = ""
+    if !value.is_object() {
+        return (out, if value.is_null() { "" } else { "systemPrompt must be an object." })
+    }
+    if value.get_view("mode") is .Some(raw) {
+        let mode = std.text.ascii_lower_str((raw.as_str() ?? "").trim())
+        if list_has(["off", "append", "prepend", "replace"], mode) {
+            out.mode = mode
+        } else {
+            issue = "Unknown system prompt mode '${raw.as_str() ?? raw.encode()}'."
+        }
+    }
+    let text = v_str(value, "text").trim()
+    if text.len() > MAX_PROMPT_TEXT && issue.is_empty() {
+        issue = "System prompt text must be at most 32,000 characters."
+    }
+    out.text = clip(text, MAX_PROMPT_TEXT)
+    let rules = value.get_view("replacements") ?? return (out, issue)
+    if !rules.is_array() {
+        return (out, "systemPrompt.replacements must be an array.")
+    }
+    if rules.len() > MAX_PROMPT_RULES && issue.is_empty() {
+        issue = "At most $MAX_PROMPT_RULES system prompt replacement rules are allowed."
+    }
+    let i: u64 = 0
+    while i < rules.len() && i < MAX_PROMPT_RULES {
+        let item = rules.at_view(i) ?? break
+        i += 1
+        let problem = ""
+        let rule = PromptRule { find: v_str(item, "find"), replace: v_str(item, "replace"), regex: v_bool(item, "regex") ?? false, enabled: v_bool(item, "enabled") ?? true }
+        if !item.is_object() {
+            problem = "System prompt rule #$i must be an object."
+        } else if rule.find.is_empty() {
+            if rule.replace.is_empty() {
+                continue
+            }
+            problem = "System prompt rule #$i: enter text or regex to find, or clear the replacement."
+        } else if rule.find.len() > MAX_RULE_FIND {
+            problem = "System prompt rule #$i: find pattern must be at most 2,000 characters."
+        } else if rule.replace.len() > MAX_RULE_REPLACE {
+            problem = "System prompt rule #$i: replacement must be at most 8,000 characters."
+        } else if rule.regex {
+            let why = pattern_issue(rule.find)
+            if !why.is_empty() {
+                problem = "System prompt rule #$i has an invalid regex: $why"
+            }
+        }
+        if problem.is_empty() {
+            out.rules.push(rule)
+        } else if issue.is_empty() {
+            issue = problem
+        }
+    }
+    (out, issue)
+}
+
+fn read_saved_provider(doc: std.json.Value) -> CustomProvider {
+    let none = std.json.Value.Null
+    let p = CustomProvider {}
+    p.enabled = v_bool(doc, "enabled") ?? true
+    p.name = clip(v_str(doc, "name").trim(), 64)
+    p.base_url = clean_base_url(v_str(doc, "baseUrl"), "/chat/completions", "Base URL").0
+    p.model = clip(v_str(doc, "model").trim(), 200)
+    p.models = read_model_ids(doc.get_view("models") ?? none)
+    p.catalog = complete_catalog(read_catalog(doc.get_view("modelCatalog") ?? none), p.model, p.models)
+    p.auto_fetch = v_bool(doc, "autoFetchModels") ?? true
+    p.fetched_at = v_int(doc, "lastFetchedAt", 1, 9007199254740991) ?? 0
+    p.fast_model = clip(v_str(doc, "fastModel").trim(), 200)
+    p.headers = read_headers(doc.get_view("extraHeaders") ?? none)
+    p.max_tokens = v_int(doc, "maxTokens", 1, MAX_OUTPUT_TOKENS) ?? 0
+    p.send_effort = v_bool(doc, "sendReasoningEffort") ?? false
+    p.prompt = read_prompt_change(doc.get_view("systemPrompt") ?? none).0
+    let search = doc.get_view("webSearch") ?? none
+    if list_has(SEARCH_BACKENDS, v_str(search, "provider")) {
+        p.search = v_str(search, "provider")
+    }
+    p.search_url = clean_base_url(v_str(search, "baseUrl"), "/search", "Web search Base URL").0
+    p
+}
+
+fn read_body_text(value: std.json.Value, key: str) -> Option<str> {
+    let field = value.get_view(key) ?? return .None
+    field.as_str()
+}
+
+// Apply a settings request. Everything is checked before anything
+// changes: (new record, "") or (old record, what is wrong).
+pub fn patch_provider(old: CustomProvider, body: std.json.Value) -> (CustomProvider, str) {
+    let p = old.clone()
+    if body.get_view("systemPrompt") is .Some(raw) {
+        let read = read_prompt_change(raw)
+        if !read.1.is_empty() {
+            return (old.clone(), read.1)
+        }
+        p.prompt = read.0
+    }
+    if read_body_text(body, "baseUrl") is .Some(raw) {
+        let url = clean_base_url(raw, "/chat/completions", "Base URL")
+        if !url.1.is_empty() {
+            return (old.clone(), url.1)
+        }
+        p.base_url = url.0
+    }
+    if body.get_view("maxTokens") is .Some(raw) {
+        if raw.is_null() {
+            p.max_tokens = 0
+        } else if raw.is_number() {
+            let n = raw.as_u64() ?? (MAX_OUTPUT_TOKENS + 1)
+            if n > MAX_OUTPUT_TOKENS {
+                return (old.clone(), "maxTokens must be a positive integer.")
+            }
+            p.max_tokens = n
+        }
+    }
+    if body.get_view("webSearch") is .Some(search) {
+        if search.get_view("provider") is .Some(raw) {
+            let backend = std.text.ascii_lower_str((raw.as_str() ?? "").trim())
+            if !list_has(SEARCH_BACKENDS, backend) {
+                return (old.clone(), "Unknown web search provider '${raw.as_str() ?? raw.encode()}'")
+            }
+            p.search = backend
+        }
+        if read_body_text(search, "baseUrl") is .Some(raw) {
+            let url = clean_base_url(raw, "/search", "Web search Base URL")
+            if !url.1.is_empty() {
+                return (old.clone(), url.1)
+            }
+            p.search_url = url.0
+        }
+        // A key belongs to the service it was entered for.
+        let moved = p.search != old.search || (p.search == "searxng" && !old.search_url.is_empty() && !same_server(p.search_url, old.search_url))
+        if moved {
+            p.search_key = ""
+        }
+        if read_body_text(search, "apiKey") is .Some(key) {
+            p.search_key = key.trim()
+        }
+    }
+    if !p.base_url.is_empty() && p.base_url != old.base_url && !same_server(p.base_url, old.base_url) {
+        p.api_key = ""
+        p.headers = []
+    }
+    if v_bool(body, "enabled") is .Some(on) { p.enabled = on }
+    if read_body_text(body, "name") is .Some(name) { p.name = clip(name.trim(), 64) }
+    if read_body_text(body, "model") is .Some(model) { p.model = clip(model.trim(), 200) }
+    if body.get_view("modelCatalog") is .Some(raw) {
+        p.catalog = complete_catalog(read_catalog(raw), p.model, [])
+        p.models = visible_ids(p.catalog)
+        if p.model.is_empty() || catalog_find(p.catalog, p.model) is .None {
+            p.model = if p.models.len() > 0 { p.models[0].clone() } else if p.catalog.len() > 0 { p.catalog[0].id.clone() } else { "" }
+        }
+    } else if body.get_view("models") is .Some(raw) {
+        p.models = read_model_ids(raw)
+        let ids: Vec<str> = []
+        if !p.model.is_empty() {
+            ids.push(p.model.clone())
+        }
+        for id in p.models {
+            if id != p.model {
+                ids.push(id.clone())
+            }
+        }
+        let next: Vec<ModelEntry> = []
+        for id in ids {
+            let entry = catalog_find(old.catalog, id) ?? ModelEntry { id: id.clone(), source: "manual" }
+            entry.visible = true
+            next.push(entry)
+        }
+        p.catalog = complete_catalog(next, p.model, p.models)
+    } else if p.catalog.len() == 0 {
+        p.catalog = complete_catalog([], p.model, p.models)
+    }
+    if p.model.is_empty() && p.models.len() > 0 {
+        p.model = p.models[0].clone()
+    }
+    if v_bool(body, "autoFetchModels") is .Some(on) { p.auto_fetch = on }
+    if read_body_text(body, "fastModel") is .Some(id) { p.fast_model = clip(id.trim(), 200) }
+    if read_body_text(body, "apiKey") is .Some(key) { p.api_key = key.trim() }
+    if body.get_view("extraHeaders") is .Some(raw) { p.headers = read_headers(raw) }
+    if v_bool(body, "sendReasoningEffort") is .Some(on) { p.send_effort = on }
+    (p, "")
+}
+
+// --- state and files ---
+
+fn custom_provider(state: std.sync.Shared<std.sync.Mutex<State>>) -> CustomProvider {
+    std.sync.Shared.with_mutex(state, { st => st.custom.clone() })
+}
+
+// Called by load_providers, once.
+fn load_custom_provider(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, configs: Vec<ProviderConfig>) needs { std.sys.Fs } {
+    let doc = std.json.Value.parse(std.sys.Fs.read_text("${cfg.data_dir}/openai-provider.json") ?? "") ?? std.json.Value.Null
+    let p = read_saved_provider(doc)
+    if doc.is_null() {
+        // Saved by an earlier build.
+        for item in configs {
+            if item.provider == "openai-compatible" {
+                p.enabled = item.enabled
+                p.name = item.name.clone()
+                p.base_url = clean_base_url(item.base_url, "/chat/completions", "Base URL").0
+                p.model = item.model.clone()
+                p.catalog = complete_catalog([], p.model, [])
+            }
+        }
+    }
+    let creds = std.json.Value.parse(std.sys.Fs.read_text("${cfg.data_dir}/provider-credentials.json") ?? "") ?? std.json.Value.Null
+    p.api_key = v_str(creds, "openaiApiKey").trim()
+    p.search_key = v_str(creds, "webSearchApiKey").trim()
+    std.sync.Shared.with_mutex(state, { mut st => st.custom = p.clone() })
+}
+
+fn save_custom_provider(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.data_dir.clone(), st.custom.clone()) })
+    if snapshot.0.is_empty() {
+        return
+    }
+    std.sys.Fs.make_dir_all(snapshot.0) ?? ()
+    // Header values can hold credentials too.
+    let _ = css_write_secret_file("${snapshot.0}/openai-provider.json", "${provider_json(snapshot.1)}\n")
+}
+
+// provider-credentials.json is shared with the Claude accounts: change our
+// members, keep the others.
+fn save_credentials(cfg: Config, changes: Vec<(str, str)>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if cfg.data_dir.is_empty() {
+        return true
+    }
+    let path = "${cfg.data_dir}/provider-credentials.json"
+    let parts: Vec<str> = []
+    for entry in json_object_entries(std.sys.Fs.read_text(path) ?? "") {
+        let ours = false
+        for change in changes {
+            ours = ours || change.0 == entry.0
+        }
+        if !ours {
+            parts.push("${json_str(entry.0)}:${entry.1}")
+        }
+    }
+    for change in changes {
+        if !change.1.is_empty() {
+            parts.push("${json_str(change.0)}:${change.1}")
+        }
+    }
+    if parts.len() == 0 {
+        std.sys.Fs.remove(path) ?? ()
+        return true
+    }
+    css_write_secret_file(path, "{${std.text.join(parts, ",")}}\n")
+}
+
+fn secret_member(value: str) -> str {
+    if value.is_empty() { "" } else { json_str(value) }
+}
+
+fn provider_headers(p: CustomProvider, accept: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("Accept", accept.clone()), ("User-Agent", WEB_AGENT.clone())]
+    for pair in p.headers {
+        out.push(pair.clone())
+    }
+    if !p.api_key.is_empty() {
+        out.push(("Authorization", "Bearer ${p.api_key}"))
+    }
+    out
+}
+
+fn models_request(p: CustomProvider, timeout_s: u64) -> WebReq {
+    WebReq { url: "${p.base_url}/models", headers: provider_headers(p, "application/json"), timeout_s }
+}
+
+fn models_result(p: CustomProvider, call: WebCall) -> (Vec<ModelEntry>, str) {
+    if !call.error.is_empty() {
+        return ([], "Could not reach ${p.base_url}/models: ${call.error}")
+    }
+    if call.status < 200 || call.status > 299 {
+        let detail = clip(call.text.trim(), 200)
+        return ([], "Provider returned HTTP ${call.status} from ${p.base_url}/models${if detail.is_empty() { "" } else { ": $detail" }}")
+    }
+    let list = read_model_list(call.text) ?? return ([], "${p.base_url}/models did not answer with JSON.")
+    (list, "")
+}
+
+// Refresh the catalog in the background: at startup and when asked to
+// reload. The tick calls this until the answer is in.
+fn provider_fetch_start(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    load_providers(state)
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.custom.clone(), agent_auth_of(st).method == "openai-compatible", st.custom_fetch is .Some) })
+    let p = snapshot.0
+    if p.base_url.is_empty() || !p.auto_fetch || snapshot.2 || (!p.enabled && !snapshot.1) {
+        return
+    }
+    let call = web_start(state, models_request(p, 6))
+    std.sync.Shared.with_mutex(state, { mut st => st.custom_fetch = .Some((p.base_url.clone(), call.clone())) })
+}
+
+fn provider_fetch_tick(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let first = std.sync.Shared.with_mutex(state, { mut st =>
+        let due = !st.custom_fetched
+        st.custom_fetched = true
+        due
+    })
+    if first {
+        provider_fetch_start(state)
+    }
+    let running = std.sync.Shared.with_mutex(state, { st => st.custom_fetch.clone() })
+    let item = running ?? return
+    let call = item.1.clone()
+    web_poll(state, mut call)
+    std.sync.Shared.with_mutex(state, { mut st => st.custom_fetch = if call.ended { .None } else { .Some((item.0.clone(), call.clone())) } })
+    if !call.ended {
+        return
+    }
+    let p = custom_provider(state)
+    let result = models_result(p, call)
+    // The address may have changed meanwhile.
+    if p.base_url != item.0 || result.0.len() == 0 {
+        return
+    }
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.custom.catalog = merge_models(st.custom.catalog, result.0)
+        st.custom.models = visible_ids(st.custom.catalog)
+        if st.custom.model.is_empty() && st.custom.models.len() > 0 {
+            st.custom.model = st.custom.models[0].clone()
+        }
+        st.custom.fetched_at = now
+    })
+    save_custom_provider(state)
+    broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
+}
+
+// --- routes ---
+
+fn ws_runtime_openai(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_providers(state)
+    if req.method() != http.Method.Post {
+        return json_response(200, provider_json(custom_provider(state)))
+    }
+    let body = body_value(req)
+    let old = custom_provider(state)
+    let next = patch_provider(old, body)
+    if !next.1.is_empty() {
+        return error_response(400, next.1)
+    }
+    let p = next.0
+    std.sync.Shared.with_mutex(state, { mut st => st.custom = p.clone() })
+    save_custom_provider(state)
+    if p.api_key != old.api_key || p.search_key != old.search_key {
+        let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+        if !save_credentials(cfg, [("openaiApiKey", secret_member(p.api_key)), ("webSearchApiKey", secret_member(p.search_key))]) {
+            return error_response(500, "The API key could not be saved.")
+        }
+    }
+    if (v_bool(body, "activate") ?? false) && agent_auth(state).method != "openai-compatible" {
+        let item = get_config(state, "gemini")
+        item.provider = "gemini"
+        item.auth_method = "openai-compatible"
+        upsert_config(state, item)
+        save_providers(state)
+        agent_restart(state)
+    } else {
+        broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
+    }
+    json_response(200, "{\"openaiProvider\":${provider_json(p)},\"runtime\":${runtime_json(state)}}")
+}
+
+// Try an address, saved or not yet saved.
+fn ws_openai_models(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net } {
+    load_providers(state)
+    let saved = custom_provider(state)
+    let body = body_value(req)
+    let probe = saved.clone()
+    let given = v_str(body, "baseUrl").trim()
+    if !given.is_empty() {
+        let url = clean_base_url(given, "/chat/completions", "Base URL")
+        if !url.1.is_empty() {
+            return error_response(400, url.1)
+        }
+        probe.base_url = url.0.clone()
+        // The saved key goes only to the server it was saved for.
+        if !same_server(url.0, saved.base_url) {
+            probe.api_key = ""
+            probe.headers = []
+        }
+    }
+    if probe.base_url.is_empty() {
+        return error_response(400, "Base URL is required.")
+    }
+    if !v_str(body, "apiKey").trim().is_empty() {
+        probe.api_key = v_str(body, "apiKey").trim()
+    }
+    if body.get_view("extraHeaders") is .Some(raw) {
+        probe.headers = read_headers(raw)
+    }
+    let result = models_result(probe, web_wait(state, models_request(probe, 10)))
+    if !result.1.is_empty() {
+        return error_response(400, result.1)
+    }
+    let ids: Vec<str> = []
+    for entry in result.0 {
+        ids.push(entry.id.clone())
+    }
+    if !(v_bool(body, "detailed") ?? false) {
+        return json_response(200, "{\"models\":${std.json.encode(ids)}}")
+    }
+    let now = now_ms()
+    if probe.base_url == saved.base_url {
+        std.sync.Shared.with_mutex(state, { mut st => st.custom.fetched_at = now })
+    }
+    json_response(200, "{\"models\":${std.json.encode(ids)},\"catalog\":${catalog_json(result.0)},\"fetchedAt\":$now}")
+}
+
+// POST /api/providers/openai/chat: one plain, tool-less exchange.
+fn ws_openai_chat(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net } {
+    load_providers(state)
+    let body = body_value(req)
+    let messages = body.get_view("messages") ?? return error_response(400, "messages is required")
+    if !messages.is_array() || messages.len() == 0 {
+        return error_response(400, "messages must be a non-empty array")
+    }
+    let p = custom_provider(state)
+    let model = bare_model(v_str(body, "model"))
+    if model.is_empty() {
+        model = p.model.clone()
+    }
+    if p.base_url.is_empty() || model.is_empty() {
+        return error_response(400, if p.base_url.is_empty() { provider_issue(p) } else { "model is required (configure a default model first)" })
+    }
+    let headers = provider_headers(p, "application/json")
+    headers.push(("Content-Type", "application/json"))
+    let call = web_wait(state, WebReq { url: "${p.base_url}/chat/completions", post: true, headers, body: "{\"model\":${json_str(model)},\"messages\":${messages.encode()}}", timeout_s: 60 })
+    if !call.error.is_empty() {
+        return error_response(502, "Could not reach ${p.base_url}: ${call.error}")
+    }
+    json_response(if call.status >= 200 && call.status <= 599 { call.status.to_u16() } else { 502 }, call.text)
+}
+
+test "model guesses" {
+    let a = guess_model("claude-haiku-5-5")
+    assert a.family == "Claude" && a.window == 200000 && a.vision && a.reasoning
+    assert guess_model("openai/o3-mini").window == 200000 && !guess_model("openai/o3-mini").vision
+    assert guess_model("gpt-5.2").window == 400000 && guess_model("gpt-4.1").window == 1047576
+    assert guess_model("deepseek-chat").window == 131072 && !guess_model("deepseek-chat").reasoning
+    assert guess_model("zai/glm-4.6v").window == 200000 && guess_model("zai/glm-4.6v").vision && !guess_model("glm-4").reasoning
+    assert guess_model("qwen2.5-vl").vision && guess_model("minimax-m2").window == 204800 && guess_model("minimax-m2").reasoning
+}
+
+test "provider answer to catalog" {
+    let list = read_model_list("{\"data\":[{\"id\":\"b\",\"context_length\":32000,\"supported_parameters\":[\"tools\",\"reasoning\"],\"architecture\":{\"input_modalities\":[\"text\",\"image\"]}},{\"id\":\"A\",\"owned_by\":\"x\"},{\"id\":\"b\"},7]}") ?? []
+    assert list.len() == 2 && list[0].id == "A" && list[0].window_source == "estimated"
+    assert list[1].window == 32000 && list[1].window_source == "provider" && list[1].vision == .Some(true) && list[1].reasoning == .Some(true)
+    let merged = merge_models([ModelEntry { id: "b", label: "Mine", visible: false, window: 9000, window_source: "custom" }], list)
+    assert merged.len() == 2 && merged[0].label == "Mine" && !merged[0].visible && merged[0].window == 9000 && !merged[1].visible
+    assert merge_models([], list)[0].visible
+}
+
+test "settings patch" {
+    let saved = CustomProvider { base_url: "https://a.com/v1", api_key: "k", headers: [("X-A", "1")], model: "m", search: "brave", search_key: "s" }
+    let moved = patch_provider(saved, std.json.Value.parse("{\"baseUrl\":\"https://b.com/v1/\",\"models\":[\"m\",\"n\"],\"webSearch\":{\"provider\":\"tavily\"}}")?)
+    assert moved.1.is_empty() && moved.0.api_key.is_empty() && moved.0.headers.len() == 0 && moved.0.search_key.is_empty()
+    assert moved.0.catalog.len() == 2 && moved.0.base_url == "https://b.com/v1"
+    let same = patch_provider(saved, std.json.Value.parse("{\"baseUrl\":\"https://a.com/v2\"}")?)
+    assert same.0.api_key == "k" && same.0.headers.len() == 1
+    for bad in ["{\"enabled\":false,\"maxTokens\":-1}", "{\"enabled\":false,\"maxTokens\":1.5}", "{\"enabled\":false,\"webSearch\":{\"provider\":\"x\"}}", "{\"enabled\":false,\"systemPrompt\":{\"mode\":\"x\"}}", "{\"enabled\":false,\"systemPrompt\":{\"replacements\":[{\"find\":\"(\",\"regex\":true}]}}"] {
+        let r = patch_provider(saved, std.json.Value.parse(bad)?)
+        assert !r.1.is_empty() && r.0 == saved
+    }
+    let full = saved.clone()
+    full.prompt = PromptChange { mode: "append", text: "hi", rules: [PromptRule { find: "a", replace: "b", regex: true, enabled: false }] }
+    let text = provider_json(full)
+    assert !text.contains("\"k\"") && text.contains("\"hasApiKey\":true")
+    let back = read_saved_provider(std.json.Value.parse(text)?)
+    assert back.prompt.rules.len() == 1 && back.prompt.rules[0].regex && !back.prompt.rules[0].enabled && back.headers.len() == 1
+}

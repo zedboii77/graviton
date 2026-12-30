@@ -13,6 +13,8 @@ pub struct AgentAuth {
     api_key: str = ""
     project: str = ""
     location: str = ""
+    // openai-compatible only: what its settings still lack.
+    issue: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -44,6 +46,9 @@ pub fn agent_wire_method(method: str) -> str {
 
 // Why the chosen method cannot start yet; "" = ready.
 pub fn agent_auth_issue(auth: AgentAuth) -> str {
+    if auth.method == "openai-compatible" {
+        return auth.issue.clone()
+    }
     let gcp = !auth.project.is_empty() && !auth.location.is_empty()
     if auth.method == "oauth-business" && !gcp {
         return "Gemini Enterprise needs a GCP project and location in Settings → Account."
@@ -104,6 +109,9 @@ fn agent_auth_of(st: State) -> AgentAuth {
         if pair.0 == "gemini" {
             auth.api_key = pair.1.clone()
         }
+    }
+    if auth.method == "openai-compatible" {
+        auth.issue = provider_issue(st.custom)
     }
     auth
 }
@@ -233,6 +241,22 @@ fn link_user_config(profile: str) needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     }
 }
 
+// Bridge agents get a sign-in folder of their own, so the account's stays
+// untouched, but with the user's settings and MCP servers in it.
+fn bridge_profile(cfg: Config, own: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = "${agy_profile_dir(cfg)}-custom"
+    let auth = AgentAuth { method: "openai-compatible" }
+    let settings = agent_settings_json(std.sys.Fs.read_text("$own/antigravity-acp/settings.json") ?? "", auth)
+    let _ = css_write_secret_file("$dir/antigravity-acp/settings.json", settings)
+    let servers = std.sys.Fs.read_text("$own/config/mcp_config.json") ?? ""
+    if servers.is_empty() {
+        std.sys.Fs.remove("$dir/config/mcp_config.json") ?? ()
+    } else {
+        let _ = css_write_secret_file("$dir/config/mcp_config.json", servers)
+    }
+    dir
+}
+
 fn link_one(link: str, target: str, dir: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !(std.sys.Fs.exists(target) ?? false) {
         return
@@ -321,11 +345,7 @@ fn spawn_agy(cfg: Config, profile: str, auth: AgentAuth, bridge: (str, str)) -> 
 // Models and modes belong to the account, so they are forgotten too.
 fn agent_restart(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     std.sync.Shared.with_mutex(state, { mut st =>
-        let taken = st.acp.hosts[st.acp.cur].child.take()
-        match move taken {
-            .Some(owned) => std.sys.IoChild.abort(move owned),
-            .None => (),
-        }
+        agent_stop_all(mut st)
         st.acp.models_json = "[]"
         st.acp.models_source = ""
         st.acp.default_model = ""
@@ -336,7 +356,14 @@ fn agent_restart(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.
         st.acp.auth_required = false
         st.acp.probed = false
     })
-    handle_child_exit(state)
+    let hosts = std.sync.Shared.with_mutex(state, { st => st.acp.hosts.len() })
+    let host: u64 = 0
+    while host < hosts {
+        let back = agent_focus(state, host)
+        handle_child_exit(state)
+        agent_focus(state, back)
+        host += 1
+    }
     broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
 }
 

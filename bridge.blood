@@ -1,0 +1,1681 @@
+namespace graviton_blood
+
+// The Gemini-to-OpenAI bridge. agy only speaks Gemini; a chat on a custom
+// provider has an agy whose "Gemini server" is this route, which passes
+// each request on to the provider in OpenAI's chat format and translates
+// the answer back while it streams. The provider's key stays in here: agy
+// only knows a token for this route.
+
+@derive(Eq, Show)
+pub struct BridgeUsage {
+    input: u64 = 0
+    output: u64 = 0
+    thoughts: u64 = 0
+    cached: u64 = 0
+    total: u64 = 0
+}
+
+// What a server turned out not to accept.
+@derive(Eq, Show)
+pub struct BridgeLimits {
+    no_usage: bool = false
+    no_effort: bool = false
+    high_at_most: bool = false
+    no_temperature: bool = false
+    no_top_p: bool = false
+    no_reasoning: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ChatOptions {
+    model: str
+    // How the model is named in agy's own notices.
+    identity: str = ""
+    stream: bool = true
+    effort: str = ""
+    max_tokens: u64 = 0
+    prompt: PromptChange = PromptChange {}
+    limits: BridgeLimits = BridgeLimits {}
+}
+
+@derive(Eq, Show)
+pub struct ChatMsg {
+    role: str
+    text: str = ""
+    // JSON content blocks; used instead of `text` when there are images.
+    blocks: Vec<str> = []
+    reasoning: str = ""
+    calls: Vec<str> = []
+    call_id: str = ""
+}
+
+fn chat_msg_json(msg: ChatMsg, reasoning: bool) -> str {
+    let content = if msg.blocks.len() > 0 {
+        "[${std.text.join(msg.blocks, ",")}]"
+    } else if msg.calls.len() > 0 && msg.text.is_empty() {
+        "null"
+    } else {
+        json_str(msg.text)
+    }
+    let out = "{\"role\":${json_str(msg.role)},\"content\":$content"
+    if reasoning && !msg.reasoning.is_empty() {
+        out.push(",\"reasoning_content\":${json_str(msg.reasoning)}")
+    }
+    if msg.calls.len() > 0 {
+        out.push(",\"tool_calls\":[${std.text.join(msg.calls, ",")}]")
+    }
+    if msg.role == "tool" {
+        out.push(",\"tool_call_id\":${json_str(msg.call_id)}")
+    }
+    out.push("}")
+    out
+}
+
+fn text_block(text: str) -> str {
+    "{\"type\":\"text\",\"text\":${json_str(text)}}"
+}
+
+// JSON of an attached image, "" when the part holds none.
+fn image_block(part: std.json.Value) -> str {
+    let data = part.get_view("inlineData") ?? return ""
+    let kind = v_str(data, "mimeType")
+    let bytes = v_str(data, "data")
+    if kind.is_empty() || bytes.is_empty() {
+        return ""
+    }
+    "{\"type\":\"image_url\",\"image_url\":{\"url\":${json_str("data:$kind;base64,$bytes")}}}"
+}
+
+fn msg_blocks(msg: ChatMsg) -> Vec<str> {
+    if msg.blocks.len() > 0 {
+        return msg.blocks.clone()
+    }
+    if msg.text.is_empty() { [] } else { [text_block(msg.text)] }
+}
+
+// Strict servers refuse two user messages in a row.
+fn push_chat_msg(mut list: Vec<ChatMsg>, msg: ChatMsg) {
+    let last = list.len()
+    if last > 0 && msg.role == "user" && list[last - 1].role == "user" {
+        if msg.blocks.len() == 0 && list[last - 1].blocks.len() == 0 {
+            let joint = if list[last - 1].text.is_empty() || msg.text.is_empty() { "" } else { "\n\n" }
+            list[last - 1].text.push("$joint${msg.text}")
+            return
+        }
+        let blocks = msg_blocks(list[last - 1])
+        for block in msg_blocks(msg) {
+            blocks.push(block.clone())
+        }
+        list[last - 1].blocks = blocks
+        list[last - 1].text = ""
+        return
+    }
+    list.push(msg.clone())
+}
+
+// agy announces its own model name; say the one that really answers.
+pub fn rename_model_notice(text: str, identity: str) -> str {
+    if identity.is_empty() || !text.contains("<USER_SETTINGS_CHANGE>") {
+        return text.clone()
+    }
+    let out = ""
+    let rest = text.clone()
+    let open = "<USER_SETTINGS_CHANGE>"
+    let close = "</USER_SETTINGS_CHANGE>"
+    let name = identity.replace("$$", "$$$$")
+    while true {
+        let from = std.text.find(rest, open) ?? break
+        let to = std.text.find_from(rest, close, from) ?? break
+        out.push(rest[0..from])
+        let inner = rest[from..to].clone()
+        inner = js_replace(inner, "(changed setting [`'\"]?Model Selection[`'\"]?\\s+from\\s+.+?\\s+to\\s+)(.+?)(?=\\.\\s|\\.$$|\\n|$$|<)", true, "$$1$name")
+        inner = js_replace(inner, "(Model Selection\\s*:\\s*)([^\\n<]+)", true, "$$1$name")
+        out.push(inner)
+        out.push(close)
+        rest = rest[to + close.len()..rest.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+fn tool_result_text(reply: std.json.Value) -> str {
+    let value = reply.get_view("response") ?? return ""
+    if value.is_object() && value.len() == 1 {
+        for key in ["output", "result"] {
+            if value.get_view(key) is .Some(field) {
+                if field.is_str() {
+                    return field.as_str() ?? ""
+                }
+            }
+        }
+        if value.get_view("error") is .Some(field) {
+            if field.is_str() {
+                return "Error: ${field.as_str() ?? ""}"
+            }
+        }
+    }
+    if value.is_object() || value.is_array() { value.encode() } else { "" }
+}
+
+// Gemini's schema dialect as the JSON Schema providers accept.
+pub fn schema_text(schema: std.json.Value) -> str {
+    match schema {
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            let has_type = false
+            let has_props = false
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                i += 1
+                let value = values[i - 1]
+                if key == "$$schema" || (key == "nullable" && (value.as_bool() ?? false)) {
+                    continue
+                }
+                let text = ""
+                if key == "type" && value.is_str() {
+                    text = json_str(std.text.ascii_lower_str(value.as_str() ?? ""))
+                } else if key == "properties" && value.is_object() {
+                    has_props = true
+                    text = schema_members(value)
+                } else if key == "items" || key == "anyOf" || key == "oneOf" || key == "allOf" {
+                    text = if value.is_array() { schema_list(value) } else if value.is_object() { schema_text(value) } else { value.encode() }
+                } else {
+                    text = value.encode()
+                }
+                has_type = has_type || key == "type"
+                parts.push("${json_str(key)}:$text")
+            }
+            if !has_type && has_props {
+                parts.push("\"type\":\"object\"")
+            }
+            "{${std.text.join(parts, ",")}}"
+        },
+        _ => "{\"type\":\"object\",\"properties\":{}}",
+    }
+}
+
+fn schema_members(props: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if props is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            parts.push("${json_str(keys[i])}:${schema_text(values[i])}")
+            i += 1
+        }
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+fn schema_list(list: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(item) {
+            parts.push(schema_text(item))
+        }
+        i += 1
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+// Every function agy offers: (name, declaration).
+fn declared_tools(tools: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let i: u64 = 0
+    while i < tools.len() {
+        if tools.at_view(i) is .Some(group) {
+            if group.get_view("functionDeclarations") is .Some(list) {
+                let j: u64 = 0
+                while j < list.len() {
+                    if list.at_view(j) is .Some(item) {
+                        let name = v_str(item, "name")
+                        if !name.trim().is_empty() {
+                            out.push((name, item.to_owned()))
+                        }
+                    }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn tool_parameters(declaration: std.json.Value) -> std.json.Value {
+    if declaration.get_view("parametersJsonSchema") is .Some(schema) {
+        return schema.to_owned()
+    }
+    if declaration.get_view("parameters") is .Some(schema) {
+        return schema.to_owned()
+    }
+    std.json.Value.Null
+}
+
+fn tool_json_openai(name: str, declaration: std.json.Value) -> str {
+    let schema = tool_parameters(declaration)
+    let text = schema_text(schema)
+    if schema.get_view("type") is .None && schema.get_view("properties") is .None {
+        // No arguments at all.
+        text = if text == "{}" || schema.is_null() { "{\"type\":\"object\",\"properties\":{}}" } else { "{\"type\":\"object\",\"properties\":{},${text[1..text.len()]}" }
+    } else if schema.get_view("properties") is .None && std.text.ascii_lower_str(v_str(schema, "type")) == "object" {
+        text = "{\"properties\":{},${text[1..text.len()]}"
+    }
+    let about = v_str(declaration, "description")
+    "{\"type\":\"function\",\"function\":{\"name\":${json_str(name)}${if about.is_empty() { "" } else { ",\"description\":${json_str(about)}" }},\"parameters\":$text}}"
+}
+
+fn string_items(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < value.len() {
+        if value.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(text) {
+                out.push(text)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn system_text(body: std.json.Value) -> str {
+    let raw = body.get_view("systemInstruction") ?? return ""
+    if raw.is_str() {
+        return raw.as_str() ?? ""
+    }
+    let parts = raw.get_view("parts") ?? return ""
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        if parts.at_view(i) is .Some(part) {
+            let text = v_str(part, "text")
+            if !text.is_empty() {
+                out.push(text)
+            }
+        }
+        i += 1
+    }
+    std.text.join(out, "\n\n")
+}
+
+// Calls without an id are matched to their results by name, in order.
+fn take_call_id(mut open: Vec<(str, str)>, name: str, id: str) -> str {
+    let found = ""
+    let kept: Vec<(str, str)> = []
+    for pair in open {
+        if found.is_empty() && pair.0 == name && (id.is_empty() || pair.1 == id) {
+            found = pair.1.clone()
+        } else {
+            kept.push(pair.clone())
+        }
+    }
+    open = kept
+    if id.is_empty() { found } else { id.clone() }
+}
+
+fn chat_messages(body: std.json.Value, options: ChatOptions) -> Vec<ChatMsg> {
+    let list: Vec<ChatMsg> = []
+    let system = change_prompt(rename_model_notice(system_text(body), options.identity), options.prompt)
+    if !system.trim().is_empty() {
+        list.push(ChatMsg { role: "system", text: system })
+    }
+    let made: u64 = 1
+    let open: Vec<(str, str)> = []
+    // Images a tool returned follow after all results of that round: a
+    // user message may not stand between two results.
+    let images: Vec<str> = []
+    let contents = body.get_view("contents") ?? return list
+    let i: u64 = 0
+    while i < contents.len() {
+        let content = contents.at_view(i) ?? break
+        i += 1
+        let parts = content.get_view("parts") ?? continue
+        if parts.len() == 0 {
+            continue
+        }
+        let role = std.text.ascii_lower_str(v_str(content, "role"))
+        let texts: Vec<str> = []
+        let thoughts = ""
+        let calls: Vec<str> = []
+        let blocks: Vec<str> = []
+        let has_image = false
+        let others: u64 = 0
+        let results: u64 = 0
+        let j: u64 = 0
+        // agy also sends results inside "model" contents.
+        while j < parts.len() {
+            let part = parts.at_view(j) ?? break
+            j += 1
+            let reply = part.get_view("functionResponse") ?? {
+                others += 1
+                continue
+            }
+            results += 1
+            let name = v_str(reply, "name")
+            let id = take_call_id(mut open, if name.is_empty() { "tool" } else { name }, v_str(reply, "id"))
+            if id.is_empty() {
+                id = "call_$made"
+                made += 1
+            }
+            list.push(ChatMsg { role: "tool", text: tool_result_text(reply), call_id: id })
+            if reply.get_view("parts") is .Some(extra) {
+                let k: u64 = 0
+                while k < extra.len() {
+                    if extra.at_view(k) is .Some(sub) {
+                        let image = image_block(sub)
+                        if !image.is_empty() {
+                            images.push(image)
+                        }
+                    }
+                    k += 1
+                }
+            }
+        }
+        if results > 0 && others == 0 {
+            continue
+        }
+        flush_tool_images(mut list, mut images)
+        j = 0
+        while j < parts.len() {
+            let part = parts.at_view(j) ?? break
+            j += 1
+            if part.get_view("functionResponse") is .Some(_) {
+                continue
+            }
+            let text = v_str(part, "text")
+            if role == "model" || role == "assistant" {
+                if part.get_view("functionCall") is .Some(call) {
+                    let name = v_str(call, "name")
+                    if name.is_empty() {
+                        continue
+                    }
+                    let id = v_str(call, "id")
+                    if id.is_empty() {
+                        id = "call_$made"
+                        made += 1
+                    }
+                    open.push((name.clone(), id.clone()))
+                    let args = "{}"
+                    if call.get_view("args") is .Some(given) {
+                        args = if given.is_null() { "{}" } else { given.encode() }
+                    }
+                    calls.push("{\"id\":${json_str(id)},\"type\":\"function\",\"function\":{\"name\":${json_str(name)},\"arguments\":${json_str(args)}}}")
+                } else if v_bool(part, "thought") ?? false {
+                    thoughts.push(text)
+                } else {
+                    texts.push(text)
+                }
+            } else if !text.is_empty() {
+                let renamed = rename_model_notice(text, options.identity)
+                blocks.push(text_block(renamed))
+                texts.push(renamed)
+            } else {
+                let image = image_block(part)
+                if !image.is_empty() {
+                    has_image = true
+                    blocks.push(image)
+                }
+            }
+        }
+        if role == "model" || role == "assistant" {
+            let text = std.text.join(texts, "")
+            if calls.len() > 0 {
+                list.push(ChatMsg { role: "assistant", text, reasoning: thoughts, calls })
+            } else if !text.is_empty() {
+                list.push(ChatMsg { role: "assistant", text })
+            }
+        } else if has_image {
+            push_chat_msg(mut list, ChatMsg { role: "user", blocks })
+        } else if texts.len() > 0 {
+            push_chat_msg(mut list, ChatMsg { role: "user", text: std.text.join(texts, "\n") })
+        }
+    }
+    flush_tool_images(mut list, mut images)
+    list
+}
+
+fn flush_tool_images(mut list: Vec<ChatMsg>, mut images: Vec<str>) {
+    if images.len() > 0 {
+        let blocks: Vec<str> = [text_block("[Tool returned image attachment]")]
+        for image in images {
+            blocks.push(image.clone())
+        }
+        push_chat_msg(mut list, ChatMsg { role: "user", blocks })
+        images = []
+    }
+}
+
+pub fn chat_request(body: std.json.Value, options: ChatOptions) -> str {
+    let none = std.json.Value.Null
+    let limits = options.limits.clone()
+    let messages: Vec<str> = []
+    for msg in chat_messages(body, options) {
+        messages.push(chat_msg_json(msg, !limits.no_reasoning))
+    }
+    let out = "{\"model\":${json_str(options.model)},\"messages\":[${std.text.join(messages, ",")}],\"stream\":${options.stream}"
+    if options.stream && !limits.no_usage {
+        out.push(",\"stream_options\":{\"include_usage\":true}")
+    }
+    let tools = declared_tools(body.get_view("tools") ?? none)
+    if tools.len() > 0 {
+        let config = body.get_view("toolConfig") ?? none
+        let calling = config.get_view("functionCallingConfig") ?? none
+        let mode = std.text.ascii_upper_str(v_str(calling, "mode"))
+        let allowed = string_items(calling.get_view("allowedFunctionNames") ?? none)
+        let some: Vec<str> = []
+        let all: Vec<str> = []
+        for tool in tools {
+            let text = tool_json_openai(tool.0, tool.1)
+            if list_has(allowed, tool.0) && mode != "NONE" {
+                some.push(text.clone())
+            }
+            all.push(text)
+        }
+        let choice = "\"auto\""
+        if mode == "NONE" {
+            choice = "\"none\""
+        } else if mode == "ANY" {
+            choice = if allowed.len() == 1 { "{\"type\":\"function\",\"function\":{\"name\":${json_str(allowed[0])}}}" } else { "\"required\"" }
+        }
+        out.push(",\"tools\":[${std.text.join(if some.len() > 0 { some } else { all }, ",")}],\"tool_choice\":$choice")
+    }
+    let config = body.get_view("generationConfig") ?? none
+    if config.get_view("temperature") is .Some(value) {
+        if value.is_number() && !limits.no_temperature {
+            out.push(",\"temperature\":${value.encode()}")
+        }
+    }
+    if config.get_view("topP") is .Some(value) {
+        if value.is_number() && !limits.no_top_p {
+            out.push(",\"top_p\":${value.encode()}")
+        }
+    }
+    let stops = string_items(config.get_view("stopSequences") ?? none)
+    if stops.len() > 0 {
+        out.push(",\"stop\":${std.json.encode(stops)}")
+    }
+    if v_str(config, "responseMimeType") == "application/json" {
+        out.push(",\"response_format\":{\"type\":\"json_object\"}")
+    }
+    // agy always asks for 65536, which many servers refuse: only the
+    // user's own limit is passed on.
+    if options.max_tokens > 0 {
+        out.push(",\"max_tokens\":${options.max_tokens}")
+    }
+    if !limits.no_effort && list_has(EFFORTS, options.effort) {
+        let effort = if limits.high_at_most && (options.effort == "xhigh" || options.effort == "max") { "high" } else { options.effort.clone() }
+        out.push(",\"reasoning_effort\":${json_str(effort)}")
+    }
+    out.push("}")
+    out
+}
+
+// Tokens agy asks us to count: about four bytes each, images flat.
+pub fn count_tokens(value: std.json.Value) -> u64 {
+    let sums = token_sums(value, 0)
+    let tokens = (sums.0 + 3) / 4 + sums.1
+    if tokens == 0 { 1 } else { tokens }
+}
+
+fn token_sums(value: std.json.Value, depth: u64) -> (u64, u64) {
+    let bytes: u64 = 0
+    let media: u64 = 0
+    if depth > 40 {
+        return (0, 0)
+    }
+    match value {
+        .Null => (),
+        .Bool { .. } | .Number { .. } => {
+            bytes = 4
+        },
+        .Str { value: text } => {
+            bytes = text.len()
+        },
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                let sub = token_sums(items[i], depth + 1)
+                bytes += sub.0
+                media += sub.1
+                i += 1
+            }
+        },
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == "inlineData" {
+                    let size = v_str(values[i], "data").len()
+                    let kind = v_str(values[i], "mimeType")
+                    if size > 0 && (kind.is_empty() || kind.starts_with("image/")) {
+                        media += 1024
+                    } else if size > 0 {
+                        media += std.num.min<u64>(4096, std.num.max<u64>(256, size * 3 / 4096))
+                    }
+                } else if keys[i] != "thoughtSignature" {
+                    let sub = token_sums(values[i], depth + 1)
+                    bytes += sub.0 + keys[i].len() + 2
+                    media += sub.1
+                }
+                i += 1
+            }
+        },
+    }
+    (bytes, media)
+}
+
+// --- answers ---
+
+pub fn error_name(status: u64) -> str {
+    match status {
+        400 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        429 => "RESOURCE_EXHAUSTED",
+        503 => "UNAVAILABLE",
+        _ => "INTERNAL",
+    }
+}
+
+pub fn gemini_error(status: u64, message: str) -> str {
+    "{\"error\":{\"code\":$status,\"message\":${json_str(message)},\"status\":\"${error_name(status)}\"}}"
+}
+
+// An error object inside an answer that claims success.
+fn inline_error(doc: std.json.Value) -> Option<(u64, str)> {
+    let raw = doc.get_view("error") ?? return .None
+    if raw.is_null() {
+        return .None
+    }
+    let message = (raw.as_str() ?? "").trim()
+    let code = v_int(raw, "code", 400, 599) ?? v_int(raw, "status", 400, 599) ?? 502
+    for key in ["message", "type"] {
+        if message.is_empty() {
+            message = v_str(raw, key).trim()
+        }
+    }
+    .Some((code, if message.is_empty() { "Upstream provider returned an error." } else { message }))
+}
+
+pub fn error_text(body: str, status: u64) -> str {
+    let doc = std.json.Value.parse(body) ?? std.json.Value.Null
+    if inline_error(doc) is .Some(found) {
+        if found.1 != "Upstream provider returned an error." {
+            return found.1
+        }
+    }
+    let message = v_str(doc, "message").trim()
+    if message.is_empty() {
+        message = clip(body.trim(), 400)
+    }
+    if message.is_empty() { "Upstream OpenAI-compatible provider returned HTTP $status" } else { message }
+}
+
+// The real context size, when an error message tells it.
+pub fn told_window(message: str) -> u64 {
+    if !is_overflow_error(message) {
+        return 0
+    }
+    let text = clip(message, 4096)
+    for pattern in ["\\d[\\d,]*\\s*tokens?\\s*>\\s*(\\d[\\d,]*)\\s*(?:maximum|max|limit)", "(?:maximum context length|context window|max(?:imum)?(?: input)? tokens?(?: limit)?|limit)\\s*(?:is|of|:|=|\\()\\s*(\\d[\\d,]*)"] {
+        let built = try js_compile(pattern, true)
+        let matcher = built.ok() ?? continue
+        let groups = matcher.captures_at(text, 0) ?? continue
+        if groups.len() > 1 {
+            if groups[1] is .Some(span) {
+                let n = std.text.parse_u64(text[span.lo..span.hi].clone().replace(",", "")) ?? 0
+                if n >= 256 && n <= 100000000 {
+                    return n
+                }
+            }
+        }
+    }
+    0
+}
+
+fn read_usage(doc: std.json.Value) -> Option<BridgeUsage> {
+    let usage = doc.get_view("usage") ?? return .None
+    if !usage.is_object() {
+        return .None
+    }
+    let none = std.json.Value.Null
+    let most: u64 = 100000000
+    let out = BridgeUsage { input: v_int(usage, "prompt_tokens", 0, most) ?? 0, output: v_int(usage, "completion_tokens", 0, most) ?? 0 }
+    out.thoughts = v_int(usage.get_view("completion_tokens_details") ?? none, "reasoning_tokens", 0, most) ?? 0
+    out.cached = v_int(usage.get_view("prompt_tokens_details") ?? none, "cached_tokens", 0, most) ?? 0
+    out.total = v_int(usage, "total_tokens", 0, most) ?? (out.input + out.output)
+    .Some(out)
+}
+
+fn usage_part(usage: Option<BridgeUsage>) -> str {
+    let u = usage ?? return ""
+    let out = ",\"usageMetadata\":{\"promptTokenCount\":${u.input},\"candidatesTokenCount\":${u.output}"
+    put_int(mut out, "thoughtsTokenCount", u.thoughts)
+    put_int(mut out, "cachedContentTokenCount", u.cached)
+    out.push(",\"totalTokenCount\":${u.total}}")
+    out
+}
+
+fn gemini_chunk(parts: Vec<str>, finish: str, usage: Option<BridgeUsage>) -> str {
+    let end = if finish.is_empty() { "" } else { ",\"finishReason\":${json_str(finish)}" }
+    "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[${std.text.join(parts, ",")}]}$end}]${usage_part(usage)}}"
+}
+
+fn part_text(text: str, thought: bool) -> str {
+    if thought { "{\"thought\":true,\"text\":${json_str(text)}}" } else { "{\"text\":${json_str(text)}}" }
+}
+
+fn finish_name(reason: str) -> str {
+    match reason {
+        "" => "",
+        "length" => "MAX_TOKENS",
+        "content_filter" => "SAFETY",
+        _ => "STOP",
+    }
+}
+
+fn reasoning_text(msg: std.json.Value) -> str {
+    for key in ["reasoning_content", "reasoning"] {
+        let text = v_str(msg, key)
+        if !text.is_empty() {
+            return text
+        }
+    }
+    let out = ""
+    if msg.get_view("reasoning_details") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(item) {
+                let text = v_str(item, "text")
+                out.push(if text.is_empty() { v_str(item, "summary") } else { text })
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+// --- tool arguments ---
+// Models write null for arguments they leave out; agy refuses null where
+// the schema does not allow it, so those are dropped.
+
+fn follow_ref(schema: std.json.Value, root: std.json.Value) -> std.json.Value {
+    let current = schema.clone()
+    let hops: u64 = 0
+    while hops < 12 {
+        hops += 1
+        let target = v_str(current, "$$ref")
+        if !target.starts_with("#/") {
+            break
+        }
+        let at = root.clone()
+        for raw in target[2..target.len()].clone().split("/") {
+            let key = raw.replace("~1", "/").replace("~0", "~")
+            at = jobj(at, key) ?? std.json.Value.Null
+        }
+        if !at.is_object() {
+            break
+        }
+        current = at
+    }
+    current
+}
+
+fn allows_null(schema: std.json.Value, root: std.json.Value, depth: u64) -> bool {
+    if depth > 12 {
+        return false
+    }
+    let own = follow_ref(schema, root)
+    if v_bool(own, "nullable") ?? false {
+        return true
+    }
+    if own.get_view("type") is .Some(kind) {
+        if std.text.ascii_lower_str(kind.as_str() ?? "") == "null" {
+            return true
+        }
+        for item in string_items(kind) {
+            if std.text.ascii_lower_str(item) == "null" {
+                return true
+            }
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if own.get_view(key) is .Some(list) {
+            let i: u64 = 0
+            while i < list.len() {
+                if list.at_view(i) is .Some(item) {
+                    if allows_null(item, root, depth + 1) {
+                        return true
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    false
+}
+
+// Schema of member `key`, or of the items when `key` is "". Null = unknown.
+fn inner_schema(schema: std.json.Value, key: str, root: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > 12 {
+        return std.json.Value.Null
+    }
+    let own = follow_ref(schema, root)
+    if key.is_empty() {
+        if own.get_view("items") is .Some(items) {
+            if items.is_object() {
+                return follow_ref(items, root)
+            }
+        }
+    } else if own.get_view("properties") is .Some(props) {
+        if props.get_view(key) is .Some(found) {
+            return follow_ref(found, root)
+        }
+    }
+    for branch in ["allOf", "anyOf", "oneOf"] {
+        if own.get_view(branch) is .Some(list) {
+            let i: u64 = 0
+            while i < list.len() {
+                if list.at_view(i) is .Some(item) {
+                    let found = inner_schema(item, key, root, depth + 1)
+                    if !found.is_null() {
+                        return found
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    if !key.is_empty() {
+        if own.get_view("additionalProperties") is .Some(any) {
+            if any.is_object() {
+                return follow_ref(any, root)
+            }
+        }
+    }
+    std.json.Value.Null
+}
+
+fn clean_argument(value: std.json.Value, schema: std.json.Value, root: std.json.Value, depth: u64) -> str {
+    if depth > 20 {
+        return value.encode()
+    }
+    let parts: Vec<str> = []
+    match value {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let inner = inner_schema(schema, keys[i], root, 0)
+                if !values[i].is_null() {
+                    parts.push("${json_str(keys[i])}:${clean_argument(values[i], inner, root, depth + 1)}")
+                } else if allows_null(inner, root, 0) {
+                    parts.push("${json_str(keys[i])}:null")
+                }
+                i += 1
+            }
+            "{${std.text.join(parts, ",")}}"
+        },
+        .List { items } => {
+            let inner = inner_schema(schema, "", root, 0)
+            let i: u64 = 0
+            while i < items.len() {
+                if !items[i].is_null() {
+                    parts.push(clean_argument(items[i], inner, root, depth + 1))
+                } else if allows_null(inner, root, 0) {
+                    parts.push("null")
+                }
+                i += 1
+            }
+            "[${std.text.join(parts, ",")}]"
+        },
+        _ => value.encode(),
+    }
+}
+
+pub fn tool_arguments(raw: str, name: str, tools: std.json.Value) -> str {
+    let text = raw.trim()
+    if text.is_empty() {
+        return "{}"
+    }
+    let value = std.json.Value.parse(text) ?? return "{\"_raw\":${json_str(text)}}"
+    if !value.is_object() {
+        return "{\"value\":${value.encode()}}"
+    }
+    let schema = std.json.Value.Null
+    for tool in declared_tools(tools) {
+        if tool.0 == name {
+            schema = tool_parameters(tool.1)
+        }
+    }
+    clean_argument(value, schema, schema, 0)
+}
+
+fn call_part(id: str, name: str, args: str) -> str {
+    "{\"functionCall\":{\"id\":${json_str(id)},\"name\":${json_str(name)},\"args\":$args}}"
+}
+
+// Arguments arrive as text, or from a few servers as an object.
+fn raw_arguments(function: std.json.Value) -> str {
+    let value = function.get_view("arguments") ?? return ""
+    if value.is_str() {
+        return value.as_str() ?? ""
+    }
+    if value.is_object() { value.encode() } else { "" }
+}
+
+// --- <think> blocks at the start of the text ---
+
+@derive(Eq, Show)
+pub struct ThinkParser {
+    // 0 = before any text, 1 = inside the block, 2 = ordinary text
+    mode: u8 = 0
+    seen: bool = false
+    held: str = ""
+}
+
+const THINK_OPEN: str = "<think>"
+const THINK_CLOSE: str = "</think>"
+
+pub fn think_push(mut p: ThinkParser, text: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    p.held.push(text)
+    while !p.held.is_empty() {
+        if p.mode == 2 {
+            out.push((p.held.clone(), false))
+            p.held = ""
+        } else if p.mode == 0 {
+            let start = p.held.trim_start()
+            let low = std.text.ascii_lower_str(start)
+            if low.starts_with(THINK_OPEN) {
+                p.mode = 1
+                p.held = start[7..start.len()].clone()
+            } else if THINK_OPEN.starts_with(low) {
+                // Nothing but space, or perhaps half a tag: wait.
+                break
+            } else {
+                out.push((if p.seen { start } else { p.held.clone() }, false))
+                p.held = ""
+                p.mode = 2
+            }
+        } else {
+            let low = std.text.ascii_lower_str(p.held)
+            let end = std.text.find(low, THINK_CLOSE) ?? low.len()
+            if end < low.len() {
+                if end > 0 {
+                    out.push((p.held[0..end].clone(), true))
+                }
+                p.held = p.held[end + 8..p.held.len()].clone()
+                p.seen = true
+                p.mode = 0
+            } else {
+                let hold: u64 = 7
+                while hold > 0 && !(hold <= low.len() && low.ends_with(THINK_CLOSE[0..hold])) {
+                    hold -= 1
+                }
+                let safe = p.held.len() - hold
+                if safe > 0 {
+                    out.push((p.held[0..safe].clone(), true))
+                }
+                p.held = p.held[safe..p.held.len()].clone()
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn think_end(mut p: ThinkParser) -> Vec<(str, bool)> {
+    let text = if p.seen && p.mode != 1 { p.held.trim_start() } else { p.held.clone() }
+    p.held = ""
+    if text.is_empty() { [] } else { [(text, p.mode == 1)] }
+}
+
+// --- streamed answers ---
+
+@derive(Eq, Show)
+pub struct ToolDraft {
+    index: u64
+    id: str = ""
+    name: str = ""
+    args: str = ""
+}
+
+@derive(Eq, Show)
+pub struct AnswerStream {
+    // Makes ids for calls that came without one.
+    prefix: str = "x"
+    // Call ids already in the conversation. Some servers start again at
+    // "call_0" every time, and agy waits forever on an id it has seen.
+    used: Vec<str> = []
+    made: u64 = 1
+    drafts: Vec<ToolDraft> = []
+    // provider index -> draft, newest last
+    slots: Vec<(u64, u64)> = []
+    think: ThinkParser = ThinkParser {}
+    explicit: bool = false
+    calls_sent: bool = false
+    finished: bool = false
+    failed: bool = false
+    usage_sent: bool = false
+    finish: str = ""
+    usage: Option<BridgeUsage> = .None
+}
+
+fn slot_of(s: AnswerStream, index: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    for pair in s.slots {
+        if pair.0 == index {
+            out = .Some(pair.1)
+        }
+    }
+    out
+}
+
+fn draft_new(mut s: AnswerStream, index: u64, id: str) -> u64 {
+    s.drafts.push(ToolDraft { index, id: id.clone() })
+    s.slots.push((index, s.drafts.len() - 1))
+    s.drafts.len() - 1
+}
+
+// Which call a fragment belongs to. Servers disagree on `index` and `id`:
+// some repeat index 0 for every call, some repeat an id, some send neither.
+fn draft_for(mut s: AnswerStream, given: Option<u64>, position: u64, alone: bool, id: str) -> u64 {
+    let index = given ?? position
+    if !id.is_empty() {
+        let i: u64 = 0
+        while i < s.drafts.len() {
+            if s.drafts[i].id == id {
+                if given is .None || s.drafts[i].index == index {
+                    return i
+                }
+                if slot_of(s, index) is .Some(have) {
+                    if s.drafts[have].id == id {
+                        return have
+                    }
+                }
+                return draft_new(mut s, index, id)
+            }
+            i += 1
+        }
+    }
+    if given is .Some(_) {
+        if slot_of(s, index) is .Some(have) {
+            if !id.is_empty() && !s.drafts[have].id.is_empty() {
+                return draft_new(mut s, index, id)
+            }
+            if !id.is_empty() {
+                s.drafts[have].id = id.clone()
+            }
+            return have
+        }
+    } else if id.is_empty() && alone && s.drafts.len() > 0 {
+        return s.drafts.len() - 1
+    }
+    draft_new(mut s, index, id)
+}
+
+fn joined_name(have: str, more: str, has_args: bool) -> str {
+    if have.is_empty() || more.starts_with(have) {
+        return more.clone()
+    }
+    if have.starts_with(more) || has_args { have.clone() } else { "$have$more" }
+}
+
+fn draft_parts(mut s: AnswerStream, tools: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let done: Vec<u64> = []
+    while done.len() < s.drafts.len() {
+        // Lowest index first, then order of arrival.
+        let best = s.drafts.len()
+        let i: u64 = 0
+        while i < s.drafts.len() {
+            if !done.contains(i) && (best == s.drafts.len() || s.drafts[i].index < s.drafts[best].index) {
+                best = i
+            }
+            i += 1
+        }
+        done.push(best)
+        let draft = s.drafts[best].clone()
+        if draft.name.is_empty() {
+            continue
+        }
+        let id = draft.id.clone()
+        if id.is_empty() || list_has(s.used, id) {
+            id = "${if id.is_empty() { "call" } else { id.clone() }}_${s.prefix}_${s.made}"
+            s.made += 1
+        }
+        s.used.push(id.clone())
+        out.push(call_part(id, draft.name, tool_arguments(draft.args, draft.name, tools)))
+    }
+    out
+}
+
+fn used_call_ids(body: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let contents = body.get_view("contents") ?? return out
+    let i: u64 = 0
+    while i < contents.len() {
+        if contents.at_view(i) is .Some(content) {
+            let parts = content.get_view("parts") ?? std.json.Value.Null
+            let j: u64 = 0
+            while j < parts.len() {
+                if parts.at_view(j) is .Some(part) {
+                    if part.get_view("functionCall") is .Some(call) {
+                        out.push(v_str(call, "id"))
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn think_parts(list: Vec<(str, bool)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in list {
+        out.push(part_text(item.0, item.1))
+    }
+    out
+}
+
+// Translate one `data:` payload.
+pub fn stream_push(mut s: AnswerStream, payload: str, tools: std.json.Value) -> Vec<str> {
+    let text = payload.trim()
+    if text == "[DONE]" {
+        return stream_end(mut s, tools)
+    }
+    let doc = std.json.Value.parse(text) ?? return []
+    if inline_error(doc) is .Some(found) {
+        s.failed = true
+        return [gemini_error(found.0, found.1)]
+    }
+    let usage = read_usage(doc)
+    if usage is .Some(u) {
+        s.usage = .Some(u)
+    }
+    let none = std.json.Value.Null
+    let choices = doc.get_view("choices") ?? none
+    let first = choices.at_view(0) ?? {
+        // Usage alone, after the last text.
+        if usage is .None {
+            return []
+        }
+        s.usage_sent = true
+        if s.finished {
+            let part = usage_part(usage)
+            return ["{${part[1..part.len()]}}"]
+        }
+        return [gemini_chunk([], "", usage)]
+    }
+    let reason = v_str(first, "finish_reason")
+    if reason == "error" {
+        s.failed = true
+        return [gemini_error(502, "Upstream OpenAI-compatible stream terminated with finish_reason=\"error\".")]
+    }
+    let finish = finish_name(reason)
+    if !finish.is_empty() {
+        s.finish = finish.clone()
+    }
+    let delta = first.get_view("delta") ?? none
+    let parts: Vec<str> = []
+    let reasoning = reasoning_text(delta)
+    if !reasoning.is_empty() {
+        s.explicit = true
+        parts.push(part_text(reasoning, true))
+    }
+    let content = v_str(delta, "content")
+    if !content.is_empty() {
+        if s.explicit {
+            parts.push(part_text(content, false))
+        } else {
+            for part in think_parts(think_push(mut s.think, content)) {
+                parts.push(part.clone())
+            }
+        }
+    }
+    if delta.get_view("tool_calls") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            let call = list.at_view(i) ?? break
+            if call.is_object() {
+                let slot = draft_for(mut s, v_int(call, "index", 0, 100000), i, list.len() == 1, v_str(call, "id").trim())
+                if call.get_view("function") is .Some(function) {
+                    let name = v_str(function, "name")
+                    if !name.is_empty() {
+                        s.drafts[slot].name = joined_name(s.drafts[slot].name, name, !s.drafts[slot].args.is_empty())
+                    }
+                    s.drafts[slot].args.push(raw_arguments(function))
+                }
+            }
+            i += 1
+        }
+    }
+    if !finish.is_empty() {
+        for part in think_parts(think_end(mut s.think)) {
+            parts.push(part.clone())
+        }
+    }
+    let out: Vec<str> = []
+    let waiting = s.drafts.len() > 0 && !s.calls_sent
+    if parts.len() > 0 && !s.finished {
+        if !waiting && !finish.is_empty() {
+            s.finished = true
+        }
+        if !waiting && usage is .Some(_) {
+            s.usage_sent = true
+        }
+        out.push(gemini_chunk(parts, if waiting { "" } else { finish.clone() }, if waiting { .None } else { usage.clone() }))
+    }
+    if !finish.is_empty() && !s.finished {
+        s.finished = true
+        s.usage_sent = s.usage_sent || usage is .Some(_)
+        s.calls_sent = true
+        out.push(gemini_chunk(draft_parts(mut s, tools), finish, usage))
+    }
+    out
+}
+
+// The answer ended: send what is still held back. Safe to call twice.
+pub fn stream_end(mut s: AnswerStream, tools: std.json.Value) -> Vec<str> {
+    if s.failed || (s.finished && s.think.held.is_empty()) {
+        return []
+    }
+    let parts = think_parts(think_end(mut s.think))
+    if s.drafts.len() > 0 && !s.calls_sent {
+        s.calls_sent = true
+        for part in draft_parts(mut s, tools) {
+            parts.push(part.clone())
+        }
+    }
+    let usage: Option<BridgeUsage> = if s.usage_sent { .None } else { s.usage.clone() }
+    s.usage_sent = true
+    let finish = if s.finished { "" } else if s.finish.is_empty() { "STOP" } else { s.finish.clone() }
+    s.finished = true
+    [gemini_chunk(parts, finish, usage)]
+}
+
+// A complete (not streamed) answer: (JSON, usage).
+pub fn whole_answer(doc: std.json.Value, answer: AnswerStream, tools: std.json.Value) -> (str, Option<BridgeUsage>) {
+    let none = std.json.Value.Null
+    let choices = doc.get_view("choices") ?? none
+    let first = choices.at_view(0) ?? none
+    let msg = first.get_view("message") ?? none
+    let parts: Vec<str> = []
+    let reasoning = reasoning_text(msg)
+    let content = v_str(msg, "content")
+    if !reasoning.is_empty() {
+        parts.push(part_text(reasoning, true))
+    }
+    if !content.is_empty() && !reasoning.is_empty() {
+        parts.push(part_text(content, false))
+    } else if !content.is_empty() {
+        let parser = ThinkParser {}
+        for part in think_parts(think_push(mut parser, content)) {
+            parts.push(part.clone())
+        }
+        for part in think_parts(think_end(mut parser)) {
+            parts.push(part.clone())
+        }
+    }
+    if msg.get_view("tool_calls") is .Some(list) {
+        let s = answer.clone()
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(call) {
+                if call.get_view("function") is .Some(function) {
+                    s.drafts.push(ToolDraft { index: i, id: v_str(call, "id").trim(), name: v_str(function, "name"), args: raw_arguments(function) })
+                }
+            }
+            i += 1
+        }
+        for part in draft_parts(mut s, tools) {
+            parts.push(part.clone())
+        }
+    }
+    let usage = read_usage(doc)
+    let finish = finish_name(v_str(first, "finish_reason"))
+    (gemini_chunk(parts, if finish.is_empty() { "STOP" } else { finish }, usage), usage)
+}
+
+// --- the route ---
+
+pub struct BridgeCall {
+    flight: u64 = 0
+    request_id: u64 = 0
+    session_id: u64 = 0
+    stream: bool = true
+    // agy's own small jobs, such as writing a title.
+    aux: bool = false
+    // Kept until the provider accepts it: a refused option means resending.
+    body: std.json.Value = std.json.Value.Null
+    tools: std.json.Value = std.json.Value.Null
+    options: ChatOptions = ChatOptions { model: "" }
+    provider: CustomProvider = CustomProvider {}
+    attempts: u64 = 0
+    web: WebCall = WebCall {}
+    answer: AnswerStream = AnswerStream {}
+    search: Option<SearchJob> = .None
+}
+
+// Is this route call allowed? The token exists only in this process and
+// in the environment of the agents it starts.
+fn bridge_token(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
+    let have = std.sync.Shared.with_mutex(state, { st => st.bridge_token.clone() })
+    if !have.is_empty() {
+        return have
+    }
+    let made = fresh_token(state, "bridge")
+    std.sync.Shared.with_mutex(state, { mut st => st.bridge_token = made.clone() })
+    made
+}
+
+fn bridge_url(cfg: Config, session_id: u64) -> str {
+    "http://127.0.0.1:${cfg.port}/bridge/s/$session_id"
+}
+
+fn bridge_refuse(status: u16, message: str) -> http.Outcome {
+    reply(status, gemini_error(status.to_u64(), message))
+}
+
+fn handle_bridge(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, request_id: u64) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !secret_eq(req.header("x-goog-api-key") ?? "", bridge_token(state)) {
+        return bridge_refuse(401, "Unauthorized local bridge request.")
+    }
+    let session_id = parse_u64_or(req.param(0) ?? "", 0)
+    let call = req.param(1) ?? ""
+    let colon = std.text.rfind(call, ":") ?? return bridge_refuse(404, "Unknown Gemini bridge route.")
+    let asked = call[0..colon].clone()
+    let action = call[colon + 1..call.len()].clone()
+    let body = std.json.Value.parse(body_text(req)) ?? return bridge_refuse(400, "Invalid JSON body.")
+    if action == "countTokens" {
+        return reply(200, "{\"totalTokens\":${count_tokens(body)}}")
+    }
+    if action != "streamGenerateContent" && action != "generateContent" {
+        return bridge_refuse(404, "Unsupported Gemini action: $action")
+    }
+    load_providers(state)
+    let p = custom_provider(state)
+    let item = BridgeCall { request_id, session_id, stream: action == "streamGenerateContent", provider: p.clone() }
+    if body.get_view("tools") is .Some(tools) {
+        item.tools = tools.to_owned()
+    }
+    if p.search != "passthrough" && wants_web_search(item.tools) {
+        item.aux = true
+        item.search = .Some(search_begin(state, p, search_query_of(body)))
+    } else {
+        let issue = provider_issue(p)
+        if !issue.is_empty() {
+            return bridge_refuse(400, issue)
+        }
+        item.aux = declared_tools(item.tools).len() == 0 && std.text.ascii_lower_str(asked).contains("lite")
+        item.options = bridge_options(state, p, session_id, item.aux)
+        item.options.stream = item.stream
+        item.answer.used = used_call_ids(body)
+        item.body = body
+        item.answer.prefix = fresh_token(state, "call")[0..8].clone()
+        bridge_send(state, mut item)
+    }
+    let stream = item.stream
+    let flight = std.sync.Shared.with_mutex(state, { mut st =>
+        let id = st.next_flight
+        st.next_flight += 1
+        item.flight = id
+        st.bridge_calls.push(move item)
+        id
+    })
+    let head = pull_head(if stream { "text/event-stream; charset=utf-8" } else { "application/json" })
+    http.Outcome.Pull { head: add_head_header(move head, "Cache-Control", "no-cache"), flight: http.FlightId.new(flight) }
+}
+
+fn bridge_options(state: std.sync.Shared<std.sync.Mutex<State>>, p: CustomProvider, session_id: u64, aux: bool) -> ChatOptions {
+    let model = ""
+    let effort = ""
+    if find_session(state, session_id) is .Some(session) {
+        model = bare_model(session.model)
+        effort = session.effort.clone()
+        // With no Google account the chat may still name a Google model.
+        if !session.model.starts_with("openai:") && catalog_find(p.catalog, model) is .None && !p.model.is_empty() {
+            model = p.model.clone()
+        }
+    }
+    if aux && !p.fast_model.is_empty() {
+        model = bare_model(p.fast_model)
+    }
+    if model.is_empty() {
+        let shown = visible_ids(p.catalog)
+        model = if !p.model.is_empty() { p.model.clone() } else if shown.len() > 0 { shown[0].clone() } else if p.catalog.len() > 0 { p.catalog[0].id.clone() } else { "" }
+    }
+    let identity = model.clone()
+    let max_tokens = p.max_tokens
+    if catalog_find(p.catalog, model) is .Some(entry) {
+        if !entry.label.is_empty() && entry.label != model {
+            identity = "${entry.label} ($model)"
+        }
+        if entry.max_output > 0 {
+            max_tokens = entry.max_output
+        }
+    }
+    identity = "$identity via ${provider_name(p)}"
+    let limits = std.sync.Shared.with_mutex(state, { st =>
+        let out = BridgeLimits {}
+        for pair in st.bridge_limits {
+            if pair.0 == "${p.base_url} $model" {
+                out = pair.1.clone()
+            }
+        }
+        out
+    })
+    ChatOptions { model, identity, effort: if aux || !p.send_effort { "" } else { effort }, max_tokens, prompt: if aux { PromptChange {} } else { p.prompt.clone() }, limits }
+}
+
+fn bridge_send(state: std.sync.Shared<std.sync.Mutex<State>>, mut item: BridgeCall) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    item.attempts += 1
+    let headers = provider_headers(item.provider, if item.stream { "text/event-stream, application/json" } else { "application/json" })
+    headers.push(("Content-Type", "application/json"))
+    item.web = web_start(state, WebReq { url: "${item.provider.base_url}/chat/completions", post: true, headers, body: chat_request(item.body, item.options) })
+}
+
+// What a 400 answer says the server cannot take; .None when it is about
+// something else.
+pub fn learn_limits(options: ChatOptions, body: std.json.Value, message: str) -> Option<BridgeLimits> {
+    let low = std.text.ascii_lower_str(message)
+    let next = options.limits.clone()
+    let config = body.get_view("generationConfig") ?? std.json.Value.Null
+    if options.stream && low.contains("stream_options") {
+        next.no_usage = true
+    }
+    if !options.effort.is_empty() && low.contains("reasoning_effort") {
+        if (options.effort == "xhigh" || options.effort == "max") && !next.high_at_most {
+            next.high_at_most = true
+        } else {
+            next.no_effort = true
+        }
+    }
+    if config.get_view("temperature") is .Some(_) {
+        next.no_temperature = next.no_temperature || low.contains("temperature")
+    }
+    if config.get_view("topP") is .Some(_) {
+        next.no_top_p = next.no_top_p || low.contains("top_p")
+    }
+    if low.contains("reasoning_content") {
+        next.no_reasoning = true
+    }
+    if next == options.limits { .None } else { .Some(next) }
+}
+
+fn bridge_learn(state: std.sync.Shared<std.sync.Mutex<State>>, key: str, limits: BridgeLimits) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<(str, BridgeLimits)> = []
+        let skip: u64 = if st.bridge_limits.len() >= 64 { 1 } else { 0 }
+        let i: u64 = 0
+        for pair in st.bridge_limits {
+            if pair.0 != key && i >= skip {
+                kept.push(pair.clone())
+            }
+            i += 1
+        }
+        kept.push((key.clone(), limits.clone()))
+        st.bridge_limits = kept
+    })
+}
+
+fn bridge_has(state: std.sync.Shared<std.sync.Mutex<State>>, flight: u64) -> bool {
+    std.sync.Shared.with_mutex(state, { st =>
+        let found = false
+        for item in st.bridge_calls {
+            found = found || item.flight == flight
+        }
+        found
+    })
+}
+
+// Take a call out of the state, by flight or by http request.
+fn bridge_take(state: std.sync.Shared<std.sync.Mutex<State>>, flight: u64, request_id: u64) -> Option<BridgeCall> {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let out: Option<BridgeCall> = .None
+        let kept: Vec<BridgeCall> = []
+        let all = std.mem.replace(mut st.bridge_calls, [])
+        for item in move all {
+            if (flight > 0 && item.flight == flight) || (request_id > 0 && item.request_id == request_id) {
+                out = .Some(move item)
+            } else {
+                kept.push(move item)
+            }
+        }
+        st.bridge_calls = move kept
+        out
+    })
+}
+
+// agy went away (chat stopped): stop the provider too.
+fn bridge_closed(state: std.sync.Shared<std.sync.Mutex<State>>, request_id: u64) needs { std.sys.Process, std.sys.Fs } {
+    let item = bridge_take(state, 0, request_id) ?? return
+    web_abort(state, mut item.web)
+    if item.search is .Some(job) {
+        search_abort(state, job)
+    }
+}
+
+fn bridge_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let item = bridge_take(state, flight, 0) ?? return http.PullStep.Done
+    let chunks: Vec<str> = []
+    let done = if item.search is .Some(_) { bridge_search_step(state, mut item, mut chunks) } else { bridge_step(state, mut item, mut chunks) }
+    for chunk in chunks {
+        out.push_str(if item.stream { "data: $chunk\n\n" } else { chunk.clone() })
+    }
+    if done {
+        web_abort(state, mut item.web)
+        if item.answer.usage is .Some(usage) {
+            bridge_record_usage(state, item.session_id, usage, item.aux)
+        }
+        return http.PullStep.Done
+    }
+    std.sync.Shared.with_mutex(state, { mut st => st.bridge_calls.push(move item) })
+    if chunks.len() > 0 { http.PullStep.More } else { http.PullStep.Wait }
+}
+
+fn bridge_search_step(state: std.sync.Shared<std.sync.Mutex<State>>, mut item: BridgeCall, mut chunks: Vec<str>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let job = item.search.clone() ?? return true
+    let answer = search_step(state, item.provider, mut job)
+    item.search = .Some(job.clone())
+    let found = answer ?? return false
+    chunks.push(search_answer_json(job.query, found))
+    true
+}
+
+// Move one call forward. True = the answer is complete.
+fn bridge_step(state: std.sync.Shared<std.sync.Mutex<State>>, mut item: BridgeCall, mut chunks: Vec<str>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    web_poll(state, mut item.web)
+    let status = item.web.status
+    if status == 0 {
+        if item.web.ended {
+            chunks.push(gemini_error(502, "Could not reach OpenAI-compatible endpoint (${item.provider.base_url}/chat/completions): ${item.web.error}"))
+        }
+        return item.web.ended
+    }
+    if status < 200 || status > 299 {
+        if !item.web.ended {
+            return false
+        }
+        if status == 400 && item.attempts < 6 {
+            if learn_limits(item.options, item.body, item.web.text) is .Some(limits) {
+                item.options.limits = limits.clone()
+                bridge_learn(state, "${item.provider.base_url} ${item.options.model}", limits)
+                bridge_send(state, mut item)
+                return false
+            }
+        }
+        let message = error_text(item.web.text, status)
+        bridge_told_window(state, item.session_id, message)
+        chunks.push(gemini_error(if status < 400 { 502 } else { status }, message))
+        return true
+    }
+    // Accepted: a long conversation need not stay in memory.
+    item.body = std.json.Value.Null
+    if !item.stream || item.web.content_type.contains("application/json") {
+        if !item.web.ended {
+            return false
+        }
+        let doc = std.json.Value.parse(item.web.text) ?? {
+            chunks.push(gemini_error(502, if item.web.error.is_empty() { "The provider's answer was not JSON." } else { "The provider's answer broke off: ${item.web.error}" }))
+            return true
+        }
+        if inline_error(doc) is .Some(found) {
+            bridge_told_window(state, item.session_id, found.1)
+            chunks.push(gemini_error(found.0, found.1))
+            return true
+        }
+        let answer = whole_answer(doc, item.answer, item.tools)
+        item.answer.usage = answer.1
+        chunks.push(answer.0)
+        return true
+    }
+    let from: u64 = 0
+    while true {
+        let end = std.text.find_from(item.web.text, "\n", from) ?? break
+        let line = item.web.text[from..end].trim()
+        from = end + 1
+        if line.starts_with("data:") {
+            for chunk in stream_push(mut item.answer, line[5..line.len()], item.tools) {
+                chunks.push(chunk.clone())
+            }
+            if item.answer.failed {
+                return true
+            }
+        }
+    }
+    item.web.text = item.web.text[from..item.web.text.len()].clone()
+    if !item.web.ended {
+        return false
+    }
+    let last = item.web.text.trim()
+    if last.starts_with("data:") {
+        for chunk in stream_push(mut item.answer, last[5..last.len()], item.tools) {
+            chunks.push(chunk.clone())
+        }
+    }
+    if !item.web.error.is_empty() && !item.answer.finished {
+        chunks.push(gemini_error(502, "The provider's answer broke off: ${item.web.error}"))
+        return true
+    }
+    for chunk in stream_end(mut item.answer, item.tools) {
+        chunks.push(chunk.clone())
+    }
+    true
+}
+
+// Exact context use, from the provider itself.
+fn bridge_record_usage(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, usage: BridgeUsage, aux: bool) needs { std.sys.Clock } {
+    let used = usage.input + usage.output
+    if aux || used == 0 {
+        return
+    }
+    let now = now_ms()
+    let size = std.sync.Shared.with_mutex(state, { mut st =>
+        let size: u64 = 0
+        if active_pending_for(st, session_id) is .Some(_) {
+            if session_index(st, session_id) is .Some(idx) {
+                size = provider_window(st.custom, st.sessions[idx].model)
+                st.sessions[idx].context_used = used
+                st.sessions[idx].context_size = size
+                st.sessions[idx].context_updated_at = now
+            }
+        }
+        size
+    })
+    if size > 0 {
+        broadcast_ws(state, session_patch_json(session_id, "{\"contextUsage\":{\"used\":$used,\"size\":$size,\"source\":\"bridge\",\"updatedAt\":$now},\"updatedAt\":$now}"))
+    }
+}
+
+fn bridge_told_window(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, message: str) needs { std.sys.Clock } {
+    let window = told_window(message)
+    if window < 4096 {
+        return
+    }
+    let now = now_ms()
+    let used = std.sync.Shared.with_mutex(state, { mut st =>
+        let used: u64 = 0
+        if session_index(st, session_id) is .Some(idx) {
+            if st.sessions[idx].context_used == 0 {
+                st.sessions[idx].context_used = window
+            }
+            used = st.sessions[idx].context_used
+            st.sessions[idx].context_size = window
+            st.sessions[idx].context_updated_at = now
+        }
+        used
+    })
+    if used > 0 {
+        broadcast_ws(state, session_patch_json(session_id, "{\"contextUsage\":{\"used\":$used,\"size\":$window,\"source\":\"bridge\",\"updatedAt\":$now}}"))
+    }
+}
+
+fn parsed(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+const TEST_TOOLS: str = "[{\"functionDeclarations\":[{\"name\":\"read\",\"description\":\"Read\",\"parametersJsonSchema\":{\"$$schema\":\"x\",\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"opt\":{\"$$ref\":\"#/$$defs/o\"},\"nul\":{\"type\":[\"string\",\"null\"]}},\"$$defs\":{\"o\":{\"type\":\"OBJECT\",\"properties\":{\"a\":{\"type\":\"STRING\"}}}}}},{\"name\":\"none\"}]}]"
+
+test "bridge request" {
+    let body = parsed("{\"systemInstruction\":{\"parts\":[{\"text\":\"You are X by Google.\"}]},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\\n<USER_SETTINGS_CHANGE>\\nThe user changed setting `Model Selection` from None to Gemini 3.1 Pro (Low). No need to comment.\\n</USER_SETTINGS_CHANGE>\"}]},{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"hm\"},{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"a\"}}},{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"b\"},\"id\":\"q\"}}]},{\"role\":\"model\",\"parts\":[{\"functionResponse\":{\"name\":\"read\",\"response\":{\"output\":\"A\"},\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"AA\"}}]}}]},{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"id\":\"q\",\"name\":\"read\",\"response\":{\"error\":\"no\"}}}]},{\"role\":\"user\",\"parts\":[{\"text\":\"go\"}]}],\"tools\":$TEST_TOOLS,\"generationConfig\":{\"maxOutputTokens\":65536,\"temperature\":0.5}}")
+    let options = ChatOptions { model: "m", identity: "M 1.5 via P", effort: "max", prompt: PromptChange { mode: "append", text: "Bye", rules: [PromptRule { find: "Google", replace: "P" }] } }
+    let text = chat_request(body, options)
+    let out = parsed(text)
+    let list = jobj(out, "messages") ?? std.json.Value.Null
+    assert list.len() == 6
+    assert text.contains("You are X by P.\\n\\nBye") && text.contains("to M 1.5 via P. No need") && !text.contains("Gemini")
+    // assistant, two results in order, then the image with the next text
+    assert text.contains("\"content\":null,\"reasoning_content\":\"hm\",\"tool_calls\":[{\"id\":\"call_1\"")
+    assert text.contains("{\"role\":\"tool\",\"content\":\"A\",\"tool_call_id\":\"call_1\"},{\"role\":\"tool\",\"content\":\"Error: no\",\"tool_call_id\":\"q\"},{\"role\":\"user\",\"content\":[")
+    assert text.contains("data:image/png;base64,AA\"}},{\"type\":\"text\",\"text\":\"go\"}]")
+    assert text.contains("\"temperature\":0.5") && !text.contains("max_tokens") && text.contains("\"reasoning_effort\":\"max\"") && text.contains("include_usage")
+    assert !text.contains("$$schema") && text.contains("\"name\":\"none\",\"parameters\":{\"type\":\"object\",\"properties\":{}}") && text.contains("\"type\":\"string\"")
+    let learned = learn_limits(options, body, "Unknown parameter: stream_options; temperature unsupported; reasoning_effort bad") ?? BridgeLimits {}
+    assert learned.no_usage && learned.no_temperature && learned.high_at_most && !learned.no_effort
+    options.limits = learned
+    let again = chat_request(body, options)
+    assert !again.contains("stream_options") && !again.contains("temperature") && again.contains("\"reasoning_effort\":\"high\"")
+    assert learn_limits(options, body, "bad request") is .None
+}
+
+test "bridge stream" {
+    let tools = parsed(TEST_TOOLS)
+    let s = AnswerStream { prefix: "p" }
+    let out = ""
+    for line in ["{\"choices\":[{\"delta\":{\"content\":\" <th\"}}]}", "{\"choices\":[{\"delta\":{\"content\":\"ink>why</thi\"}}]}", "{\"choices\":[{\"delta\":{\"content\":\"nk>\\nHello\"}}]}", "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"x\\\",\"}}]}}]}", "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"opt\\\":{\\\"a\\\":null},\\\"nul\\\":null,\\\"zz\\\":null}\"}}]}}]}", "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b\",\"function\":{\"name\":\"none\",\"arguments\":\"\"}}]}}]}", "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}", "{\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":3}}}", "[DONE]"] {
+        for chunk in stream_push(mut s, line, tools) {
+            out.push("$chunk\n")
+        }
+    }
+    assert out.contains("{\"thought\":true,\"text\":\"why\"}") && out.contains("{\"text\":\"Hello\"}")
+    assert out.contains("{\"functionCall\":{\"id\":\"a\",\"name\":\"read\",\"args\":{\"path\":\"x\",\"opt\":{},\"nul\":null}}},{\"functionCall\":{\"id\":\"b\",\"name\":\"none\",\"args\":{}}}")
+    assert std.text.count(out, "finishReason") == 1 && out.contains("{\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":4,\"cachedContentTokenCount\":3,\"totalTokenCount\":14}}")
+    assert stream_end(mut s, tools).len() == 0
+    let again = AnswerStream { prefix: "p", used: used_call_ids(parsed("{\"contents\":[{\"parts\":[{\"functionCall\":{\"id\":\"a\"}}]}]}")) }
+    let _ = stream_push(mut again, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"none\"}}]}}]}", tools)
+    assert stream_end(mut again, tools)[0].contains("\"id\":\"a_p_1\"")
+    // No finish reason and no [DONE]: still a proper end.
+    let cut = AnswerStream {}
+    assert stream_push(mut cut, "{\"choices\":[{\"delta\":{\"content\":\"a\"}}]}", tools).len() == 1
+    assert stream_end(mut cut, tools)[0].contains("\"finishReason\":\"STOP\"")
+    let bad = AnswerStream {}
+    assert stream_push(mut bad, "{\"error\":{\"message\":\"boom\",\"code\":429}}", tools)[0].contains("RESOURCE_EXHAUSTED") && bad.failed
+}
+
+test "bridge whole answer and errors" {
+    let none = std.json.Value.Null
+    let got = whole_answer(parsed("{\"choices\":[{\"message\":{\"content\":\"<think>t</think> A\",\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":{\"a\":1}}}]},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}"), AnswerStream { prefix: "z" }, none)
+    assert got.0.contains("{\"thought\":true,\"text\":\"t\"},{\"text\":\"A\"},{\"functionCall\":{\"id\":\"call_z_1\",\"name\":\"f\",\"args\":{\"a\":1}}}") && got.0.contains("MAX_TOKENS")
+    assert (got.1 ?? BridgeUsage {}).total == 3
+    assert error_text("{\"error\":{\"message\":\"m\"}}", 500) == "m" && error_text("<html>", 502) == "<html>" && error_text("", 503).contains("503")
+    assert told_window("This model's maximum context length is 131,072 tokens. However") == 131072
+    assert told_window("prompt is too long: 215432 tokens > 200000 maximum") == 200000 && told_window("rate limit is 5000") == 0
+    assert tool_arguments("oops", "f", none) == "{\"_raw\":\"oops\"}" && tool_arguments("[1]", "f", none) == "{\"value\":[1]}"
+    let body = parsed("{\"contents\":[{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"AAAA\"}}]}]}")
+    assert count_tokens(body) > 1024 && count_tokens(body) < 1040
+}

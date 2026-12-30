@@ -1,0 +1,775 @@
+namespace graviton_blood
+
+// Live web search for agy's `search_web` tool on custom providers. agy
+// sends it as a Google Search request, which OpenAI-style servers do not
+// know, so the bridge runs the search itself and answers the way Google
+// would, sources included.
+//
+// Without any key: Exa's public endpoint, then Bing's RSS feed, then
+// DuckDuckGo with Wikipedia. A configured service comes before those.
+
+@derive(Eq, Show)
+pub struct SearchHit {
+    title: str
+    url: str
+    snippet: str = ""
+    date: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SearchAnswer {
+    service: str = "auto"
+    hits: Vec<SearchHit> = []
+    answer: str = ""
+    note: str = ""
+    errors: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct SearchQuery {
+    // As typed, with tidy site: filters.
+    full: str = ""
+    // Without the site: filters.
+    plain: str = ""
+    domains: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct SearchJob {
+    query: str = ""
+    parsed: SearchQuery = SearchQuery {}
+    // Services still to try, the running one first.
+    plan: Vec<str> = []
+    calls: Vec<WebCall> = []
+    running: bool = false
+    errors: Vec<str> = []
+    // Set when the configured service failed.
+    failed: str = ""
+    ready: Option<SearchAnswer> = .None
+}
+
+const SEARCH_HITS: u64 = 6
+const SNIPPET_MAX: u64 = 1100
+
+pub fn wants_web_search(tools: std.json.Value) -> bool {
+    if declared_tools(tools).len() > 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < tools.len() {
+        if tools.at_view(i) is .Some(tool) {
+            for key in ["googleSearch", "google_search", "googleSearchRetrieval", "google_search_retrieval"] {
+                if tool.get_view(key) is .Some(_) {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn search_query_of(body: std.json.Value) -> str {
+    let contents = body.get_view("contents") ?? return ""
+    for any_role in [false, true] {
+        let i = contents.len()
+        while i > 0 {
+            i -= 1
+            let content = contents.at_view(i) ?? break
+            let role = std.text.ascii_lower_str(v_str(content, "role"))
+            if !any_role && !role.is_empty() && role != "user" {
+                continue
+            }
+            let parts = content.get_view("parts") ?? continue
+            let words: Vec<str> = []
+            let j: u64 = 0
+            while j < parts.len() {
+                if parts.at_view(j) is .Some(part) {
+                    let text = v_str(part, "text")
+                    if !text.is_empty() && !(v_bool(part, "thought") ?? false) {
+                        words.push(text)
+                    }
+                }
+                j += 1
+            }
+            let text = std.text.join(words, " ").trim()
+            if !text.is_empty() {
+                return text
+            }
+        }
+    }
+    ""
+}
+
+pub fn parse_search(raw: str) -> SearchQuery {
+    let out = SearchQuery {}
+    let words: Vec<str> = []
+    for word in clean_profile_name(raw).split(" ") {
+        if std.text.ascii_lower_str(word).starts_with("site:") && word.len() > 5 {
+            let place = word[5..word.len()].clone().replace("\"", "").replace("'", "")
+            let url = parse_web_url(if place.contains("://") { place } else { "https://$place" }) ?? WebUrl {}
+            if url.host.contains(".") {
+                if !list_has(out.domains, url.host) {
+                    out.domains.push(url.host.clone())
+                }
+                continue
+            }
+        }
+        words.push(word.clone())
+    }
+    out.plain = std.text.join(words, " ").trim()
+    out.full = out.plain.clone()
+    for domain in out.domains {
+        out.full.push("${if out.full.is_empty() { "" } else { " " }}site:$domain")
+    }
+    if out.plain.is_empty() {
+        out.plain = out.full.clone()
+    }
+    out
+}
+
+// --- text from web pages ---
+
+fn named_entity(name: str) -> str {
+    match name {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => " ",
+        "ndash" => "–",
+        "mdash" => "—",
+        "lsquo" => "‘",
+        "rsquo" => "’",
+        "ldquo" => "“",
+        "rdquo" => "”",
+        "hellip" => "…",
+        "copy" => "©",
+        "reg" => "®",
+        "trade" => "™",
+        _ => "",
+    }
+}
+
+fn numbered_entity(digits: str, base: u64) -> str {
+    let n: u64 = 0
+    if digits.is_empty() || digits.len() > 7 {
+        return ""
+    }
+    for b in std.bytes.of_str(std.text.ascii_lower_str(digits)) {
+        let d: u64 = 99
+        if b >= 48 && b <= 57 {
+            d = (b - 48).to_u64()
+        } else if b >= 97 && b <= 102 {
+            d = (b - 87).to_u64()
+        }
+        if d >= base {
+            return ""
+        }
+        n = n * base + d
+    }
+    if n < 32 || n > 1114111 || (n >= 55296 && n <= 57343) { "" } else { std.text.from_scalar(n.to_u32()) }
+}
+
+pub fn decode_entities(text: str) -> str {
+    let out = ""
+    let rest: u64 = 0
+    while true {
+        let at = std.text.find_from(text, "&", rest) ?? break
+        let end = std.text.find_from(text, ";", at) ?? break
+        let value = ""
+        if end > at + 1 && end - at <= 12 {
+            let name = std.text.ascii_lower_str(text[at + 1..end].clone())
+            value = if name.starts_with("#x") { numbered_entity(name[2..name.len()], 16) } else if name.starts_with("#") { numbered_entity(name[1..name.len()], 10) } else { named_entity(name) }
+        }
+        if value.is_empty() {
+            out.push(text[rest..at + 1])
+            rest = at + 1
+        } else {
+            out.push(text[rest..at])
+            out.push(value)
+            rest = end + 1
+        }
+    }
+    out.push(text[rest..text.len()])
+    out
+}
+
+fn strip_tags(text: str) -> str {
+    let out = ""
+    let rest: u64 = 0
+    let from: u64 = 0
+    while true {
+        let at = std.text.find_from(text, "<", from) ?? break
+        let name_at = if at + 1 < text.len() && text.byte(at + 1) == 47 { at + 2 } else { at + 1 }
+        let end = std.text.find_from(text, ">", at) ?? break
+        let stop = name_at
+        while stop < end && word_byte(text.byte(stop)) {
+            stop += 1
+        }
+        if stop == name_at || text.byte(name_at) < 65 {
+            from = at + 1
+            continue
+        }
+        out.push(text[rest..at])
+        let name = std.text.ascii_lower_str(text[name_at..stop].clone())
+        if list_has(["br", "p", "div", "li", "ul", "ol", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "section", "article"], name) {
+            out.push(" ")
+        }
+        rest = end + 1
+        from = rest
+    }
+    out.push(text[rest..text.len()])
+    out
+}
+
+fn strip_cdata(text: str) -> str {
+    let t = text.trim()
+    if t.starts_with("<![CDATA[") && t.ends_with("]]>") && t.len() >= 12 { t[9..t.len() - 3].clone() } else { t }
+}
+
+pub fn clean_web_text(raw: str, max: u64) -> str {
+    let text = decode_entities(strip_tags(decode_entities(strip_cdata(raw)))).replace("\r\n", "\n")
+    let lines: Vec<str> = []
+    let blank: u64 = 0
+    for line in text.split("\n") {
+        let clean = ""
+        let gap = false
+        let start: u64 = 0
+        let i: u64 = 0
+        while i <= line.len() {
+            if i == line.len() || line.byte(i) <= 32 || line.byte(i) == 127 {
+                if i > start {
+                    if gap {
+                        clean.push(" ")
+                    }
+                    clean.push(line[start..i])
+                    gap = true
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+        blank = if clean.is_empty() { blank + 1 } else { 0 }
+        if blank < 2 {
+            lines.push(clean)
+        }
+    }
+    let out = std.text.join(lines, "\n").trim()
+    if out.len() <= max { out } else { "${clip(out, max - 3).trim_end()}…" }
+}
+
+fn clean_web_url(raw: str) -> str {
+    let text = decode_entities(strip_cdata(raw)).trim()
+    let url = parse_web_url(text) ?? return ""
+    "${url_origin(url)}${if url.path.is_empty() { "/" } else { url.path.clone() }}${url.query}"
+}
+
+pub fn tidy_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    let out: Vec<SearchHit> = []
+    let seen: Vec<str> = []
+    for hit in hits {
+        let url = clean_web_url(hit.url)
+        if url.is_empty() || out.len() >= SEARCH_HITS {
+            continue
+        }
+        let key = std.text.ascii_lower_str(url)
+        while key.ends_with("/") {
+            key = key[0..key.len() - 1].clone()
+        }
+        if list_has(seen, key) {
+            continue
+        }
+        seen.push(key)
+        let title = clean_web_text(hit.title, 220)
+        if title.is_empty() {
+            title = (parse_web_url(url) ?? WebUrl {}).host.clone()
+        }
+        let date = clean_web_text(hit.date, 64)
+        out.push(SearchHit { title, url, snippet: clean_web_text(hit.snippet, SNIPPET_MAX), date: if std.text.ascii_lower_str(date) == "n/a" { "" } else { date } })
+    }
+    out
+}
+
+// --- reading each service's answer ---
+
+pub fn read_exa_public(body: str) -> Vec<SearchHit> {
+    let doc = std.json.Value.parse(body.trim()) ?? std.json.Value.Null
+    if doc.is_null() {
+        for line in body.lines() {
+            if line.starts_with("data:") {
+                doc = std.json.Value.parse(line[5..line.len()].trim()) ?? doc
+            }
+        }
+    }
+    let none = std.json.Value.Null
+    let result = doc.get_view("result") ?? none
+    let content = result.get_view("content") ?? none
+    let text = ""
+    let i: u64 = 0
+    while i < content.len() {
+        if content.at_view(i) is .Some(item) {
+            text.push("${v_str(item, "text")}\n\n")
+        }
+        i += 1
+    }
+    let hits: Vec<SearchHit> = []
+    let lines = text.lines()
+    let in_body = false
+    let n: u64 = 0
+    while n < lines.len() {
+        let line = lines[n].trim_end()
+        let starts = line.starts_with("Title:") && n + 1 < lines.len() && lines[n + 1].starts_with("URL:") && lines[n + 1].contains("http")
+        if starts {
+            hits.push(SearchHit { title: line[6..line.len()].trim(), url: lines[n + 1][4..lines[n + 1].len()].trim() })
+            in_body = false
+            n += 2
+            continue
+        }
+        let last = hits.len()
+        if last > 0 {
+            if in_body {
+                hits[last - 1].snippet.push("$line\n")
+            } else if line.starts_with("Published:") {
+                hits[last - 1].date = line[10..line.len()].trim()
+            } else {
+                for label in ["Highlights:", "Text:", "Summary:"] {
+                    if line.starts_with(label) {
+                        in_body = true
+                        hits[last - 1].snippet = "${line[label.len()..line.len()].trim()}\n"
+                    }
+                }
+            }
+        }
+        n += 1
+    }
+    let i: u64 = 0
+    while i < hits.len() {
+        let body = hits[i].snippet.trim()
+        if body.ends_with("\n---") {
+            hits[i].snippet = body[0..body.len() - 4].clone()
+        }
+        i += 1
+    }
+    tidy_hits(hits)
+}
+
+fn xml_field(block: str, tag: str) -> str {
+    let open = std.text.find(block, "<$tag") ?? return ""
+    let start = (std.text.find_from(block, ">", open) ?? return "") + 1
+    let end = std.text.find_from(block, "</$tag>", start) ?? return ""
+    block[start..end].trim()
+}
+
+pub fn read_bing(xml: str) -> Vec<SearchHit> {
+    let hits: Vec<SearchHit> = []
+    let at: u64 = 0
+    while true {
+        let from = std.text.find_from(xml, "<item>", at) ?? break
+        let to = std.text.find_from(xml, "</item>", from) ?? break
+        let block = xml[from + 6..to].clone()
+        at = to
+        hits.push(SearchHit { title: xml_field(block, "title"), url: xml_field(block, "link"), snippet: xml_field(block, "description"), date: xml_field(block, "pubDate") })
+    }
+    tidy_hits(hits)
+}
+
+fn duck_topics(list: std.json.Value, mut hits: Vec<SearchHit>, depth: u64) {
+    let i: u64 = 0
+    while i < list.len() && depth < 4 {
+        if list.at_view(i) is .Some(topic) {
+            let text = v_str(topic, "Text")
+            let url = v_str(topic, "FirstURL")
+            if !text.is_empty() && !url.is_empty() {
+                hits.push(SearchHit { title: clip(text.split(" - ")[0], 140), url, snippet: text })
+            } else if topic.get_view("Topics") is .Some(inner) {
+                duck_topics(inner, mut hits, depth + 1)
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn read_duck_wiki(duck: std.json.Value, wiki: std.json.Value, domains: Vec<str>) -> SearchAnswer {
+    let none = std.json.Value.Null
+    let out = SearchAnswer { service: "DuckDuckGo / Wikipedia", answer: clean_web_text(v_str(duck, "Answer"), 600) }
+    let hits: Vec<SearchHit> = []
+    if !v_str(duck, "AbstractText").is_empty() && !v_str(duck, "AbstractURL").is_empty() {
+        let title = v_str(duck, "Heading")
+        hits.push(SearchHit { title: if title.is_empty() { "DuckDuckGo Summary" } else { title }, url: v_str(duck, "AbstractURL"), snippet: v_str(duck, "AbstractText") })
+    }
+    duck_topics(duck.get_view("RelatedTopics") ?? none, mut hits, 0)
+    let query = wiki.get_view("query") ?? none
+    let list = query.get_view("search") ?? none
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(item) {
+            let title = v_str(item, "title").trim()
+            if !title.is_empty() {
+                hits.push(SearchHit { title: "$title — Wikipedia", url: "https://en.wikipedia.org/wiki/${url_component(title.replace(" ", "_"))}", snippet: v_str(item, "snippet"), date: clip(v_str(item, "timestamp"), 10) })
+            }
+        }
+        i += 1
+    }
+    let inside: Vec<SearchHit> = []
+    for hit in hits {
+        let host = (parse_web_url(hit.url) ?? WebUrl {}).host.clone()
+        for domain in domains {
+            if host == domain || host.ends_with(".$domain") {
+                inside.push(hit.clone())
+            }
+        }
+    }
+    out.hits = tidy_hits(if inside.len() > 0 { inside } else { hits })
+    out
+}
+
+// The services with an API key all answer with a JSON list of results.
+fn read_keyed(service: str, doc: std.json.Value) -> SearchAnswer {
+    let none = std.json.Value.Null
+    let out = SearchAnswer { service: service_name(service) }
+    let web = doc.get_view("web") ?? none
+    let list = if service == "brave" { web.get_view("results") ?? none } else if service == "serper" { doc.get_view("organic") ?? none } else { doc.get_view("results") ?? none }
+    let hits: Vec<SearchHit> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(item) {
+            let hit = SearchHit { title: v_str(item, "title"), url: v_str(item, if service == "serper" { "link" } else { "url" }) }
+            if service == "brave" {
+                let texts: Vec<str> = [v_str(item, "description")]
+                for extra in string_items(item.get_view("extra_snippets") ?? none) {
+                    texts.push(extra.clone())
+                }
+                hit.snippet = std.text.join(texts, "\n")
+                hit.date = v_str(item, "page_age")
+            } else if service == "serper" {
+                hit.snippet = v_str(item, "snippet")
+                hit.date = v_str(item, "date")
+            } else if service == "exa" {
+                hit.snippet = std.text.join(string_items(item.get_view("highlights") ?? none), "\n")
+                if hit.snippet.is_empty() {
+                    hit.snippet = v_str(item, "text")
+                }
+                hit.date = v_str(item, "publishedDate")
+            } else {
+                hit.snippet = v_str(item, "content")
+                hit.date = v_str(item, if service == "tavily" { "published_date" } else { "publishedDate" })
+            }
+            hits.push(hit)
+        }
+        i += 1
+    }
+    out.hits = tidy_hits(hits)
+    if service == "tavily" {
+        out.answer = clean_web_text(v_str(doc, "answer"), 1500)
+    } else if service == "serper" {
+        let facts: Vec<str> = []
+        let direct = doc.get_view("answerBox") ?? none
+        let graph = doc.get_view("knowledgeGraph") ?? none
+        let first = if v_str(direct, "answer").is_empty() { v_str(direct, "snippet") } else { v_str(direct, "answer") }
+        if !first.is_empty() {
+            facts.push(first)
+        }
+        let about = v_str(graph, "description")
+        if !about.is_empty() {
+            facts.push(if v_str(graph, "title").is_empty() { about } else { "${v_str(graph, "title")}: $about" })
+        }
+        out.answer = clean_web_text(std.text.join(facts, "\n"), 1200)
+    }
+    out
+}
+
+fn service_name(service: str) -> str {
+    match service {
+        "tavily" => "Tavily",
+        "brave" => "Brave Search",
+        "serper" => "Serper",
+        "exa" => "Exa API",
+        "searxng" => "SearXNG",
+        "exa-public" => "Exa",
+        "bing" => "Bing",
+        _ => "DuckDuckGo / Wikipedia",
+    }
+}
+
+// --- running a search ---
+
+// The requests of one service, or why it cannot be asked.
+pub fn search_requests(service: str, q: SearchQuery, p: CustomProvider) -> (Vec<WebReq>, str) {
+    let json: Vec<(str, str)> = [("Accept", "application/json"), ("User-Agent", WEB_AGENT.clone())]
+    let post = json.clone()
+    post.push(("Content-Type", "application/json"))
+    let key = p.search_key.clone()
+    if key.is_empty() && list_has(["tavily", "brave", "serper", "exa"], service) {
+        return ([], "${service_name(service)} API key is not configured")
+    }
+    let full = url_component(q.full)
+    let plain = url_component(q.plain)
+    let domains = std.json.encode(q.domains)
+    let req = WebReq { url: "", headers: json.clone(), timeout_s: 9 }
+    match service {
+        "tavily" => {
+            req.url = "https://api.tavily.com/search"
+            let only = if q.domains.len() > 0 { ",\"include_domains\":$domains" } else { "" }
+            req.body = "{\"api_key\":${json_str(key)},\"query\":${json_str(q.plain)},\"max_results\":$SEARCH_HITS,\"include_answer\":true,\"search_depth\":\"basic\"$only}"
+        },
+        "brave" => {
+            req.url = "https://api.search.brave.com/res/v1/web/search?q=$full&count=$SEARCH_HITS"
+            req.headers.push(("X-Subscription-Token", key))
+        },
+        "serper" => {
+            req.url = "https://google.serper.dev/search"
+            req.body = "{\"q\":${json_str(q.full)},\"num\":$SEARCH_HITS}"
+            post.push(("X-API-KEY", key))
+        },
+        "exa" => {
+            req.url = "https://api.exa.ai/search"
+            let only = if q.domains.len() > 0 { ",\"includeDomains\":$domains" } else { "" }
+            req.body = "{\"query\":${json_str(q.plain)},\"numResults\":$SEARCH_HITS,\"contents\":{\"highlights\":{\"maxCharacters\":$SNIPPET_MAX}}$only}"
+            post.push(("x-api-key", key))
+        },
+        "searxng" => {
+            if p.search_url.is_empty() {
+                return ([], "SearXNG Base URL is not configured")
+            }
+            req.url = "${p.search_url}/search?q=$full&format=json"
+            if !key.is_empty() {
+                req.headers.push(("Authorization", "Bearer $key"))
+            }
+        },
+        "exa-public" => {
+            req.url = "https://mcp.exa.ai/mcp"
+            post = [("Accept", "application/json, text/event-stream"), ("User-Agent", WEB_AGENT.clone()), ("Content-Type", "application/json")]
+            req.body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":${json_str(q.full)},\"numResults\":$SEARCH_HITS}}}"
+        },
+        "bing" => {
+            req.url = "https://www.bing.com/search?q=$full&format=rss&count=$SEARCH_HITS"
+            req.headers = [("Accept", "application/rss+xml, application/xml, text/xml;q=0.9"), ("Accept-Language", "en-US,en;q=0.9"), ("User-Agent", WEB_AGENT.clone())]
+            req.timeout_s = 7
+        },
+        _ => {
+            req.url = "https://api.duckduckgo.com/?q=$plain&format=json&no_html=1&skip_disambig=1"
+            req.timeout_s = 7
+            let wiki = req.clone()
+            wiki.url = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=$plain&format=json&srlimit=5&utf8=1"
+            return ([req, wiki], "")
+        },
+    }
+    if !req.body.is_empty() {
+        req.post = true
+        req.headers = post
+    }
+    ([req], "")
+}
+
+fn blocked_page(call: WebCall) -> bool {
+    if call.status == 202 || call.status == 403 || call.status == 429 {
+        return true
+    }
+    let head = std.text.ascii_lower_str(clip(call.text, 4000))
+    has_any(head, ["anomaly-modal", "verify you are human", "captcha", "cf-challenge", "turnstile", "access denied"])
+}
+
+// What a finished service found, or why it found nothing usable.
+fn search_result(service: str, calls: Vec<WebCall>, domains: Vec<str>) -> (SearchAnswer, str) {
+    let name = service_name(service)
+    let none = SearchAnswer { service: name.clone() }
+    if service == "duck" {
+        let docs: Vec<std.json.Value> = []
+        for call in calls {
+            docs.push(if call.status == 200 { std.json.Value.parse(call.text) ?? std.json.Value.Null } else { std.json.Value.Null })
+        }
+        return (read_duck_wiki(docs[0], docs[1], domains), "")
+    }
+    let call = calls[0].clone()
+    if !call.error.is_empty() {
+        return (none, "$name: ${call.error}")
+    }
+    let page = service == "bing" || service == "exa-public"
+    if call.status < 200 || call.status > 299 || (page && blocked_page(call)) {
+        return (none, "$name returned HTTP ${call.status}")
+    }
+    if service == "exa-public" {
+        return (SearchAnswer { service: name, hits: read_exa_public(call.text) }, "")
+    }
+    if service == "bing" {
+        if !call.text.contains("<rss") && !call.text.contains("<item>") {
+            return (none, "Bing RSS did not return XML feed")
+        }
+        return (SearchAnswer { service: name, hits: read_bing(call.text) }, "")
+    }
+    let doc = std.json.Value.parse(call.text) ?? return (none, "$name did not answer with JSON")
+    (read_keyed(service, doc), "")
+}
+
+fn search_cache_key(p: CustomProvider, q: SearchQuery) -> str {
+    "${p.search}|${p.search_url}|${!p.search_key.is_empty()}|${std.text.ascii_lower_str(q.full)}"
+}
+
+fn search_begin(state: std.sync.Shared<std.sync.Mutex<State>>, p: CustomProvider, query: str) -> SearchJob needs { std.sys.Clock } {
+    let job = SearchJob { query: query.clone(), parsed: parse_search(query), plan: ["exa-public", "bing", "duck"] }
+    if p.search != "auto" && p.search != "passthrough" {
+        job.plan = [p.search.clone(), "exa-public", "bing", "duck"]
+    }
+    if job.parsed.full.is_empty() {
+        job.ready = .Some(SearchAnswer { service: "none", errors: ["Empty web search query."] })
+        return job
+    }
+    let key = search_cache_key(p, job.parsed)
+    let now = now_ms()
+    job.ready = std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<SearchAnswer> = .None
+        for item in st.search_cache {
+            if item.0 == key && item.1 > now {
+                out = .Some(item.2.clone())
+            }
+        }
+        out
+    })
+    job
+}
+
+fn search_abort(state: std.sync.Shared<std.sync.Mutex<State>>, job: SearchJob) needs { std.sys.Process, std.sys.Fs } {
+    for item in job.calls {
+        let call = item.clone()
+        web_abort(state, mut call)
+    }
+}
+
+// Move the search forward; .Some when there is an answer.
+fn search_step(state: std.sync.Shared<std.sync.Mutex<State>>, p: CustomProvider, mut job: SearchJob) -> Option<SearchAnswer> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if job.ready is .Some(have) {
+        return .Some(have.clone())
+    }
+    while job.plan.len() > 0 {
+        let service = job.plan[0].clone()
+        let found = SearchAnswer {}
+        let problem = ""
+        if !job.running {
+            let wanted = search_requests(service, job.parsed, p)
+            problem = wanted.1.clone()
+            job.calls = []
+            for req in wanted.0 {
+                job.calls.push(web_start(state, req))
+            }
+            job.running = true
+        }
+        let busy = false
+        let i: u64 = 0
+        while i < job.calls.len() {
+            let call = job.calls[i].clone()
+            web_poll(state, mut call)
+            busy = busy || !call.ended
+            job.calls[i] = call
+            i += 1
+        }
+        if busy {
+            return .None
+        }
+        if problem.is_empty() {
+            let result = search_result(service, job.calls, job.parsed.domains)
+            found = result.0
+            problem = result.1
+        }
+        job.running = false
+        job.plan = job.plan.slice(1, job.plan.len())
+        let keyed = !list_has(["exa-public", "bing", "duck"], service)
+        if !problem.is_empty() {
+            job.errors.push(problem.clone())
+            if keyed {
+                job.failed = "Configured web search provider ($service) failed ($problem)"
+            }
+            continue
+        }
+        // The configured service has the last word, even with no results.
+        if keyed || found.hits.len() > 0 || !found.answer.is_empty() {
+            return .Some(search_finish(state, p, job, found))
+        }
+    }
+    .Some(search_finish(state, p, job, SearchAnswer {}))
+}
+
+fn search_finish(state: std.sync.Shared<std.sync.Mutex<State>>, p: CustomProvider, job: SearchJob, found: SearchAnswer) -> SearchAnswer needs { std.sys.Clock } {
+    let out = found.clone()
+    out.errors = job.errors.clone()
+    if !job.failed.is_empty() {
+        out.note = "${job.failed}; fell back to ${out.service}."
+    }
+    if out.hits.len() > 0 || !out.answer.is_empty() {
+        let key = search_cache_key(p, job.parsed)
+        let now = now_ms()
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let kept: Vec<(str, u64, SearchAnswer)> = []
+            for item in st.search_cache {
+                if item.1 > now && item.0 != key && kept.len() < 63 {
+                    kept.push(item.clone())
+                }
+            }
+            kept.push((key.clone(), now + 60000, out.clone()))
+            st.search_cache = kept
+        })
+    }
+    out
+}
+
+pub fn search_answer_json(query: str, found: SearchAnswer) -> str {
+    let lines: Vec<str> = []
+    if !found.note.is_empty() {
+        lines.push("_${found.note}_\n")
+    }
+    if !found.answer.is_empty() {
+        lines.push("${found.answer}\n")
+    }
+    if found.hits.len() > 0 {
+        lines.push("Web search results for \"$query\" (via ${found.service}):\n")
+        let total: u64 = 0
+        let n: u64 = 0
+        for hit in found.hits {
+            n += 1
+            let head = "$n. **${hit.title}**${if hit.date.is_empty() { "" } else { " (${hit.date})" }} [$n]"
+            total += hit.snippet.len() + head.len()
+            if hit.snippet.is_empty() || (total > 8000 && n > 1) {
+                lines.push(head)
+            } else {
+                lines.push("$head\n   ${hit.snippet.replace("\n\n", "\n").replace("\n", "\n   ")}\n")
+            }
+        }
+    } else if found.answer.is_empty() {
+        let why = if found.errors.len() > 0 { " Errors: ${std.text.join(found.errors.slice(0, std.num.min<u64>(3, found.errors.len())), "; ")}." } else { "" }
+        lines.push("No live web search results were found for \"$query\".$why Try broadening or simplifying the search query.")
+    }
+    let text = std.text.join(lines, "\n").trim()
+    let sources: Vec<str> = []
+    for hit in found.hits {
+        sources.push("{\"web\":{\"uri\":${json_str(hit.url)},\"title\":${json_str(hit.title)}}}")
+    }
+    let grounding = if sources.len() == 0 { "" } else { ",\"groundingMetadata\":{\"webSearchQueries\":[${json_str(query)}],\"groundingChunks\":[${std.text.join(sources, ",")}]}" }
+    let asked = query.len() / 4 + 1
+    let told = text.len() / 4 + 1
+    "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":${json_str(text)}}]},\"finishReason\":\"STOP\"$grounding}],\"usageMetadata\":{\"promptTokenCount\":$asked,\"candidatesTokenCount\":$told,\"totalTokenCount\":${asked + told}}}"
+}
+
+test "search query" {
+    let q = parse_search("  rust   async site:https://Docs.rs/x site:docs.rs site:nodot ")
+    assert q.domains.len() == 1 && q.domains[0] == "docs.rs" && q.plain == "rust async site:nodot" && q.full == "rust async site:nodot site:docs.rs"
+    assert parse_search("site:a.com").plain == "site:a.com"
+    let body = std.json.Value.parse("{\"tools\":[{\"googleSearch\":{}}],\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"a\"},{\"text\":\"b\"}]},{\"role\":\"model\",\"parts\":[{\"text\":\"c\"}]}]}")?
+    assert search_query_of(body) == "a b" && wants_web_search(jobj(body, "tools") ?? std.json.Value.Null)
+}
+
+test "web text" {
+    assert clean_web_text("<![CDATA[<b>A &amp;amp; B</b><br/>1 < 2 &#x27;x&#39; &bogus;]]>", 100) == "A & B 1 < 2 'x' &bogus;"
+    assert clean_web_text("a  \r\n\n\n\nb\tc", 100) == "a\n\nb c"
+    assert clean_web_text("éééé", 6) == "é…"
+}
+
+test "search answers" {
+    let exa = read_exa_public("event: message\ndata: {\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: One\\nURL: https://a.com/x\\nPublished: N/A\\nHighlights:\\nfirst\\n\\n---\\n\\nTitle: Two\\nURL: https://b.com\\nPublished: 2026-01-02\\nText: second\"}]}}\n\n")
+    assert exa.len() == 2 && exa[0].snippet == "first" && exa[0].date.is_empty() && exa[1].snippet == "second" && exa[1].date == "2026-01-02"
+    let bing = read_bing("<rss><item><title>T &amp; U</title><link>https://a.com/?a=1&amp;b=2</link><description>d</description></item><item><title>dup</title><link>https://a.com/?a=1&amp;b=2</link></item><item><link>javascript:x</link></item></rss>")
+    assert bing.len() == 1 && bing[0].title == "T & U" && bing[0].url == "https://a.com/?a=1&b=2"
+    let text = search_answer_json("q", SearchAnswer { service: "Bing", hits: bing, note: "n" })
+    assert std.json.Value.parse(text)?.get_view("candidates") is .Some(_) && text.contains("groundingChunks") && text.contains("_n_")
+    assert search_requests("brave", parse_search("a"), CustomProvider {}).1.contains("not configured")
+}

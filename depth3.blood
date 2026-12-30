@@ -144,7 +144,12 @@ pub fn session_provider(session: Session) -> str {
     if session.provider == "claude" || session.model.starts_with("claude:") {
         return "claude"
     }
-    "agy"
+    if session.model.starts_with("openai:") { "openai" } else { "agy" }
+}
+
+// As above, for models whose name alone does not tell.
+fn session_backend(state: std.sync.Shared<std.sync.Mutex<State>>, session: Session) -> str {
+    std.sync.Shared.with_mutex(state, { st => if session_wants_bridge(st, session) { "openai" } else { session_provider(session) } })
 }
 
 // --- swarm worktree isolation ---
@@ -641,7 +646,7 @@ fn pre_turn_guard(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64
     if session.context_size == 0 {
         return false
     }
-    let threshold = if session.auto_compaction_threshold > 0 { session.auto_compaction_threshold } else { settings.1 }
+    let threshold = if session.auto_compaction_threshold > 0 { session.auto_compaction_threshold } else { base_threshold(state, session, settings.1) }
     let incoming = estimate_tokens(payload.prompt) + payload.images.len() * 1500 + payload.attachments.len() * 500
     if !should_auto_compact(session.context_used + incoming, session.context_size, threshold) {
         return false
@@ -688,6 +693,8 @@ fn arm_provider_handoff(state: std.sync.Shared<std.sync.Mutex<State>>, session_i
         return
     }
     let session = find_session(state, session_id) ?? return
+    // The old backend's conversation means nothing to the new one.
+    std.sync.Shared.with_mutex(state, { mut st => forget_agent_session(mut st, session_id) })
     let has_history = false
     for turn in session.turns {
         if !turn.content.trim().is_empty() {

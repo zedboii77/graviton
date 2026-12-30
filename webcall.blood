@@ -1,0 +1,324 @@
+namespace graviton_blood
+
+// Outgoing web requests that never block the reactor. The system's `curl`
+// does the transfer as a ProcSlot, so TLS and certificates are the
+// system's own. The whole request, keys included, reaches curl through its
+// stdin: nothing secret is on a command line or on disk. Only a request
+// body goes through a private temporary file, removed when the call ends.
+
+@derive(Eq, Show)
+pub struct WebReq {
+    url: str
+    post: bool = false
+    headers: Vec<(str, str)> = []
+    body: str = ""
+    // 0 = as long as it takes (model answers).
+    timeout_s: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct WebCall {
+    proc: u64 = 0
+    file: str = ""
+    status: u64 = 0
+    content_type: str = ""
+    // Header bytes until `status` is known, then unread body text.
+    text: str = ""
+    ended: bool = false
+    // Why no answer arrived; "" = it did.
+    error: str = ""
+}
+
+const WEB_AGENT: str = "Graviton-Blood/0.1"
+
+// A value inside double quotes in a curl config file.
+pub fn curl_quote(text: str) -> str {
+    let out = text.replace("\\", "\\\\").replace("\"", "\\\"")
+    out.replace("\n", " ").replace("\r", " ")
+}
+
+pub fn curl_config(req: WebReq, file: str) -> str {
+    let out = "url = \"${curl_quote(req.url)}\"\n"
+    if req.post {
+        out.push("request = \"POST\"\n")
+    }
+    for pair in req.headers {
+        out.push("header = \"${curl_quote("${pair.0}: ${pair.1}")}\"\n")
+    }
+    if !file.is_empty() {
+        // curl would otherwise wait for a "100 Continue" few servers send.
+        out.push("header = \"Expect:\"\ndata-binary = \"@${curl_quote(file)}\"\n")
+    }
+    if req.timeout_s > 0 {
+        out.push("max-time = ${req.timeout_s}\n")
+    }
+    out
+}
+
+fn curl_program() -> str needs { std.sys.Fs, std.sys.Env } {
+    if on_windows() {
+        let root = std.sys.Env.var("SystemRoot") ?? "C:/Windows"
+        let own = "${slash_path(root)}/System32/curl.exe"
+        if std.sys.Fs.exists(own) ?? false {
+            return own
+        }
+    }
+    find_program("curl")
+}
+
+fn web_temp_dir(cfg: Config) -> str needs { std.sys.Env } {
+    if !cfg.data_dir.is_empty() {
+        return "${slash_path(cfg.data_dir)}/web-tmp"
+    }
+    let base = std.sys.Env.var("TMPDIR") ?? ""
+    if base.is_empty() {
+        base = std.sys.Env.var("TEMP") ?? "/tmp"
+    }
+    "${slash_path(base)}/graviton-web-tmp"
+}
+
+fn web_start(state: std.sync.Shared<std.sync.Mutex<State>>, req: WebReq) -> WebCall needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let program = curl_program()
+    if program.is_empty() {
+        return WebCall { ended: true, error: "curl is not installed on this server" }
+    }
+    let file = ""
+    if !req.body.is_empty() {
+        let dir = web_temp_dir(std.sync.Shared.with_mutex(state, { st => st.cfg.clone() }))
+        file = "$dir/${fresh_token(state, "web")[0..24]}.json"
+        if !css_write_secret_file(file, req.body) {
+            return WebCall { ended: true, error: "could not write the request to $dir" }
+        }
+    }
+    let args: Vec<str> = ["-q", "-sS", "-N", "-i", "-g", "--http1.1", "--suppress-connect-headers", "--proto", "=http,https", "--noproxy", "localhost,127.0.0.1,::1", "--connect-timeout", "15", "--config", "-"]
+    let proc = proc_start(state, ProcSpec { program, args, env: scrubbed_env([]), input: curl_config(req, file), close_stdin: true })
+    if proc == 0 {
+        web_forget(file)
+        return WebCall { ended: true, error: "curl could not be started" }
+    }
+    WebCall { proc, file }
+}
+
+fn web_forget(file: str) needs { std.sys.Fs } {
+    if !file.is_empty() {
+        std.sys.Fs.remove(file) ?? ()
+    }
+}
+
+// Move what has arrived into `call.text`.
+fn web_poll(state: std.sync.Shared<std.sync.Mutex<State>>, mut call: WebCall) needs { std.sys.Process, std.sys.Fs } {
+    if call.ended {
+        return
+    }
+    let alive = proc_alive(state, call.proc)
+    call.text.push(proc_take_out(state, call.proc))
+    while call.status == 0 && web_take_head(mut call) {}
+    if alive {
+        return
+    }
+    call.ended = true
+    let code = proc_code(state, call.proc)
+    if code != 0 {
+        let detail = proc_take(state, call.proc).1.trim()
+        call.error = if detail.is_empty() { "the connection failed (curl $code)" } else { cap_text(detail, 300) }
+    } else if call.status == 0 {
+        call.error = "the server sent no answer"
+    }
+    proc_kill(state, call.proc)
+    web_forget(call.file)
+}
+
+fn web_abort(state: std.sync.Shared<std.sync.Mutex<State>>, mut call: WebCall) needs { std.sys.Process, std.sys.Fs } {
+    if !call.ended {
+        call.ended = true
+        proc_kill(state, call.proc)
+        web_forget(call.file)
+    }
+}
+
+// Read one header block. True when it was an interim (1xx) one, so the
+// next block has to be read as well.
+pub fn web_take_head(mut call: WebCall) -> bool {
+    let end = std.text.find(call.text, "\r\n\r\n") ?? return false
+    let head = call.text[0..end].clone()
+    call.text = call.text[end + 4..call.text.len()].clone()
+    let lines = head.split("\r\n")
+    let status: u64 = 0
+    let first = true
+    for line in lines {
+        if first {
+            first = false
+            let words = line.split(" ")
+            if words.len() > 1 {
+                status = std.text.parse_u64(words[1]) ?? 0
+            }
+        } else if std.text.ascii_lower_str(line).starts_with("content-type:") {
+            call.content_type = std.text.ascii_lower_str(line[13..line.len()].trim())
+        }
+    }
+    if status >= 100 && status < 200 {
+        return true
+    }
+    call.status = if status == 0 { 502 } else { status }
+    false
+}
+
+// Wait for a short request while chats keep running. For the few routes
+// whose answer needs the result before the status line.
+fn web_wait(state: std.sync.Shared<std.sync.Mutex<State>>, req: WebReq) -> WebCall needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    let call = web_start(state, req)
+    while !call.ended {
+        web_poll(state, mut call)
+        if !call.ended {
+            acp_pump(state, 5000000)
+            css_pump(state)
+            ws_pump(state)
+            sleep_ms(10)
+        }
+    }
+    call
+}
+
+// --- URLs ---
+
+@derive(Eq, Show)
+pub struct WebUrl {
+    scheme: str = ""
+    // Lower case, without port.
+    host: str = ""
+    port: str = ""
+    path: str = ""
+    query: str = ""
+    credentials: bool = false
+}
+
+pub fn parse_web_url(raw: str) -> Option<WebUrl> {
+    let text = raw.trim()
+    let out = WebUrl {}
+    let low = std.text.ascii_lower_str(text)
+    out.scheme = if low.starts_with("https://") { "https" } else if low.starts_with("http://") { "http" } else { return .None }
+    let rest = text[out.scheme.len() + 3..text.len()].clone()
+    if (std.text.find(rest, "#") ?? rest.len()) < rest.len() {
+        rest = rest[0..std.text.find(rest, "#") ?? rest.len()].clone()
+    }
+    let query = std.text.find(rest, "?") ?? rest.len()
+    if query < rest.len() {
+        out.query = rest[query..rest.len()].clone()
+        rest = rest[0..query].clone()
+    }
+    let slash = std.text.find(rest, "/") ?? rest.len()
+    out.path = rest[slash..rest.len()].clone()
+    let authority = rest[0..slash].clone()
+    if authority.contains("@") {
+        let at = std.text.rfind(authority, "@") ?? 0
+        out.credentials = true
+        authority = authority[at + 1..authority.len()].clone()
+    }
+    let host_end = authority.len()
+    let colon = std.text.rfind(authority, ":") ?? authority.len()
+    if colon < authority.len() && !authority[colon..authority.len()].contains("]") {
+        host_end = colon
+        out.port = authority[colon + 1..authority.len()].clone()
+    }
+    out.host = std.text.ascii_lower_str(authority[0..host_end].clone())
+    if out.host.is_empty() || !url_host_ok(out.host) || (!out.port.is_empty() && (std.text.parse_u64(out.port) ?? 70000) > 65535) {
+        return .None
+    }
+    if (out.scheme == "https" && out.port == "443") || (out.scheme == "http" && out.port == "80") {
+        out.port = ""
+    }
+    for part in [out.path.clone(), out.query.clone()] {
+        for b in std.bytes.of_str(part) {
+            if b <= 32 || b == 34 || b == 127 {
+                return .None
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn url_host_ok(host: str) -> bool {
+    for b in std.bytes.of_str(host) {
+        let plain = (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || b >= 128
+        if !plain && b != 45 && b != 46 && b != 95 && b != 58 && b != 91 && b != 93 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn url_origin(url: WebUrl) -> str {
+    "${url.scheme}://${url.host}${if url.port.is_empty() { "" } else { ":${url.port}" }}"
+}
+
+// Do both addresses point at one machine? A key saved for one may then be
+// used for the other.
+pub fn same_server(a: str, b: str) -> bool {
+    let x = parse_web_url(a) ?? return false
+    let y = parse_web_url(b) ?? return false
+    x.host == y.host
+}
+
+// "" clears the address. `suffix` is an endpoint people paste by mistake.
+pub fn clean_base_url(raw: str, suffix: str, what: str) -> (str, str) {
+    if raw.trim().is_empty() {
+        return ("", "")
+    }
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low.contains("://") && !low.starts_with("http://") && !low.starts_with("https://") {
+        return ("", "$what must use http:// or https://.")
+    }
+    let url = parse_web_url(raw) ?? return ("", "$what must be a valid http:// or https:// URL.")
+    if url.credentials {
+        return ("", "Do not include credentials in the $what; use the API key field instead.")
+    }
+    let path = url.path.clone()
+    while path.ends_with("/") {
+        path = path[0..path.len() - 1].clone()
+    }
+    if path.ends_with(suffix) {
+        path = path[0..path.len() - suffix.len()].clone()
+    }
+    ("${url_origin(url)}$path", "")
+}
+
+pub fn url_component(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126
+        if plain {
+            out.push_byte(b)
+        } else {
+            let hex = "0123456789ABCDEF"
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push("%${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        }
+    }
+    out
+}
+
+test "base url" {
+    assert clean_base_url(" HTTPS://API.Example.com:443/v1/chat/completions/ ", "/chat/completions", "Base URL") == ("https://api.example.com/v1", "")
+    assert clean_base_url("http://localhost:11434/v1", "/chat/completions", "Base URL").0 == "http://localhost:11434/v1"
+    assert clean_base_url("http://[::1]:8080/", "/x", "Base URL").0 == "http://[::1]:8080"
+    assert clean_base_url("https://u:p@h/v1", "/x", "Base URL").1.contains("credentials")
+    assert clean_base_url("ftp://h", "/x", "Base URL").1.contains("must use")
+    assert !clean_base_url("nonsense", "/x", "Base URL").1.is_empty()
+    assert same_server("https://a.com/v1", "http://A.com:81/") && !same_server("https://a.com", "https://b.com")
+}
+
+test "curl config keeps values on one line" {
+    let req = WebReq { url: "https://x/v1", post: true, headers: [("Authorization", "Bearer a\"b\\c\nurl = evil")] }
+    let text = curl_config(req, "C:/t/a.json")
+    assert text.contains("header = \"Authorization: Bearer a\\\"b\\\\c url = evil\"\n")
+    assert text.contains("data-binary = \"@C:/t/a.json\"")
+}
+
+test "response head" {
+    let call = WebCall { text: "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 429 Too Many\r\nContent-Type: Application/JSON\r\n\r\n{}" }
+    assert web_take_head(mut call)
+    assert !web_take_head(mut call)
+    assert call.status == 429 && call.content_type == "application/json" && call.text == "{}"
+    assert url_component("a b&é") == "a%20b%26%C3%A9"
+}
