@@ -2289,7 +2289,7 @@ pub fn frontmatter_field(text: str, key: str) -> str {
     ""
 }
 
-fn scan_skills_dir(dir: str, source: str, found_in: Vec<str>, seen_in: Vec<str>) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+fn scan_skills_dir(dir: str, source: str, found_in: Vec<str>, seen_in: Vec<str>, disabled: Vec<str>) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
     let found = found_in.clone()
     let seen = seen_in.clone()
     let entries = std.sys.Fs.list(dir) ?? return (found, seen)
@@ -2312,28 +2312,32 @@ fn scan_skills_dir(dir: str, source: str, found_in: Vec<str>, seen_in: Vec<str>)
         }
         seen.push(name.clone())
         let description = cap_text(frontmatter_field(head, "description"), 500)
-        found.push("{\"id\":${json_str(name)},\"name\":${json_str(name)},\"description\":${json_str(description)},\"source\":${json_str(source)},\"filePath\":${json_str(skill_file)}}")
+        found.push("{\"id\":${json_str(name)},\"name\":${json_str(name)},\"description\":${json_str(description)},\"source\":${json_str(source)},\"filePath\":${json_str(skill_file)},\"enabled\":${!disabled.contains(name)}}")
     }
     (found, seen)
 }
 
-fn ws_skills(cfg: Config) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+fn ws_skills(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    ext_load(state)
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.ext_disabled_skills.clone()) })
+    let cfg = snapshot.0
+    let disabled = snapshot.1
     let home = std.sys.Env.var("HOME") ?? ""
     let found: Vec<str> = []
     let seen: Vec<str> = []
     if !home.is_empty() {
-        let step = scan_skills_dir("$home/.gemini/config/skills", "global", found, seen)
+        let step = scan_skills_dir("$home/.gemini/config/skills", "global", found, seen, disabled)
         found = step.0
         seen = step.1
-        let step2 = scan_skills_dir("$home/.gemini/antigravity-cli/skills", "global", found, seen)
+        let step2 = scan_skills_dir("$home/.gemini/antigravity-cli/skills", "global", found, seen, disabled)
         found = step2.0
         seen = step2.1
-        let step3 = scan_skills_dir("$home/.agents/skills", "global", found, seen)
+        let step3 = scan_skills_dir("$home/.agents/skills", "global", found, seen, disabled)
         found = step3.0
         seen = step3.1
     }
     let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
-    let step4 = scan_skills_dir("$root/.gemini/skills", "workspace", found, seen)
+    let step4 = scan_skills_dir("$root/.gemini/skills", "workspace", found, seen, disabled)
     found = step4.0
     let out = "["
     let first = true
@@ -2348,7 +2352,7 @@ fn ws_skills(cfg: Config) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     json_response(200, out)
 }
 
-fn mcp_from_file(path: str, source: str, found_in: Vec<str>, seen_in: Vec<str>) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+fn mcp_from_file(path: str, source: str, found_in: Vec<str>, seen_in: Vec<str>, disabled: Vec<str>) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
     let found = found_in.clone()
     let seen = seen_in.clone()
     let text = std.sys.Fs.read_text(path) ?? return (found, seen)
@@ -2385,7 +2389,7 @@ fn mcp_from_file(path: str, source: str, found_in: Vec<str>, seen_in: Vec<str>) 
                     }
                 }
                 // Names/commands only: env and headers are never emitted.
-                found.push("{\"name\":${json_str(name)},\"transport\":\"$transport\",\"commandOrUrl\":${json_str(redact_value("command", command))},\"enabled\":true,\"source\":${json_str(source)},\"filePath\":${json_str(path)}}")
+                found.push("{\"name\":${json_str(name)},\"transport\":\"$transport\",\"commandOrUrl\":${json_str(redact_value("command", command))},\"enabled\":${!disabled.contains(name)},\"source\":${json_str(source)},\"filePath\":${json_str(path)}}")
             }
             i += 1
         }
@@ -2395,28 +2399,37 @@ fn mcp_from_file(path: str, source: str, found_in: Vec<str>, seen_in: Vec<str>) 
 
 fn ws_mcp(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     load_providers(state)
+    ext_load(state)
+    let disabled = std.sync.Shared.with_mutex(state, { st => st.ext_disabled_mcp.clone() })
     let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.active_profile.clone()) })
     let cfg = snapshot.0
     let home = std.sys.Env.var("HOME") ?? ""
     let found: Vec<str> = []
     let seen: Vec<str> = []
     let profile = profile_dir(cfg, snapshot.1)
-    let step = mcp_from_file("$profile/config/mcp_config.json", "profile", found, seen)
+    let step = mcp_from_file("$profile/config/mcp_config.json", "profile", found, seen, disabled)
     found = step.0
     seen = step.1
     if !home.is_empty() {
-        let step2 = mcp_from_file("$home/.gemini/config/mcp_config.json", "legacy", found, seen)
+        let step2 = mcp_from_file("$home/.gemini/config/mcp_config.json", "legacy", found, seen, disabled)
         found = step2.0
         seen = step2.1
-        let step3 = mcp_from_file("$home/.gemini/settings.json", "legacy", found, seen)
+        let step3 = mcp_from_file("$home/.gemini/settings.json", "legacy", found, seen, disabled)
         found = step3.0
         seen = step3.1
     }
     let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
-    let step4 = mcp_from_file("$root/.gemini/settings.json", "legacy", found, seen)
+    let step4 = mcp_from_file("$root/.gemini/settings.json", "legacy", found, seen, disabled)
     found = step4.0
-    let step5 = mcp_from_file("$root/.mcp.json", "legacy", found, seen)
+    let step5 = mcp_from_file("$root/.mcp.json", "workspace", found, seen, disabled)
     found = step5.0
+    seen = step5.1
+    // CliToolsTab edits land in cli-settings.json; surface its
+    // mcpServers here too (source cli-settings).
+    if !cfg.data_dir.is_empty() {
+        let step6 = mcp_from_file("${cfg.data_dir}/cli-settings.json", "cli-settings", found, seen, disabled)
+        found = step6.0
+    }
     let out = "["
     let first = true
     for item in found {

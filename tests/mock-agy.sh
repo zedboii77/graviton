@@ -8,7 +8,11 @@
 //   "slow"         one delta, then waits for session/cancel -> cancelled
 //   "crash"        exits mid-prompt (restart-on-crash smoke)
 //   "bigcontext"   usage_update at 90% (auto-compaction trigger)
+//   "overflow-once" first prompt per session errors context-overflow
 //   "/compact ..." summary chunk + usage_update shrinks to 500
+//                  (MOCK_AGY_COMPACT_FAIL=1 -> unknown-command error)
+//   "[bridge-trimmed]..." summary chunk + usage shrinks to 600
+// MOCK_AGY_MCP_HTTP=0 advertises stdio-only MCP (pre-1.6 agy).
 // session/new advertises models/modes/configOptions + available commands;
 // session/set_mode, session/set_model, session/set_config_option supported
 // (unknown model/mode/config value -> JSON-RPC error). A concurrent
@@ -45,6 +49,7 @@ const configOptionsFor = (st) => ([
     options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] },
 ]);
 const slowPrompts = new Map(); // sessionId -> { promptId, timer } (multi-session swarm)
+let overflowDone = false;
 
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (!line.trim()) return;
@@ -83,7 +88,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       send({ id: msg.id, result: {
         protocolVersion: 1,
         agentInfo: { name: 'Mock Antigravity ACP', version: '0.0.0-mock' },
-        agentCapabilities: { loadSession: false, mcpCapabilities: { http: true, sse: false } },
+        agentCapabilities: { loadSession: false, mcpCapabilities: { http: process.env.MOCK_AGY_MCP_HTTP !== '0', sse: false, stdio: true } },
         authMethods: [{ id: 'oauth-personal', name: 'Google' }],
       } });
       break;
@@ -170,7 +175,24 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       const imageBlocks = blocks.filter((b) => b.type === 'image');
       const linkBlocks = blocks.filter((b) => b.type === 'resource_link');
       const resourceBlocks = blocks.filter((b) => b.type === 'resource');
+      if (text.includes('overflow-once') && !overflowDone
+          && !text.includes('[bridge-trimmed]') && !text.includes('graviton-handoff')) {
+        overflowDone = true;
+        send({ id: msg.id, error: { code: -32000, message: 'prompt is too long: 215432 tokens > 200000 maximum' } });
+        break;
+      }
+      if (text.includes('[bridge-trimmed]')) {
+        chunk(sessionId, 'agent_message_chunk', 'bridge-summary: trimmed history internalized');
+        update(sessionId, { sessionUpdate: 'usage_update', used: 600, size: 100000 });
+        send({ id: msg.id, result: { stopReason: 'end_turn',
+          usage: { inputTokens: 40, outputTokens: 8, totalTokens: 48 } } });
+        break;
+      }
       if (text.trim().startsWith('/compact')) {
+        if (process.env.MOCK_AGY_COMPACT_FAIL === '1') {
+          send({ id: msg.id, error: { code: -32601, message: 'unknown command: compact unsupported' } });
+          break;
+        }
         chunk(sessionId, 'agent_message_chunk', 'compact-summary: preserved goal, decisions, files');
         update(sessionId, { sessionUpdate: 'usage_update', used: 500, size: 100000 });
         send({ id: msg.id, result: { stopReason: 'end_turn',
@@ -234,6 +256,9 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         content: [{ type: 'diff', path: 'hello.txt', oldText: 'hello\n', newText: 'hello mock\n' }] });
       update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'mock-tool-1', status: 'completed',
         content: [{ type: 'content', content: { type: 'text', text: 'edited hello.txt' } }] });
+      if (text.includes('graviton-handoff')) {
+        chunk(sessionId, 'agent_message_chunk', 'handoff-seen ');
+      }
       chunk(sessionId, 'agent_message_chunk', `mock pid=${process.pid} session=${sessionId}: Hello `);
       chunk(sessionId, 'agent_message_chunk', 'from mock');
       if (imageBlocks.length || linkBlocks.length || resourceBlocks.length) {

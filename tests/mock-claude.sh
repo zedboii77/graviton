@@ -49,6 +49,9 @@ case "$1" in
       *slow*) sleep 30 ;;
     esac
     echo '{"type":"system","subtype":"init","session_id":"mock-session-1","model":"sonnet"}'
+    case "$prompt" in
+      *graviton-handoff*) echo '{"type":"stream_event","session_id":"mock-session-1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"handoff-seen "}}}' ;;
+    esac
     echo '{"type":"stream_event","session_id":"mock-session-1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}'
     echo '{"type":"assistant","session_id":"mock-session-1","message":{"content":[{"type":"tool_use","id":"tool-1","name":"Read","input":{"file_path":"README.md"}}]}}'
     echo '{"type":"user","session_id":"mock-session-1","message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","content":"file body"}]}}'

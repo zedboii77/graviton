@@ -13,6 +13,16 @@ pub fn main() -> u8 {
 }
 
 fn run() -> u8 needs { std.sys.Host, http.Client } fails { std.sys.IoError, http.RouteConflict } {
+    let raw_args = std.os.args()
+    if raw_args.len() > 0 && raw_args[0] == "mcp-shim" {
+        let shim_args: Vec<str> = []
+        let i: u64 = 1
+        while i < raw_args.len() {
+            shim_args.push(raw_args[i].clone())
+            i += 1
+        }
+        return run_mcp_shim(shim_args)
+    }
     let cfg = default_config()
     cfg = apply_env(cfg, std.sys.Env.vars()) catch { ConfigError { message } => {
         std.sys.Stdio.eprintln("graviton: $message")

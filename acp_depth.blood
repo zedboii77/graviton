@@ -765,6 +765,74 @@ fn compaction_settings(state: std.sync.Shared<std.sync.Mutex<State>>) -> (bool, 
 }
 
 fn start_compaction(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, trigger: str, instructions: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    start_compaction_tier(state, session_id, trigger, instructions, "")
+}
+
+// Tier selection: "" = native /compact, unless the agent advertised its
+// command list without compact (then bridge-trimmed directly).
+// Explicit: native_acp | bridge_trimmed_compact | session_handoff.
+fn start_compaction_tier(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, trigger: str, instructions: str, given_strategy: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let strategy = given_strategy.clone()
+    if strategy.is_empty() {
+        strategy = "native_acp"
+        if find_session(state, session_id) is .Some(session) {
+            let commands = session.available_commands_json.clone()
+            if commands.len() > 2 && !commands.contains("\"compact\"") && !commands.contains("compact") {
+                strategy = "bridge_trimmed_compact"
+            }
+        }
+    }
+    if strategy == "session_handoff" {
+        // Local deterministic tier: seed + fresh backend session, no
+        // agent round-trip. Materialize the system turn, then finish it.
+        let session = find_session(state, session_id) ?? return false
+        let summary = build_handoff_summary(session, "session_handoff")
+        let now = now_ms()
+        let made = std.sync.Shared.with_mutex(state, { mut st =>
+            let out: Option<Turn> = .None
+            if session_index(st, session_id) is .Some(idx) {
+                let turn_id = "turn-${st.next_turn}"
+                st.next_turn += 1
+                let turn = Turn {
+                    id: turn_id.clone(),
+                    role: "system",
+                    content: summary.clone(),
+                    status: "streaming",
+                    compaction_json: "{\"trigger\":${json_str(trigger)},\"strategy\":\"session_handoff\",\"beforeTokens\":${st.sessions[idx].context_used},\"contextSize\":${st.sessions[idx].context_size}}",
+                    model: st.sessions[idx].model.clone(),
+                    created_at: now,
+                }
+                st.sessions[idx].turns.push(turn.clone())
+                st.sessions[idx].status = "compacting"
+                st.sessions[idx].handoff_seed = summary.clone()
+                st.sessions[idx].handoff_provider = session_provider(st.sessions[idx].clone())
+                st.sessions[idx].claude_session_id = ""
+                st.sessions[idx].context_used = estimate_tokens(summary) + 2000
+                if st.sessions[idx].context_size == 0 {
+                    st.sessions[idx].context_size = 100000
+                }
+                st.sessions[idx].updated_at = now
+                st.acp.session_map = session_map_remove(st.acp.session_map, session_id)
+                st.acp.pending.push(PendingPrompt {
+                    session_id,
+                    turn_id: turn_id.clone(),
+                    prompt: "",
+                    stage: "queued",
+                    kind: "compact",
+                    trigger: trigger.clone(),
+                    before_tokens: session.context_used,
+                    strategy: "session_handoff",
+                })
+                out = .Some(turn)
+            }
+            out
+        })
+        let turn = made ?? return false
+        broadcast_ws(state, "{\"type\":\"turn:added\",\"sessionId\":\"$session_id\",\"turns\":[${turn_json_mode(session_id, turn, true)}],\"status\":\"compacting\",\"updatedAt\":$now}")
+        save_sessions(state)
+        finish_turn(state, TurnFinish { turn_id: turn.id.clone(), status: "done", stop_reason: "end_turn", error_message: "" })
+        return true
+    }
     let settings = compaction_settings(state)
     let now = now_ms()
     let made = std.sync.Shared.with_mutex(state, { mut st =>
@@ -808,7 +876,9 @@ fn start_compaction(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u
                 focus.push(custom)
             }
             let prompt = "/compact"
-            if !focus.trim().is_empty() {
+            if strategy == "bridge_trimmed_compact" {
+                prompt = bridge_trimmed_prompt(st.sessions[idx].clone(), custom)
+            } else if !focus.trim().is_empty() {
                 let bounded = focus.trim()
                 if bounded.len() > 900 {
                     bounded = bounded[0..bounded.floor_char_boundary(899)].clone()
@@ -817,7 +887,7 @@ fn start_compaction(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u
             }
             let turn_id = "turn-${st.next_turn}"
             st.next_turn += 1
-            let compaction = "{\"trigger\":${json_str(trigger)},\"strategy\":\"native_acp\",\"reason\":${json_str(if trigger == "manual" { "Manually triggered compaction" } else { "Context usage reached the auto-compaction threshold" })},\"beforeTokens\":${st.sessions[idx].context_used},\"contextSize\":${st.sessions[idx].context_size},\"thresholdPercent\":$threshold}"
+            let compaction = "{\"trigger\":${json_str(trigger)},\"strategy\":${json_str(strategy)},\"reason\":${json_str(if trigger == "manual" { "Manually triggered compaction" } else { "Context usage reached the auto-compaction threshold" })},\"beforeTokens\":${st.sessions[idx].context_used},\"contextSize\":${st.sessions[idx].context_size},\"thresholdPercent\":$threshold}"
             let turn = Turn {
                 id: turn_id.clone(),
                 role: "system",
@@ -841,6 +911,7 @@ fn start_compaction(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u
                 kind: "compact",
                 trigger: trigger.clone(),
                 before_tokens: st.sessions[idx].context_used,
+                strategy: strategy.clone(),
             })
             out = .Some((turn, st.sessions[idx].num_turns, prompt))
         }
@@ -853,6 +924,11 @@ fn start_compaction(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u
     broadcast_ws(state, "{\"type\":\"turn:added\",\"sessionId\":\"$session_id\",\"turns\":[${turn_json_mode(session_id, info.0, true)}],\"status\":\"compacting\",\"numTurns\":${info.1},\"updatedAt\":$now}")
     broadcast_ws(state, session_patch_json(session_id, "{\"status\":\"compacting\",\"updatedAt\":$now}"))
     save_sessions(state)
+    if strategy == "bridge_trimmed_compact" {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.acp.session_map = session_map_remove(st.acp.session_map, session_id)
+        })
+    }
     ensure_acp(state)
     activate_pending(state)
     true
@@ -902,7 +978,18 @@ fn handle_compact(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Reque
             st.sessions[idx].updated_at = now
         }
     })
-    if !start_compaction(state, session_id, "manual", body_field(req, "instructions")) {
+    let strategy = body_field(req, "strategy")
+    if strategy == "native" {
+        strategy = "native_acp"
+    } else if strategy == "bridge_trimmed" || strategy == "trimmed" {
+        strategy = "bridge_trimmed_compact"
+    } else if strategy == "handoff" {
+        strategy = "session_handoff"
+    }
+    if !strategy.is_empty() && strategy != "native_acp" && strategy != "bridge_trimmed_compact" && strategy != "session_handoff" {
+        return reply_error(400, "Invalid compaction strategy: $strategy")
+    }
+    if !start_compaction_tier(state, session_id, "manual", body_field(req, "instructions"), strategy) {
         return reply_error(404, "Session not found")
     }
     let body = session_snapshot_json_mode(state, session_id, compact_requested(req)) ?? "{}"
@@ -1066,6 +1153,10 @@ fn handle_prompt_mode(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.R
             let body = session_snapshot_json_mode(state, session_id, compact_requested(req)) ?? "{}"
             return reply(200, body)
         }
+    }
+    if !busy && session.queued.len() == 0 && mode == "prompt" && pre_turn_guard(state, session_id, payload) {
+        let body = session_snapshot_json_mode(state, session_id, compact_requested(req)) ?? "{}"
+        return reply(200, body)
     }
     if busy || session.queued.len() > 0 {
         // prompt/queue/steer while a turn (or compaction, or a permission

@@ -1,0 +1,1129 @@
+namespace graviton_blood
+
+// Wave-3 depth: swarm worktree isolation + native board.jsonl ingestion,
+// compaction fallback tiers (native /compact -> bridge-trimmed history ->
+// deterministic session handoff), context-overflow recovery with one
+// retry, pre-turn compaction guard, provider-switch recap carry-over
+// (agy <-> Claude), extensions install/enable/disable + cli-tools probe,
+// and the stdio MCP shim subcommand for pre-1.6 agy (no HTTP MCP).
+// Semantics mirror the original subagent-bridge / native-swarm-service /
+// compaction-service / session-handoff where the Blood architecture
+// allows; deviations are documented in PORTING.md.
+
+// --- small pure helpers ---
+
+pub fn path_under(path: str, root: str) -> bool {
+    if path.is_empty() || root.is_empty() || path.contains("..") {
+        return false
+    }
+    let base = root.clone()
+    if base.ends_with("/") && base.len() > 1 {
+        base = base[0..base.len() - 1].clone()
+    }
+    path == base || path.starts_with("$base/")
+}
+
+pub fn estimate_tokens(text: str) -> u64 {
+    text.len() / 4 + 1
+}
+
+// Context-overflow classification (original classifyContextOverflowError):
+// rate-limit / quota / TPM errors are never overflow.
+pub fn is_overflow_error(message: str) -> bool {
+    let text = std.text.ascii_lower_str(cap_text(message, 4096))
+    if text.is_empty() {
+        return false
+    }
+    for excluded in ["rate limit", "rate_limit", "too many requests", "quota", "tokens per minute", "tpm", "429", "overloaded", "capacity"] {
+        if text.contains(excluded) {
+            return false
+        }
+    }
+    for pattern in ["context overflow", "context_overflow", "context length", "context window", "prompt is too long", "input is too long", "too many tokens", "maximum context", "context limit", "exceeds the context", "token limit exceeded", "request too large", "413"] {
+        if text.contains(pattern) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_compact_unsupported(message: str) -> bool {
+    let text = std.text.ascii_lower_str(message)
+    text.contains("unknown command") || text.contains("unsupported") || text.contains("not implemented") || text.contains("-32601") || text.contains("cannot compact") || text.contains("no such command")
+}
+
+pub fn excluded_from_auto_compaction(prompt: str) -> bool {
+    let text = prompt.trim()
+    for cmd in ["/compact", "/btw", "/usage", "/diff", "/model", "/changelog"] {
+        if text == cmd || text.starts_with("$cmd ") {
+            return true
+        }
+    }
+    false
+}
+
+fn bounded_middle(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let head = max * 2 / 3
+    let tail = max - head
+    let start = text.len() - tail
+    "${text[0..text.floor_char_boundary(head)]}\n...[trimmed]...\n${text[text.floor_char_boundary(start)..text.len()]}"
+}
+
+// Deterministic bounded recap of a session: initial goal, edited files,
+// recent turns (middle-trimmed), last error. Used for tier-3 handoff and
+// provider-switch carry-over. Pure so it is unit-testable.
+pub fn build_handoff_summary(session: Session, reason: str) -> str {
+    let out = "[graviton-handoff reason=$reason]\nThis conversation was carried over into a fresh context. Continue from this recap; do not ask the user to repeat it.\n"
+    let goal = ""
+    for turn in session.turns {
+        if goal.is_empty() && turn.role == "user" && !turn.content.trim().is_empty() {
+            goal = cap_text(turn.content.trim(), 1000)
+        }
+    }
+    if !goal.is_empty() {
+        out.push("\n## Initial goal\n$goal\n")
+    }
+    let files: Vec<str> = []
+    let last_error = ""
+    for turn in session.turns {
+        if !turn.error.is_empty() {
+            last_error = cap_text(turn.error, 300)
+        }
+        for tool in turn.tool_calls {
+            if !tool.file_path.is_empty() && files.len() < 12 && !files.contains(tool.file_path) {
+                files.push(tool.file_path.clone())
+            }
+        }
+    }
+    if files.len() > 0 {
+        out.push("\n## Edited / referenced files\n- ${std.text.join(files, "\n- ")}\n")
+    }
+    // Recent turns only, each bounded; oldest of the window first.
+    let relevant: Vec<Turn> = []
+    for turn in session.turns {
+        if (turn.role == "user" || turn.role == "assistant") && !turn.content.trim().is_empty() {
+            relevant.push(turn.clone())
+        }
+    }
+    let start: u64 = if relevant.len() > 12 { relevant.len() - 12 } else { 0 }
+    if relevant.len() > 0 {
+        out.push("\n## Recent conversation")
+        if start > 0 {
+            out.push(" (earlier $start turn(s) omitted)")
+        }
+        out.push("\n")
+        let i = start
+        while i < relevant.len() {
+            let turn = relevant[i].clone()
+            let who = if turn.role == "user" { "User" } else { "Assistant" }
+            out.push("\n$who: ${bounded_middle(turn.content.trim(), 1200)}\n")
+            i += 1
+        }
+    }
+    if !last_error.is_empty() {
+        out.push("\n## Last error\n$last_error\n")
+    }
+    bounded_middle(out, 12000)
+}
+
+// Tier-2 prompt: trimmed history sent to a fresh ACP session, asking the
+// agent to internalize it as the compacted context.
+pub fn bridge_trimmed_prompt(session: Session, instructions: str) -> str {
+    let recap = build_handoff_summary(session, "bridge_trimmed_compact")
+    let out = "[bridge-trimmed] The previous context overflowed and native /compact is unavailable. Below is a trimmed history of this session. Treat it as your compacted context, reply with a concise summary confirming the goal, decisions, files and remaining work, and be ready to continue.\n\n$recap"
+    if !instructions.trim().is_empty() {
+        out.push("\n\nCompaction instructions: ${cap_text(instructions.trim(), 600)}")
+    }
+    out
+}
+
+pub fn session_provider(session: Session) -> str {
+    if session.provider == "claude" || session.model.starts_with("claude:") {
+        return "claude"
+    }
+    "agy"
+}
+
+// --- swarm worktree isolation ---
+
+fn worktree_root(cfg: Config, parent_cwd: str) -> str {
+    if !cfg.data_dir.is_empty() {
+        return "${cfg.data_dir}/worktrees"
+    }
+    "$parent_cwd/.graviton-worktrees"
+}
+
+// Returns (child_cwd, worktree_path, branch, error). Git argv only, path
+// contained under <data-dir>/worktrees, branch graviton/swarm/<...>.
+fn create_worker_worktree(state: std.sync.Shared<std.sync.Mutex<State>>, parent: Session, worker_id: str, name: str) -> (str, str, str, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let parent_cwd = if parent.cwd.is_empty() { cfg.dir.clone() } else { parent.cwd.clone() }
+    let top_run = run_capture("git", ["-C", parent_cwd.clone(), "rev-parse", "--show-toplevel"], parent_cwd, 10, [])
+    if !top_run.ok || top_run.code != 0 {
+        return ("", "", "", "workspace is not a git repository; worktree isolation unavailable")
+    }
+    let top = top_run.stdout.trim()
+    let root = worktree_root(cfg, parent_cwd)
+    std.sys.Fs.make_dir_all(root) ?? ()
+    let resolved_root = std.sys.Fs.resolve(root) ?? root.clone()
+    let slug = slugify(name)
+    let leaf = "${parent.id}-$worker_id"
+    if !slug.is_empty() {
+        leaf = "$leaf-$slug"
+    }
+    let path = "$resolved_root/$leaf"
+    if !path_under(path, resolved_root) {
+        return ("", "", "", "worktree path escapes the data directory")
+    }
+    if std.sys.Fs.exists(path) ?? false {
+        return ("", "", "", "worktree path already exists: $path")
+    }
+    let branch = "graviton/swarm/$leaf"
+    let add = run_capture("git", ["-C", top.clone(), "worktree", "add", "-b", branch.clone(), path.clone(), "HEAD"], top, 30, [])
+    if !add.ok || add.code != 0 {
+        return ("", "", "", "git worktree add failed: ${cap_text(add.stderr.trim(), 300)}")
+    }
+    // Preserve the parent's subdirectory offset inside the repo.
+    let resolved_parent = std.sys.Fs.resolve(parent_cwd) ?? parent_cwd.clone()
+    let child_cwd = path.clone()
+    if resolved_parent.starts_with("$top/") {
+        child_cwd = "$path${resolved_parent[top.len()..resolved_parent.len()]}"
+    }
+    (child_cwd, path, branch, "")
+}
+
+// Remove a worker worktree (and optionally its branch). Only paths under
+// the worktree root are ever removed. Returns a human note.
+fn remove_worker_worktree(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec, delete_branch: bool) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if worker.worktree_path.is_empty() {
+        return "no worktree to remove"
+    }
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let root = worktree_root(cfg, worker.base_cwd)
+    let resolved_root = std.sys.Fs.resolve(root) ?? root.clone()
+    if !path_under(worker.worktree_path, resolved_root) && !path_under(worker.worktree_path, root) {
+        return "refusing to remove worktree outside the data directory: ${worker.worktree_path}"
+    }
+    let base = if worker.base_cwd.is_empty() { cfg.dir.clone() } else { worker.base_cwd.clone() }
+    let removed = run_capture("git", ["-C", base.clone(), "worktree", "remove", "--force", worker.worktree_path.clone()], base, 30, [])
+    let note = "removed worktree ${worker.worktree_path}"
+    if !removed.ok || removed.code != 0 {
+        std.sys.Fs.remove_tree(worker.worktree_path) ?? ()
+        run_capture("git", ["-C", base.clone(), "worktree", "prune"], base, 10, [])
+        note = "removed worktree directory ${worker.worktree_path} (git worktree remove failed; pruned)"
+    }
+    if delete_branch && !worker.branch.is_empty() {
+        let del = run_capture("git", ["-C", base.clone(), "branch", "-D", worker.branch.clone()], base, 10, [])
+        if del.ok && del.code == 0 {
+            note = "$note; deleted branch ${worker.branch}"
+        } else {
+            note = "$note; branch ${worker.branch} not deleted: ${cap_text(del.stderr.trim(), 200)}"
+        }
+    }
+    note
+}
+
+// Diff summary of a worker's worktree changes for detail/inspect views.
+fn worker_diff_json(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec) -> str needs { std.sys.Process, std.sys.Env } {
+    if worker.worktree_path.is_empty() {
+        return "{\"hasWorktree\":false,\"changedFiles\":[],\"diffStat\":\"\"}"
+    }
+    let path = worker.worktree_path.clone()
+    let status = run_capture("git", ["-C", path.clone(), "status", "--porcelain=v1"], path, 10, [])
+    let stat = run_capture("git", ["-C", path.clone(), "diff", "--stat", "HEAD"], path, 10, [])
+    let files: Vec<str> = []
+    if status.ok {
+        for entry in parse_porcelain(status.stdout) {
+            files.push(entry.0.clone())
+        }
+    }
+    let diff_stat = if stat.ok { cap_text(stat.stdout.trim(), 4000) } else { "" }
+    "{\"hasWorktree\":true,\"worktreePath\":${json_str(path)},\"branch\":${json_str(worker.branch)},\"changedFiles\":${std.json.encode(files)},\"diffStat\":${json_str(diff_stat)},\"clean\":${files.len() == 0}}"
+}
+
+// --- native board.jsonl ingestion ---
+
+// One board.jsonl line -> (author, text, kind, created_at_ms); .None for
+// blank/invalid/textless lines. Field aliases mirror native-swarm shapes.
+pub fn parse_board_line(line: str) -> Option<(str, str, str, u64)> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.len() > 65536 {
+        return .None
+    }
+    let value = std.json.Value.parse(trimmed) ?? return .None
+    let text = jstr(value, "message")
+    if text.is_empty() {
+        text = jstr(value, "text")
+    }
+    if text.is_empty() {
+        text = jstr(value, "content")
+    }
+    if text.is_empty() {
+        text = jstr(value, "body")
+    }
+    if text.trim().is_empty() {
+        return .None
+    }
+    let author = jstr(value, "author")
+    if author.is_empty() {
+        author = jstr(value, "from")
+    }
+    if author.is_empty() {
+        author = jstr(value, "name")
+    }
+    if author.is_empty() {
+        author = jstr(value, "worker")
+    }
+    if author.is_empty() {
+        author = "swarm"
+    }
+    let kind = jstr(value, "kind")
+    if kind.is_empty() {
+        kind = jstr(value, "type")
+    }
+    if kind.is_empty() {
+        kind = "post"
+    }
+    let created = ju64(value, "createdAt")
+    if created == 0 {
+        created = ju64(value, "timestamp")
+    }
+    if created > 0 && created < 100000000000 {
+        created = created * 1000
+    }
+    .Some((author, cap_text(text, 8000), kind, created))
+}
+
+@overflow(wrap)
+fn board_line_id(parent: u64, line: str) -> str {
+    let hash: u64 = 1469598103934665603
+    let i: u64 = 0
+    while i < line.len() {
+        hash = (hash ^ line.byte(i).to_u64()) * 1099511628211
+        i += 1
+    }
+    "board-$parent-${hex_u64(hash)}"
+}
+
+fn board_candidates(state: std.sync.Shared<std.sync.Mutex<State>>, session: Session) -> Vec<str> needs { std.sys.Env } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.active_profile.clone(), session_map_get(st.acp.session_map, session.id) ?? "") })
+    let out: Vec<str> = []
+    let env_dir = std.sys.Env.var("GRAVITON_SWARM_BOARD_DIR") ?? ""
+    if !env_dir.is_empty() {
+        out.push("$env_dir/${session.id}/board.jsonl")
+    }
+    if !snapshot.0.data_dir.is_empty() {
+        out.push("${snapshot.0.data_dir}/swarm-board/${session.id}/board.jsonl")
+    }
+    if !snapshot.2.is_empty() {
+        // Original native-swarm location under the agy profile brain dir.
+        out.push("${profile_dir(snapshot.0, snapshot.1)}/brain/${snapshot.2}/.system_generated/swarm/board.jsonl")
+    }
+    out
+}
+
+// Poll board files (throttled), ingest only complete new lines, dedupe by
+// deterministic id so restarts do not re-post, broadcast WS on change.
+fn board_ingest_tick(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let now = now_ms()
+    let due = std.sync.Shared.with_mutex(state, { mut st =>
+        if now < st.board_last_ms + 500 {
+            return false
+        }
+        st.board_last_ms = now
+        true
+    })
+    if !due {
+        return
+    }
+    load_sessions(state)
+    load_swarm(state)
+    let sessions = std.sync.Shared.with_mutex(state, { st => st.sessions.clone() })
+    for session in sessions {
+        let added = false
+        for path in board_candidates(state, session) {
+            let text = std.sys.Fs.read_text(path) ?? continue
+            let offset = std.sync.Shared.with_mutex(state, { st =>
+                let found: u64 = 0
+                for entry in st.board_offsets {
+                    if entry.0 == session.id && entry.1 == path {
+                        found = entry.2
+                    }
+                }
+                found
+            })
+            if text.len() < offset {
+                offset = 0
+            }
+            if text.len() == offset {
+                continue
+            }
+            let chunk = text[offset..text.len()].clone()
+            // Only complete lines; a partial tail waits for its newline.
+            let complete_len: u64 = 0
+            let i: u64 = 0
+            while i < chunk.len() {
+                if chunk.byte(i) == 10 {
+                    complete_len = i + 1
+                }
+                i += 1
+            }
+            if complete_len == 0 {
+                continue
+            }
+            std.sync.Shared.with_mutex(state, { mut st =>
+                let kept: Vec<(u64, str, u64)> = []
+                for entry in st.board_offsets {
+                    if !(entry.0 == session.id && entry.1 == path) {
+                        kept.push(entry.clone())
+                    }
+                }
+                kept.push((session.id, path.clone(), offset + complete_len))
+                st.board_offsets = kept
+            })
+            for line in chunk[0..complete_len].lines() {
+                if parse_board_line(line) is .Some(parsed) {
+                    let id = board_line_id(session.id, line.trim())
+                    let inserted = std.sync.Shared.with_mutex(state, { mut st =>
+                        let exists = false
+                        for msg in st.swarm_messages {
+                            if msg.id == id {
+                                exists = true
+                            }
+                        }
+                        if exists {
+                            return false
+                        }
+                        st.swarm_messages.push(SwarmMsgRec {
+                            id: id.clone(),
+                            parent_session: session.id,
+                            author: parsed.0.clone(),
+                            text: parsed.1.clone(),
+                            kind: parsed.2.clone(),
+                            created_at: if parsed.3 > 0 { parsed.3 } else { now },
+                        })
+                        true
+                    })
+                    if inserted {
+                        added = true
+                    }
+                }
+            }
+        }
+        if added {
+            save_swarm(state)
+            broadcast_swarm(state, session.id)
+        }
+    }
+}
+
+// --- compaction fallback tiers / overflow recovery / pre-turn guard ---
+
+fn compaction_recovery_enabled(state: std.sync.Shared<std.sync.Mutex<State>>) -> (bool, bool) needs { std.sys.Fs } {
+    let value = std.json.Value.parse(compaction_settings_json(state)) ?? return (true, true)
+    let recover = true
+    let retry = true
+    if value.get_view("recoverOnOverflow") is .Some(field) {
+        recover = field.as_bool() ?? true
+    }
+    if value.get_view("autoRetryOnOverflow") is .Some(field) {
+        retry = field.as_bool() ?? true
+    }
+    (recover, retry)
+}
+
+// Intercept a failed compaction turn: native -> bridge-trimmed -> handoff.
+// Returns true when the finish was consumed by a fallback tier (the same
+// system turn continues with the next strategy). Handoff is local and
+// deterministic: it seeds the next prompt and drops the ACP mapping so a
+// fresh ACP session starts from the summary.
+fn compaction_fallback_finish(state: std.sync.Shared<std.sync.Mutex<State>>, finish: TurnFinish) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if finish.status != "error" {
+        return false
+    }
+    let pending = std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<PendingPrompt> = .None
+        for item in st.acp.pending {
+            if item.turn_id == finish.turn_id && item.kind == "compact" {
+                out = .Some(item.clone())
+            }
+        }
+        out
+    })
+    let item = pending ?? return false
+    let session = find_session(state, item.session_id) ?? return false
+    let next_strategy = if item.strategy == "bridge_trimmed_compact" { "session_handoff" } else { "bridge_trimmed_compact" }
+    // Only fall back on overflow / unsupported /compact / any native
+    // failure for manual+auto triggers; auth-style errors still fall
+    // through to handoff, which needs no agent, rather than pausing.
+    let now = now_ms()
+    if next_strategy == "session_handoff" {
+        let summary = build_handoff_summary(session, "session_handoff")
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.acp.session_map = session_map_remove(st.acp.session_map, item.session_id)
+            let i: u64 = 0
+            while i < st.acp.pending.len() {
+                if st.acp.pending[i].turn_id == item.turn_id {
+                    st.acp.pending[i].strategy = "session_handoff"
+                    st.acp.pending[i].stage = "queued"
+                }
+                i += 1
+            }
+            if session_index(st, item.session_id) is .Some(idx) {
+                st.sessions[idx].handoff_seed = summary.clone()
+                st.sessions[idx].handoff_provider = session_provider(st.sessions[idx].clone())
+                st.sessions[idx].claude_session_id = ""
+                st.sessions[idx].context_used = estimate_tokens(summary) + 2000
+                if st.sessions[idx].context_size == 0 {
+                    st.sessions[idx].context_size = 100000
+                }
+                st.sessions[idx].context_updated_at = now
+                st.sessions[idx].compaction_paused = ""
+                let t: u64 = 0
+                while t < st.sessions[idx].turns.len() {
+                    if st.sessions[idx].turns[t].id == item.turn_id {
+                        st.sessions[idx].turns[t].content = summary.clone()
+                    }
+                    t += 1
+                }
+            }
+        })
+        broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"${item.session_id}\",\"level\":\"warning\",\"message\":${json_str("Native/bridge compaction failed (${finish.error_message}); rolled over to a fresh session with a handoff summary")}}")
+        save_sessions(state)
+        finish_turn(state, TurnFinish { turn_id: item.turn_id.clone(), status: "done", stop_reason: "end_turn", error_message: "" })
+        return true
+    }
+    // Bridge-trimmed: fresh ACP session seeded with trimmed history.
+    let prompt = bridge_trimmed_prompt(session, "")
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.acp.session_map = session_map_remove(st.acp.session_map, item.session_id)
+        let i: u64 = 0
+        while i < st.acp.pending.len() {
+            if st.acp.pending[i].turn_id == item.turn_id {
+                st.acp.pending[i].strategy = "bridge_trimmed_compact"
+                st.acp.pending[i].stage = "queued"
+                st.acp.pending[i].prompt = prompt.clone()
+                st.acp.pending[i].blocks_json = "[{\"type\":\"text\",\"text\":${json_str(prompt)}}]"
+                st.acp.pending[i].rpc_id = 0
+            }
+            i += 1
+        }
+        if session_index(st, item.session_id) is .Some(idx) {
+            st.sessions[idx].status = "compacting"
+            st.sessions[idx].compaction_paused = ""
+            st.sessions[idx].updated_at = now
+        }
+    })
+    let reason = if is_compact_unsupported(finish.error_message) { "Native /compact unsupported" } else { "Native /compact failed" }
+    broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"${item.session_id}\",\"level\":\"warning\",\"message\":${json_str("$reason (${finish.error_message}); retrying with bridge-trimmed history in a fresh session")}}")
+    save_sessions(state)
+    ensure_acp(state)
+    activate_pending(state)
+    true
+}
+
+// After a prompt turn finishes with a context-overflow error: compact
+// (full fallback chain) and retry the original prompt exactly once.
+// Returns true when recovery was armed (caller must not drain queue yet).
+fn overflow_recovery_after_finish(state: std.sync.Shared<std.sync.Mutex<State>>, item: PendingPrompt, status: str, error_message: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if status != "error" || item.kind != "prompt" || item.overflow_retried {
+        return false
+    }
+    if !is_overflow_error(error_message) {
+        return false
+    }
+    let settings = compaction_recovery_enabled(state)
+    if !settings.0 {
+        return false
+    }
+    let session = find_session(state, item.session_id) ?? return false
+    if session.auto_compaction == "off" {
+        return false
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if session_index(st, item.session_id) is .Some(idx) {
+            st.sessions[idx].retry_prompt = if settings.1 { item.prompt.clone() } else { "" }
+            st.sessions[idx].retry_blocks = item.blocks_json.clone()
+            st.sessions[idx].retry_turn = item.turn_id.clone()
+            st.sessions[idx].compaction_paused = ""
+        }
+    })
+    broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"${item.session_id}\",\"level\":\"warning\",\"message\":\"Context overflow; compacting and retrying your prompt once\"}")
+    if start_compaction(state, item.session_id, "auto_overflow", "") {
+        return true
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if session_index(st, item.session_id) is .Some(idx) {
+            st.sessions[idx].retry_prompt = ""
+            st.sessions[idx].retry_blocks = ""
+            st.sessions[idx].retry_turn = ""
+        }
+    })
+    false
+}
+
+// Compaction succeeded and an overflow retry is armed: re-run the
+// original prompt on the same assistant turn (no duplicate user turn).
+fn retry_after_compaction(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let armed = std.sync.Shared.with_mutex(state, { mut st =>
+        let out = ("", "", "")
+        if session_index(st, session_id) is .Some(idx) {
+            if !st.sessions[idx].retry_prompt.is_empty() && !st.sessions[idx].retry_turn.is_empty() {
+                out = (st.sessions[idx].retry_prompt.clone(), st.sessions[idx].retry_blocks.clone(), st.sessions[idx].retry_turn.clone())
+                st.sessions[idx].retry_prompt = ""
+                st.sessions[idx].retry_blocks = ""
+                st.sessions[idx].retry_turn = ""
+                st.sessions[idx].status = "running"
+                let t: u64 = 0
+                while t < st.sessions[idx].turns.len() {
+                    if st.sessions[idx].turns[t].id == out.2 {
+                        st.sessions[idx].turns[t].status = "streaming"
+                        st.sessions[idx].turns[t].error = ""
+                        st.sessions[idx].turns[t].finished_at = 0
+                    }
+                    t += 1
+                }
+            }
+        }
+        out
+    })
+    if armed.0.is_empty() {
+        return false
+    }
+    let session = find_session(state, session_id) ?? return false
+    let provider = if session_provider(session) == "claude" { "claude" } else { "" }
+    // A handoff seed from tier-3 must ride the retry prompt.
+    let seed = take_handoff_seed(state, session_id, session_provider(session))
+    let agent_prompt = armed.0.clone()
+    let blocks = armed.1.clone()
+    if !seed.is_empty() {
+        agent_prompt = "$seed\n\n## User request (retried after compaction)\n${armed.0}"
+        blocks = "[{\"type\":\"text\",\"text\":${json_str(agent_prompt)}}]"
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.acp.pending.push(PendingPrompt {
+            session_id,
+            turn_id: armed.2.clone(),
+            prompt: armed.0.clone(),
+            stage: "queued",
+            provider: provider.clone(),
+            blocks_json: blocks.clone(),
+            kind: "prompt",
+            overflow_retried: true,
+        })
+    })
+    save_sessions(state)
+    broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"$session_id\",\"level\":\"info\",\"message\":\"Retrying your prompt after compaction\"}")
+    if provider == "claude" {
+        claude_start_turn(state, session_id, armed.2.clone(), agent_prompt)
+    } else {
+        ensure_acp(state)
+        activate_pending(state)
+    }
+    true
+}
+
+// Pre-turn guard: context already over threshold (counting the incoming
+// prompt estimate) -> queue the prompt, compact first, drain after.
+fn pre_turn_guard(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, payload: PromptPayload) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if excluded_from_auto_compaction(payload.prompt) {
+        return false
+    }
+    let settings = compaction_settings(state)
+    if !settings.0 || settings.2 == "post_turn" {
+        return false
+    }
+    let session = find_session(state, session_id) ?? return false
+    if session.auto_compaction == "off" || !session.compaction_paused.is_empty() {
+        return false
+    }
+    if session.context_size == 0 {
+        return false
+    }
+    let threshold = if session.auto_compaction_threshold > 0 { session.auto_compaction_threshold } else { settings.1 }
+    let incoming = estimate_tokens(payload.prompt) + payload.images.len() * 1500 + payload.attachments.len() * 500
+    if !should_auto_compact(session.context_used + incoming, session.context_size, threshold) {
+        return false
+    }
+    if !enqueue_payload(state, session_id, payload) {
+        return false
+    }
+    let percent = session.context_used * 100 / session.context_size
+    broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"$session_id\",\"level\":\"info\",\"message\":${json_str("Context at $percent% of the window; compacting before your next turn")}}")
+    if start_compaction(state, session_id, "auto_pre_turn", "") {
+        return true
+    }
+    // Compaction could not start: let the queued prompt drain normally.
+    drain_queue(state, session_id)
+    true
+}
+
+// --- provider-switch handoff (agy <-> Claude recap carry-over) ---
+
+fn take_handoff_seed(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, provider: str) -> str needs { std.sys.Fs } {
+    let seed = std.sync.Shared.with_mutex(state, { mut st =>
+        let out = ""
+        if session_index(st, session_id) is .Some(idx) {
+            if !st.sessions[idx].handoff_seed.is_empty()
+                && (st.sessions[idx].handoff_provider.is_empty() || st.sessions[idx].handoff_provider == provider) {
+                out = st.sessions[idx].handoff_seed.clone()
+                st.sessions[idx].handoff_seed = ""
+                st.sessions[idx].handoff_provider = ""
+            }
+        }
+        out
+    })
+    if !seed.is_empty() {
+        save_sessions(state)
+    }
+    seed
+}
+
+// Arm a recap when the effective provider changes on a session with
+// history; the next turn on the new provider carries it as seed and
+// starts from a fresh backend session (no stale resume / ACP mapping).
+fn arm_provider_handoff(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, from_provider: str, to_provider: str) needs { std.sys.Fs } {
+    if from_provider == to_provider || from_provider.is_empty() {
+        return
+    }
+    let session = find_session(state, session_id) ?? return
+    let has_history = false
+    for turn in session.turns {
+        if !turn.content.trim().is_empty() {
+            has_history = true
+        }
+    }
+    if !has_history {
+        return
+    }
+    let summary = build_handoff_summary(session, "provider_switch")
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.acp.session_map = session_map_remove(st.acp.session_map, session_id)
+        if session_index(st, session_id) is .Some(idx) {
+            st.sessions[idx].handoff_seed = summary.clone()
+            st.sessions[idx].handoff_provider = to_provider.clone()
+            st.sessions[idx].claude_session_id = ""
+        }
+    })
+    save_sessions(state)
+    broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"$session_id\",\"level\":\"info\",\"message\":${json_str("Switched provider ($from_provider -> $to_provider); conversation recap will carry over to the next turn")}}")
+}
+
+// --- extensions: install / enable / disable (settings persistence) ---
+// CONTRACT.md only requires GET skills/mcp; these write routes are the
+// backend depth behind them. Enable/disable overrides persist to
+// <data-dir>/extensions.json and are applied by ws_skills/ws_mcp.
+// Installs land in the workspace (.gemini/skills/<slug>/SKILL.md,
+// .mcp.json) with slug validation and no silent overwrite.
+
+fn ext_load(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let already = std.sync.Shared.with_mutex(state, { st => st.ext_loaded })
+    if already {
+        return
+    }
+    let value = std.json.Value.parse(load_blob(state, "extensions.json")) ?? std.json.Value.Null
+    let skills: Vec<str> = []
+    let mcp: Vec<str> = []
+    if jobj(value, "disabledSkills") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(entry) {
+                if entry.as_str() is .Some(name) {
+                    skills.push(name)
+                }
+            }
+            i += 1
+        }
+    }
+    if jobj(value, "disabledMcp") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(entry) {
+                if entry.as_str() is .Some(name) {
+                    mcp.push(name)
+                }
+            }
+            i += 1
+        }
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if !st.ext_loaded {
+            st.ext_disabled_skills = skills.clone()
+            st.ext_disabled_mcp = mcp.clone()
+            st.ext_loaded = true
+        }
+    })
+}
+
+fn ext_save(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.ext_disabled_skills.clone(), st.ext_disabled_mcp.clone()) })
+    save_blob(state, "extensions.json", "{\"disabledSkills\":${std.json.encode(snapshot.0)},\"disabledMcp\":${std.json.encode(snapshot.1)}}")
+}
+
+fn ext_skill_enabled(state: std.sync.Shared<std.sync.Mutex<State>>, name: str) -> bool needs { std.sys.Fs } {
+    ext_load(state)
+    std.sync.Shared.with_mutex(state, { st => !st.ext_disabled_skills.contains(name) })
+}
+
+fn ext_mcp_enabled(state: std.sync.Shared<std.sync.Mutex<State>>, name: str) -> bool needs { std.sys.Fs } {
+    ext_load(state)
+    std.sync.Shared.with_mutex(state, { st => !st.ext_disabled_mcp.contains(name) })
+}
+
+fn ext_set_disabled(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str, name: str, enabled: bool) needs { std.sys.Fs } {
+    ext_load(state)
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if kind == "skill" {
+            let kept: Vec<str> = []
+            for item in st.ext_disabled_skills {
+                if item != name {
+                    kept.push(item.clone())
+                }
+            }
+            if !enabled {
+                kept.push(name.clone())
+            }
+            st.ext_disabled_skills = kept
+        } else {
+            let kept: Vec<str> = []
+            for item in st.ext_disabled_mcp {
+                if item != name {
+                    kept.push(item.clone())
+                }
+            }
+            if !enabled {
+                kept.push(name.clone())
+            }
+            st.ext_disabled_mcp = kept
+        }
+    })
+    ext_save(state)
+}
+
+fn handle_ext_toggle(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, kind: str) -> http.Outcome needs { std.sys.Fs } {
+    let name = req.param(0) ?? ""
+    if name.is_empty() {
+        return reply_error(400, "name is required")
+    }
+    let enabled = body_field_bool(req, "enabled") ?? return reply_error(400, "enabled (bool) is required")
+    ext_set_disabled(state, kind, name, enabled)
+    reply(200, "{\"ok\":true,\"name\":${json_str(name)},\"enabled\":$enabled}")
+}
+
+fn handle_ext_skill_install(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let name = body_field(req, "name").trim()
+    let slug = slugify(name)
+    if slug.is_empty() || slug != std.text.ascii_lower_str(name) && body_field(req, "slug").is_empty() && name.contains("/") {
+        return reply_error(400, "invalid skill name")
+    }
+    if slug.is_empty() {
+        return reply_error(400, "name is required")
+    }
+    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let dir = "$root/.gemini/skills/$slug"
+    let file = "$dir/SKILL.md"
+    let overwrite = body_field_bool(req, "overwrite") ?? false
+    if (std.sys.Fs.exists(file) ?? false) && !overwrite {
+        return reply_error(409, "skill already installed: $slug (pass overwrite:true to replace)")
+    }
+    let content = body_field(req, "content")
+    if content.is_empty() {
+        let description = body_field(req, "description").trim()
+        content = "---\nname: $slug\ndescription: ${if description.is_empty() { "Installed via Graviton" } else { description }}\n---\n\n# $name\n"
+    }
+    if content.len() > 262144 {
+        return reply_error(413, "skill content too large")
+    }
+    std.sys.Fs.make_dir_all(dir) ?? return reply_error(500, "could not create skill directory")
+    write_atomic_text(file, content)
+    ext_set_disabled(state, "skill", slug, true)
+    reply(201, "{\"ok\":true,\"id\":${json_str(slug)},\"name\":${json_str(slug)},\"filePath\":${json_str(file)},\"enabled\":true}")
+}
+
+fn handle_ext_mcp_install(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let name = body_field(req, "name").trim()
+    if name.is_empty() || name.contains("/") || name.contains("..") || name.len() > 64 {
+        return reply_error(400, "invalid MCP server name")
+    }
+    let command = body_field(req, "command").trim()
+    let url = body_field(req, "url").trim()
+    if command.is_empty() && url.is_empty() {
+        return reply_error(400, "command or url is required")
+    }
+    if !url.is_empty() && !valid_base_url(url) {
+        return reply_error(400, "invalid MCP url")
+    }
+    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let file = "$root/.mcp.json"
+    let existing = std.json.Value.parse(std.sys.Fs.read_text(file) ?? "") ?? std.json.Value.Null
+    let servers_json = "{}"
+    if jobj(existing, "mcpServers") is .Some(servers) {
+        servers_json = servers.encode()
+    }
+    let table = std.json.Value.parse(servers_json) ?? std.json.Value.Null
+    let overwrite = body_field_bool(req, "overwrite") ?? false
+    if table.get_view(name).is_some() && !overwrite {
+        return reply_error(409, "MCP server already installed: $name (pass overwrite:true to replace)")
+    }
+    // Rebuild the table preserving other entries verbatim (env included
+    // on disk, never echoed in responses).
+    let entry = "{"
+    if !url.is_empty() {
+        entry.push("\"type\":\"http\",\"url\":${json_str(url)}")
+    } else {
+        entry.push("\"command\":${json_str(command)}")
+        let args = body_value(req)
+        if jobj(args, "args") is .Some(list) {
+            entry.push(",\"args\":${list.encode()}")
+        }
+        if jobj(args, "env") is .Some(env) {
+            entry.push(",\"env\":${env.encode()}")
+        }
+    }
+    entry.push("}")
+    let out = "{\"mcpServers\":{"
+    let first = true
+    if table is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] != name && i < values.len() {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                out.push("${json_str(keys[i])}:${values[i].encode()}")
+            }
+            i += 1
+        }
+    }
+    if !first {
+        out.push(",")
+    }
+    out.push("${json_str(name)}:$entry}}")
+    write_atomic_text(file, out)
+    ext_set_disabled(state, "mcp", name, true)
+    let transport = if url.is_empty() { "stdio" } else { "http" }
+    let target = if url.is_empty() { command.clone() } else { url.clone() }
+    reply(201, "{\"ok\":true,\"name\":${json_str(name)},\"transport\":\"$transport\",\"commandOrUrl\":${json_str(redact_value("command", target))},\"enabled\":true,\"filePath\":${json_str(file)}}")
+}
+
+fn handle_ext_mcp_delete(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let name = req.param(0) ?? ""
+    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let file = "$root/.mcp.json"
+    let existing = std.json.Value.parse(std.sys.Fs.read_text(file) ?? "") ?? return reply_error(404, "MCP server not found: $name")
+    let table = jobj(existing, "mcpServers") ?? return reply_error(404, "MCP server not found: $name")
+    if table.get_view(name).is_none() {
+        return reply_error(404, "MCP server not found: $name")
+    }
+    let out = "{\"mcpServers\":{"
+    let first = true
+    if table is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys[i] != name && i < values.len() {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                out.push("${json_str(keys[i])}:${values[i].encode()}")
+            }
+            i += 1
+        }
+    }
+    out.push("}}")
+    write_atomic_text(file, out)
+    ext_set_disabled(state, "mcp", name, true)
+    reply(200, "{\"ok\":true,\"name\":${json_str(name)}}")
+}
+
+// CliToolsTab backend probe: which agent/tool CLIs exist on this host.
+// Existence via PATH only (agy is never executed for probing).
+fn handle_cli_tools(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Outcome needs { std.sys.Fs, std.sys.Env } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    let tools: Vec<(str, str)> = [("agy", cfg.agy_bin.clone()), ("claude", cfg.claude_bin.clone()), ("git", "git"), ("ripgrep", "rg"), ("node", "node")]
+    let out = "{\"tools\":["
+    let first = true
+    for tool in tools {
+        let found_path = ""
+        if tool.1.contains("/") {
+            if std.sys.Fs.exists(tool.1) ?? false {
+                found_path = tool.1.clone()
+            }
+        } else {
+            for dir in path_var.split(":") {
+                if found_path.is_empty() && !dir.is_empty() && (std.sys.Fs.exists("$dir/${tool.1}") ?? false) {
+                    found_path = "$dir/${tool.1}"
+                }
+            }
+        }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"name\":${json_str(tool.0)},\"command\":${json_str(tool.1)},\"installed\":${!found_path.is_empty()},\"path\":${json_str(found_path)}}")
+    }
+    out.push("]}")
+    reply(200, out)
+}
+
+// --- stdio MCP shim (pre-1.6 agy) ---
+// `graviton-blood mcp-shim <server> [--url URL] [--session N]` speaks MCP
+// JSON-RPC over stdio (NDJSON) and forwards each request to the builtin
+// HTTP /mcp endpoint with the bearer token from GRAVITON_MCP_TOKEN.
+// Notifications (202 / empty upstream) produce no stdout line.
+
+pub fn mcp_shim_url(server: str, session: str, explicit: str, port: str) -> str {
+    if !explicit.is_empty() {
+        return explicit.clone()
+    }
+    let scope = if session.is_empty() { "s-0" } else if session.starts_with("s-") { session.clone() } else { "s-$session" }
+    "http://127.0.0.1:$port/mcp/$server/$scope"
+}
+
+fn self_exe_path() -> str needs { std.sys.Fs, std.sys.Env } {
+    let resolved = std.sys.Fs.resolve("/proc/self/exe") ?? ""
+    if !resolved.is_empty() && resolved.contains("/") {
+        return resolved
+    }
+    let arg0 = std.sys.Env.arg(0) ?? ""
+    if arg0.contains("/") {
+        return std.sys.Fs.resolve(arg0) ?? arg0.clone()
+    }
+    "graviton-blood"
+}
+
+pub fn run_mcp_shim(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
+    let server = if args.len() > 0 { args[0].clone() } else { "" }
+    if mcp_tool_names(server).len() == 0 {
+        std.sys.Stdio.eprintln("usage: graviton-blood mcp-shim <graviton-search|graviton-ssh|graviton-secrets|graviton-subagents> [--url URL] [--session N]")
+        return 2
+    }
+    let url = std.sys.Env.var("GRAVITON_MCP_URL") ?? ""
+    let session = std.sys.Env.var("GRAVITON_MCP_SESSION") ?? ""
+    let port = std.sys.Env.var("GRAVITON_PORT") ?? "3456"
+    let token = std.sys.Env.var("GRAVITON_MCP_TOKEN") ?? ""
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--url" && i + 1 < args.len() {
+            url = args[i + 1].clone()
+            i += 1
+        } else if args[i] == "--session" && i + 1 < args.len() {
+            session = args[i + 1].clone()
+            i += 1
+        } else if args[i] == "--port" && i + 1 < args.len() {
+            port = args[i + 1].clone()
+            i += 1
+        }
+        i += 1
+    }
+    let target = mcp_shim_url(server, session, url, port)
+    let buffer = ""
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let read = std.sys.Stdio.read_in(mut chunk) ?? 0
+        if read == 0 {
+            break
+        }
+        buffer.push(chunk.to_str() ?? "")
+        loop {
+            let newline = buffer.find("\n") ?? break
+            let line = buffer[0..newline].trim()
+            buffer = buffer[newline + 1..buffer.len()].clone()
+            if line.is_empty() {
+                continue
+            }
+            shim_forward(target, token, line)
+        }
+    }
+    let tail = buffer.trim()
+    if !tail.is_empty() {
+        shim_forward(target, token, tail)
+    }
+    0
+}
+
+fn shim_forward(target: str, token: str, line: str) needs { std.sys.Host, http.Client } {
+    let request = http.ClientRequest.post(target).with_json_body(line)
+    request = request.with_timeout(http.ClientTimeout { total_ms: 620000 })
+    request = request.with_max_response_bytes(4194304)
+    if !token.is_empty() {
+        let authed = try request.with_bearer(token.clone())
+        if authed is .Ok(with_auth) {
+            request = with_auth
+        } else {
+            std.sys.Stdio.eprintln("graviton mcp-shim: invalid GRAVITON_MCP_TOKEN")
+            return
+        }
+    }
+    let result = try http.Client.execute(request)
+    if result is .Ok(resp) {
+        let body = std.text.from_utf8(resp.body) ?? ""
+        if resp.status == 202 || body.trim().is_empty() {
+            return
+        }
+        std.sys.Stdio.write_out("${body.trim()}\n") ?? ()
+        return
+    }
+    let doc = std.json.Value.parse(line) ?? std.json.Value.Null
+    let rpc_id = mcp_rpc_id_json(doc)
+    if rpc_id != "null" {
+        std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"error\":{\"code\":-32000,\"message\":\"graviton mcp-shim: upstream HTTP MCP endpoint unreachable\"}}\n") ?? ()
+    }
+}
+
+test "overflow classification excludes rate limits" {
+    assert is_overflow_error("prompt is too long: 215432 tokens > 200000 maximum")
+    assert is_overflow_error("maximum context length is 131072 tokens")
+    assert is_overflow_error("Context overflow")
+    assert !is_overflow_error("rate limit exceeded, retry later")
+    assert !is_overflow_error("quota exhausted for this model")
+    assert !is_overflow_error("network timeout")
+    assert is_compact_unsupported("unknown command: /compact")
+    assert excluded_from_auto_compaction("/compact focus")
+    assert !excluded_from_auto_compaction("please compact this")
+}
+
+test "handoff summary and bridge prompt are bounded" {
+    let session = Session {
+        id: 9,
+        title: "Fix parser",
+        turns: [
+            Turn { id: "t1", role: "user", content: "Fix the parser bug in src/parse.ts" },
+            Turn { id: "t2", role: "assistant", content: "Found it", tool_calls: [ToolCall { id: "x", file_path: "src/parse.ts" }] },
+            Turn { id: "t3", role: "user", content: "now add tests" },
+        ],
+    }
+    let summary = build_handoff_summary(session, "provider_switch")
+    assert summary.contains("graviton-handoff")
+    assert summary.contains("Fix the parser bug")
+    assert summary.contains("src/parse.ts")
+    assert summary.contains("now add tests")
+    let bridge = bridge_trimmed_prompt(session, "keep file paths")
+    assert bridge.contains("[bridge-trimmed]")
+    assert bridge.contains("keep file paths")
+    assert session_provider(session) == "agy"
+    let claude_session = Session { id: 10, title: "c", model: "claude:sonnet" }
+    assert session_provider(claude_session) == "claude"
+}
+
+test "board line parse and path containment" {
+    let parsed = parse_board_line("{\"author\":\"alpha\",\"message\":\"hello board\",\"kind\":\"post\",\"createdAt\":1700000000000}") ?? fail std.NotFound {}
+    assert parsed.0 == "alpha" && parsed.1 == "hello board" && parsed.3 == 1700000000000
+    let alt = parse_board_line("{\"from\":\"beta\",\"text\":\"hi\",\"type\":\"status\"}") ?? fail std.NotFound {}
+    assert alt.0 == "beta" && alt.2 == "status"
+    assert parse_board_line("not json").is_none()
+    assert parse_board_line("{\"author\":\"x\"}").is_none()
+    assert path_under("/data/worktrees/a", "/data/worktrees")
+    assert !path_under("/data/worktrees-evil/a", "/data/worktrees")
+    assert !path_under("/data/worktrees/../etc", "/data/worktrees")
+    assert mcp_shim_url("graviton-search", "7", "", "3469") == "http://127.0.0.1:3469/mcp/graviton-search/s-7"
+    assert mcp_shim_url("graviton-search", "7", "http://x/mcp", "1") == "http://x/mcp"
+}

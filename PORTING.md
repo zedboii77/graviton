@@ -1,6 +1,6 @@
 # Porting Graviton to Blood
 
-Status as of wave-2 ACP depth (`feat/acp-depth`, 2026-12-31), on top of
+Status as of wave-3 depth (`feat/depth3`, 2026-12-31), on top of
 the integration merge: the three workstreams —
 frontend contract/build (`feat/ui-depth`), workspace depth
 (`feat/workspace-depth`), persistent ACP/streaming (`feat/acp-stream`) —
@@ -63,7 +63,10 @@ terminal shells, providers/profiles/sign-in, quota, skills/MCP),
 `integration.blood` (static serving, boot routes, workspaces, notes,
 settings, stats, WS terminal binding), `acp_depth.blood` (model/mode
     discovery, compact projection, image/attachment blocks, queue/steer,
-    compaction), `config.blood`, `util.blood`,
+    compaction), `depth3.blood` (worktree isolation, board.jsonl
+    ingestion, compaction fallback tiers/overflow recovery/pre-turn
+    guard, provider-switch handoff, extensions install/toggle,
+    cli-tools probe, stdio MCP shim), `config.blood`, `util.blood`,
 `ui.blood` (fallback page), `main.blood`.
 
 ## Contract coverage (CONTRACT.md, ~119 route bindings + `/ws`)
@@ -196,6 +199,23 @@ the server and refresh).
   (circuit-breaker pause + `compaction/reset` clears it). **Usage**:
   `session:usage` (live + context) and `contextUsage` from ACP usage
   updates, cumulative input/output/thinking/cache tokens persisted.
+  **Compaction tiers (wave-3)**: native `/compact` → bridge-trimmed
+  history (fresh ACP session seeded with a bounded trimmed-history
+  prompt; chosen directly when the agent's advertised commands omit
+  compact, or on native failure) → deterministic session-handoff
+  summary (local recap seed, ACP mapping + Claude resume dropped, seed
+  prepended to the next prompt). Manual `POST /compact` accepts
+  `strategy: native_acp|bridge_trimmed_compact|session_handoff`.
+  **Overflow recovery**: a prompt turn failing with a context-overflow
+  error (rate-limit/quota excluded) compacts through the tier chain and
+  retries the original prompt exactly once on the same assistant turn
+  (`recoverOnOverflow`/`autoRetryOnOverflow` settings honored).
+  **Pre-turn guard**: with timing `pre_turn|both`, a prompt arriving
+  while context (+ incoming estimate) is over threshold is queued,
+  compaction runs first, then the prompt drains. **Provider handoff**:
+  switching agy↔Claude (PATCH or model/provider change detected at turn
+  start) arms a bounded recap seed for the new backend and clears the
+  stale ACP mapping / Claude resume id.
   Brief aliases kept (`/api/session?id=`, rename/delete/fork POSTs,
   markdown export).
 - **File manager**: `list/tree/read/open/save/create/rename/delete/
@@ -272,7 +292,18 @@ the server and refresh).
 - **Quota**: `agy usage --json` with profile env, fallback
   `agy -p /usage --output-format json`, normalized
   AccountQuotaSnapshot; agy missing → `available:false` with reason.
-- **Skills/MCP**: scanned/parsed read-only, capped, secrets redacted.
+- **Skills/MCP**: scanned/parsed, capped, secrets redacted; wave-3
+  write depth beyond the contract GETs: `POST
+  /api/extensions/skills/install` (workspace `.gemini/skills/<slug>/
+  SKILL.md`, slug-validated, 409 without `overwrite`), `PUT
+  /api/extensions/skills/{id}` / `PUT /api/extensions/mcp/{id}`
+  enable/disable overrides persisted to `<data-dir>/extensions.json`
+  and reflected as `enabled` in the GET lists, `POST
+  /api/extensions/mcp/install` + `DELETE /api/extensions/mcp/{id}`
+  (workspace `.mcp.json`; env stored on disk, never echoed),
+  cli-settings `mcpServers` surfaced in the MCP list (CliToolsTab
+  backend), and `GET /api/extensions/cli-tools` (PATH-existence probe
+  for agy/claude/git/rg/node; agy never executed for probing).
 - **CLI/config**: Graviton flags + `GRAVITON_*` env including
   `--web-dir`, help/version, password file, non-loopback bind refusal
   without password. Unit-tested.
@@ -283,9 +314,24 @@ the server and refresh).
   transcript, `subagent:update|board` + `swarm:updated` WS events;
   persisted to `<data-dir>/swarm.json` (running restores as `stopped`).
   `GET|PUT /api/runtime/subagents` persisted, maxConcurrent clamped
-  1-8 and enforced, presets/defaultModel honored. No native
-  board.jsonl ingestion, no worktree isolation
-  (non-inherit modes run in parent cwd; action note says so).
+  1-8 and enforced, presets/defaultModel honored. **Worktree
+  isolation (wave-3)**: `workspace:"worktree"|"branch"` creates a real
+  `git worktree add -b graviton/swarm/<parent>-<worker>-<slug>` under
+  `<data-dir>/worktrees/` (argv only, containment-checked, parent
+  subdirectory offset preserved; non-git workspace → 409, unknown mode
+  → 400); worker session cwd is the worktree, respawn reuses it,
+  kill/kill-all/MCP-kill honor `removeWorktree`/`deleteBranch`
+  (removal refused outside the worktree root), and detail/inspect
+  carry a diff summary (`changedFiles` + `git diff --stat HEAD`,
+  `hasWorktree`/`canInspectDiff`/`worktreePath`/`branch` in worker
+  JSON). **board.jsonl ingestion**: the reactor tick polls
+  `<data-dir>/swarm-board/<session>/board.jsonl`,
+  `$GRAVITON_SWARM_BOARD_DIR/<session>/board.jsonl`, and the original
+  native-swarm path `<profile>/brain/<acp-session>/.system_generated/
+  swarm/board.jsonl`, ingesting only complete new lines (offset-tracked,
+  deterministic-id dedupe across restarts, field aliases
+  author/from/name/worker + message/text/content/body) into board
+  entries with `swarm:updated`/`subagent:board` WS events.
 - **Updates**: settings persisted; check fetches `GRAVITON_UPDATE_URL`
   (GitHub-releases-style `{tag_name}` or `{version}` JSON), unset =
   explicit no-remote state (Blood repo has no remote); apply = 501 by
@@ -306,26 +352,40 @@ the server and refresh).
   `graviton-ssh` (list/exec/upload/download/test, redacted),
   `graviton-secrets` (run/request/forget; blocking card waits ride
   Pull flights) and `graviton-subagents`
-  (spawn+tasks/wait/inspect/message/board/kill) — only when agy
-  advertises `mcpCapabilities.http` (1.6+), like the original; older
-  agy got Node stdio shims there, not ported (`mcpServers: []`).
+  (spawn+tasks/wait/inspect/message/board/kill) — HTTP specs when agy
+  advertises `mcpCapabilities.http` (1.6+), stdio shim specs otherwise
+  (below).
   Workers get search+ssh only (recursion guard, also enforced
   server-side). Claude turns get a 0600 `--mcp-config` with
-  ssh/secrets/subagents (no search, like the original). Deviations:
+  ssh/secrets/subagents (no search, like the original). **Stdio shims
+  (wave-3)**: when agy does not advertise HTTP MCP but allows stdio
+  (ACP baseline; explicit `mcpCapabilities.stdio:false` disables),
+  `session/new` carries stdio specs spawning this same binary as
+  `graviton-blood mcp-shim <server>` with `GRAVITON_MCP_URL` /
+  `GRAVITON_MCP_TOKEN` / `GRAVITON_MCP_SESSION` env; the shim speaks
+  MCP NDJSON JSON-RPC on stdio and forwards each request to the HTTP
+  `/mcp` endpoint (notifications produce no stdout line, upstream
+  failure → JSON-RPC error preserving id, 620 s timeout for blocking
+  secret cards). Deviations:
   session-scoped URLs on the main port vs the original's separate
   loopback ephemeral listener + cwd-scoped search/ssh, search paths
   contained to session cwd, secret-run 30 s cap, wait chunked 110 s.
-- **Tests**: 38 Blood unit tests (incl. ACP depth, ssh-config parse,
+- **Tests**: 41 Blood unit tests (incl. ACP depth, ssh-config parse,
   host/env validation, redaction, secret/SSH public-shape non-leak,
-  gzip stored-block structure, MCP catalog/rpc shapes);
+  gzip stored-block structure, MCP catalog/rpc shapes, overflow
+  classification, handoff summary, board-line parse, path containment);
   `tests/smoke.py` 76 end-to-end checks (ACP/streaming + wave-2
   depth, port 3461), `tests/smoke-css.py` 58 checks (Claude/SSH/
   secrets vs mock Claude, port 3466, password),
   `tests/smoke_swarm.py` 36 checks (swarm/updates/telemetry/gzip,
-  port 3467) and `tests/smoke_mcp.py` 44 checks (mcpServers specs,
+  port 3467), `tests/smoke_mcp.py` 44 checks (mcpServers specs,
   bearer auth, all four MCP servers' tools incl. blocking secret
   cards + subagent wait, worker guard, Claude --mcp-config, port
-  3468) passing;
+  3468) and `tests/smoke_depth3.py` 35 checks (worktree
+  spawn/diff/kill-cleanup, board.jsonl ingest+append, extensions
+  install/toggle/delete, cli-tools, bridge+handoff tiers, provider
+  switch both ways, pre-turn guard, shim initialize/tools-list/call,
+  overflow→bridge→retry, stdio specs; ports 3469/3470) passing;
   integration verification on port 3464 (60 checks: static/ETag/HEAD/
   SPA/traversal, cookie auth + lockout message + cross-origin 403,
   boot routes, WS prompt events, files/notes/git/skills/profiles with
@@ -335,15 +395,16 @@ the server and refresh).
 
 ## Stubbed / partial (beyond the route table)
 
-- **Compaction depth**: native `/compact` tier only — no bridge-trimmed
-  or session-handoff fallback tiers, no overflow-recovery auto-retry,
-  no pre-turn guard; auto-compaction is post-turn threshold only.
-  Steer during a permission wait queues instead of flushing on resolve.
-  Model descriptors use family-estimated context windows (no observed
-  window learning, no effort-variant grouping of suffixed model ids).
-- **Builtin-MCP**: stdio shims for pre-1.6 agy not ported; swarm
-  worktree isolation + native board.jsonl ingestion not ported;
-  subagent inspect has no changed-files diff.
+- **Compaction depth**: tiers/overflow/pre-turn landed in wave-3;
+  remaining: steer during a permission wait queues instead of flushing
+  on resolve, model descriptors use family-estimated context windows
+  (no observed-window learning from overflow errors, no effort-variant
+  grouping), bridge-trimmed history is a bounded recap prompt rather
+  than the original OpenAI-bridge message trimming.
+- **Builtin-MCP / swarm**: stdio shims, worktree isolation and
+  board.jsonl ingestion landed in wave-3; board polling is 500 ms
+  tick-based (no fs watcher), worktree diff is stat+file list (no
+  per-file patch in inspect).
 - **Claude** install (501, ~330 MB download), SDK model/quota
   discovery, interactive tool permissions; **self-update apply**
   (501 by design); **telemetry** opt-in only, endpoint unconfigured
@@ -359,22 +420,19 @@ the server and refresh).
 1. Real-`agy` verification (sign-in, quota, permissions, model/config
    discovery, steer, native compaction) and real-Claude verification
    once the CLIs are available in an environment.
-2. Swarm worktree isolation; stdio MCP shims for pre-1.6 agy (only
-   if an old agy must be supported).
-3. Compaction fallback tiers + overflow recovery; pre-turn guard.
-4. Interactive PTY terminal (needs FFI approval), real gzip encoder
+2. Interactive PTY terminal (needs FFI approval), real gzip encoder
    or precompressed dist, Claude install download, self-update apply
    (deliberately manual).
-5. Hardening: TLS termination guidance (Blood TLS unaudited — prefer
+3. Hardening: TLS termination guidance (Blood TLS unaudited — prefer
    a reverse proxy), persisted auth sessions, fuzz/property tests for
-   framing and path safety.
+   framing and path safety, observed context-window learning.
 
 ## Coverage estimate
 
-Blood backend: 15,615 lines (`server` 4,285 + `css` 3,220 +
-`workspace_depth` 2,544 + `swarm` 1,329 + `acp_depth` 1,133 +
-`integration` 1,027 + `util` 994 + `mcp` 806 + `config` 215 +
-`main` 62; plus 1,000-line embedded fallback UI and the vendored
+Blood backend: 17,020 lines (`server` 4,362 + `css` 3,220 +
+`workspace_depth` 2,556 + `swarm` 1,393 + `acp_depth` 1,224 +
+`depth3` 1,129 + `integration` 1,027 + `util` 994 + `mcp` 813 +
+`config` 215 + `main` 72; plus 1,000-line embedded fallback UI and the vendored
 `web-dist/` frontend, 30 files / 1.4 MB) against the original's
 ~116,500 lines of TypeScript, of which the kept frontend is no
 longer ported at all. By contract surface: 117/119 routes
@@ -401,6 +459,8 @@ python3 tests/smoke-css.py
 python3 tests/smoke_swarm.py
 # Builtin-MCP smoke (port 3468):
 python3 tests/smoke_mcp.py
+# Wave-3 depth smoke (ports 3469/3470):
+python3 tests/smoke_depth3.py
 # Rebuild the vendored frontend from the read-only original:
 scripts/build-web.sh ~/workspace/graviton ~/workspace/.tmp-ui-build ./web-dist
 ```

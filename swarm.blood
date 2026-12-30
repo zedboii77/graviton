@@ -9,11 +9,10 @@ namespace graviton_blood
 // toggles, telemetry opt-in + install id) persist to
 // <data-dir>/runtime-settings.json.
 //
-// Honest subsets vs the original (subagent-bridge.ts 4.3k lines,
-// native-swarm-service.ts): MCP coordinator tools live in mcp.blood;
-// no git worktree
-// isolation (workspace modes other than inherit run in the parent cwd and
-// say so in the action note), no native /swarm board.jsonl ingestion.
+// MCP coordinator tools live in mcp.blood. Wave-3 (depth3.blood):
+// worktree isolation for workspace=worktree|branch (git worktree under
+// <data-dir>/worktrees, branch graviton/swarm/<...>), cleanup on kill,
+// diff summary in detail/inspect, native board.jsonl ingestion.
 // Workers are source "swarm" and also listed as subagents.
 
 @derive(std.Json, Eq, Show)
@@ -27,6 +26,9 @@ pub struct SwarmWorkerRec {
     preset: str = ""
     model: str = ""
     workspace_mode: str = "inherit"
+    worktree_path: str = ""
+    branch: str = ""
+    base_cwd: str = ""
     // running | done | error | killed | stopped
     status: str = "running"
     created_at: u64 = 0
@@ -216,7 +218,11 @@ fn swarm_worker_json(state: std.sync.Shared<std.sync.Mutex<State>>, worker: Swar
     if worker.finished_at > 0 && !alive {
         out.push(",\"finishedAt\":${worker.finished_at}")
     }
-    out.push(",\"toolCallCount\":$tool_calls,\"turnCount\":${worker.turn_count},\"usage\":${usage_json(0, 0, tokens)},\"canMessage\":true,\"canKill\":$alive,\"canRespawn\":true,\"canInspectTranscript\":true,\"canInspectDiff\":false,\"hasWorktree\":false}")
+    let has_worktree = !worker.worktree_path.is_empty()
+    if has_worktree {
+        out.push(",\"worktreePath\":${json_str(worker.worktree_path)},\"branch\":${json_str(worker.branch)}")
+    }
+    out.push(",\"toolCallCount\":$tool_calls,\"turnCount\":${worker.turn_count},\"usage\":${usage_json(0, 0, tokens)},\"canMessage\":true,\"canKill\":$alive,\"canRespawn\":true,\"canInspectTranscript\":true,\"canInspectDiff\":$has_worktree,\"hasWorktree\":$has_worktree}")
     out
 }
 
@@ -236,6 +242,9 @@ fn subagent_activity_json(state: std.sync.Shared<std.sync.Mutex<State>>, worker:
     }
     if worker.finished_at > 0 {
         out.push(",\"finishedAt\":${worker.finished_at}")
+    }
+    if !worker.worktree_path.is_empty() {
+        out.push(",\"worktreePath\":${json_str(worker.worktree_path)},\"branch\":${json_str(worker.branch)},\"hasWorktree\":true")
     }
     out.push("}")
     out
@@ -570,31 +579,46 @@ fn handle_subagents_list(state: std.sync.Shared<std.sync.Mutex<State>>, req: htt
     reply(200, "{\"title\":${json_str(session.title)},\"entries\":${board_entries_json(state, parent)},\"workers\":$out}")
 }
 
-fn handle_subagent_detail(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+fn handle_subagent_detail(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     load_swarm(state)
     let parent = parse_u64_or(req.param(0) ?? "", 0)
     let worker = find_worker(state, parent, req.param(1) ?? "") ?? return reply_error(404, "Subagent worker not found")
-    reply(200, "{\"worker\":${subagent_activity_json(state, worker)},\"turns\":${worker_turns_json(state, worker)}}")
+    reply(200, "{\"worker\":${subagent_activity_json(state, worker)},\"turns\":${worker_turns_json(state, worker)},\"diff\":${worker_diff_json(state, worker)}}")
 }
 
 fn kill_worker(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec) -> SwarmWorkerRec needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    kill_worker_cleanup(state, worker, false, false).0
+}
+
+// Kill + optional worktree/branch cleanup. Returns (worker, note).
+fn kill_worker_cleanup(state: std.sync.Shared<std.sync.Mutex<State>>, worker: SwarmWorkerRec, remove_worktree: bool, delete_branch: bool) -> (SwarmWorkerRec, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     cancel_turn(state, worker.child_session)
     let updated = worker.clone()
     updated.status = "killed"
     updated.finished_at = now_ms()
+    let note = ""
+    if remove_worktree || delete_branch {
+        note = remove_worker_worktree(state, worker, delete_branch)
+        if !note.starts_with("refusing") {
+            updated.worktree_path = ""
+            if delete_branch {
+                updated.branch = ""
+            }
+        }
+    }
     update_worker(state, updated)
     save_swarm(state)
     broadcast_worker(state, updated)
     broadcast_swarm(state, updated.parent_session)
-    updated
+    (updated, note)
 }
 
 fn handle_subagent_kill(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     load_swarm(state)
     let parent = parse_u64_or(req.param(0) ?? "", 0)
     let worker = find_worker(state, parent, req.param(1) ?? "") ?? return reply_error(404, "Subagent worker not found")
-    let killed = kill_worker(state, worker)
-    reply(200, "{\"ok\":true,\"worker\":${subagent_activity_json(state, killed)}}")
+    let result = kill_worker_cleanup(state, worker, body_field_bool(req, "removeWorktree") ?? false, body_field_bool(req, "deleteBranch") ?? false)
+    reply(200, "{\"ok\":true,\"worker\":${subagent_activity_json(state, result.0)},\"note\":${json_str(result.1)}}")
 }
 
 fn handle_swarm_snapshot(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
@@ -605,11 +629,11 @@ fn handle_swarm_snapshot(state: std.sync.Shared<std.sync.Mutex<State>>, req: htt
     reply(200, swarm_snapshot(state, parent))
 }
 
-fn handle_swarm_detail(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+fn handle_swarm_detail(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     load_swarm(state)
     let parent = parse_u64_or(req.param(0) ?? "", 0)
     let worker = find_worker(state, parent, req.param(1) ?? "") ?? return reply_error(404, "Swarm worker not found")
-    reply(200, "{\"worker\":${swarm_worker_json(state, worker)},\"turns\":${worker_turns_json(state, worker)},\"recentSteps\":[]}")
+    reply(200, "{\"worker\":${swarm_worker_json(state, worker)},\"turns\":${worker_turns_json(state, worker)},\"recentSteps\":[],\"diff\":${worker_diff_json(state, worker)}}")
 }
 
 fn post_board(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, author: str, text: str, kind: str) needs { std.sys.Fs, std.sys.Clock } {
@@ -731,12 +755,28 @@ fn spawn_worker(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, give
     if name.is_empty() {
         name = worker_id.clone()
     }
+    let child_cwd = parent_session.cwd.clone()
+    let worktree_path = ""
+    let branch = ""
+    let base_cwd = ""
+    if workspace_mode == "worktree" || workspace_mode == "branch" {
+        let made = create_worker_worktree(state, parent_session, worker_id, name)
+        if !made.3.is_empty() {
+            return (409, made.3)
+        }
+        child_cwd = made.0.clone()
+        worktree_path = made.1.clone()
+        branch = made.2.clone()
+        base_cwd = parent_session.cwd.clone()
+    } else if workspace_mode != "inherit" && workspace_mode != "share" {
+        return (400, "unknown workspace mode: $workspace_mode (use inherit, share, worktree, or branch)")
+    }
     let child = create_session(state, SessionSpec {
         title: "[swarm] $name",
         model: model.clone(),
         effort: "",
         mode: "",
-        cwd: parent_session.cwd.clone(),
+        cwd: child_cwd.clone(),
         workspace_id: parent_session.workspace_id.clone(),
     })
     save_sessions(state)
@@ -750,6 +790,9 @@ fn spawn_worker(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, give
         preset: preset.clone(),
         model: model.clone(),
         workspace_mode: workspace_mode.clone(),
+        worktree_path: worktree_path.clone(),
+        branch: branch.clone(),
+        base_cwd: base_cwd.clone(),
         status: "running",
         created_at: now,
         finished_at: 0,
@@ -761,7 +804,7 @@ fn spawn_worker(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64, give
     start_turn(state, child.id, worker_prompt(name, role, brief, preset_info.1))
     broadcast_worker(state, worker)
     broadcast_swarm(state, parent)
-    let note = if workspace_mode == "inherit" || workspace_mode == "share" { "" } else { "workspace mode '$workspace_mode' not isolated in Blood port; worker runs in parent cwd" }
+    let note = if worktree_path.is_empty() { "" } else { "isolated in git worktree $worktree_path on branch $branch" }
     (200, swarm_action_result(state, parent, .Some(worker), "prompted", note))
 }
 
@@ -782,9 +825,8 @@ fn handle_swarm_kill(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
     load_swarm(state)
     let parent = parse_u64_or(req.param(0) ?? "", 0)
     let worker = find_worker(state, parent, req.param(1) ?? "") ?? return reply_error(404, "Swarm worker not found")
-    let killed = kill_worker(state, worker)
-    let note = if body_field_bool(req, "removeWorktree") ?? false { "no worktree to remove in Blood port" } else { "" }
-    reply(200, swarm_action_result(state, parent, .Some(killed), "direct", note))
+    let result = kill_worker_cleanup(state, worker, body_field_bool(req, "removeWorktree") ?? false, body_field_bool(req, "deleteBranch") ?? false)
+    reply(200, swarm_action_result(state, parent, .Some(result.0), "direct", result.1))
 }
 
 fn handle_swarm_respawn(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -804,17 +846,40 @@ fn handle_swarm_respawn(state: std.sync.Shared<std.sync.Mutex<State>>, req: http
         preset = worker.preset.clone()
     }
     let preset_info = config_preset_model(state, preset)
+    let respawn_workspace = body_field(req, "workspace")
+    let child_cwd = parent_session.cwd.clone()
+    let updated_worktree = worker.worktree_path.clone()
+    let updated_branch = worker.branch.clone()
+    let updated_base = worker.base_cwd.clone()
+    if !worker.worktree_path.is_empty() {
+        child_cwd = worker.worktree_path.clone()
+    } else if respawn_workspace == "worktree" || respawn_workspace == "branch" {
+        let made = create_worker_worktree(state, parent_session, worker.id, worker.name)
+        if !made.3.is_empty() {
+            return reply_error(409, made.3)
+        }
+        child_cwd = made.0.clone()
+        updated_worktree = made.1.clone()
+        updated_branch = made.2.clone()
+        updated_base = parent_session.cwd.clone()
+    }
     let child = create_session(state, SessionSpec {
         title: "[swarm] ${worker.name}",
         model: worker.model.clone(),
         effort: "",
         mode: "",
-        cwd: parent_session.cwd.clone(),
+        cwd: child_cwd.clone(),
         workspace_id: parent_session.workspace_id.clone(),
     })
     save_sessions(state)
     let updated = worker.clone()
     updated.child_session = child.id
+    updated.worktree_path = updated_worktree.clone()
+    updated.branch = updated_branch.clone()
+    updated.base_cwd = updated_base.clone()
+    if !updated_worktree.is_empty() {
+        updated.workspace_mode = "worktree"
+    }
     updated.brief = brief.clone()
     updated.preset = preset.clone()
     updated.status = "running"
@@ -838,13 +903,11 @@ fn handle_swarm_kill_all(state: std.sync.Shared<std.sync.Mutex<State>>, req: htt
     }
     let workers = std.sync.Shared.with_mutex(state, { st => st.swarm_workers.clone() })
     let killed: u64 = 0
+    let remove_worktree = body_field_bool(req, "removeWorktree") ?? false
+    let delete_branch = body_field_bool(req, "deleteBranch") ?? false
     for worker in workers {
         if worker.parent_session == parent && worker_live_status(state, worker) == "running" {
-            cancel_turn(state, worker.child_session)
-            let updated = worker.clone()
-            updated.status = "killed"
-            updated.finished_at = now_ms()
-            update_worker(state, updated)
+            kill_worker_cleanup(state, worker, remove_worktree, delete_branch)
             killed += 1
         }
     }

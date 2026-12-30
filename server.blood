@@ -143,6 +143,14 @@ pub struct Session {
     auto_compaction: str = ""
     auto_compaction_threshold: u64 = 0
     compaction_paused: str = ""
+    // Wave-3: handoff seed (compaction tier-3 / provider switch),
+    // last provider for switch detection, armed overflow retry.
+    handoff_seed: str = ""
+    handoff_provider: str = ""
+    last_provider: str = ""
+    retry_prompt: str = ""
+    retry_blocks: str = ""
+    retry_turn: str = ""
     context_updated_at: u64 = 0
     created_at: u64 = 0
     updated_at: u64 = 0
@@ -165,6 +173,9 @@ pub struct PendingPrompt {
     kind: str = "prompt"
     trigger: str = ""
     before_tokens: u64 = 0
+    // native_acp | bridge_trimmed_compact | session_handoff (compact)
+    strategy: str = ""
+    overflow_retried: bool = false
 }
 
 // In-flight concurrent session/prompt used for mid-turn steering.
@@ -296,6 +307,8 @@ pub struct AcpState {
     capabilities_json: str = ""
     // agy advertised agentCapabilities.mcpCapabilities.http (1.6+).
     mcp_http: bool = false
+    // stdio MCP is the ACP baseline; only an explicit false disables it.
+    mcp_stdio: bool = true
 }
 
 pub struct State {
@@ -383,6 +396,12 @@ pub struct State {
     // Builtin MCP (mcp.blood): per-process bearer token + blocking waits.
     mcp_token: str = ""
     mcp_waits: Vec<McpWaitRec> = []
+    // Wave-3 depth (depth3.blood).
+    board_offsets: Vec<(u64, str, u64)> = []
+    board_last_ms: u64 = 0
+    ext_loaded: bool = false
+    ext_disabled_skills: Vec<str> = []
+    ext_disabled_mcp: Vec<str> = []
 }
 
 fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -1256,6 +1275,10 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
             }
             out
         })
+        let previous_provider = "agy"
+        if find_session(state, session_id) is .Some(before_patch) {
+            previous_provider = if !before_patch.last_provider.is_empty() { before_patch.last_provider.clone() } else { session_provider(before_patch) }
+        }
         let found = std.sync.Shared.with_mutex(state, { mut st =>
             let ok = false
             let i: u64 = 0
@@ -1305,6 +1328,9 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
             return reply_error(404, "Session not found")
         }
         save_sessions(state)
+        if find_session(state, session_id) is .Some(after_patch) {
+            arm_provider_handoff(state, session_id, previous_provider, session_provider(after_patch))
+        }
         // Push into the live ACP session (set_mode / set_config_option /
         // set_model); unmapped sessions apply on session/new. ACP errors
         // revert the field via handle_config_rpc_response.
@@ -1737,6 +1763,25 @@ fn start_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, pr
 fn start_turn_payload(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, payload: PromptPayload) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let prompt = payload.prompt.clone()
     let now = now_ms()
+    // Provider switch since the last turn (any path, not just PATCH):
+    // arm a recap seed for the new backend before building blocks.
+    if find_session(state, session_id) is .Some(before) {
+        let current_provider = session_provider(before)
+        if !before.last_provider.is_empty() && before.last_provider != current_provider {
+            arm_provider_handoff(state, session_id, before.last_provider, current_provider)
+        }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            if session_index(st, session_id) is .Some(idx) {
+                st.sessions[idx].last_provider = current_provider.clone()
+            }
+        })
+    }
+    let seed_provider = "agy"
+    if find_session(state, session_id) is .Some(current) {
+        seed_provider = session_provider(current)
+    }
+    let handoff_seed = take_handoff_seed(state, session_id, seed_provider)
+    let agent_prompt = if handoff_seed.is_empty() { prompt.clone() } else { "$handoff_seed\n\n## User request\n$prompt" }
     let made: Option<(str, Turn, Turn, u64, str)> = std.sync.Shared.with_mutex(state, { mut st =>
         let idx = session_index(st, session_id) ?? 0
         if st.sessions.len() == 0 || st.sessions[idx].id != session_id {
@@ -1752,7 +1797,9 @@ fn start_turn_payload(state: std.sync.Shared<std.sync.Mutex<State>>, session_id:
             title = st.sessions[idx].title.clone()
         }
         let cwd = if st.sessions[idx].cwd.is_empty() { st.cfg.dir.clone() } else { st.sessions[idx].cwd.clone() }
-        let blocks = prompt_blocks_json(cwd, payload)
+        let agent_payload = payload.clone()
+        agent_payload.prompt = agent_prompt.clone()
+        let blocks = prompt_blocks_json(cwd, agent_payload)
         let user_turn = Turn { id: user_id, role: "user", content: prompt.clone(), status: "done", attachments: payload.attachments.clone(), images: payload.images.clone(), quotes: payload.quotes.clone(), model: st.sessions[idx].model.clone(), effort: st.sessions[idx].effort.clone(), mode: st.sessions[idx].mode.clone(), created_at: now, finished_at: now }
         let assistant_turn = Turn { id: assistant_id.clone(), role: "assistant", content: "", thinking: "", status: "streaming", model: st.sessions[idx].model.clone(), effort: st.sessions[idx].effort.clone(), mode: st.sessions[idx].mode.clone(), created_at: now }
         st.sessions[idx].turns.push(user_turn.clone())
@@ -1784,7 +1831,7 @@ fn start_turn_payload(state: std.sync.Shared<std.sync.Mutex<State>>, session_id:
         found
     })
     if is_claude {
-        claude_start_turn(state, session_id, info.0.clone(), prompt)
+        claude_start_turn(state, session_id, info.0.clone(), agent_prompt)
     } else {
         ensure_acp(state)
         activate_pending(state)
@@ -1908,6 +1955,11 @@ fn finish_turn(state: std.sync.Shared<std.sync.Mutex<State>>, finish: TurnFinish
 }
 
 fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: TurnFinish, in_tokens: u64, out_tokens: u64, total_tokens: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    // Wave-3: a failed compaction tier falls through to the next tier
+    // instead of finishing (native -> bridge-trimmed -> handoff).
+    if compaction_fallback_finish(state, finish) {
+        return
+    }
     let turn_id = finish.turn_id.clone()
     let status = finish.status.clone()
     let stop_reason = finish.stop_reason.clone()
@@ -1958,7 +2010,8 @@ fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: Turn
                         if ju64(prior, "thresholdPercent") > 0 {
                             threshold = ju64(prior, "thresholdPercent")
                         }
-                        st.sessions[idx].turns[t].compaction_json = "{\"trigger\":${json_str(item.trigger)},\"strategy\":\"native_acp\",\"beforeTokens\":${item.before_tokens},\"afterTokens\":${st.sessions[idx].context_used},\"contextSize\":${st.sessions[idx].context_size},\"thresholdPercent\":$threshold}"
+                        let strategy = if item.strategy.is_empty() { "native_acp" } else { item.strategy }
+                        st.sessions[idx].turns[t].compaction_json = "{\"trigger\":${json_str(item.trigger)},\"strategy\":${json_str(strategy)},\"beforeTokens\":${item.before_tokens},\"afterTokens\":${st.sessions[idx].context_used},\"contextSize\":${st.sessions[idx].context_size},\"thresholdPercent\":$threshold}"
                         if status == "error" {
                             st.sessions[idx].compaction_paused = "Auto-compaction paused after a failure; reset it from session settings to retry."
                         }
@@ -2074,7 +2127,11 @@ fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: Turn
         } else {
             broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"$session_id\",\"level\":\"warning\",\"message\":\"Compaction was canceled\"}")
         }
-        drain_queue(state, session_id)
+        if !retry_after_compaction(state, session_id) {
+            drain_queue(state, session_id)
+        }
+    } else if overflow_recovery_after_finish(state, info.0, status, error_message) {
+        // Compaction armed; queued prompts drain after it + the retry.
     } else if status == "done" && maybe_auto_compact(state, session_id) {
         // Queued prompts drain after the compaction turn finishes.
     } else {
@@ -2873,15 +2930,22 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
                     }
                 }
                 let mcp_http = false
+                let mcp_stdio = true
                 for key in ["mcpCapabilities", "mcp_capabilities"] {
                     if jobj(caps.clone(), key) is .Some(mcp_caps) {
                         if mcp_caps.get_view("http") is .Some(field) {
                             mcp_http = field.as_bool() ?? false
                         }
+                        if mcp_caps.get_view("stdio") is .Some(field) {
+                            mcp_stdio = field.as_bool() ?? true
+                        }
                     }
                 }
-                std.sync.Shared.with_mutex(state, { mut st => st.acp.mcp_http = mcp_http })
-                capabilities = "{\"load\":$load,\"embeddedContext\":$embedded,\"mcpHttp\":$mcp_http}"
+                std.sync.Shared.with_mutex(state, { mut st =>
+                    st.acp.mcp_http = mcp_http
+                    st.acp.mcp_stdio = mcp_stdio
+                })
+                capabilities = "{\"load\":$load,\"embeddedContext\":$embedded,\"mcpHttp\":$mcp_http,\"mcpStdio\":$mcp_stdio}"
             }
         }
         std.sync.Shared.with_mutex(state, { mut st =>
@@ -3891,9 +3955,9 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
         135 => http.Outcome.Reply(ws_claude(state, req)),
         136 => http.Outcome.Reply(ws_providers_config(state, req)),
         137 => http.Outcome.Reply(ws_openai_chat(state, req)),
-        138 => http.Outcome.Reply(ws_skills(cfg)),
+        138 => http.Outcome.Reply(ws_skills(state)),
         139 => http.Outcome.Reply(ws_mcp(state)),
-        140 => http.Outcome.Reply(ws_skills(cfg)),
+        140 => http.Outcome.Reply(ws_skills(state)),
         141 => http.Outcome.Reply(ws_mcp(state)),
         142 => http.Outcome.Reply(ws_quota(state)),
         143 => http.Outcome.Reply(ws_profiles_list(state)),
@@ -3982,6 +4046,12 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
         260 => http.Outcome.Reply(css_secret_create(state, req)),
         261 => http.Outcome.Reply(css_secret_result(state, req)),
         262 => http.Outcome.Reply(css_secret_create(state, req)),
+        280 => handle_ext_skill_install(state, req),
+        281 => handle_ext_toggle(state, req, "skill"),
+        282 => handle_ext_mcp_install(state, req),
+        283 => handle_ext_toggle(state, req, "mcp"),
+        284 => handle_ext_mcp_delete(state, req),
+        285 => handle_cli_tools(state),
         _ => reply_error(404, "not found"),
     }
 }
@@ -4225,6 +4295,12 @@ pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.
         b.add_stream(.Post, "/mcp/{server}/{scope}", 270)?
         b.add(.Get, "/mcp/{server}/{scope}", 271)?
         b.add(.Delete, "/mcp/{server}/{scope}", 272)?
+        b.add(.Post, "/api/extensions/skills/install", 280)?
+        b.add(.Put, "/api/extensions/skills/{id}", 281)?
+        b.add(.Post, "/api/extensions/mcp/install", 282)?
+        b.add(.Put, "/api/extensions/mcp/{id}", 283)?
+        b.add(.Delete, "/api/extensions/mcp/{id}", 284)?
+        b.add(.Get, "/api/extensions/cli-tools", 285)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -4280,6 +4356,7 @@ pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.
         terminal_pump(state)
         resources_tick(state)
         telemetry_tick(state)
+        board_ingest_tick(state)
         http.TickAction.Continue
     }
 }

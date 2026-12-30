@@ -5,10 +5,10 @@ namespace graviton_blood
 // served by this same process at POST /mcp/{server}/s-{sessionId},
 // bearer-token authenticated (per-process token, handed only to the
 // agent subprocess via ACP session/new mcpServers or Claude
-// --mcp-config). ACP specs are only sent when agy advertises
-// agentCapabilities.mcpCapabilities.http (agy 1.6+), exactly like the
-// original; older agy got Node stdio shims there, which are not ported
-// (mcpServers stays [] and the agent uses its native tools).
+// --mcp-config). HTTP specs are sent when agy advertises
+// agentCapabilities.mcpCapabilities.http (agy 1.6+); older agy gets
+// stdio specs spawning this same binary as `mcp-shim <server>`
+// (depth3.blood), forwarding to the HTTP endpoint with a token env.
 //
 // Deviations from the original, honestly: one session-scoped URL shape
 // for all four servers (original: cwd-scoped search/ssh on a separate
@@ -85,10 +85,11 @@ fn mcp_url(cfg: Config, server: str, session_id: u64) -> str {
     "http://127.0.0.1:${cfg.port}/mcp/$server/s-$session_id"
 }
 
-// ACP session/new mcpServers specs; [] unless agy advertised HTTP MCP.
+// ACP session/new mcpServers specs: HTTP when advertised, else stdio
+// shim specs (this binary, mcp-shim subcommand) when stdio is allowed.
 fn mcp_specs_json(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.acp.mcp_http) })
-    if !snapshot.1 {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.acp.mcp_http, st.acp.mcp_stdio) })
+    if !snapshot.1 && !snapshot.2 {
         return "[]"
     }
     let token = mcp_token(state)
@@ -100,7 +101,13 @@ fn mcp_specs_json(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64
             out.push(",")
         }
         first = false
-        out.push("{\"type\":\"http\",\"name\":${json_str(server)},\"url\":${json_str(mcp_url(snapshot.0, server, session_id))},\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer $token\"}]}")
+        if snapshot.1 {
+            out.push("{\"type\":\"http\",\"name\":${json_str(server)},\"url\":${json_str(mcp_url(snapshot.0, server, session_id))},\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer $token\"}]}")
+        } else {
+            let exe = self_exe_path()
+            let url = mcp_url(snapshot.0, server, session_id)
+            out.push("{\"name\":${json_str(server)},\"command\":${json_str(exe)},\"args\":[\"mcp-shim\",${json_str(server)}],\"env\":[{\"name\":\"GRAVITON_MCP_URL\",\"value\":${json_str(url)}},{\"name\":\"GRAVITON_MCP_TOKEN\",\"value\":${json_str(token)}},{\"name\":\"GRAVITON_MCP_SESSION\",\"value\":\"$session_id\"}]}")
+        }
     }
     out.push("]")
     out
@@ -155,7 +162,7 @@ fn mcp_tools_json(server: str) -> str {
         return "[{\"name\":\"graviton_secret_run\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Ask the user for secrets on a private card in the WebUI and run a command once with those secrets injected into its environment. NEVER ask the user to paste secrets into chat. Stdout/stderr have secret values replaced with [secret:NAME]. Runs without a shell (use program sh/bash with args [-c, script] for shell). The user may remember a field for 10 minutes/session or save it for project/globally.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"program\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"reason\":{\"type\":\"string\"},\"inputs\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":\"object\",\"properties\":{\"env\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"placeholder\":{\"type\":\"string\"}},\"required\":[\"env\",\"label\"],\"additionalProperties\":false}},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":600000}},\"required\":[\"program\",\"reason\",\"inputs\"],\"additionalProperties\":false}},{\"name\":\"graviton_secret_request\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Ask the user for a single secret via a private card. It is written to a private 0600 file and only the file path is returned; never print or copy it into the project.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"placeholder\":{\"type\":\"string\"}},\"required\":[\"label\",\"reason\"],\"additionalProperties\":false}},{\"name\":\"graviton_secret_forget\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Forget secrets remembered for this chat session. Set saved: true only when the user explicitly asks to forget saved project/global secrets too (confirmation card).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"saved\":{\"type\":\"boolean\"}},\"additionalProperties\":false}}]"
     }
     if server == "graviton-subagents" {
-        return "[{\"name\":\"subagent_spawn\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Spawn one or a parallel batch of persistent subagent workers (ACP sessions) configured in Graviton Subagent Settings. Optional sharding via tasks[] under a base name (<name>-1..k). Pass a configured preset ID or omit preset for the default model. Workers run in the parent cwd (no worktree isolation in this backend).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workers\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"preset\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"brief\":{\"type\":\"string\"},\"workspace\":{\"type\":\"string\",\"enum\":[\"inherit\",\"worktree\"]},\"tasks\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":\"string\"}}},\"required\":[\"name\",\"brief\"],\"additionalProperties\":false}},\"wait\":{\"type\":\"boolean\"},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":5000,\"maximum\":1800000}},\"required\":[\"workers\"],\"additionalProperties\":false}},{\"name\":\"subagent_wait\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Wait until any (mode any) or all (mode all) target workers complete their active turn. Single calls chunk at <=110s and return stillRunning names alongside finished workers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"mode\":{\"type\":\"string\",\"enum\":[\"all\",\"any\"]},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":5000,\"maximum\":1800000}},\"additionalProperties\":false}},{\"name\":\"subagent_inspect\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Peek into a running or settled worker: status, summary, token usage, transcript turns.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"maxTools\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":20}},\"required\":[\"name\"],\"additionalProperties\":false}},{\"name\":\"subagent_message\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Send a follow-up prompt to an existing worker, preserving its conversation. steer delivers guidance to a running worker; interrupt with steer hard-cancels first. Waits for the follow-up turn by default.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"steer\":{\"type\":\"boolean\"},\"interrupt\":{\"type\":\"boolean\"},\"wait\":{\"type\":\"boolean\"},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":5000,\"maximum\":1800000}},\"required\":[\"name\",\"message\"],\"additionalProperties\":false}},{\"name\":\"subagent_board\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Shared swarm coordination board and live roster. action: status | read | post | title.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"read\",\"post\",\"title\"]},\"title\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"action\"],\"additionalProperties\":false}},{\"name\":\"subagent_kill\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Terminate one worker or all (ACP cancel; no worktree cleanup in this backend).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"removeWorktree\":{\"type\":\"boolean\"},\"deleteBranch\":{\"type\":\"boolean\"}},\"required\":[\"name\"],\"additionalProperties\":false}}]"
+        return "[{\"name\":\"subagent_spawn\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Spawn one or a parallel batch of persistent subagent workers (ACP sessions) configured in Graviton Subagent Settings. Optional sharding via tasks[] under a base name (<name>-1..k). Pass a configured preset ID or omit preset for the default model. workspace=worktree isolates the worker in a git worktree under the data dir; inherit/share run in the parent cwd.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workers\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"preset\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"brief\":{\"type\":\"string\"},\"workspace\":{\"type\":\"string\",\"enum\":[\"inherit\",\"worktree\"]},\"tasks\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":\"string\"}}},\"required\":[\"name\",\"brief\"],\"additionalProperties\":false}},\"wait\":{\"type\":\"boolean\"},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":5000,\"maximum\":1800000}},\"required\":[\"workers\"],\"additionalProperties\":false}},{\"name\":\"subagent_wait\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Wait until any (mode any) or all (mode all) target workers complete their active turn. Single calls chunk at <=110s and return stillRunning names alongside finished workers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"mode\":{\"type\":\"string\",\"enum\":[\"all\",\"any\"]},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":5000,\"maximum\":1800000}},\"additionalProperties\":false}},{\"name\":\"subagent_inspect\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Peek into a running or settled worker: status, summary, token usage, transcript turns.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"maxTools\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":20}},\"required\":[\"name\"],\"additionalProperties\":false}},{\"name\":\"subagent_message\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Send a follow-up prompt to an existing worker, preserving its conversation. steer delivers guidance to a running worker; interrupt with steer hard-cancels first. Waits for the follow-up turn by default.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"steer\":{\"type\":\"boolean\"},\"interrupt\":{\"type\":\"boolean\"},\"wait\":{\"type\":\"boolean\"},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":5000,\"maximum\":1800000}},\"required\":[\"name\",\"message\"],\"additionalProperties\":false}},{\"name\":\"subagent_board\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Shared swarm coordination board and live roster. action: status | read | post | title.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"read\",\"post\",\"title\"]},\"title\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"action\"],\"additionalProperties\":false}},{\"name\":\"subagent_kill\",\"_meta\":{\"antigravity/alwaysLoad\":true},\"description\":\"Terminate one worker or all (ACP cancel; removeWorktree/deleteBranch clean up its git worktree).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"removeWorktree\":{\"type\":\"boolean\"},\"deleteBranch\":{\"type\":\"boolean\"}},\"required\":[\"name\"],\"additionalProperties\":false}}]"
     }
     "[]"
 }
@@ -625,7 +632,7 @@ fn mcp_subagent_tool(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64,
     }
     if name == "subagent_inspect" {
         let worker = find_worker(state, parent, arg_str(args, "name")) ?? return reply(200, mcp_text_result(rpc_id_json, "worker not found: ${arg_str(args, "name")}", true))
-        return reply(200, mcp_text_result(rpc_id_json, "{\"worker\":${swarm_worker_json(state, worker)},\"turns\":${worker_turns_json(state, worker)}}", false))
+        return reply(200, mcp_text_result(rpc_id_json, "{\"worker\":${swarm_worker_json(state, worker)},\"turns\":${worker_turns_json(state, worker)},\"diff\":${worker_diff_json(state, worker)}}", false))
     }
     if name == "subagent_message" {
         let worker = find_worker(state, parent, arg_str(args, "name")) ?? return reply(200, mcp_text_result(rpc_id_json, "worker not found: ${arg_str(args, "name")}", true))
@@ -673,15 +680,15 @@ fn mcp_subagent_tool(state: std.sync.Shared<std.sync.Mutex<State>>, parent: u64,
             let killed: Vec<str> = []
             for worker in workers {
                 if worker.parent_session == parent && worker_live_status(state, worker) == "running" {
-                    kill_worker(state, worker)
+                    kill_worker_cleanup(state, worker, arg_bool(args, "removeWorktree"), arg_bool(args, "deleteBranch"))
                     killed.push(worker.name.clone())
                 }
             }
             return reply(200, mcp_text_result(rpc_id_json, "{\"killed\":${std.json.encode(killed)}}", false))
         }
         let worker = find_worker(state, parent, target) ?? return reply(200, mcp_text_result(rpc_id_json, "worker not found: $target", true))
-        let killed = kill_worker(state, worker)
-        return reply(200, mcp_text_result(rpc_id_json, swarm_action_result(state, parent, .Some(killed), "direct", ""), false))
+        let result = kill_worker_cleanup(state, worker, arg_bool(args, "removeWorktree"), arg_bool(args, "deleteBranch"))
+        return reply(200, mcp_text_result(rpc_id_json, swarm_action_result(state, parent, .Some(result.0), "direct", result.1), false))
     }
     reply(200, mcp_text_result(rpc_id_json, "Unknown tool: $name", true))
 }
