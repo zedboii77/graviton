@@ -45,6 +45,12 @@ fn run() -> u8 needs { std.sys.Host, http.Client } fails { std.sys.IoError, http
     if !cfg.data_dir.is_empty() {
         std.sys.Fs.make_dir_all(cfg.data_dir) ?? ()
     }
+    if cfg.terminal_pty {
+        // The pty package needs an allow_ffi grant in package.blood,
+        // which is deliberately not enabled (needs Master's explicit
+        // approval). Terminal stays on FIFO shells; see PORTING.md.
+        std.sys.Stdio.eprintln("graviton: --terminal-pty requested but the pty FFI grant is not enabled; using FIFO shells")
+    }
     let port = cfg.port.to_u16()
     let any = cfg.host == "0.0.0.0" || cfg.host == "::" || cfg.host == "*"
     std.sys.Stdio.eprintln("Graviton (Blood) listening on http://${cfg.host}:${cfg.port}  workspace=${cfg.dir}  web=${cfg.web_dir}")
@@ -56,7 +62,12 @@ fn run() -> u8 needs { std.sys.Host, http.Client } fails { std.sys.IoError, http
         // 25ms tick pumps the persistent ACP child and WS sockets, and the
         // layer's Ticker turns SIGINT/SIGTERM into a clean drain + ACP
         // child shutdown.
-        http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(25) })?
+        // max_body at the largest route cap (raw upload 32MiB); the
+        // per-route JSON caps (login 4KiB, JSON 10MiB, prompt 25MiB)
+        // are enforced in dispatch with the contract 413 shape. The
+        // http default would refuse prompt/image bodies first with a
+        // plain-text 413.
+        http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(25), config: http.Config { max_body: 33554432 } })?
     }
     0
 }

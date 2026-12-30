@@ -342,7 +342,11 @@ pub struct State {
     next_flight: u64 = 1
     ws: Vec<WsConn> = []
     next_ws: u64 = 1
-    auth_tokens: Vec<str> = []
+    // Wave-3 hardening: persisted auth sessions (hashes only) +
+    // in-memory gzip cache for static text assets (key -> bytes).
+    auth_sessions: Vec<AuthSessionRec> = []
+    auth_loaded: bool = false
+    gzip_cache: Vec<(str, Vec<u8>)> = []
     next_perm: u64 = 1
     next_elic: u64 = 1
     next_turn: u64 = 1
@@ -379,7 +383,7 @@ pub struct State {
     cpu_prev_total: u64 = 0
     cpu_prev_idle: u64 = 0
     resources_last_ms: u64 = 0
-    auth_attempts: Vec<(str, u64, u64)> = []
+    auth_attempts: Vec<AuthAttemptRec> = []
     // Builtin MCP (mcp.blood): per-process bearer token + blocking waits.
     mcp_token: str = ""
     mcp_waits: Vec<McpWaitRec> = []
@@ -448,7 +452,7 @@ fn body_field_bool(req: http.Request, key: str) -> Option<bool> {
 
 // Password gate: header password / Bearer (slice contract) or the
 // `graviton_auth` cookie issued by POST /api/auth/login (kept frontend).
-fn authorized(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, req: http.Request) -> bool {
+fn authorized(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, req: http.Request) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if cfg.password.is_empty() {
         return true
     }
@@ -466,15 +470,7 @@ fn authorized(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, req: h
     if token.is_empty() {
         return false
     }
-    std.sync.Shared.with_mutex(state, { st =>
-        let ok = false
-        for known in st.auth_tokens {
-            if secret_eq(token, known) {
-                ok = true
-            }
-        }
-        ok
-    })
+    auth_token_valid(state, token)
 }
 
 fn hex_u64(value: u64) -> str {
@@ -1137,24 +1133,61 @@ fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
         return reply(201, body)
     }
     let filter_workspace = qparam(req, "workspaceId")
+    // Index-based, no per-session clone of turns/messages, and pending
+    // permission counts precomputed in one pass (was O(sessions x
+    // perms) plus a full Session clone per row).
     let body = std.sync.Shared.with_mutex(state, { st =>
-        let out = "["
-        let first = true
-        for session in st.sessions {
-            if !filter_workspace.is_empty() && session.workspace_id != filter_workspace {
-                continue
-            }
-            if !first {
-                out.push(",")
-            }
-            first = false
-            let pending: u64 = 0
-            for perm in st.acp.perms {
-                if perm.session_id == session.id && !perm.resolved {
-                    pending += 1
+        let pending_counts: Vec<(u64, u64)> = []
+        for perm in st.acp.perms {
+            if !perm.resolved {
+                let found = false
+                let p: u64 = 0
+                while p < pending_counts.len() {
+                    if pending_counts[p].0 == perm.session_id {
+                        pending_counts[p] = (perm.session_id, pending_counts[p].1 + 1)
+                        found = true
+                    }
+                    p += 1
+                }
+                if !found {
+                    pending_counts.push((perm.session_id, 1))
                 }
             }
-            out.push(summary_json(st.cfg, session, pending))
+        }
+        let out = "["
+        let first = true
+        let i: u64 = 0
+        while i < st.sessions.len() {
+            if filter_workspace.is_empty() || st.sessions[i].workspace_id == filter_workspace {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                let pending: u64 = 0
+                for pair in pending_counts {
+                    if pair.0 == st.sessions[i].id {
+                        pending = pair.1
+                    }
+                }
+                let lite = Session {
+                    id: st.sessions[i].id,
+                    title: st.sessions[i].title.clone(),
+                    status: st.sessions[i].status.clone(),
+                    model: st.sessions[i].model.clone(),
+                    effort: st.sessions[i].effort.clone(),
+                    mode: st.sessions[i].mode.clone(),
+                    cwd: st.sessions[i].cwd.clone(),
+                    workspace_id: st.sessions[i].workspace_id.clone(),
+                    pinned: st.sessions[i].pinned,
+                    archived: st.sessions[i].archived,
+                    num_turns: st.sessions[i].num_turns,
+                    total_tokens: st.sessions[i].total_tokens,
+                    created_at: st.sessions[i].created_at,
+                    updated_at: st.sessions[i].updated_at,
+                }
+                out.push(summary_json(st.cfg, lite, pending))
+            }
+            i += 1
         }
         out.push("]")
         out
@@ -1437,7 +1470,7 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
     })
 }
 
-fn handle_auth(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, rid: u32) -> http.Outcome needs { std.sys.Clock } {
+fn handle_auth(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, rid: u32) -> http.Outcome needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     if rid == 31 {
         let now = now_ms()
@@ -1469,26 +1502,17 @@ fn handle_auth(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request,
             return reply_error(401, "Invalid UI password")
         }
         auth_record_success(state, bucket)
-        let token = std.sync.Shared.with_mutex(state, { mut st =>
-            let seed = std.rand.splitmix_mix(now_ms() ^ (st.auth_tokens.len() + 1))
-            let made = "${hex_u64(std.rand.splitmix_mix(seed))}${hex_u64(std.rand.splitmix_mix(seed + 1))}"
-            st.auth_tokens.push(made.clone())
-            made
-        })
+        let token = auth_issue_token(state)
         let response = json_response(200, "{\"ok\":true}")
             .with_added_header("Set-Cookie", "graviton_auth=$token; HttpOnly; Path=/; SameSite=Strict; Max-Age=604800${cookie_secure_suffix(cfg, req)}")
         return http.Outcome.Reply(response)
     }
-    // logout
+    // logout: revoke the persisted session, close WebSockets.
     let token = cookie_value(req.header("cookie") ?? "", "graviton_auth")
+    if !token.is_empty() {
+        auth_revoke_token(state, token)
+    }
     std.sync.Shared.with_mutex(state, { mut st =>
-        let kept: Vec<str> = []
-        for known in st.auth_tokens {
-            if known != token {
-                kept.push(known.clone())
-            }
-        }
-        st.auth_tokens = kept
         let i: u64 = 0
         while i < st.ws.len() {
             st.ws[i].dead = true
@@ -3299,7 +3323,7 @@ fn ws_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, st
                         }
                     }
                     while true {
-                        match http.ws_decode_frame(st.ws[i].rx, 1048576) {
+                        match http.ws_decode_frame(st.ws[i].rx, 2097152) {
                             http.WsDecoded.Frame { frame, consumed } => {
                                 let rest: Vec<u8> = []
                                 let at = consumed
@@ -3399,7 +3423,12 @@ fn bind_flight_turn(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u6
 }
 
 fn pull_head(content_type: str) -> http.ResponseHead {
-    http.ResponseHead.ok().with_content_type(content_type) ?? http.ResponseHead.ok()
+    let head = http.ResponseHead.ok().with_content_type(content_type) ?? http.ResponseHead.ok()
+    head = add_head_header(move head, "X-Content-Type-Options", "nosniff")
+    head = add_head_header(move head, "Referrer-Policy", "no-referrer")
+    head = add_head_header(move head, "X-Frame-Options", "DENY")
+    head = add_head_header(move head, "Content-Security-Policy", "frame-ancestors 'none'")
+    head
 }
 
 // POST /api/chat {session_id, message} — invented contract. The turn runs
@@ -3745,17 +3774,39 @@ fn remove_flight(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64) 
 
 // --- Dispatch ---
 
+// Hardening wrapper: body-size caps + JSON content-type rule before
+// routing (CONTRACT.md section 1), baseline security headers on every
+// Reply after routing (original index.ts). Pull/Upgrade heads get the
+// same headers in pull_head / handle_ws_upgrade.
 fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } {
+    let rid = req.route_id()
+    if is_mutating(req) {
+        let limit = body_limit_for(rid)
+        if req.body_bytes().len > limit {
+            return http.Outcome.Reply(with_security_headers(error_response(413, body_too_large_message(limit))))
+        }
+        let content_type = req.header("content-type") ?? ""
+        if !raw_body_route(rid) && req.body_bytes().len > 0 && !content_type.is_empty() && !json_content_type_ok(content_type) {
+            return http.Outcome.Reply(with_security_headers(error_response(415, "Content-Type must be application/json")))
+        }
+    }
+    match dispatch_inner(state, mut req) {
+        http.Outcome.Reply(response) => http.Outcome.Reply(with_security_headers(move response)),
+        other => other,
+    }
+}
+
+fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } {
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let rid = req.route_id()
     let path = request_path(req)
     // Static files are public (the login screen itself must load);
     // only /api/* and /ws are password-gated.
     if rid == 0 || rid == 252 {
-        return serve_index(cfg, req)
+        return serve_index(state, cfg, req)
     }
     if rid == 15 {
-        if serve_static_file(cfg, req, "manifest.webmanifest") is .Some(response) {
+        if serve_static_file(state, cfg, req, "manifest.webmanifest") is .Some(response) {
             return http.Outcome.Reply(response)
         }
         return reply(200, "{\"name\":\"Graviton\",\"short_name\":\"Graviton\",\"display\":\"standalone\",\"start_url\":\"/\"}")
@@ -3771,7 +3822,7 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
             return reply_error(404, "Unknown API route: ${path}")
         }
         if req.method() == http.Method.Get || req.method() == http.Method.Head {
-            return handle_static(cfg, req, path)
+            return handle_static(state, cfg, req, path)
         }
         return http.Outcome.Reply(answer)
     }
@@ -4001,6 +4052,10 @@ fn handle_ws_upgrade(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
     head = add_head_header(move head, "Upgrade", "websocket")
     head = add_head_header(move head, "Connection", "Upgrade")
     head = add_head_header(move head, "Sec-WebSocket-Accept", accept)
+    head = add_head_header(move head, "X-Content-Type-Options", "nosniff")
+    head = add_head_header(move head, "Referrer-Policy", "no-referrer")
+    head = add_head_header(move head, "X-Frame-Options", "DENY")
+    head = add_head_header(move head, "Content-Security-Policy", "frame-ancestors 'none'")
     let flight_id = new_flight(state, 0, "", "ws", 0)
     http.Outcome.Upgrade { head: move head, flight: http.FlightId.new(flight_id) }
 }

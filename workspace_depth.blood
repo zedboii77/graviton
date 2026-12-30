@@ -857,12 +857,14 @@ fn ws_files_download(cfg: Config, req: http.Request) -> http.Response needs { st
             .with_header("accept-ranges", "bytes")
             .with_header("content-range", "bytes $from-$to/${stat.len}")
             .with_header("x-content-type-options", "nosniff")
+            .with_header("content-security-policy", "sandbox; default-src 'none'; frame-ancestors 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'")
     }
     http.Response.bytes(200, bytes)
         .with_content_type(mime_of(rel))
         .with_header("content-disposition", "$disposition; filename=\"${leaf_of(rel)}\"")
         .with_header("accept-ranges", "bytes")
         .with_header("x-content-type-options", "nosniff")
+        .with_header("content-security-policy", "sandbox; default-src 'none'; frame-ancestors 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'")
 }
 
 fn ws_files_upload_raw(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {

@@ -55,7 +55,7 @@ fn static_not_found() -> http.Response {
 
 // Serve one file from the web dist. Returns .None when the dist or file
 // is missing so the caller can SPA-fallback or 404 by path class.
-fn serve_static_file(cfg: Config, req: http.Request, rel: str) -> Option<http.Response> needs { std.sys.Fs } {
+fn serve_static_file(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, req: http.Request, rel: str) -> Option<http.Response> needs { std.sys.Fs } {
     let safe = safe_relative(rel) ?? return .None
     if safe.is_empty() {
         return .None
@@ -77,13 +77,44 @@ fn serve_static_file(cfg: Config, req: http.Request, rel: str) -> Option<http.Re
             .with_header("etag", etag)
             .with_header("cache-control", cache))
     }
-    let bytes = std.sys.Fs.read(target) ?? return .None
     let head_only = req.method() == http.Method.Head
     let mime = static_mime(safe)
-    // Stored-block gzip (util.blood): valid Content-Encoding for text
-    // assets >1KiB when the client accepts it. No compression win yet.
+    // Real gzip (std.compress DEFLATE, hardening.blood) for text assets
+    // >1KiB when accepted; compressed bytes cached in memory keyed by
+    // path+size+mtime so repeat hits skip both read and compression.
+    // Cache is bounded (64 entries, entries <=2MiB source); a full
+    // cache is cleared rather than grown without limit.
     let gzipped = accept_gzip(req.header("accept-encoding") ?? "") && gzip_worth_it(mime, stat.len)
-    let encoded: Vec<u8> = if gzipped { gzip_stored(bytes) } else { bytes }
+    let encoded: Vec<u8> = []
+    if gzipped && stat.len <= 2097152 {
+        let mtime_ns = if stat.modified.ns > 0 { stat.modified.ns.to_u64() } else { 0 }
+        let key = "$target|${stat.len}|$mtime_ns"
+        encoded = std.sync.Shared.with_mutex(state, { st =>
+            let hit: Vec<u8> = []
+            for entry in st.gzip_cache {
+                if entry.0 == key {
+                    hit = entry.1.clone()
+                }
+            }
+            hit
+        })
+        if encoded.is_empty() {
+            let bytes = std.sys.Fs.read(target) ?? return .None
+            encoded = gzip_compress(bytes)
+            let store = encoded.clone()
+            std.sync.Shared.with_mutex(state, { mut st =>
+                if st.gzip_cache.len() >= 64 {
+                    st.gzip_cache = []
+                }
+                st.gzip_cache.push((key.clone(), store.clone()))
+            })
+        }
+    } else if gzipped {
+        let bytes = std.sys.Fs.read(target) ?? return .None
+        encoded = gzip_compress(bytes)
+    } else {
+        encoded = std.sys.Fs.read(target) ?? return .None
+    }
     // HEAD: hand the layer the full body; it strips it but keeps
     // Content-Length (empty body made it report 0).
     let body: Vec<u8> = encoded.clone()
@@ -102,8 +133,8 @@ fn serve_static_file(cfg: Config, req: http.Request, rel: str) -> Option<http.Re
     .Some(response)
 }
 
-fn serve_index(cfg: Config, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
-    if serve_static_file(cfg, req, "index.html") is .Some(response) {
+fn serve_index(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+    if serve_static_file(state, cfg, req, "index.html") is .Some(response) {
         return http.Outcome.Reply(response)
     }
     // No vendored dist: embedded fallback page from the first slice.
@@ -115,21 +146,21 @@ fn serve_index(cfg: Config, req: http.Request) -> http.Outcome needs { std.sys.F
 
 // Public static surface: SPA fallback for extensionless paths, 404 for
 // missing asset-like or hidden paths, traversal never served.
-fn handle_static(cfg: Config, req: http.Request, path: str) -> http.Outcome needs { std.sys.Fs } {
+fn handle_static(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, req: http.Request, path: str) -> http.Outcome needs { std.sys.Fs } {
     if path == "/" || path == "/index.html" {
-        return serve_index(cfg, req)
+        return serve_index(state, cfg, req)
     }
     if has_hidden_segment(path) {
         return http.Outcome.Reply(static_not_found())
     }
     let rel = path[1..path.len()].clone()
-    if serve_static_file(cfg, req, rel) is .Some(response) {
+    if serve_static_file(state, cfg, req, rel) is .Some(response) {
         return http.Outcome.Reply(response)
     }
     if is_asset_like(path) {
         return http.Outcome.Reply(static_not_found())
     }
-    serve_index(cfg, req)
+    serve_index(state, cfg, req)
 }
 
 // --- Workspaces ---
@@ -772,7 +803,7 @@ fn handle_files_preview_raw(cfg: Config, req: http.Request) -> http.Response nee
         .with_header("content-disposition", "$disposition; filename=\"${leaf_of(target)}\"")
         .with_header("accept-ranges", "bytes")
         .with_header("x-content-type-options", "nosniff")
-        .with_header("content-security-policy", "sandbox")
+        .with_header("content-security-policy", "sandbox; default-src 'none'; frame-ancestors 'none'; img-src 'self' data:; style-src 'unsafe-inline'; media-src 'self'")
 }
 
 fn handle_files_stat(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {

@@ -1,0 +1,514 @@
+namespace graviton_blood
+
+// Wave-3 hardening: real gzip (std.compress encoder + stored fallback),
+// persisted auth sessions + per-IP lockout (hashes only, 0600 file),
+// body-limit table + security headers matching the original server
+// (packages/server/src/index.ts), and seeded fuzz/property tests.
+//
+// PTY note: the Blood `pty` package is tagged [ffi]; using it requires
+// `Dep { name: "pty", source: .Blood, allow_ffi: true }` in
+// package.blood. That grant is NOT enabled here (it needs Master's
+// explicit approval beyond the Blood install approval). The
+// --terminal-pty flag is parsed and reported, but the terminal stays
+// on FIFO shells until that grant is approved and the dep is added.
+
+pub const AUTH_ABSOLUTE_MS: u64 = 604800000
+pub const AUTH_IDLE_MS: u64 = 86400000
+
+// --- gzip ---
+
+// Real DEFLATE via std.compress (level 6); stored blocks only when the
+// compressed form would not be smaller (incompressible input).
+pub fn gzip_compress(data: Vec<u8>) -> Vec<u8> {
+    let compressed = std.compress.gzip.compress_level(data, 6)
+    if compressed.len() < data.len() {
+        return compressed
+    }
+    gzip_stored(data)
+}
+
+// --- auth session records (hashes only at rest) ---
+
+@derive(std.Json, Eq, Show)
+pub struct AuthSessionRec {
+    hash: str = ""
+    created_at: u64 = 0
+    last_seen_at: u64 = 0
+    expires_at: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AuthAttemptRec {
+    key: str = ""
+    failures: u64 = 0
+    lockout_until: u64 = 0
+    updated_at: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AuthPersist {
+    sessions: Vec<AuthSessionRec> = []
+    attempts: Vec<AuthAttemptRec> = []
+}
+
+// BLAKE3 hex of the opaque cookie token. Only this hash is stored, in
+// memory and on disk, so a leaked data dir does not leak live tokens.
+// (Original stored SHA-256; Blood 0.0.28 std has BLAKE3, no SHA-256.)
+pub fn token_hash(token: str) -> str {
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(token)))
+}
+
+pub fn auth_session_live(rec: AuthSessionRec, now: u64) -> bool {
+    now < rec.expires_at && now < rec.last_seen_at + AUTH_IDLE_MS
+}
+
+// Drop expired/idle sessions and stale lockout buckets (>15 min quiet
+// and not currently locked out).
+pub fn auth_prune(move data: AuthPersist, now: u64) -> AuthPersist {
+    let sessions: Vec<AuthSessionRec> = []
+    for rec in data.sessions {
+        if auth_session_live(rec, now) {
+            sessions.push(rec.clone())
+        }
+    }
+    data.sessions = sessions
+    let attempts: Vec<AuthAttemptRec> = []
+    for rec in data.attempts {
+        if rec.lockout_until > now || rec.updated_at + 900000 > now {
+            attempts.push(rec.clone())
+        }
+    }
+    data.attempts = attempts
+    data
+}
+
+fn auth_path(cfg: Config) -> str {
+    if cfg.data_dir.is_empty() {
+        return ""
+    }
+    "${cfg.data_dir}/auth-sessions.json"
+}
+
+fn load_auth(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock } {
+    let already = std.sync.Shared.with_mutex(state, { st => st.auth_loaded })
+    if already {
+        return
+    }
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let loaded = AuthPersist {}
+    let path = auth_path(cfg)
+    if !path.is_empty() {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        loaded = std.json.decode<AuthPersist>(text) ?? AuthPersist {}
+    }
+    loaded = auth_prune(move loaded, now_ms())
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if !st.auth_loaded {
+            st.auth_sessions = loaded.sessions.clone()
+            st.auth_attempts = loaded.attempts.clone()
+            st.auth_loaded = true
+        }
+    })
+}
+
+// Persist hashes + lockout buckets. 0600 via css_write_secret_file
+// (chmod spawn; on failure the file is removed and state stays
+// memory-only rather than leaving hashes world-readable).
+fn save_auth(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st =>
+        (st.cfg.clone(), AuthPersist { sessions: st.auth_sessions.clone(), attempts: st.auth_attempts.clone() })
+    })
+    let path = auth_path(snapshot.0)
+    if path.is_empty() {
+        return
+    }
+    let _written = css_write_secret_file(path, std.json.encode(snapshot.1))
+}
+
+// Validate a cookie token against stored hashes; touch last_seen
+// (persisted at most once a minute per session to bound disk churn).
+fn auth_token_valid(state: std.sync.Shared<std.sync.Mutex<State>>, token: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_auth(state)
+    let hash = token_hash(token)
+    let now = now_ms()
+    let result = std.sync.Shared.with_mutex(state, { mut st =>
+        let ok = false
+        let dirty = false
+        let i: u64 = 0
+        while i < st.auth_sessions.len() {
+            if secret_eq(hash, st.auth_sessions[i].hash) && auth_session_live(st.auth_sessions[i], now) {
+                ok = true
+                if now > st.auth_sessions[i].last_seen_at + 60000 {
+                    st.auth_sessions[i].last_seen_at = now
+                    dirty = true
+                }
+            }
+            i += 1
+        }
+        (ok, dirty)
+    })
+    if result.1 {
+        save_auth(state)
+    }
+    result.0
+}
+
+fn auth_issue_token(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_auth(state)
+    // Real entropy from /dev/urandom via od (same as mcp_token);
+    // splitmix-of-clock fallback only if od is unavailable.
+    let made = ""
+    let run = run_capture("od", ["-An", "-tx1", "-N32", "/dev/urandom"], "", 5, [])
+    if run.ok && run.code == 0 {
+        for part in run.stdout.split(" ") {
+            let clean = part.trim()
+            if clean.len() == 2 {
+                made.push(clean)
+            }
+        }
+    }
+    if made.len() < 64 {
+        let seed = std.rand.splitmix_mix(now_ms() ^ 0x617574685f746f6b)
+        made = "${hex_u64(std.rand.splitmix_mix(seed))}${hex_u64(std.rand.splitmix_mix(seed + 1))}${hex_u64(std.rand.splitmix_mix(seed + 2))}${hex_u64(std.rand.splitmix_mix(seed + 3))}"
+    }
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<AuthSessionRec> = []
+        for rec in st.auth_sessions {
+            if auth_session_live(rec, now) {
+                kept.push(rec.clone())
+            }
+        }
+        // Bound stored sessions; oldest evicted first.
+        while kept.len() >= 256 {
+            let trimmed: Vec<AuthSessionRec> = []
+            let i: u64 = 1
+            while i < kept.len() {
+                trimmed.push(kept[i].clone())
+                i += 1
+            }
+            kept = trimmed
+        }
+        kept.push(AuthSessionRec {
+            hash: token_hash(made),
+            created_at: now,
+            last_seen_at: now,
+            expires_at: now + AUTH_ABSOLUTE_MS,
+        })
+        st.auth_sessions = kept
+    })
+    save_auth(state)
+    made
+}
+
+fn auth_revoke_token(state: std.sync.Shared<std.sync.Mutex<State>>, token: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_auth(state)
+    let hash = token_hash(token)
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<AuthSessionRec> = []
+        for rec in st.auth_sessions {
+            if rec.hash != hash {
+                kept.push(rec.clone())
+            }
+        }
+        st.auth_sessions = kept
+    })
+    save_auth(state)
+}
+
+// --- body limits (CONTRACT.md section 1, original index.ts) ---
+
+// 0 = no JSON cap (raw upload routes carry their own handler caps).
+pub fn body_limit_for(rid: u32) -> u64 {
+    if rid == 32 {
+        return 4096
+    }
+    if rid == 20 || rid == 35 || rid == 36 || rid == 9 || rid == 24 {
+        return 26214400
+    }
+    if rid == 247 || rid == 248 {
+        return 262144
+    }
+    if rid == 111 {
+        return 33554432
+    }
+    if rid == 122 {
+        return 8388608
+    }
+    10485760
+}
+
+pub fn body_too_large_message(limit: u64) -> str {
+    if limit >= 1048576 {
+        let mb = limit / 1048576
+        return "Request body too large (max $mb MB). Try attaching smaller or fewer images."
+    }
+    "Request body too large"
+}
+
+// Raw-body routes exempt from the JSON content-type rule.
+pub fn raw_body_route(rid: u32) -> bool {
+    rid == 111 || rid == 122
+}
+
+pub fn json_content_type_ok(content_type: str) -> bool {
+    let ct = std.text.ascii_lower_str(content_type.trim())
+    ct == "application/json" || ct.starts_with("application/json;") || ct.starts_with("application/json ")
+}
+
+// --- security headers (original index.ts baseline, every response) ---
+
+fn with_security_headers(move response: http.Response) -> http.Response {
+    // Only fill gaps: download/image routes set a stricter CSP
+    // (sandbox) which must not be weakened to frame-ancestors only.
+    if http.Response.header(response, "x-content-type-options").is_none() {
+        response = response.with_header("x-content-type-options", "nosniff")
+    }
+    if http.Response.header(response, "referrer-policy").is_none() {
+        response = response.with_header("referrer-policy", "no-referrer")
+    }
+    if http.Response.header(response, "x-frame-options").is_none() {
+        response = response.with_header("x-frame-options", "DENY")
+    }
+    if http.Response.header(response, "content-security-policy").is_none() {
+        response = response.with_header("content-security-policy", "frame-ancestors 'none'")
+    }
+    response
+}
+
+// --- seeded fuzz / property tests ---
+
+priv fn fuzz_rng(state: u64) -> u64 {
+    std.rand.splitmix_mix(state)
+}
+
+priv fn fuzz_bytes(seed: u64, len: u64, alphabet: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let s = seed
+    let i: u64 = 0
+    while i < len {
+        s = fuzz_rng(s + i)
+        out.push((s % alphabet).to_u8())
+        i += 1
+    }
+    out
+}
+
+test "gzip compress round-trip and ratio" {
+    // Compressible text: real DEFLATE must beat stored by a wide margin.
+    let text = ""
+    let i: u64 = 0
+    while i < 200 {
+        text.push("function gravitonSession(id) { return fetch('/api/sessions/' + id); }\n")
+        i += 1
+    }
+    let payload = std.bytes.of_str(text)
+    let gz = gzip_compress(payload)
+    assert gz[0] == 31 && gz[1] == 139
+    assert gz.len() * 100 < payload.len() * 40
+    let back = std.compress.gzip.decompress(gz, 1048576)?
+    assert back.len() == payload.len()
+    let j: u64 = 0
+    while j < payload.len() {
+        assert back[j] == payload[j]
+        j += 1
+    }
+    // Random inputs, seeded: round-trip at several sizes/alphabets.
+    let cases: Vec<(u64, u64)> = [(1, 0), (2, 1), (3, 17), (4, 1024), (5, 70000)]
+    for c in cases {
+        let data = fuzz_bytes(c.0 * 2654435761, c.1, 256)
+        let packed = gzip_compress(data)
+        let unpacked = std.compress.gzip.decompress(packed, 1048576)?
+        assert unpacked.len() == data.len()
+        let k: u64 = 0
+        while k < data.len() {
+            assert unpacked[k] == data[k]
+            k += 1
+        }
+    }
+    // Incompressible: stored fallback bounds overhead.
+    let noise = fuzz_bytes(99, 4096, 256)
+    assert gzip_compress(noise).len() <= noise.len() + 64
+}
+
+test "auth session expiry and prune" {
+    let now: u64 = 1000000000
+    let live = AuthSessionRec { hash: "a", created_at: now, last_seen_at: now, expires_at: now + AUTH_ABSOLUTE_MS }
+    assert auth_session_live(live, now + 1000)
+    assert !auth_session_live(live, now + AUTH_IDLE_MS + 1)
+    assert !auth_session_live(live, now + AUTH_ABSOLUTE_MS + 1)
+    let touched = AuthSessionRec { hash: "a", created_at: now, last_seen_at: now + AUTH_ABSOLUTE_MS - 1000, expires_at: now + AUTH_ABSOLUTE_MS }
+    assert !auth_session_live(touched, now + AUTH_ABSOLUTE_MS + 1)
+    let data = AuthPersist {
+        sessions: [live, AuthSessionRec { hash: "b", created_at: 0, last_seen_at: 0, expires_at: 1 }],
+        attempts: [
+            AuthAttemptRec { key: "1.2.3.4", failures: 9, lockout_until: now + 60000, updated_at: now },
+            AuthAttemptRec { key: "5.6.7.8", failures: 2, lockout_until: 0, updated_at: 0 },
+        ],
+    }
+    let pruned = auth_prune(move data, now + 1000)
+    assert pruned.sessions.len() == 1
+    assert pruned.attempts.len() == 1
+    assert token_hash("token-a") != token_hash("token-b")
+    assert token_hash("token-a").len() == 64
+    let decoded = std.json.decode<AuthPersist>(std.json.encode(pruned))?
+    assert decoded.sessions[0].hash == "a"
+}
+
+test "body limits table" {
+    assert body_limit_for(32) == 4096
+    assert body_limit_for(20) == 26214400
+    assert body_limit_for(35) == 26214400
+    assert body_limit_for(247) == 262144
+    assert body_limit_for(7) == 10485760
+    assert body_too_large_message(10485760) == "Request body too large (max 10 MB). Try attaching smaller or fewer images."
+    assert body_too_large_message(4096) == "Request body too large"
+    assert json_content_type_ok("application/json")
+    assert json_content_type_ok("Application/JSON; charset=utf-8")
+    assert !json_content_type_ok("text/plain")
+    assert !json_content_type_ok("application/jsonx")
+    assert raw_body_route(122) && !raw_body_route(20)
+}
+
+test "fuzz path containment and query parsing" {
+    // Random segment soup must never yield a safe_relative result with
+    // a .. segment, leading slash, or backslash; join stays under root.
+    let pieces: Vec<str> = ["..", ".", "a", "b-c", "", "%2e%2e", "x y", "..a", "a.."]
+    let s: u64 = 12345
+    let iter: u64 = 0
+    while iter < 500 {
+        s = fuzz_rng(s + iter)
+        let path = ""
+        let segs = s % 5 + 1
+        let j: u64 = 0
+        while j < segs {
+            s = fuzz_rng(s)
+            if j > 0 {
+                path.push("/")
+            }
+            path.push(pieces[s % pieces.len()])
+            j += 1
+        }
+        if safe_relative(path) is .Some(safe) {
+            assert !safe.starts_with("/")
+            assert !safe.contains("\\")
+            for seg in safe.split("/") {
+                assert seg != ".."
+            }
+            if join_workspace("/ws", path) is .Some(joined) {
+                assert joined == "/ws" || joined.starts_with("/ws/")
+            }
+        }
+        iter += 1
+    }
+    assert safe_relative("a/%2e%2e/b") is .Some(v) && v == "a/%2e%2e/b"
+    // Query parsing: random pairs round-trip, junk never crashes.
+    let qiter: u64 = 0
+    while qiter < 300 {
+        s = fuzz_rng(s + qiter)
+        let n = s % 100000
+        let query = "a=$n&b=hello+world&c=%41%42&flag&d==x"
+        assert (query_param(query, "a") ?? "") == "$n"
+        assert (query_param(query, "b") ?? "") == "hello world"
+        assert (query_param(query, "c") ?? "") == "AB"
+        assert (query_param(query, "flag") ?? "?") == ""
+        assert (query_param(query, "d") ?? "") == "=x"
+        assert query_param(query, "missing").is_none()
+        assert query_param("%zz=%&==&&%", "x").is_none()
+        qiter += 1
+    }
+}
+
+test "fuzz acp framing classification" {
+    let s: u64 = 777
+    let iter: u64 = 0
+    while iter < 300 {
+        s = fuzz_rng(s + iter)
+        let id = s % 100000
+        let req = acp_request(id, "session/prompt", "{\"x\":1}")
+        assert req.ends_with("\n")
+        let msg = acp_classify(req) ?? AcpMessage {}
+        assert msg.method == "session/prompt"
+        assert (msg.id ?? 0) == id
+        assert !msg.is_response
+        let resp = acp_classify("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}") ?? AcpMessage {}
+        assert resp.is_response && !resp.is_error
+        let err = acp_classify("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1}}") ?? AcpMessage {}
+        assert err.is_error
+        // Junk lines classify as .None, never crash.
+        let junk = fuzz_bytes(s, s % 64, 95)
+        let junk_text = std.text.from_utf8(junk) ?? ""
+        if !junk_text.trim().starts_with("{") {
+            assert acp_classify(junk_text).is_none()
+        }
+        iter += 1
+    }
+    assert acp_classify("").is_none()
+    assert acp_classify("not json").is_none()
+    assert acp_classify("[1,2,3]") is .Some(m) && !m.is_response
+}
+
+test "fuzz ws frame parsing" {
+    // Encode -> decode round-trip at boundary payload sizes; random
+    // garbage must decode as incomplete/error, never a bogus frame
+    // with a payload longer than the input.
+    let sizes: Vec<u64> = [0, 1, 125, 126, 127, 1000, 65535, 65536]
+    for size in sizes {
+        let payload = fuzz_bytes(size + 11, size, 256)
+        let frame = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, payload, .Some([1, 2, 3, 4]))
+        let bytes: Vec<u8> = []
+        for b in frame.view_of() {
+            bytes.push(b)
+        }
+        match http.ws_decode_frame(bytes, 2097152) {
+            http.WsDecoded.Frame { frame: decoded, consumed } => {
+                assert consumed == bytes.len()
+                assert decoded.payload.len() == size
+                let i: u64 = 0
+                while i < size {
+                    assert decoded.payload[i] == payload[i]
+                    i += 1
+                }
+            },
+            _ => assert false,
+        }
+        // Truncation at any point: never a complete frame.
+        if bytes.len() > 2 {
+            let cut: Vec<u8> = []
+            let i: u64 = 0
+            while i < bytes.len() - 1 {
+                cut.push(bytes[i])
+                i += 1
+            }
+            match http.ws_decode_frame(cut, 2097152) {
+                http.WsDecoded.Frame { frame: _f, consumed: _c } => assert false,
+                _ => (),
+            }
+        }
+    }
+    let s: u64 = 4242
+    let iter: u64 = 0
+    while iter < 300 {
+        s = fuzz_rng(s + iter)
+        let junk = fuzz_bytes(s, s % 128, 256)
+        match http.ws_decode_frame(junk, 2097152) {
+            http.WsDecoded.Frame { frame: decoded, consumed } => {
+                assert consumed <= junk.len()
+                assert decoded.payload.len() <= junk.len()
+            },
+            _ => (),
+        }
+        iter += 1
+    }
+    // Oversize declared payload is rejected by the cap, not allocated.
+    let big = fuzz_bytes(5, 3000, 256)
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, big, .Some([9, 9, 9, 9]))
+    let bytes: Vec<u8> = []
+    for b in frame.view_of() {
+        bytes.push(b)
+    }
+    match http.ws_decode_frame(bytes, 1024) {
+        http.WsDecoded.Frame { frame: _f, consumed: _c } => assert false,
+        _ => (),
+    }
+}
