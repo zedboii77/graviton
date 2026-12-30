@@ -129,6 +129,7 @@ pub struct Turn {
     steered: Vec<SteerRec> = []
     subagents: Vec<SubRec> = []
     compaction_json: str = ""
+    thoughts: Vec<Thought> = []
     model: str = ""
     effort: str = ""
     mode: str = ""
@@ -503,6 +504,7 @@ pub struct State {
     subagents_config_json: str = ""
     runtime_settings_loaded: bool = false
     seen_windows: Vec<SeenWindow> = []
+    quota: QuotaCheck = QuotaCheck {}
     deleted_stats: Vec<ChatStats> = []
     deleted_stats_loaded: bool = false
     telemetry_last_sent_ms: u64 = 0
@@ -846,7 +848,7 @@ fn tool_json_mode(tool: ToolCall, compact: bool) -> str {
     }
     out.push(",\"startedAt\":${tool.started_at}")
     if tool.finished_at > 0 {
-        out.push(",\"finishedAt\":${tool.finished_at}")
+        out.push(",\"finishedAt\":${tool.finished_at}${duration_member(tool.started_at, tool.finished_at)}")
     }
     out.push("}")
     out
@@ -983,6 +985,9 @@ fn turn_json_mode(session_id: u64, turn: Turn, compact: bool) -> str {
     if !turn.thinking.is_empty() {
         out.push(",\"thinking\":${json_str(turn.thinking)}")
     }
+    if !turn.thoughts.is_empty() {
+        out.push(",\"thinkingBlocks\":${thoughts_json(turn)}")
+    }
     if !turn.compaction_json.is_empty() {
         out.push(",\"compaction\":${turn.compaction_json}")
     }
@@ -1025,6 +1030,9 @@ fn turn_json_mode(session_id: u64, turn: Turn, compact: bool) -> str {
     out.push(",\"createdAt\":${turn.created_at}")
     if turn.finished_at > 0 {
         out.push(",\"finishedAt\":${turn.finished_at}")
+        if turn.role != "user" {
+            out.push(duration_member(turn.created_at, turn.finished_at))
+        }
     }
     out.push("}")
     out
@@ -2311,6 +2319,14 @@ fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: Turn
                         }
                         let strategy = if item.strategy.is_empty() { "native_acp" } else { item.strategy }
                         st.sessions[idx].turns[t].compaction_json = "{\"trigger\":${json_str(item.trigger)},\"strategy\":${json_str(strategy)},\"beforeTokens\":${item.before_tokens},\"afterTokens\":${st.sessions[idx].context_used},\"contextSize\":${st.sessions[idx].context_size},\"thresholdPercent\":$threshold}"
+                        for key in ["reason", "retriedPrompt", "needsManualContinue", "failedPrompt", "waits"] {
+                            if prior.get_view(key) is .Some(kept) {
+                                st.sessions[idx].turns[t].compaction_json = with_member(st.sessions[idx].turns[t].compaction_json, key, kept.encode())
+                            }
+                        }
+                        if out_tokens > 0 && strategy != "session_handoff" {
+                            st.sessions[idx].turns[t].compaction_json = with_member(st.sessions[idx].turns[t].compaction_json, "summaryTokens", "$out_tokens")
+                        }
                         if status == "error" {
                             st.sessions[idx].compaction_paused = "Auto-compaction paused after a failure; reset it from session settings to retry."
                         }
@@ -2426,7 +2442,8 @@ fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: Turn
         } else {
             broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"$session_id\",\"level\":\"warning\",\"message\":\"Compaction was canceled\"}")
         }
-        if !retry_after_compaction(state, session_id) {
+        // After steps that changed something the user decides how to go on.
+        if !retry_after_compaction(state, session_id) && !(status == "done" && compaction_waits(state, session_id, turn_id)) {
             drain_queue(state, session_id)
         }
     } else if overflow_recovery_after_finish(state, info.0, status, error_message) {
@@ -2831,29 +2848,7 @@ fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
         if text.is_empty() {
             return
         }
-        std.sync.Shared.with_mutex(state, { mut st =>
-            if session_index(st, session_id) is .Some(idx) {
-                let t: u64 = 0
-                while t < st.sessions[idx].turns.len() {
-                    if st.sessions[idx].turns[t].id == turn_id {
-                        if kind == "agent_message_chunk" {
-                            st.sessions[idx].turns[t].content.push(text.clone())
-                        } else {
-                            st.sessions[idx].turns[t].thinking.push(text.clone())
-                        }
-                    }
-                    t += 1
-                }
-                st.sessions[idx].updated_at = now
-            }
-        })
-        if kind == "agent_message_chunk" {
-            broadcast_ws(state, "{\"type\":\"turn:delta\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"textDelta\":${json_str(text)}}")
-            emit_event(state, session_id, event_delta(session_id, turn_id, text))
-        } else {
-            broadcast_ws(state, "{\"type\":\"turn:delta\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"thinkingDelta\":${json_str(text)}}")
-            emit_event(state, session_id, event_thought(session_id, turn_id, text))
-        }
+        put_turn_text(state, session_id, turn_id, text, kind == "agent_thought_chunk")
         return
     }
     if kind == "tool_call" || kind == "tool_call_update" {
@@ -4389,7 +4384,7 @@ fn flight_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, mu
         return http.PullStep.Done
     }
     if record.kind == "claude" || record.kind == "quota" {
-        if claude_checking(state) {
+        if checks_running(state, record.kind) {
             return http.PullStep.Wait
         }
         out.push_str(claude_checked_body(state, record.kind))
@@ -4642,10 +4637,10 @@ fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.R
         135 => css_claude_status(state, req, rid),
         136 => http.Outcome.Reply(ws_providers_config(state, req)),
         137 => http.Outcome.Reply(ws_openai_chat(state, req)),
-        138 => http.Outcome.Reply(ws_skills(state)),
-        139 => http.Outcome.Reply(ws_mcp(state)),
-        140 => http.Outcome.Reply(ws_skills(state)),
-        141 => http.Outcome.Reply(ws_mcp(state)),
+        138 => http.Outcome.Reply(ws_skills(state, cfg)),
+        139 => http.Outcome.Reply(ws_mcp(state, cfg)),
+        140 => http.Outcome.Reply(ws_skills(state, cfg)),
+        141 => http.Outcome.Reply(ws_mcp(state, cfg)),
         142 => handle_quota(state, req),
         143 => http.Outcome.Reply(ws_profiles_list(state)),
         144 => http.Outcome.Reply(ws_profile_create(state, req)),

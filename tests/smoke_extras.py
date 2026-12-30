@@ -134,6 +134,24 @@ def main_server():
         check("chat keeps its family", done and done["model"] == "fam-1", done and done["model"])
         check("extra folder reaches agy", any(p.get("additionalDirectories") == [TMP + "/one"] for p in rpcs(log, "session/new")))
 
+        # --- order and times inside an answer ---
+        turn = s.ask(sid, "[two thoughts]")["turns"][-1]
+        blocks = turn.get("thinkingBlocks", [])
+        check("thoughts kept apart", [b["content"] for b in blocks] == ["first plan", "second"] and blocks[0]["finishedAt"] <= blocks[1]["startedAt"], blocks)
+        check("how long things took", turn["durationSeconds"] >= 0.1 and turn["toolCalls"][0]["durationSeconds"] >= 0.1 and "durationSeconds" not in s.req("GET", f"/api/sessions/{sid}")[1]["turns"][-2], turn)
+
+        # --- a full context after an edit: nothing is done twice ---
+        other = s.req("POST", "/api/sessions", {})[1]["id"]
+        s.req("POST", f"/api/sessions/{other}/prompt", {"prompt": "[edit then overflow]"})
+        def compacted():
+            got = s.req("GET", f"/api/sessions/{other}")[1]
+            return got if got["status"] == "idle" and got["turns"][-1].get("compaction") and got["turns"][-1]["status"] == "done" else None
+        got = wait_for(compacted) or {"turns": [{}]}
+        info = got["turns"][-1].get("compaction", {})
+        check("user decides how to go on", info.get("needsManualContinue") and info["failedPrompt"] == "[edit then overflow]" and info["summaryTokens"] > 0 and "retriedPrompt" not in info, info)
+        check("prompt sent once", sum("[edit then overflow]" in json.dumps(p["prompt"]) and "/compact" not in json.dumps(p["prompt"]) for p in rpcs(log, "session/prompt")) == 1)
+        s.req("DELETE", f"/api/sessions/{other}")
+
         # --- context sizes agy reported stay with the model ---
         s.ask(sid, "/compact")
         seen = wait_for(lambda: next((m for m in s.req("GET", "/api/runtime")[1]["availableModels"] if m["contextWindowSource"] == "observed"), None), 5)
@@ -154,6 +172,28 @@ def main_server():
         check("what agy can do is listed", rt["acpCapabilities"]["resume"] and rt["acpCapabilities"]["additionalDirectories"] and rt["acpCapabilities"]["list"] is False, rt["acpCapabilities"])
         check("too old agy is pointed out", not rt["agyVersionCompatible"] and "agy update" in rt["agyVersionWarning"], rt.get("agyVersionWarning"))
 
+        # --- skills and servers of plugins, manifests and version folders ---
+        def put(path, text):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        put(ws + "/.agents/plugins/kit/plugin.json", '{"name": "Kit"}')
+        put(ws + "/.agents/plugins/kit/skills/from-kit/SKILL.md", "---\nname: from-kit\ndescription: >\n  Two\n  lines\ndisable-slash-command: true\n---\n")
+        put(ws + "/.agents/plugins/kit/mcp.json", '{"kit-tool": {"command": "kit", "args": ["--serve"], "env": {"KEY": "hide-me"}}}')
+        put(ws + "/.agents/plugins/off/plugin.json", '{"disabled": true}')
+        put(ws + "/.agents/plugins/off/skills/never/SKILL.md", "never")
+        put(ws + "/shared/tool/1.9.0/SKILL.md", "Old one")
+        put(ws + "/shared/tool/1.10.0/SKILL.md", "New one")
+        put(ws + "/shared/other/SKILL.md", "Filtered")
+        put(ws + "/.agents/skills.json", '{"entries": [{"path": "shared", "include_only": ["to.*"]}]}')
+        skills = {k["name"]: k for k in s.req("GET", "/api/extensions/skills")[1]}
+        kit = skills.get("from-kit", {})
+        check("plugin skill", kit.get("pluginName") == "Kit" and kit["description"] == "Two lines" and kit["disableSlashCommand"] and "never" not in skills, kit)
+        check("newest version of a listed skill", skills.get("tool", {}).get("description") == "New one" and "other" not in skills and skills["plan"]["source"] == "builtin", skills.get("tool"))
+        code, _, raw = s.raw("GET", "/api/extensions/mcp")
+        found = {m["name"]: m for m in json.loads(raw)}
+        check("plugin and profile servers", found.get("kit-tool", {}).get("commandOrUrl") == "kit --serve" and found["kit-tool"]["pluginName"] == "Kit" and found["files"]["source"] == "profile" and b"hide-me" not in raw, found)
+
         # --- changed folders reopen the conversation ---
         s.req("PATCH", f"/api/sessions/{sid}", {"additionalDirectories": [TMP + "/two"]})
         s.ask(sid, "again")
@@ -167,10 +207,10 @@ def main_server():
         st = s.req("GET", "/api/stats")[1]
         today = time.strftime("%Y-%m-%d", time.gmtime())
         check("14 days, today last", len(st["byDay"]) == 14 and st["byDay"][-1]["date"] == today and st["byDay"][-1]["turns"] >= 2, st["byDay"][-2:])
-        check("by model and project", {m["model"] for m in st["byModel"]} >= {"fam-1", "mock-model"} and st["byWorkspace"][0]["sessions"] == 1, st)
+        check("by model and project", {m["model"] for m in st["byModel"]} >= {"fam-1", "mock-model"} and st["byWorkspace"][0]["sessions"] == 2, st)
         s.req("DELETE", f"/api/sessions/{sid}")
         after = s.req("GET", "/api/stats")[1]
-        check("deleted chat still counted", after["deletedSessions"] == 1 and after["activeSessions"] == 0 and after["totalTokens"] == st["totalTokens"] and after["totalTurns"] == st["totalTurns"], after)
+        check("deleted chat still counted", after["deletedSessions"] == 2 and after["activeSessions"] == 0 and after["totalTokens"] == st["totalTokens"] and after["totalTurns"] == st["totalTurns"], after)
 
         # --- a long secret command holds up nobody ---
         body = {"kind": "run", "sessionId": "x", "program": NODE, "args": ["-e", "setTimeout(()=>{console.log('got '+process.env.TOK);process.exit(3)},2500)"], "reason": "test", "inputs": [{"env": "TOK", "label": "Token"}], "timeoutMs": 60000}
@@ -230,7 +270,7 @@ def main_server():
         s.up()
         seen = wait_for(lambda: next((m for m in s.req("GET", "/api/runtime")[1]["availableModels"] if m["id"] == "fam-1" and m["contextWindowSource"] == "observed"), None))
         check("context size survives a restart", seen and seen["contextWindow"] == 100000, seen)
-        check("deleted chat's numbers survive a restart", s.req("GET", "/api/stats")[1]["deletedSessions"] == 1)
+        check("deleted chat's numbers survive a restart", s.req("GET", "/api/stats")[1]["deletedSessions"] == 2)
     finally:
         s.stop()
 
@@ -300,6 +340,24 @@ def update_server():
         rt = wait_for(lambda: (lambda r: r if any(m["id"] == "cli-1" for m in r["availableModels"]) else None)(s.req("GET", "/api/runtime")[1]))
         row = next((m for m in (rt or {}).get("availableModels", []) if m["id"] == "cli-1"), {})
         check("models from `agy models`", row.get("efforts") == ["low", "high"] and row["label"] == "Cli One", row)
+
+        # --- the Google plan, asked in the background ---
+        answer = {}
+        job = threading.Thread(target=lambda: answer.update(s.req("GET", "/api/runtime/quota")[1]))
+        job.start()
+        slowest = 0
+        while job.is_alive():
+            t0 = time.time()
+            s.req("GET", "/api/health")
+            slowest = max(slowest, time.time() - t0)
+        buckets = answer["groups"][0]["buckets"] if answer.get("groups") else []
+        check("plan limits", answer.get("available") and [(b["window"], b["remainingFraction"]) for b in buckets] == [("5h", 0.75), ("weekly", 0.4)] and buckets[0]["resetTime"].startswith("2030"), answer)
+        check("server answered while agy was asked", slowest < 1.0, f"{slowest:.2f}s")
+        t0 = time.time()
+        s.req("GET", "/api/runtime/quota")
+        with open(home + "/asked") as f:
+            asked = f.read().split("\n")
+        check("fresh answer kept, in a home of its own", time.time() - t0 < 1 and len(asked) == 2 and ".quota-home" in asked[0], asked)
 
         # Windows learns the program's own path a moment after the start.
         st = wait_for(lambda: (lambda r: r if r["graviton"]["source"] == "git" else None)(s.req("POST", "/api/runtime/updates/check", {})[1])) or s.req("GET", "/api/runtime/updates")[1]

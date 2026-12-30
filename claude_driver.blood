@@ -905,24 +905,6 @@ fn put_turn_plan(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
     broadcast_ws(state, "{\"type\":\"turn:plan\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"plan\":$plan,\"updatedAt\":${now_ms()}}")
 }
 
-fn put_turn_text(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, text: str, thinking: bool) {
-    if text.is_empty() {
-        return
-    }
-    edit_turn(state, session_id, turn_id, { old =>
-        let turn = old.clone()
-        if thinking {
-            turn.thinking.push(text)
-        } else {
-            turn.content.push(text)
-        }
-        turn
-    })
-    let key = if thinking { "thinkingDelta" } else { "textDelta" }
-    broadcast_ws(state, "{\"type\":\"turn:delta\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"$key\":${json_str(text)}}")
-    emit_event(state, session_id, if thinking { event_thought(session_id, turn_id, text) } else { event_delta(session_id, turn_id, text) })
-}
-
 fn put_context(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, used: u64, size: u64) needs { std.sys.Clock } {
     let now = now_ms()
     std.sync.Shared.with_mutex(state, { mut st =>
@@ -935,7 +917,7 @@ fn put_context(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, u
     broadcast_ws(state, session_patch_json(session_id, "{\"contextUsage\":{\"used\":$used,\"size\":$size,\"source\":\"acp\",\"updatedAt\":$now},\"updatedAt\":$now}"))
 }
 
-fn claude_text(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, text: str) {
+fn claude_text(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, text: str) needs { std.sys.Clock } {
     if text.is_empty() {
         return
     }
@@ -949,7 +931,7 @@ fn claude_text(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSl
 }
 
 // Text after a tool call is a new paragraph.
-fn claude_paragraph(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot) {
+fn claude_paragraph(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot) needs { std.sys.Clock } {
     if !slot.text_tail.is_empty() && slot.text_tail != "\n\n" {
         claude_text(state, mut slot, if slot.text_tail.ends_with("\n") { "\n" } else { "\n\n" })
     }

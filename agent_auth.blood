@@ -355,6 +355,7 @@ fn agent_restart(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.
         st.acp.available_modes_json = "[]"
         st.acp.config_options_json = "[]"
         st.acp.account_tier = ""
+        st.quota.at = 0
         st.acp.auth_required = false
         st.acp.probed = false
     })

@@ -1,0 +1,166 @@
+namespace graviton_blood
+
+// What happens inside a running answer, in order: text, separate thoughts,
+// tools, subagents and messages sent meanwhile.
+
+@derive(std.Json, Eq, Show)
+pub struct Thought {
+    id: str = ""
+    content: str = ""
+    started_at: u64 = 0
+    finished_at: u64 = 0
+    // Activity count when it started; anything newer ends the thought.
+    mark: u64 = 0
+}
+
+fn activity_mark(turn: Turn) -> u64 {
+    turn.tool_calls.len() + turn.subagents.len() + turn.steered.len()
+}
+
+// When something other than thinking last started.
+fn last_activity(turn: Turn) -> u64 {
+    let out: u64 = 0
+    for tool in turn.tool_calls {
+        out = std.num.max<u64>(out, tool.started_at)
+    }
+    for sub in turn.subagents {
+        out = std.num.max<u64>(out, sub.started_at)
+    }
+    for sent in turn.steered {
+        out = std.num.max<u64>(out, sent.created_at)
+    }
+    out
+}
+
+// Add answer or thinking text; the result is what the page adds: the text
+// and, for a thought, the members naming it.
+fn turn_add_text(mut turn: Turn, text: str, thinking: bool, now: u64) -> (str, str) {
+    let last = turn.thoughts.len()
+    if !thinking {
+        turn.content.push(text)
+        if last > 0 && turn.thoughts[last - 1].finished_at == 0 {
+            turn.thoughts[last - 1].finished_at = now
+        }
+        return (text.clone(), "")
+    }
+    turn.thinking.push(text)
+    let mark = activity_mark(turn)
+    let open = last > 0 && turn.thoughts[last - 1].finished_at == 0 && turn.thoughts[last - 1].mark == mark
+    if open {
+        turn.thoughts[last - 1].content.push(text)
+        return (text.clone(), thought_members(turn.thoughts[last - 1]))
+    }
+    // Blank text alone starts no thought.
+    let clean = text.trim_start().clone()
+    if clean.is_empty() {
+        return ("", "")
+    }
+    let from = std.num.max<u64>(now, last_activity(turn) + 1)
+    if last > 0 {
+        from = std.num.max<u64>(from, turn.thoughts[last - 1].started_at + 1)
+        if turn.thoughts[last - 1].finished_at == 0 {
+            turn.thoughts[last - 1].finished_at = last_activity(turn)
+        }
+    }
+    let made = Thought { id: "${turn.id}-thought-$last", content: clean.clone(), started_at: from, mark }
+    let members = thought_members(made)
+    turn.thoughts.push(made)
+    (clean, members)
+}
+
+fn thought_members(thought: Thought) -> str {
+    ",\"thinkingBlockId\":${json_str(thought.id)},\"thinkingBlockStartedAt\":${thought.started_at}"
+}
+
+fn put_turn_text(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, text: str, thinking: bool) needs { std.sys.Clock } {
+    if text.is_empty() {
+        return
+    }
+    let now = now_ms()
+    let delta = std.sync.Shared.with_mutex(state, { mut st =>
+        let out = ("", "")
+        if session_index(st, session_id) is .Some(idx) {
+            let t: u64 = st.sessions[idx].turns.len()
+            while t > 0 {
+                t -= 1
+                if st.sessions[idx].turns[t].id == turn_id {
+                    out = turn_add_text(mut st.sessions[idx].turns[t], text, thinking, now)
+                    break
+                }
+            }
+            st.sessions[idx].updated_at = now
+        }
+        out
+    })
+    if delta.0.is_empty() {
+        return
+    }
+    let key = if thinking { "thinkingDelta" } else { "textDelta" }
+    broadcast_ws(state, "{\"type\":\"turn:delta\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"$key\":${json_str(delta.0)}${delta.1}}")
+    emit_event(state, session_id, if thinking { event_thought(session_id, turn_id, delta.0) } else { event_delta(session_id, turn_id, delta.0) })
+}
+
+// A thought ended when the next thing started, or with the answer.
+fn thoughts_json(turn: Turn) -> str {
+    let out = "["
+    for thought in turn.thoughts {
+        let end = thought.finished_at
+        if end == 0 && activity_mark(turn) > thought.mark {
+            for tool in turn.tool_calls {
+                if tool.started_at >= thought.started_at && (end == 0 || tool.started_at < end) {
+                    end = tool.started_at
+                }
+            }
+        }
+        if end == 0 {
+            end = turn.finished_at
+        }
+        if out.len() > 1 {
+            out.push(",")
+        }
+        out.push("{\"id\":${json_str(thought.id)},\"content\":${json_str(thought.content)},\"startedAt\":${thought.started_at}")
+        put_int(mut out, "finishedAt", end)
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+// `,"durationSeconds":1.234`, or "" while it runs.
+pub fn duration_member(from: u64, to: u64) -> str {
+    if from == 0 || to < from {
+        return ""
+    }
+    let ms = to - from
+    let part = "${1000 + ms % 1000}"
+    ",\"durationSeconds\":${ms / 1000}.${part[1..4]}"
+}
+
+// Did this answer already change something, so that asking again could do
+// it twice?
+fn turn_changed_things(turn: Turn) -> bool {
+    for tool in turn.tool_calls {
+        if tool.status != "denied" && (!tool.diff.is_empty() || tool.kind == "edit" || tool.kind == "command" || tool.kind == "mcp" || tool.kind == "subagent") {
+            return true
+        }
+    }
+    false
+}
+
+test "separate thoughts between steps" {
+    let turn = Turn { id: "t" }
+    assert turn_add_text(mut turn, "\n", true, 10).0 == ""
+    let first = turn_add_text(mut turn, " plan", true, 10)
+    assert first.0 == "plan" && first.1.contains("t-thought-0")
+    assert turn_add_text(mut turn, " more", true, 20).1.contains("t-thought-0")
+    turn.tool_calls.push(ToolCall { id: "x", started_at: 30, kind: "read" })
+    assert turn_add_text(mut turn, "next", true, 30).1.contains("\"thinkingBlockStartedAt\":31")
+    let _ = turn_add_text(mut turn, "answer", false, 50)
+    assert turn.thoughts.len() == 2 && turn.thoughts[0].content == "plan more" && turn.thoughts[0].finished_at == 30 && turn.thoughts[1].finished_at == 50
+    assert turn.thinking == "\n plan morenext" && !turn_changed_things(turn)
+}
+
+test "durations" {
+    assert duration_member(1000, 2050) == ",\"durationSeconds\":1.050"
+    assert duration_member(0, 5) == "" && duration_member(9, 5) == ""
+}

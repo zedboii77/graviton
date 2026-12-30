@@ -35,6 +35,13 @@ const versionFile = process.env.MOCK_AGY_HOME && `${process.env.MOCK_AGY_HOME}/v
 if (versionFile && process.argv[2] !== 'acp') {
   if (process.argv[2] === '--version') console.log(`agy ${fs.readFileSync(versionFile, 'utf8')}`);
   if (process.argv[2] === 'update') fs.writeFileSync(versionFile, '2.0.0');
+  // An agy without `usage`: the older question answers with a table.
+  if (process.argv[2] === 'usage') { console.error('Error: unknown command "usage"'); process.exit(1); }
+  if (process.argv[2] === '-p') {
+    fs.appendFileSync(`${process.env.MOCK_AGY_HOME}/asked`, `${process.env.HOME}\n`);
+    setTimeout(() => { console.log(JSON.stringify({ status: 'SUCCESS', response: 'Gemini 4\tWeekly limit\t40%\nGemini 4\t5-hour limit\t75%\t2030-01-01T00:00:00Z' })); process.exit(0); }, 1200);
+    return;
+  }
   if (process.argv[2] === 'models') console.log('Available models\n  cli-1-low   Cli One (Low)\n  cli-1-high  Cli One (High)');
   process.exit(0);
 }
@@ -200,6 +207,23 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       const imageBlocks = blocks.filter((b) => b.type === 'image');
       const linkBlocks = blocks.filter((b) => b.type === 'resource_link');
       const resourceBlocks = blocks.filter((b) => b.type === 'resource');
+      if (text.includes('[edit then overflow]')) {
+        update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'mock-of-1', kind: 'edit', title: 'Edit', status: 'completed' });
+        send({ id: msg.id, error: { code: -32000, message: 'prompt is too long: 215432 tokens > 200000 maximum' } });
+        break;
+      }
+      if (text.includes('[two thoughts]')) {
+        chunk(sessionId, 'agent_thought_chunk', 'first ');
+        chunk(sessionId, 'agent_thought_chunk', 'plan');
+        update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'mock-th-1', kind: 'read', title: 'Read', status: 'in_progress' });
+        setTimeout(() => {
+          update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'mock-th-1', status: 'completed' });
+          chunk(sessionId, 'agent_thought_chunk', 'second');
+          chunk(sessionId, 'agent_message_chunk', 'done');
+          send({ id: msg.id, result: { stopReason: 'end_turn' } });
+        }, 150);
+        break;
+      }
       if (text.includes('overflow-once') && !overflowDone
           && !text.includes('[bridge-trimmed]') && !text.includes('graviton-handoff')) {
         overflowDone = true;

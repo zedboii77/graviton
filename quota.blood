@@ -1,0 +1,292 @@
+namespace graviton_blood
+
+// What is left of the Google plan, asked from agy in the background:
+// `agy usage --json`, or `agy -p /usage` for versions without it.
+
+pub struct QuotaCheck {
+    proc: u64 = 0
+    until: u64 = 0
+    // Asking the older way.
+    fallback: bool = false
+    // The last answer.
+    json: str = ""
+    at: u64 = 0
+    // This agy has no `usage` command.
+    old_agy: str = ""
+}
+
+const QUOTA_FRESH_MS: u64 = 30000
+
+pub fn classify_window(raw: str, name: str) -> str {
+    let w = std.text.ascii_lower_str(raw.trim())
+    if w == "5h" || w == "five_hour" || w == "five-hour" {
+        return "5h"
+    }
+    if w == "weekly" || w == "week" || w == "7d" {
+        return "weekly"
+    }
+    let low = std.text.ascii_lower_str(name)
+    if low.contains("5h") || low.contains("5-hour") || low.contains("5 hour") || low.contains("5hour") || low.contains("five-hour") || low.contains("five hour") || low.contains("fivehour") {
+        return "5h"
+    }
+    if low.contains("week") { "weekly" } else { "other" }
+}
+
+@derive(Eq, Show)
+pub struct QuotaBucket {
+    group: str = ""
+    window: str = "other"
+    json: str = ""
+}
+
+// agy sends a zero date for "no reset".
+fn reset_member(raw: str) -> str {
+    let text = raw.trim()
+    if text.len() < 10 || parse_u64_or(text[0..4], 0) < 1971 { "" } else { ",\"resetTime\":${json_str(text)}" }
+}
+
+fn quota_bucket(group: str, id: str, name: str, window: str, part: f64, reset: str, about: str) -> QuotaBucket {
+    let left = if part < 0.0 { 0.0 } else if part > 1.0 { 1.0 } else { part }
+    let out = "{\"id\":${json_str(id)},\"name\":${json_str(name)},\"window\":\"$window\",\"remainingFraction\":$left${reset_member(reset)}"
+    put_str(mut out, "description", about)
+    out.push("}")
+    QuotaBucket { group: group.clone(), window: window.clone(), json: out }
+}
+
+fn quota_number(text: str) -> Option<f64> {
+    let value = std.json.Value.parse(text) ?? return .None
+    value.as_f64()
+}
+
+fn first_text(value: std.json.Value, keys: Vec<str>) -> str {
+    for key in keys {
+        let found = jstr(value.clone(), key).trim().clone()
+        if !found.is_empty() {
+            return found
+        }
+    }
+    ""
+}
+
+// The groups as JSON array members; "" when nothing usable was found.
+pub fn read_quota(output: str) -> str {
+    let clean = strip_ansi(output).trim().clone()
+    let doc = parsed(clean)
+    if !doc.is_object() {
+        return quota_table(clean)
+    }
+    let inner = jobj(jobj(doc.clone(), "command") ?? std.json.Value.Null, "data") ?? jobj(doc.clone(), "data") ?? doc.clone()
+    let raw = jobj(inner, "groups") ?? jobj(doc.clone(), "groups") ?? std.json.Value.Null
+    let buckets: Vec<QuotaBucket> = []
+    let about: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.at_view(i) is .Some(group) {
+            let name = first_text(group.clone(), ["name"])
+            about.push((name.clone(), first_text(group.clone(), ["description"])))
+            let list = jobj(group.clone(), "buckets") ?? std.json.Value.Null
+            let j: u64 = 0
+            while j < list.len() && !name.is_empty() {
+                if list.at_view(j) is .Some(bucket) {
+                    let left = bucket.get_view("remaining_fraction") ?? bucket.get_view("remainingFraction") ?? std.json.Value.Null
+                    if left.as_f64() is .Some(part) {
+                        let id = first_text(bucket.clone(), ["id"])
+                        if id.is_empty() {
+                            id = "$name-$j"
+                        }
+                        let title = first_text(bucket.clone(), ["name"])
+                        if title.is_empty() {
+                            title = id.clone()
+                        }
+                        buckets.push(quota_bucket(name, id, title, classify_window(jstr(bucket.clone(), "window"), "$id $title"), part, first_text(bucket.clone(), ["reset_time", "resetTime"]), first_text(bucket.clone(), ["description"])))
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    if buckets.is_empty() {
+        return quota_table(jstr(doc, "response"))
+    }
+    quota_groups(buckets, about)
+}
+
+// Lines of "group <tab> window <tab> 75% <tab> reset time".
+fn quota_table(text: str) -> str {
+    let buckets: Vec<QuotaBucket> = []
+    for line in text.lines() {
+        let cols = line.trim().split("\t")
+        if cols.len() < 3 {
+            continue
+        }
+        let group = cols[0].trim().clone()
+        let name = cols[1].trim().clone()
+        let mark = std.text.find(cols[2], "%") ?? continue
+        let from = mark
+        while from > 0 && ((cols[2].byte(from - 1) >= 48 && cols[2].byte(from - 1) <= 57) || cols[2].byte(from - 1) == 46) {
+            from -= 1
+        }
+        let part = quota_number(cols[2][from..mark]) ?? continue
+        if group.is_empty() || name.is_empty() {
+            continue
+        }
+        let window = classify_window("", name)
+        buckets.push(quota_bucket(group, "${slugify(group)}-$window", name, window, part / 100.0, if cols.len() > 3 { cols[3].clone() } else { "" }, ""))
+    }
+    quota_groups(buckets, [])
+}
+
+fn quota_groups(buckets: Vec<QuotaBucket>, about: Vec<(str, str)>) -> str {
+    let names: Vec<str> = []
+    for bucket in buckets {
+        if !names.contains(bucket.group) {
+            names.push(bucket.group.clone())
+        }
+    }
+    let out: Vec<str> = []
+    for name in names {
+        let list: Vec<str> = []
+        for window in ["5h", "weekly", "other"] {
+            for bucket in buckets {
+                if bucket.group == name && bucket.window == window {
+                    list.push(bucket.json.clone())
+                }
+            }
+        }
+        let line = "{\"name\":${json_str(name)}"
+        for pair in about {
+            if pair.0 == name {
+                put_str(mut line, "description", pair.1)
+            }
+        }
+        out.push("$line,\"buckets\":[${std.text.join(list, ",")}]}")
+    }
+    std.text.join(out, ",")
+}
+
+fn quota_checking(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool {
+    std.sync.Shared.with_mutex(state, { st => st.quota.proc > 0 })
+}
+
+fn quota_done(state: std.sync.Shared<std.sync.Mutex<State>>, groups: str, error: str) needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let out = "{\"available\":${!groups.is_empty()}"
+        put_str(mut out, "accountTier", st.acp.account_tier)
+        out.push(",\"groups\":[$groups],\"fetchedAt\":$now")
+        if groups.is_empty() {
+            out.push(",\"error\":${json_str(error)}")
+        }
+        out.push("}")
+        st.quota.json = out
+        st.quota.at = now
+        st.quota.proc = 0
+    })
+}
+
+fn quota_ask(state: std.sync.Shared<std.sync.Mutex<State>>, fallback: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let info = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), profile_dir(st.cfg, st.active_profile)) })
+    let auth = agent_auth(state)
+    let profile = info.1
+    prepare_agent_profile(profile, auth)
+    // The command line looks in ~/.gemini/antigravity-cli: a home of its
+    // own, linked to the active account, so it never reads the user's.
+    let home = "$profile/.quota-home"
+    link_one("$home/.gemini/antigravity-cli", "$profile/antigravity-acp", true)
+    let env: Vec<str> = []
+    for item in agent_env(profile, auth, ("", "")) {
+        let up = std.text.ascii_upper_str(item)
+        if !up.starts_with("HOME=") && !up.starts_with("USERPROFILE=") && !up.starts_with("GEMINI_HOME=") {
+            env.push(item.clone())
+        }
+    }
+    for item in ["HOME=$home", "USERPROFILE=$home", "GEMINI_HOME=$home/.gemini", "NO_COLOR=1", "FORCE_COLOR=0"] {
+        env.push(item.clone())
+    }
+    let args: Vec<str> = if fallback { ["-p", "/usage", "--output-format", "json"] } else { ["usage", "--json"] }
+    let proc = proc_start(state, ProcSpec { program: info.0.agy_bin, args, cwd: info.0.dir, env, close_stdin: true })
+    let until = now_ms() + 15000
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.quota.proc = proc
+        st.quota.until = until
+        st.quota.fallback = fallback
+    })
+    if proc == 0 {
+        quota_done(state, "", "Unable to load account quota right now.")
+    }
+}
+
+fn quota_refresh(state: std.sync.Shared<std.sync.Mutex<State>>, force: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_providers(state)
+    probe_agy_installed(state, false)
+    let now = now_ms()
+    let info = std.sync.Shared.with_mutex(state, { st => (st.agy_installed, st.quota.proc > 0 || (!force && now < st.quota.at + QUOTA_FRESH_MS), st.quota.old_agy == "${st.cfg.agy_bin}|${st.acp.agent_version}") })
+    if info.1 {
+        return
+    }
+    let auth = agent_auth(state)
+    let issue = agent_auth_issue(auth)
+    if !info.0 {
+        quota_done(state, "", "Antigravity CLI (agy) is not installed.")
+    } else if auth.method != "oauth-personal" && auth.method != "oauth-business" {
+        quota_done(state, "", "Account quota applies to Google account and Gemini Enterprise plans.")
+    } else if !issue.is_empty() {
+        quota_done(state, "", issue)
+    } else {
+        quota_ask(state, info.2)
+    }
+}
+
+fn quota_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let job = std.sync.Shared.with_mutex(state, { st => (st.quota.proc, st.quota.until, st.quota.fallback) })
+    if job.0 == 0 {
+        return
+    }
+    let ended = proc_result(state, job.0, job.1) ?? return
+    let groups = read_quota(ended.2)
+    if !groups.is_empty() {
+        quota_done(state, groups, "")
+        return
+    }
+    let failed = ended.0 == "timeout" || ended.1 != 0
+    let said = std.text.ascii_lower_str(ended.3)
+    if failed && has_any(said, ["authentication required", "not signed in", "sign in", "login", "oauth"]) {
+        quota_done(state, "", "Sign in with Google to view account quota.")
+        return
+    }
+    if !job.2 {
+        if failed && has_any(said, ["unknown command", "unrecognized", "unknown option", "invalid option"]) {
+            std.sync.Shared.with_mutex(state, { mut st => st.quota.old_agy = "${st.cfg.agy_bin}|${st.acp.agent_version}" })
+        }
+        quota_ask(state, true)
+        return
+    }
+    let stated = first_text(parsed(ended.2), ["error"])
+    quota_done(state, "", if failed { "Unable to load account quota right now." } else if stated.is_empty() { "Could not parse quota response from agy." } else { stated })
+}
+
+// agy's answer with the Claude plan's limits added.
+fn quota_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
+    let both = std.sync.Shared.with_mutex(state, { st => (st.quota.json.clone(), if claude_ready(st) { st.claude_probe.quota.clone() } else { "" }) })
+    let agy = if both.0.is_empty() { "{\"available\":false,\"groups\":[],\"fetchedAt\":0}" } else { both.0 }
+    if both.1.is_empty() {
+        return agy
+    }
+    let groups = (jobj(parsed(agy), "groups") ?? std.json.Value.Null).encode()
+    let all = if groups.len() > 2 { "${groups[0..groups.len() - 1]},${both.1}]" } else { "[${both.1}]" }
+    with_member(with_member(agy, "available", "true"), "groups", all)
+}
+
+test "quota answers" {
+    let json = read_quota("{\"status\":\"SUCCESS\",\"command\":{\"data\":{\"groups\":[{\"name\":\"Gemini\",\"buckets\":[{\"id\":\"w\",\"name\":\"Weekly\",\"remaining_fraction\":0.5,\"reset_time\":\"0001-01-01T00:00:00Z\"},{\"id\":\"a\",\"window\":\"5h\",\"remaining_fraction\":2,\"reset_time\":\"2026-12-31T00:00:00Z\"}]}]}}}")
+    assert json.starts_with("{\"name\":\"Gemini\",\"buckets\":[{\"id\":\"a\",\"name\":\"a\",\"window\":\"5h\"")
+    assert json.contains("2026-12-31") && !json.contains("0001-01-01")
+    let table = read_quota("{\"response\":\"Group\\tWindow\\tLeft\\nGemini 4\\t5-hour\\t 75% left\\t2026-12-31T00:00:00Z\"}")
+    assert table.contains("\"id\":\"gemini-4-5h\"") && table.contains("0.75")
+    assert read_quota("hello") == "" && read_quota("{}") == ""
+}
+
+test "quota windows" {
+    assert classify_window("five_hour", "") == "5h" && classify_window("", "Weekly limit") == "weekly" && classify_window("", "Daily") == "other"
+}

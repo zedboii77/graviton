@@ -404,16 +404,42 @@ fn overflow_recovery_after_finish(state: std.sync.Shared<std.sync.Mutex<State>>,
     if session.auto_compaction == "off" {
         return false
     }
+    let changed = false
+    for turn in session.turns {
+        if turn.id == item.turn_id {
+            changed = turn_changed_things(turn)
+        }
+    }
+    let retry = settings.1 && !changed
     std.sync.Shared.with_mutex(state, { mut st =>
         if session_index(st, item.session_id) is .Some(idx) {
-            st.sessions[idx].retry_prompt = if settings.1 { item.prompt.clone() } else { "" }
+            st.sessions[idx].retry_prompt = if retry { item.prompt.clone() } else { "" }
             st.sessions[idx].retry_blocks = item.blocks_json.clone()
             st.sessions[idx].retry_turn = item.turn_id.clone()
             st.sessions[idx].compaction_paused = ""
         }
     })
-    broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"${item.session_id}\",\"level\":\"warning\",\"message\":\"Context overflow; compacting and retrying your prompt once\"}")
+    broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"${item.session_id}\",\"level\":\"warning\",\"message\":\"Context overflow; compacting${if retry { " and retrying your prompt once" } else { "" }}\"}")
     if start_compaction(state, item.session_id, "auto_overflow", "") {
+        let reason = if retry { "Context window limit exceeded — recovering and retrying prompt" } else if changed { "Context window limit exceeded after tool actions — compacted into a checkpoint" } else { "Context window limit exceeded — compacted into a checkpoint" }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            if session_index(st, item.session_id) is .Some(idx) {
+                let t = st.sessions[idx].turns.len()
+                while t > 0 {
+                    t -= 1
+                    if !st.sessions[idx].turns[t].compaction_json.is_empty() {
+                        let noted = with_member(st.sessions[idx].turns[t].compaction_json, "reason", json_str(reason))
+                        noted = with_member(noted, if retry { "retriedPrompt" } else { "needsManualContinue" }, "true")
+                        noted = with_member(noted, "failedPrompt", json_str(item.prompt))
+                        if changed {
+                            noted = with_member(noted, "waits", "true")
+                        }
+                        st.sessions[idx].turns[t].compaction_json = noted
+                        break
+                    }
+                }
+            }
+        })
         return true
     }
     std.sync.Shared.with_mutex(state, { mut st =>
@@ -423,6 +449,17 @@ fn overflow_recovery_after_finish(state: std.sync.Shared<std.sync.Mutex<State>>,
             st.sessions[idx].retry_turn = ""
         }
     })
+    false
+}
+
+// Does this finished compaction leave the next step to the user?
+fn compaction_waits(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str) -> bool {
+    let session = find_session(state, session_id) ?? return false
+    for turn in session.turns {
+        if turn.id == turn_id {
+            return jbool(parsed(turn.compaction_json), "waits")
+        }
+    }
     false
 }
 

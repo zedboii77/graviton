@@ -2573,6 +2573,7 @@ fn css_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, s
     claude_signin_pump(state)
     agent_models_pump(state)
     mcp_ssh_sweep(state)
+    quota_pump(state)
     claude_boot(state)
     claude_check_pump(state)
     claude_install_pump(state)

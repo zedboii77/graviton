@@ -1,0 +1,521 @@
+namespace graviton_blood
+
+// The skills and MCP servers agy would load, found the way agy finds them:
+// its own, the user's, plugins', and those of the project from the top of
+// the repository down to the open folder (closer wins).
+
+@derive(Eq, Show)
+pub struct SkillInfo {
+    name: str = ""
+    description: str = ""
+    source: str = "global"
+    file: str = ""
+    plugin: str = ""
+    // Only the agent may use it, not a slash command.
+    hidden: bool = false
+}
+
+// A folder named by skills.json / plugins.json with its name filters.
+@derive(Eq, Show)
+pub struct ManifestDir {
+    path: str = ""
+    only: Vec<str> = []
+    except: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct PluginInfo {
+    name: str = ""
+    dir: str = ""
+    project: bool = false
+}
+
+const PROJECT_ROOTS: Vec<str> = ["_agent", "_agents", ".agent", ".agents"]
+
+fn builtin_skills() -> Vec<SkillInfo> {
+    let out: Vec<SkillInfo> = []
+    let table: Vec<(str, str)> = [
+        ("plan", "Explore codebase, clarify requirements, and draft a step-by-step implementation plan."),
+        ("grill-me", "Interview you one question at a time to resolve design decisions and edge cases."),
+        ("goal", "Run autonomously until the objective and completion criteria are verified met."),
+        ("swarm", "Launch a swarm of named workers and a verifier collaborating on a shared task board."),
+        ("teamwork", "Coordinate a multi-agent team for long-horizon collaborative engineering tasks."),
+        ("boost", "Run an on-demand multi-agent deep reasoning loop for complex problems."),
+        ("learn", "Capture session corrections and conventions as reusable rules or skills."),
+    ]
+    for item in table {
+        out.push(SkillInfo { name: item.0.clone(), description: item.1.clone(), source: "builtin" })
+    }
+    out
+}
+
+fn plain_yaml(raw: str) -> str {
+    let text = raw.trim().clone()
+    if text.len() >= 2 && ((text.starts_with("\"") && text.ends_with("\"")) || (text.starts_with("'") && text.ends_with("'"))) {
+        return text[1..text.len() - 1].trim().clone()
+    }
+    text
+}
+
+// Name, description and flags out of a SKILL.md.
+pub fn read_skill(text: str, folder: str) -> SkillInfo {
+    let out = SkillInfo { name: folder.clone() }
+    let lines = text.replace("\r\n", "\n").split("\n")
+    let i: u64 = 0
+    let body: u64 = 0
+    if !lines.is_empty() && lines[0].replace("\u{feff}", "").trim() == "---" {
+        i = 1
+        while i < lines.len() && lines[i].trim() != "---" {
+            i += 1
+        }
+        // An unclosed header is not a header.
+        body = if i < lines.len() { i + 1 } else { 0 }
+    }
+    let at: u64 = 1
+    while at + 1 < body {
+        let line = lines[at].clone()
+        at += 1
+        let colon = std.text.find(line, ":") ?? continue
+        if line.starts_with(" ") || line.starts_with("\t") {
+            continue
+        }
+        let key = std.text.ascii_lower_str(line[0..colon].clone())
+        let value = plain_yaml(line[colon + 1..line.len()])
+        if value.starts_with("|") || value.starts_with(">") {
+            // A block: the indented lines below, joined.
+            let parts: Vec<str> = []
+            while at + 1 < body && (lines[at].starts_with(" ") || lines[at].starts_with("\t") || lines[at].trim().is_empty()) {
+                if !lines[at].trim().is_empty() {
+                    parts.push(lines[at].trim().clone())
+                }
+                at += 1
+            }
+            value = std.text.join(parts, " ")
+        }
+        if key == "name" && !value.is_empty() {
+            out.name = value
+        } else if key == "description" && !value.is_empty() {
+            out.description = value
+        } else if key == "disable-slash-command" {
+            let low = std.text.ascii_lower_str(value)
+            out.hidden = low == "true" || low == "yes" || low == "1"
+        }
+    }
+    let row = body
+    while out.description.is_empty() && row < lines.len() {
+        let line = lines[row].trim().clone()
+        if !line.is_empty() && !line.starts_with("#") && !line.starts_with("```") {
+            out.description = line
+        }
+        row += 1
+    }
+    if out.description.is_empty() {
+        out.description = "Custom Antigravity skill"
+    }
+    out
+}
+
+fn name_matches(name: str, pattern: str) -> bool {
+    if name == pattern {
+        return true
+    }
+    if pattern.len() > 200 {
+        return false
+    }
+    let built = try js_compile("^(?:$pattern)$$", false)
+    let matcher = built.ok() ?? return false
+    matcher.captures_at(name, 0) is .Some(_)
+}
+
+fn name_allowed(name: str, dir: ManifestDir) -> bool {
+    let wanted = dir.only.is_empty()
+    for pattern in dir.only {
+        wanted = wanted || name_matches(name, pattern)
+    }
+    for pattern in dir.except {
+        wanted = wanted && !name_matches(name, pattern)
+    }
+    wanted
+}
+
+fn string_list(value: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let list = jobj(value, key) ?? return out
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(item) {
+            let text = item.as_str() ?? ""
+            if !text.trim().is_empty() {
+                out.push(text)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn manifest_target(raw: str, base: str, repo: str, home: str) -> str needs { std.sys.Fs } {
+    let text = slash_path(raw.trim())
+    if text == "~" {
+        return home.clone()
+    }
+    if text.starts_with("~/") {
+        return "$home/${text[2..text.len()]}"
+    }
+    if is_absolute(text) {
+        return text
+    }
+    if std.sys.Fs.exists("$base/$text") ?? false { "$base/$text" } else { "$repo/$text" }
+}
+
+fn read_doc(path: str) -> std.json.Value needs { std.sys.Fs } {
+    parsed((std.sys.Fs.read_text(path) ?? "").replace("\u{feff}", ""))
+}
+
+// The folders of a skills.json / plugins.json and the files it inherits.
+fn manifest_dirs(file: str, base: str, repo: str, home: str, mut seen: Vec<str>, depth: u64) -> Vec<ManifestDir> needs { std.sys.Fs } {
+    let out: Vec<ManifestDir> = []
+    let real = resolve_path(file) ?? return out
+    if depth > 10 || seen.contains(real) {
+        return out
+    }
+    seen.push(real)
+    let doc = read_doc(file)
+    for key in ["inherits", "entries"] {
+        let list = jobj(doc.clone(), key) ?? std.json.Value.Null
+        let i: u64 = 0
+        while i < list.len() {
+            if list.at_view(i) is .Some(item) {
+                let path = jstr(item.clone(), "path")
+                if !path.trim().is_empty() {
+                    let target = manifest_target(path, base, repo, home)
+                    let only = string_list(item.clone(), "include_only")
+                    let except = string_list(item.clone(), "exclude")
+                    if key == "entries" {
+                        out.push(ManifestDir { path: target, only, except })
+                    } else {
+                        for nested in manifest_dirs(target, parent_of(target), repo, home, mut seen, depth + 1) {
+                            let one = nested.clone()
+                            if !only.is_empty() {
+                                one.only = only.clone()
+                            }
+                            for pattern in except {
+                                one.except.push(pattern.clone())
+                            }
+                            out.push(one)
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+// Newest of version folders: "stable", then the highest number.
+pub fn version_folder_before(a: str, b: str) -> bool {
+    if a == "stable" || b == "stable" {
+        return b == "stable" && a != "stable"
+    }
+    let va = folder_version(a)
+    let vb = folder_version(b)
+    if va.is_empty() || vb.is_empty() {
+        return if va.is_empty() && vb.is_empty() { a < b } else { va.is_empty() }
+    }
+    if version_newer(vb, va) || version_newer(va, vb) {
+        return version_newer(vb, va)
+    }
+    // A pre-release comes before its release.
+    if a.contains("-") != b.contains("-") { a.contains("-") } else { a < b }
+}
+
+fn folder_version(name: str) -> str {
+    let text = if name.starts_with("v") { name[1..name.len()].clone() } else { name.clone() }
+    let core = text.split("-")[0].clone()
+    let parts = core.split(".")
+    if parts.len() < 2 || parts.len() > 3 {
+        return ""
+    }
+    for part in parts {
+        let _ = std.num.parse_u64(part) ?? return ""
+    }
+    core
+}
+
+fn skill_file(dir: str) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("$dir/SKILL.md") ?? false {
+        return "$dir/SKILL.md"
+    }
+    let best = ""
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if entry.kind != std.sys.FileKind.File && (std.sys.Fs.exists("$dir/${entry.name}/SKILL.md") ?? false) && (best.is_empty() || version_folder_before(best, entry.name)) {
+            best = entry.name.clone()
+        }
+    }
+    if best.is_empty() { "" } else { "$dir/$best/SKILL.md" }
+}
+
+// Later finds replace earlier ones of the same source and name.
+fn put_skill(mut list: Vec<SkillInfo>, skill: SkillInfo) {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].source == skill.source && list[i].name == skill.name {
+            list[i] = skill.clone()
+            return
+        }
+        i += 1
+    }
+    list.push(skill.clone())
+}
+
+fn scan_skills(mut list: Vec<SkillInfo>, dir: ManifestDir, source: str, plugin: str) needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir.path) ?? [] {
+        if entry.kind != std.sys.FileKind.File && name_allowed(entry.name, dir) {
+            names.push(entry.name.clone())
+        }
+    }
+    for name in sorted_strs(names) {
+        let file = skill_file("${dir.path}/$name")
+        if file.is_empty() || list.len() > 2000 {
+            continue
+        }
+        let head = std.text.from_utf8_lossy(read_piece(file, 0, 8192) ?? continue)
+        let skill = read_skill(head, name)
+        if source == "builtin" && skill.hidden {
+            continue
+        }
+        skill.source = source.clone()
+        skill.file = file
+        skill.plugin = plugin.clone()
+        put_skill(mut list, skill)
+    }
+}
+
+fn scan_plugins(mut list: Vec<PluginInfo>, mut seen: Vec<str>, dir: ManifestDir, project: bool, settings: std.json.Value) needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir.path) ?? [] {
+        if entry.kind != std.sys.FileKind.File && name_allowed(entry.name, dir) {
+            names.push(entry.name.clone())
+        }
+    }
+    for name in sorted_strs(names) {
+        let root = "${dir.path}/$name"
+        let manifest = std.json.Value.Null
+        for file in ["plugin.json", ".antigravity-plugin/plugin.json", ".gemini-plugin/plugin.json"] {
+            if !manifest.is_object() {
+                manifest = read_doc("$root/$file")
+            }
+        }
+        let real = resolve_path(root) ?? continue
+        if !manifest.is_object() || seen.contains(real) {
+            continue
+        }
+        seen.push(real)
+        let choice = v_bool(jobj(settings.clone(), name) ?? std.json.Value.Null, "enabled")
+        if !(choice ?? !jbool(manifest.clone(), "disabled")) {
+            continue
+        }
+        let title = jstr(manifest, "name").trim().clone()
+        list.push(PluginInfo { name: if title.is_empty() { name.clone() } else { title }, dir: root, project })
+    }
+}
+
+// Folders from the top of the repository down to `cwd`.
+fn project_chain(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let chain: Vec<str> = [cwd.clone()]
+    let at = cwd.clone()
+    while !(std.sys.Fs.exists("$at/.git") ?? false) {
+        let up = parent_of(at)
+        if up.is_empty() || up == at || up.len() < 3 {
+            // Not in a repository.
+            return [cwd.clone()]
+        }
+        at = up
+        chain.push(at.clone())
+    }
+    let out: Vec<str> = []
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        out.push(chain[i].clone())
+    }
+    out
+}
+
+fn find_plugins(profile: str, cwd: str, home: str) -> Vec<PluginInfo> needs { std.sys.Fs } {
+    let list: Vec<PluginInfo> = []
+    let seen: Vec<str> = []
+    let settings = jobj(read_doc("$profile/config/config.json"), "plugins") ?? std.json.Value.Null
+    let base = "$profile/config"
+    let read: Vec<str> = []
+    for dir in manifest_dirs("$base/plugins.json", base, base, home, mut read, 0) {
+        scan_plugins(mut list, mut seen, dir, false, settings)
+    }
+    scan_plugins(mut list, mut seen, ManifestDir { path: "$base/plugins" }, false, settings)
+    let chain = project_chain(cwd)
+    for folder in chain {
+        for root in PROJECT_ROOTS {
+            let read: Vec<str> = []
+            for dir in manifest_dirs("$folder/$root/plugins.json", folder, chain[0], home, mut read, 0) {
+                scan_plugins(mut list, mut seen, dir, true, settings)
+            }
+            scan_plugins(mut list, mut seen, ManifestDir { path: "$folder/$root/plugins" }, true, settings)
+        }
+    }
+    list
+}
+
+fn find_skills(profile: str, cwd: str, home: str) -> Vec<SkillInfo> needs { std.sys.Fs } {
+    let list = builtin_skills()
+    scan_skills(mut list, ManifestDir { path: "$profile/antigravity-acp/builtin/skills" }, "builtin", "")
+    for base in ["$home/.gemini/config", "$profile/config"] {
+        let read: Vec<str> = []
+        for dir in manifest_dirs("$base/skills.json", base, base, home, mut read, 0) {
+            scan_skills(mut list, dir, "global", "")
+        }
+    }
+    let done: Vec<str> = []
+    for path in ["$home/.agents/skills", "$home/.gemini/antigravity-cli/skills", "$profile/antigravity-cli/skills", "$home/.gemini/config/skills", "$profile/config/skills"] {
+        // The profile's folders are links to the user's.
+        let real = resolve_path(path) ?? continue
+        if !done.contains(real) {
+            done.push(real)
+            scan_skills(mut list, ManifestDir { path: path.clone() }, "global", "")
+        }
+    }
+    let plugins = find_plugins(profile, cwd, home)
+    for plugin in plugins {
+        scan_skills(mut list, ManifestDir { path: "${plugin.dir}/skills" }, if plugin.project { "workspace" } else { "global" }, plugin.name)
+    }
+    let chain = project_chain(cwd)
+    for folder in chain {
+        scan_skills(mut list, ManifestDir { path: "$folder/.gemini/skills" }, "workspace", "")
+        for root in PROJECT_ROOTS {
+            let read: Vec<str> = []
+            for dir in manifest_dirs("$folder/$root/skills.json", folder, chain[0], home, mut read, 0) {
+                scan_skills(mut list, dir, "workspace", "")
+            }
+            scan_skills(mut list, ManifestDir { path: "$folder/$root/skills" }, "workspace", "")
+        }
+    }
+    list
+}
+
+fn ws_skills(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    ext_load(state)
+    load_providers(state)
+    let info = std.sync.Shared.with_mutex(state, { st => (profile_dir(st.cfg, st.active_profile), st.ext_disabled_skills.clone()) })
+    let out: Vec<str> = []
+    for skill in find_skills(info.0, resolve_path(cfg.dir) ?? cfg.dir.clone(), home_dir()) {
+        let id = if skill.file.is_empty() { "builtin:${skill.name}" } else { "${skill.source}:${if skill.plugin.is_empty() { "" } else { "${skill.plugin}:" }}${skill.name}:${skill.file}" }
+        let line = "{\"id\":${json_str(id)},\"name\":${json_str(skill.name)},\"description\":${json_str(cap_text(skill.description, 500))},\"source\":\"${skill.source}\""
+        put_str(mut line, "filePath", skill.file)
+        put_str(mut line, "pluginName", skill.plugin)
+        if skill.hidden {
+            line.push(",\"disableSlashCommand\":true")
+        }
+        out.push("$line,\"enabled\":${!info.1.contains(skill.name)}}")
+    }
+    json_response(200, "[${std.text.join(out, ",")}]")
+}
+
+// (name, JSON) of each server in a file; `bare` = the file may be the
+// table itself.
+fn read_mcp_servers(path: str, source: str, plugin: str, bare: bool, disabled: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let doc = read_doc(path)
+    let table = jobj(doc.clone(), "mcpServers") ?? std.json.Value.Null
+    if !table.is_object() {
+        if !bare {
+            return out
+        }
+        table = doc
+    }
+    for entry in json_object_entries(table.encode()) {
+        let server = parsed(entry.1)
+        if !server.is_object() {
+            continue
+        }
+        let url = first_text(server.clone(), ["url", "httpUrl", "serverUrl", "server_url"])
+        let words: Vec<str> = []
+        if url.is_empty() {
+            for word in [jstr(server.clone(), "command")] {
+                words.push(word.clone())
+            }
+            for word in string_list(server.clone(), "args") {
+                words.push(word.clone())
+            }
+        }
+        // Commands and addresses only: env and headers can hold secrets.
+        let what = if url.is_empty() { std.text.join(words, " ").trim().clone() } else { url.clone() }
+        if what.is_empty() {
+            continue
+        }
+        let on = !jbool(server.clone(), "disabled") && (v_bool(server, "enabled") ?? true) && !disabled.contains(entry.0)
+        let line = "{\"name\":${json_str(entry.0)},\"transport\":\"${if url.is_empty() { "stdio" } else { "http" }}\",\"commandOrUrl\":${json_str(redact_value("command", what))},\"enabled\":$on,\"source\":\"$source\""
+        put_str(mut line, "pluginName", plugin)
+        put_str(mut line, "filePath", path)
+        out.push((entry.0.clone(), "$line}"))
+    }
+    out
+}
+
+fn ws_mcp(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    ext_load(state)
+    load_providers(state)
+    let info = std.sync.Shared.with_mutex(state, { st => (profile_dir(st.cfg, st.active_profile), st.ext_disabled_mcp.clone()) })
+    let root = resolve_path(cfg.dir) ?? cfg.dir.clone()
+    // Later files win. The project's .mcp.json is Claude's.
+    let found = read_mcp_servers("$root/.mcp.json", "workspace", "", true, info.1)
+    let more: Vec<Vec<(str, str)>> = [read_mcp_servers("${info.0}/antigravity-acp/settings.json", "legacy", "", false, info.1)]
+    for plugin in find_plugins(info.0, root, home_dir()) {
+        more.push(read_mcp_servers("${plugin.dir}/mcp.json", "plugin", plugin.name, true, info.1))
+        more.push(read_mcp_servers("${plugin.dir}/mcp_config.json", "plugin", plugin.name, false, info.1))
+    }
+    more.push(read_mcp_servers("${info.0}/config/mcp_config.json", "profile", "", false, info.1))
+    for list in more {
+        for server in list {
+            let kept: Vec<(str, str)> = []
+            for old in found {
+                if old.0 != server.0 {
+                    kept.push(old.clone())
+                }
+            }
+            kept.push(server.clone())
+            found = kept
+        }
+    }
+    let names: Vec<str> = []
+    for server in found {
+        names.push(server.0.clone())
+    }
+    let out: Vec<str> = []
+    for name in sorted_strs(names) {
+        for server in found {
+            if server.0 == name {
+                out.push(server.1.clone())
+            }
+        }
+    }
+    json_response(200, "[${std.text.join(out, ",")}]")
+}
+
+test "skill headers" {
+    let skill = read_skill("---\nname: \"my-skill\"\ndescription: >-\n  Does\n  things\n\n  well\ndisable-slash-command: yes\n---\n# T\nbody", "dir")
+    assert skill.name == "my-skill" && skill.description == "Does things well" && skill.hidden
+    assert read_skill("# Title\n\nFirst line.\n", "dir") == SkillInfo { name: "dir", description: "First line." }
+    assert read_skill("---\nname: x\n", "dir").name == "dir"
+}
+
+test "version folders" {
+    assert version_folder_before("1.2.0", "1.10.0") && version_folder_before("9.0", "stable") && !version_folder_before("stable", "9.0")
+    assert version_folder_before("2.0.0-beta", "2.0.0") && version_folder_before("notes", "v0.1")
+}
+
+test "manifest name filters" {
+    let dir = ManifestDir { only: ["web-.*", "x"], except: ["web-old"] }
+    assert name_allowed("web-new", dir) && name_allowed("x", dir) && !name_allowed("web-old", dir) && !name_allowed("xy", dir)
+    assert name_allowed("any", ManifestDir {})
+}

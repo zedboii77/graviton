@@ -689,7 +689,7 @@ fn claude_status_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str need
 // The status once the running check is over, so a page never shows an old
 // one. `kind` is "claude" or "quota".
 fn claude_reply_checked(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
-    if !claude_checking(state) {
+    if !checks_running(state, kind) {
         return reply(200, claude_checked_body(state, kind))
     }
     let flight = new_flight(state, 0, "", kind, 0)
@@ -698,6 +698,10 @@ fn claude_reply_checked(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str
 
 fn claude_checked_body(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if kind == "quota" { quota_json(state) } else { claude_status_json(state) }
+}
+
+fn checks_running(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str) -> bool {
+    claude_checking(state) || (kind == "quota" && quota_checking(state))
 }
 
 // Settings were changed: save, replace idle processes, look again.
@@ -715,6 +719,7 @@ fn handle_quota(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request
     if stale {
         claude_refresh(state)
     }
+    quota_refresh(state, force == "1" || force == "true")
     claude_reply_checked(state, "quota")
 }
 
