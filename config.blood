@@ -13,6 +13,8 @@ pub struct Config {
     claude_bin: str = "claude"
     web_dir: str = "./web-dist"
     trust_proxy: bool = false
+    cookie_secure: bool = false
+    terminal_pty: bool = false
     update_url: str = ""
     telemetry_url: str = ""
     telemetry_optout: str = ""
@@ -32,7 +34,7 @@ pub fn default_config() -> Config {
 }
 
 pub fn usage() -> str {
-    "Graviton (Blood) — Antigravity WebUI\n\nUsage: graviton-blood [options]\n\n  --port <number>          HTTP server port (default 3456, env GRAVITON_PORT)\n  --host <address>         Bind address (default 127.0.0.1, env GRAVITON_HOST)\n  --dir <path>             Workspace directory (default ., env GRAVITON_CWD)\n  --data-dir <path>        Data directory (env GRAVITON_DATA_DIR)\n  --agy-bin <path>         Path to the agy binary (env GRAVITON_AGY_BIN)\n  --claude-bin <path>      Path to the claude binary (env GRAVITON_CLAUDE_BIN)\n  --web-dir <path>         Built frontend dist to serve (default ./web-dist, env GRAVITON_WEB_DIR)\n  --ui-password <secret>   Password gate for the WebUI (prefer GRAVITON_PASSWORD)\n  --ui-password-file <p>   Read the WebUI password from a file\n  env: GRAVITON_TRUST_PROXY=1 (honor X-Forwarded-For/-Proto),\n       GRAVITON_UPDATE_URL (release-check JSON URL), GRAVITON_TELEMETRY_URL\n  -h, --help               Show this help\n  -V, --version            Show version\n"
+    "Graviton (Blood) — Antigravity WebUI\n\nUsage: graviton-blood [options]\n\n  --port <number>          HTTP server port (default 3456, env GRAVITON_PORT)\n  --host <address>         Bind address (default 127.0.0.1, env GRAVITON_HOST)\n  --dir <path>             Workspace directory (default ., env GRAVITON_CWD)\n  --data-dir <path>        Data directory (env GRAVITON_DATA_DIR)\n  --agy-bin <path>         Path to the agy binary (env GRAVITON_AGY_BIN)\n  --claude-bin <path>      Path to the claude binary (env GRAVITON_CLAUDE_BIN)\n  --web-dir <path>         Built frontend dist to serve (default ./web-dist, env GRAVITON_WEB_DIR)\n  --ui-password <secret>   Password gate for the WebUI (prefer GRAVITON_PASSWORD)\n  --ui-password-file <p>   Read the WebUI password from a file\n  --terminal-pty           Request PTY terminal (needs pty FFI grant; see PORTING.md)\n  env: GRAVITON_TRUST_PROXY=1 (honor X-Forwarded-For/-Proto), GRAVITON_COOKIE_SECURE=1,\n       GRAVITON_UPDATE_URL (release-check JSON URL), GRAVITON_TELEMETRY_URL\n  -h, --help               Show this help\n  -V, --version            Show version\n"
 }
 
 pub fn env_truthy(value: str) -> bool {
@@ -82,6 +84,10 @@ pub fn apply_env(move cfg: Config, pairs: Vec<(str, str)>) -> Config fails { Con
             cfg.password_file = value.clone()
         } else if key == "GRAVITON_TRUST_PROXY" {
             cfg.trust_proxy = env_truthy(value)
+        } else if key == "GRAVITON_COOKIE_SECURE" {
+            cfg.cookie_secure = env_truthy(value)
+        } else if key == "GRAVITON_TERMINAL_PTY" {
+            cfg.terminal_pty = env_truthy(value)
         } else if key == "GRAVITON_UPDATE_URL" {
             cfg.update_url = value.clone()
         } else if key == "GRAVITON_TELEMETRY_URL" {
@@ -109,7 +115,9 @@ pub fn apply_args(move cfg: Config, args: Vec<str>) -> Config fails { ConfigErro
             flag = arg[0..eq].clone()
             inline = .Some(arg[eq + 1..arg.len()].clone())
         }
-        if flag == "-h" || flag == "--help" {
+        if flag == "--terminal-pty" {
+            cfg.terminal_pty = true
+        } else if flag == "-h" || flag == "--help" {
             cfg.help = true
         } else if flag == "-V" || flag == "--version" {
             cfg.version = true

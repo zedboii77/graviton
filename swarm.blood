@@ -1329,27 +1329,35 @@ fn auth_bucket_key(cfg: Config, req: http.Request) -> str {
     "global"
 }
 
-fn auth_lockout_until(state: std.sync.Shared<std.sync.Mutex<State>>, key: str) -> u64 {
+fn auth_lockout_until(state: std.sync.Shared<std.sync.Mutex<State>>, key: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    load_auth(state)
     std.sync.Shared.with_mutex(state, { st =>
         let until: u64 = 0
         for entry in st.auth_attempts {
-            if entry.0 == key {
-                until = entry.2
+            if entry.key == key {
+                until = entry.lockout_until
             }
         }
         until
     })
 }
 
-fn auth_record_failure(state: std.sync.Shared<std.sync.Mutex<State>>, key: str, now: u64) {
+// 5 failures inside a rolling 15-min window -> 15s lockout, doubling
+// per extra failure, capped 15min. Persisted (hardening.blood) so a
+// restart does not reset an attacker's budget.
+fn auth_record_failure(state: std.sync.Shared<std.sync.Mutex<State>>, key: str, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_auth(state)
     std.sync.Shared.with_mutex(state, { mut st =>
         let found = false
         let i: u64 = 0
         while i < st.auth_attempts.len() {
-            if st.auth_attempts[i].0 == key {
+            if st.auth_attempts[i].key == key {
                 found = true
-                let failures = st.auth_attempts[i].1 + 1
-                let until = st.auth_attempts[i].2
+                let failures = st.auth_attempts[i].failures + 1
+                if st.auth_attempts[i].lockout_until <= now && st.auth_attempts[i].updated_at + 900000 <= now {
+                    failures = 1
+                }
+                let until = st.auth_attempts[i].lockout_until
                 if failures >= 5 {
                     let shift = failures - 5
                     if shift > 6 {
@@ -1358,7 +1366,7 @@ fn auth_record_failure(state: std.sync.Shared<std.sync.Mutex<State>>, key: str, 
                     let lock_ms = 15000 * (1 << shift)
                     until = now + if lock_ms > 900000 { 900000 } else { lock_ms }
                 }
-                st.auth_attempts[i] = (key.clone(), failures, until)
+                st.auth_attempts[i] = AuthAttemptRec { key: key.clone(), failures, lockout_until: until, updated_at: now }
             }
             i += 1
         }
@@ -1366,16 +1374,18 @@ fn auth_record_failure(state: std.sync.Shared<std.sync.Mutex<State>>, key: str, 
             if st.auth_attempts.len() > 256 {
                 st.auth_attempts = []
             }
-            st.auth_attempts.push((key.clone(), 1, 0))
+            st.auth_attempts.push(AuthAttemptRec { key: key.clone(), failures: 1, lockout_until: 0, updated_at: now })
         }
     })
+    save_auth(state)
 }
 
-fn auth_record_success(state: std.sync.Shared<std.sync.Mutex<State>>, key: str) {
+fn auth_record_success(state: std.sync.Shared<std.sync.Mutex<State>>, key: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_auth(state)
     std.sync.Shared.with_mutex(state, { mut st =>
-        let kept: Vec<(str, u64, u64)> = []
+        let kept: Vec<AuthAttemptRec> = []
         for entry in st.auth_attempts {
-            if entry.0 != key {
+            if entry.key != key {
                 kept.push(entry.clone())
             }
         }
@@ -1383,11 +1393,21 @@ fn auth_record_success(state: std.sync.Shared<std.sync.Mutex<State>>, key: str) 
         st.auth_failures = 0
         st.auth_lockout_until_ms = 0
     })
+    save_auth(state)
 }
 
 fn cookie_secure_suffix(cfg: Config, req: http.Request) -> str {
-    if cfg.trust_proxy && std.text.ascii_lower_str((req.header("x-forwarded-proto") ?? "").trim()) == "https" {
+    if cfg.cookie_secure {
         return "; Secure"
+    }
+    if cfg.trust_proxy {
+        // First hop of X-Forwarded-Proto is the client-facing scheme.
+        for part in (req.header("x-forwarded-proto") ?? "").split(",") {
+            if std.text.ascii_lower_str(part.trim()) == "https" {
+                return "; Secure"
+            }
+            break
+        }
     }
     ""
 }

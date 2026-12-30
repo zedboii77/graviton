@@ -1,6 +1,7 @@
 # Porting Graviton to Blood
 
-Status as of wave-3 depth (`feat/depth3`, 2026-12-31), on top of
+Status as of final wave-3 integration (`feat/depth3` + `feat/hardening`
+merged on `main`, 2026-12-31), on top of
 the integration merge: the three workstreams —
 frontend contract/build (`feat/ui-depth`), workspace depth
 (`feat/workspace-depth`), persistent ACP/streaming (`feat/acp-stream`) —
@@ -61,7 +62,8 @@ terminal shells, providers/profiles/sign-in, quota, skills/MCP),
 `swarm.blood` (subagents/swarm, updates, telemetry, resources),
 `mcp.blood` (builtin MCP HTTP endpoint + ACP/Claude wiring),
 `integration.blood` (static serving, boot routes, workspaces, notes,
-settings, stats, WS terminal binding), `acp_depth.blood` (model/mode
+settings, stats, WS terminal binding), `hardening.blood` (gzip, persisted auth, body limits, security
+headers, fuzz tests), `acp_depth.blood` (model/mode
     discovery, compact projection, image/attachment blocks, queue/steer,
     compaction), `depth3.blood` (worktree isolation, board.jsonl
     ingestion, compaction fallback tiers/overflow recovery/pre-turn
@@ -114,22 +116,34 @@ the server and refresh).
   webmanifest/svg/png/ico/woff2, HEAD supported with correct
   `Content-Length` (full body handed to the http layer, which strips
   it for HEAD). Missing dist -> embedded `ui.blood` fallback page.
-  **Gzip**: text assets >1 KiB served `Content-Encoding: gzip` +
-  `Vary: Accept-Encoding` when accepted, via a hand-rolled
-  stored-DEFLATE-block encoder (`util.blood`; unit-tested CRC/structure
-  + python `gzip.decompress` and `curl --compressed` round-trips).
-  Stored blocks are valid gzip but do not compress; bandwidth win
-  awaits a real encoder or precompressed `.gz` siblings.
+  **Gzip** (wave-3): text assets >1 KiB served `Content-Encoding: gzip`
+  + `Vary: Accept-Encoding` when accepted, via the std
+  `std.compress.gzip` DEFLATE encoder at level 6 (`hardening.blood`),
+  stored-block fallback only when compression would not shrink the
+  body. Compressed bytes are cached in memory (keyed path+size+mtime,
+  <=64 entries, source <=2 MiB) so repeat hits skip read+compress.
+  Evidence (`tests/smoke_hard.py`): largest JS asset
+  `index-*.js` 324,908 -> 98,033 bytes (**ratio 0.302**), python
+  `gzip.decompress` round-trip exact; whole web-dist text payload
+  1,277,942 -> ~353k (ratio 0.277 at python level 6).
 - **Auth**: cookie session (`graviton_auth` opaque token, HttpOnly,
   SameSite=Strict, Max-Age 7 d; status/login/logout per contract,
   `401 {"error":"Invalid UI password"}`, per-IP 5-failure lockout (15 s, doubling, 15 min cap,
   `429` + `Retry-After`; bucket = first `X-Forwarded-For` hop under
   `GRAVITON_TRUST_PROXY=1`, else one global bucket since Blood 0.0.28
-  `http.Request` exposes no peer address), `Secure` cookie under
-  trusted-proxy `X-Forwarded-Proto: https`), plus `x-graviton-password` / Bearer password
+  `http.Request` exposes no peer address; failures decay after a
+  15-min quiet window), `Secure` cookie under trusted-proxy first
+  `X-Forwarded-Proto` hop `https` or `GRAVITON_COOKIE_SECURE=1`),
+  plus `x-graviton-password` / Bearer password
   for programmatic use — accepted on every route including workspace
   routes. Static files public; `/api/*` + `/ws` gated. Logout closes
-  WebSockets and invalidates the cookie. Mutating `/api/*` requests
+  WebSockets and revokes the session. **Persisted** (wave-3): tokens
+  are 32 bytes from `/dev/urandom`; only their BLAKE3 hash is kept,
+  in `<data-dir>/auth-sessions.json` (0600, with lockout buckets),
+  7 d absolute + 24 h idle expiry, last-seen touched at most
+  1/min/session. Sessions and lockouts survive restart; logout
+  revocation persists (all verified in `tests/smoke_hard.py`).
+  Without `--data-dir`, auth state is memory-only as before. Mutating `/api/*` requests
   pass a same-origin check (Origin/Referer host == Host) → 403.
   Unknown `/api/*` → `404 {error:"Unknown API route: …"}`; `OPTIONS`
   → bare 204.
@@ -370,10 +384,34 @@ the server and refresh).
   session-scoped URLs on the main port vs the original's separate
   loopback ephemeral listener + cwd-scoped search/ssh, search paths
   contained to session cwd, secret-run 30 s cap, wait chunked 110 s.
-- **Tests**: 41 Blood unit tests (incl. ACP depth, ssh-config parse,
+- **Hardening** (wave-3, `hardening.blood`): body caps enforced in
+  dispatch per CONTRACT section 1 (login 4 KiB, JSON 10 MiB,
+  prompt/queue/steer 25 MiB, ssh-host writes 256 KiB, raw upload
+  32 MiB, upload chunk 8 MiB) with the original 413
+  `{error:"Request body too large (max N MB)..."}` shape, and 415 for
+  a present non-JSON `Content-Type` on mutating routes (raw upload
+  exempt). The http layer's own `max_body` is raised to 32 MiB in
+  `main.blood` — its default refused prompt/image bodies first with a
+  plain-text 413. Baseline security headers on every response
+  (Reply, Pull heads, WS upgrade): `nosniff`, `Referrer-Policy:
+  no-referrer`, `X-Frame-Options: DENY`, CSP `frame-ancestors 'none'`
+  (matching original `index.ts`); stricter route CSPs (download/
+  preview/image sandbox) are preserved, and download gained the
+  original sandbox CSP it was missing. WS frame cap aligned to the
+  contract's 2 MiB. Sessions-list no longer clones every session
+  (turns included) or rescans permissions per row.
+  Perf sanity (`tests/smoke_hard.py`, 100 seeded sessions x 10 turns
+  = 1000 messages, localhost medians of 20): sessions list **0.5 ms**,
+  cached gzip static **0.3 ms**, compact session **0.2 ms**.
+- **Tests**: 47 Blood unit tests (incl. ACP depth, ssh-config parse,
   host/env validation, redaction, secret/SSH public-shape non-leak,
-  gzip stored-block structure, MCP catalog/rpc shapes, overflow
-  classification, handoff summary, board-line parse, path containment);
+  gzip round-trip/ratio, auth expiry/prune, body-limit table, MCP
+  catalog/rpc shapes, overflow classification, handoff summary,
+  board-line parse, path containment, and
+  seeded fuzz/property tests for path containment, query parsing,
+  ACP framing, and WS frame parsing incl. truncation/oversize;
+  the WS decoder correctly rejects unmasked and non-UTF-8 text
+  frames, which the fuzz test now encodes around);
   `tests/smoke.py` 76 end-to-end checks (ACP/streaming + wave-2
   depth, port 3461), `tests/smoke-css.py` 58 checks (Claude/SSH/
   secrets vs mock Claude, port 3466, password),
@@ -381,11 +419,14 @@ the server and refresh).
   port 3467), `tests/smoke_mcp.py` 44 checks (mcpServers specs,
   bearer auth, all four MCP servers' tools incl. blocking secret
   cards + subagent wait, worker guard, Claude --mcp-config, port
-  3468) and `tests/smoke_depth3.py` 35 checks (worktree
+  3468), `tests/smoke_depth3.py` 35 checks (worktree
   spawn/diff/kill-cleanup, board.jsonl ingest+append, extensions
   install/toggle/delete, cli-tools, bridge+handoff tiers, provider
   switch both ways, pre-turn guard, shim initialize/tools-list/call,
-  overflow→bridge→retry, stdio specs; ports 3469/3470) passing;
+  overflow→bridge→retry, stdio specs; ports 3469/3470) and
+  `tests/smoke_hard.py` 31 checks (gzip ratio, headers,
+  limits/413/415, auth+lockout restart persistence, perf, port 3479)
+  passing — 280 smoke checks total;
   integration verification on port 3464 (60 checks: static/ETag/HEAD/
   SPA/traversal, cookie auth + lockout message + cross-origin 403,
   boot routes, WS prompt events, files/notes/git/skills/profiles with
@@ -409,30 +450,44 @@ the server and refresh).
   discovery, interactive tool permissions; **self-update apply**
   (501 by design); **telemetry** opt-in only, endpoint unconfigured
   by default.
-- **Gzip** is stored-DEFLATE blocks (valid gzip, ~no compression
-  ratio) pending a std encoder or precompressed dist; no delta
-  throttling/coalescing, dead WS entries linger until restart, auth
-  tokens in memory only (restart logs everyone out), cookie `Secure`
-  flag not set (plain HTTP; terminate TLS at a reverse proxy).
+- No delta throttling/coalescing; dead WS entries linger until
+  restart. JSON responses are not gzipped (static text assets only;
+  the original also gzips large JSON). Auth hash is BLAKE3, not the
+  original's SHA-256 (Blood 0.0.28 std has no SHA-256); purpose —
+  no live tokens at rest — is the same.
 
 ## Not ported yet (roadmap, roughly in order)
 
 1. Real-`agy` verification (sign-in, quota, permissions, model/config
    discovery, steer, native compaction) and real-Claude verification
    once the CLIs are available in an environment.
-2. Interactive PTY terminal (needs FFI approval), real gzip encoder
-   or precompressed dist, Claude install download, self-update apply
-   (deliberately manual).
-3. Hardening: TLS termination guidance (Blood TLS unaudited — prefer
-   a reverse proxy), persisted auth sessions, fuzz/property tests for
-   framing and path safety, observed context-window learning.
+2. **DECISION NEEDED from Master — interactive PTY terminal:** the Blood
+   `pty` package is tagged `[ffi]`; enabling it requires
+   `Dep { name: "pty", source: .Blood, allow_ffi: true }` in
+   `package.blood` — a manifest grant beyond the Blood install
+   approval, so it is **not** enabled. The `--terminal-pty` flag
+   (env `GRAVITON_TERMINAL_PTY`) is parsed and warns at startup; the
+   terminal stays on FIFO shells (no TTY/job control/ANSI addressing)
+   until Master approves the FFI grant, at which point the dep +
+   wiring land behind that flag (default off).
+3. Claude install download and self-update apply — both deliberate
+   honest 501s (no ~330 MB download; updates stay manual), revisit
+   only if Master asks.
+4. Smaller remains: observed context-window learning, effort-variant
+   grouping, steer-during-permission-wait flush, fs-watcher board
+   polling (500 ms tick today), per-file worktree patch in inspect,
+   gzip for large JSON, delta throttling/coalescing, dead-WS reaping,
+   Claude SDK model/quota discovery + interactive tool permissions.
+   Headless-browser verification of the kept UI was unavailable in
+   this environment; UI verified via served assets + contract smokes.
 
 ## Coverage estimate
 
-Blood backend: 17,020 lines (`server` 4,362 + `css` 3,220 +
-`workspace_depth` 2,556 + `swarm` 1,393 + `acp_depth` 1,224 +
-`depth3` 1,129 + `integration` 1,027 + `util` 994 + `mcp` 813 +
-`config` 215 + `main` 72; plus 1,000-line embedded fallback UI and the vendored
+Blood backend: 17,645 lines (`server` 4,417 + `css` 3,220 +
+`workspace_depth` 2,558 + `swarm` 1,413 + `acp_depth` 1,224 +
+`depth3` 1,129 + `integration` 1,058 + `util` 993 + `mcp` 813 +
+`hardening` 514 + `config` 223 + `main` 83; plus 1,000-line embedded
+fallback UI `ui.blood` and the vendored
 `web-dist/` frontend, 30 files / 1.4 MB) against the original's
 ~116,500 lines of TypeScript, of which the kept frontend is no
 longer ported at all. By contract surface: 117/119 routes
@@ -461,6 +516,8 @@ python3 tests/smoke_swarm.py
 python3 tests/smoke_mcp.py
 # Wave-3 depth smoke (ports 3469/3470):
 python3 tests/smoke_depth3.py
+# Hardening smoke: gzip/auth-restart/limits/headers/perf (port 3479):
+python3 tests/smoke_hard.py
 # Rebuild the vendored frontend from the read-only original:
 scripts/build-web.sh ~/workspace/graviton ~/workspace/.tmp-ui-build ./web-dist
 ```

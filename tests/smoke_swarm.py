@@ -219,7 +219,7 @@ def main():
         s, found, _, _ = req("GET", f"/api/files/search?cwd={ws}&q=hello")
         check("files/search", s == 200 and "hello.txt" in found, str(found))
 
-        # gzip static: stored-block round-trip via python gzip
+        # gzip static: real DEFLATE round-trip via python gzip (wave-3)
         assets = os.path.join(ROOT, "web-dist", "assets")
         js = sorted(f for f in os.listdir(assets) if f.endswith(".js"))[-1]
         s, _, hdrs, raw = req("GET", f"/assets/{js}",
@@ -230,9 +230,10 @@ def main():
         on_disk = open(os.path.join(assets, js), "rb").read()
         check("gzip round-trip python", plain == on_disk,
               f"{len(plain)} vs {len(on_disk)}")
+        gz_len = len(raw)
         s, _, hdrs, raw = req("HEAD", f"/assets/{js}",
                               headers={"Accept-Encoding": "gzip"})
-        check("HEAD gzip content-length", int(hdrs.get("Content-Length", 0)) > len(on_disk)
+        check("HEAD gzip content-length", int(hdrs.get("Content-Length", 0)) == gz_len < len(on_disk)
               and len(raw) == 0, str(hdrs))
         s, _, hdrs, raw = req("GET", f"/assets/{js}")
         check("identity without accept", "content-encoding" not in hdrs and raw == on_disk)
