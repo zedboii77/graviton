@@ -703,3 +703,120 @@ test "terminal exit marker" {
     assert find_exit_marker("no marker here").is_none()
     assert find_exit_marker("__GB_EXIT___\n").is_none()
 }
+
+// --- gzip (stored DEFLATE blocks) ---
+// Blood 0.0.28 std decodes gzip but has no encoder. A stored-block stream
+// is valid gzip (RFC 1952 + RFC 1951 §3.2.4): no compression win, but it
+// satisfies Content-Encoding: gzip clients/proxies and round-trips through
+// any decoder. Static assets are the only use; see PORTING.md (a real
+// compressor or precompressed .gz siblings remain future work).
+
+pub fn crc32(data: Vec<u8>) -> u64 {
+    let crc: u64 = 4294967295
+    for byte in data {
+        crc = crc ^ byte.to_u64()
+        let i: u64 = 0
+        while i < 8 {
+            if crc & 1 == 1 {
+                crc = (crc >> 1) ^ 3988292384
+            } else {
+                crc = crc >> 1
+            }
+            i += 1
+        }
+    }
+    crc ^ 4294967295
+}
+
+fn push_u16le(mut out: Vec<u8>, value: u64) {
+    out.push((value & 255).to_u8())
+    out.push(((value >> 8) & 255).to_u8())
+}
+
+fn push_u32le(mut out: Vec<u8>, value: u64) {
+    let i: u64 = 0
+    while i < 4 {
+        out.push(((value >> (i * 8)) & 255).to_u8())
+        i += 1
+    }
+}
+
+pub fn gzip_stored(data: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255]
+    let offset: u64 = 0
+    while true {
+        let remaining = data.len() - offset
+        let chunk = if remaining > 65535 { 65535 } else { remaining }
+        let last = offset + chunk >= data.len()
+        out.push(if last { 1 } else { 0 })
+        push_u16le(mut out, chunk)
+        push_u16le(mut out, 65535 - chunk)
+        let i: u64 = 0
+        while i < chunk {
+            out.push(data[offset + i])
+            i += 1
+        }
+        offset += chunk
+        if last {
+            break
+        }
+    }
+    push_u32le(mut out, crc32(data))
+    push_u32le(mut out, data.len() & 4294967295)
+    out
+}
+
+// Accept-Encoding allows gzip (explicit token or *, not q=0).
+pub fn accept_gzip(header: str) -> bool {
+    for part in header.split(",") {
+        let token = std.text.ascii_lower_str(part.trim())
+        let name = token.clone()
+        let i: u64 = 0
+        while i < token.len() {
+            if token.byte(i) == 59 {
+                name = token[0..i].trim()
+                break
+            }
+            i += 1
+        }
+        if (name == "gzip" || name == "*") && !(token.contains("q=0") && !token.contains("q=0.")) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn gzip_worth_it(mime: str, size: u64) -> bool {
+    if size <= 1024 {
+        return false
+    }
+    mime.starts_with("text/") || mime.contains("javascript") || mime.contains("json") || mime.contains("svg") || mime.contains("manifest")
+}
+
+test "gzip stored round-trip structure" {
+    assert crc32(std.bytes.of_str("123456789")) == 3421780262
+    let payload = std.bytes.of_str("hello graviton hello graviton")
+    let gz = gzip_stored(payload)
+    assert gz[0] == 31 && gz[1] == 139 && gz[2] == 8
+    assert gz[10] == 1
+    let len = gz[11].to_u64() + gz[12].to_u64() * 256
+    assert len == payload.len()
+    let nlen = gz[13].to_u64() + gz[14].to_u64() * 256
+    assert len + nlen == 65535
+    let i: u64 = 0
+    while i < payload.len() {
+        assert gz[15 + i] == payload[i]
+        i += 1
+    }
+    let isize = gz[gz.len() - 4].to_u64() + gz[gz.len() - 3].to_u64() * 256
+    assert isize == payload.len()
+    let empty = gzip_stored(std.bytes.of_str(""))
+    assert empty.len() == 23
+    assert accept_gzip("gzip, deflate")
+    assert accept_gzip("br, *;q=0.5")
+    assert !accept_gzip("gzip;q=0, deflate")
+    assert !accept_gzip("")
+    assert gzip_worth_it("text/javascript; charset=utf-8", 2048)
+    assert !gzip_worth_it("image/png", 99999)
+    assert !gzip_worth_it("text/css", 100)
+}

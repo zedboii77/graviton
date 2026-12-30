@@ -79,14 +79,25 @@ fn serve_static_file(cfg: Config, req: http.Request, rel: str) -> Option<http.Re
     }
     let bytes = std.sys.Fs.read(target) ?? return .None
     let head_only = req.method() == http.Method.Head
-    let body: Vec<u8> = if head_only { [] } else { bytes }
+    let mime = static_mime(safe)
+    // Stored-block gzip (util.blood): valid Content-Encoding for text
+    // assets >1KiB when the client accepts it. No compression win yet.
+    let gzipped = accept_gzip(req.header("accept-encoding") ?? "") && gzip_worth_it(mime, stat.len)
+    let encoded: Vec<u8> = if gzipped { gzip_stored(bytes) } else { bytes }
+    // HEAD: hand the layer the full body; it strips it but keeps
+    // Content-Length (empty body made it report 0).
+    let body: Vec<u8> = encoded.clone()
     let response = http.Response.bytes(200, body)
-        .with_content_type(static_mime(safe))
+        .with_content_type(mime)
         .with_header("cache-control", cache)
         .with_header("etag", etag)
         .with_header("x-content-type-options", "nosniff")
+        .with_header("vary", "Accept-Encoding")
+    if gzipped {
+        response = response.with_header("content-encoding", "gzip")
+    }
     if head_only {
-        response = response.with_header("content-length", "${stat.len}")
+        response = response.with_header("content-length", "${encoded.len()}")
     }
     .Some(response)
 }
@@ -531,57 +542,6 @@ fn parse_kb(text: str, key: str) -> u64 {
     0
 }
 
-fn resources_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let meminfo = std.sys.Fs.read_text("/proc/meminfo") ?? ""
-    let total = parse_kb(meminfo, "MemTotal:")
-    let available = parse_kb(meminfo, "MemAvailable:")
-    let used = if total > available { total - available } else { 0 }
-    let mem_percent = if total > 0 { (used * 100) / total } else { 0 }
-    let cpuinfo = std.sys.Fs.read_text("/proc/cpuinfo") ?? ""
-    let cores: u64 = 0
-    for line in cpuinfo.lines() {
-        if line.starts_with("processor") {
-            cores += 1
-        }
-    }
-    if cores == 0 {
-        cores = 1
-    }
-    let loadavg = std.sys.Fs.read_text("/proc/loadavg") ?? ""
-    let load_text = ""
-    for part in loadavg.split(" ") {
-        if load_text.is_empty() {
-            load_text = part.clone()
-        }
-    }
-    // Load average as a rough utilization proxy (no sampling window).
-    let load_milli: u64 = 0
-    let seen_dot = false
-    let frac_digits: u64 = 0
-    let i: u64 = 0
-    while i < load_text.len() {
-        let c = load_text.byte(i)
-        if c == 46 {
-            seen_dot = true
-        } else if c >= 48 && c <= 57 {
-            if !seen_dot {
-                load_milli = load_milli * 10 + (c - 48).to_u64()
-            } else if frac_digits < 2 {
-                load_milli = load_milli * 10 + (c - 48).to_u64()
-                frac_digits += 1
-            }
-        }
-        i += 1
-    }
-    while frac_digits < 2 {
-        load_milli = load_milli * 10
-        frac_digits += 1
-    }
-    let cpu_percent = load_milli / cores
-    let capped = if cpu_percent > 100 { 100 } else { cpu_percent }
-    "{\"cpu\":{\"usagePercent\":$capped,\"cores\":$cores},\"memory\":{\"usedBytes\":$used,\"totalBytes\":$total,\"availableBytes\":$available,\"usagePercent\":$mem_percent},\"sampledAt\":${now_ms()}}"
-}
-
 // --- Settings blobs (cli-settings, compaction, updates, telemetry) ---
 
 fn settings_blob_path(cfg: Config, name: str) -> str {
@@ -679,39 +639,30 @@ fn handle_compaction_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req
     json_response(200, compaction_settings_json(state))
 }
 
-fn updates_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
-    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.updates_settings_json.clone(), st.agy_installed, st.acp.agent_version.clone()) })
-    let settings = if snapshot.0.is_empty() { "{\"autoUpdateAgy\":false,\"autoUpdateGraviton\":false}" } else { snapshot.0.clone() }
-    let version_part = if snapshot.2.is_empty() { "" } else { ",\"currentVersion\":${json_str(snapshot.2)}" }
-    "{\"settings\":$settings,\"checking\":false,\"agy\":{\"installed\":${snapshot.1}$version_part,\"updateAvailable\":false,\"updating\":false},\"graviton\":{\"currentVersion\":\"0.1.0\",\"source\":\"package\",\"updateAvailable\":false,\"canUpdate\":false,\"cannotUpdateReason\":\"Blood backend: self-update not ported\",\"updating\":false}}"
-}
-
-fn handle_updates_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome {
-    let auto_agy = body_field_bool(req, "autoUpdateAgy") ?? false
-    let auto_graviton = body_field_bool(req, "autoUpdateGraviton") ?? false
+fn handle_updates_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    load_runtime_settings(state)
+    let current = std.sync.Shared.with_mutex(state, { st => st.updates_settings_json.clone() })
+    let value = std.json.Value.parse(current) ?? std.json.Value.Null
+    let auto_agy = false
+    let auto_graviton = false
+    if value.get_view("autoUpdateAgy") is .Some(field) {
+        auto_agy = field.as_bool() ?? false
+    }
+    if value.get_view("autoUpdateGraviton") is .Some(field) {
+        auto_graviton = field.as_bool() ?? false
+    }
+    if body_field_bool(req, "autoUpdateAgy") is .Some(v) {
+        auto_agy = v
+    }
+    if body_field_bool(req, "autoUpdateGraviton") is .Some(v) {
+        auto_graviton = v
+    }
     std.sync.Shared.with_mutex(state, { mut st =>
         st.updates_settings_json = "{\"autoUpdateAgy\":$auto_agy,\"autoUpdateGraviton\":$auto_graviton}"
     })
-    reply(200, updates_json(state))
-}
-
-fn telemetry_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
-    let enabled = std.sync.Shared.with_mutex(state, { st => st.telemetry_enabled })
-    "{\"enabled\":$enabled,\"active\":false,\"endpointConfigured\":false,\"previewPayload\":{\"installId\":\"graviton-blood\",\"version\":\"0.1.0\",\"os\":\"linux\",\"arch\":\"unknown\",\"node\":\"\"}}"
-}
-
-fn handle_telemetry_put(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome {
-    let enabled = body_field_bool(req, "enabled") ?? false
-    std.sync.Shared.with_mutex(state, { mut st => st.telemetry_enabled = enabled })
-    reply(200, telemetry_json(state))
-}
-
-fn subagents_status_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
-    "{\"config\":{\"enabled\":false,\"defaultModel\":\"\",\"defaultWorkspace\":\"shared\",\"presets\":[],\"maxConcurrent\":4,\"defaultTimeoutMs\":300000},\"providerReady\":false,\"providerIssue\":\"subagent bridge not ported yet\",\"googleReady\":false,\"availableModels\":[]}"
-}
-
-fn handle_subagents_put(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome {
-    reply_error(501, "subagent bridge not ported yet")
+    save_runtime_settings(state)
+    broadcast_updates(state)
+    reply(200, updates_status_json(state))
 }
 
 // --- Stats ---
@@ -896,11 +847,6 @@ fn handle_session_rewind(state: std.sync.Shared<std.sync.Mutex<State>>, req: htt
     }
     save_sessions(state)
     handle_session_snapshot(state, req)
-}
-
-fn swarm_snapshot_json(req: http.Request) -> str {
-    let session_id = req.param(0) ?? ""
-    "{\"sessionId\":${json_str(session_id)},\"sources\":[],\"runningCount\":0,\"waitingCount\":0,\"totalWorkers\":0,\"cswarmAvailable\":false,\"workers\":[],\"messages\":[],\"channels\":[]}"
 }
 
 // --- WS terminal over persistent FIFO shells ---

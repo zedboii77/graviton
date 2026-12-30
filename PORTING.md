@@ -65,35 +65,29 @@ settings, stats, WS terminal binding), `config.blood`, `util.blood`,
 | Area | Implemented | Shape/empty stub | 501/404 stub |
 | --- | ---: | ---: | ---: |
 | Auth (status/login/logout, cookie) | 3 | 0 | 0 |
-| Boot/runtime/settings (6.1) | 12 | 5 (updates GET/check/settings, telemetry GET/PUT) | 1 (updates/apply) |
+| Boot/runtime/settings (6.1) | 17 | 0 | 1 (updates/apply) |
 | Workspaces (6.2) | 5 | 0 | 0 |
 | Sessions & chat (6.3) | 16 | 1 (compaction/reset returns session) | 2 (compact, images) |
 | Files (6.4, both generations) | 19 | 0 | 0 |
 | Notes/stats/extensions (6.5) | 5 | 0 | 0 |
 | Providers/profiles/sign-in (6.6) | 16 | 2 (claude signin status/cancel = idle) | 10 (claude install/accounts/sign-in) |
-| Advanced (6.7) | 0 | 5 (secrets/pending `[]`, ssh list/discover `[]`, subagents status/list, swarm snapshot) | 17 (swarm/subagent actions, secrets answer/forget, ssh writes/test) |
-| **Total** | **76** | **13** | **30** |
+| Advanced (6.7) | 13 (subagents status/PUT/list/detail/kill, swarm snapshot/detail/board/spawn/message/kill/respawn/kill-all) | 3 (secrets/pending `[]`, ssh list/discover `[]`) | 6 (secrets answer/forget, ssh writes/test) |
+| **Total** | **94** | **6** | **19** |
 
 Plus: static/PWA serving, `/ws` (connected, subscribe, ping/pong,
 turn:added/delta/plan/finished, tool:update, session:patch/updated/
 deleted, permission/elicitation requested/resolved, terminal
-output/exit), and the first-slice alias contract (`/api/chat`,
+output/exit, subagent:update/board, swarm:updated, updates:status,
+system:resources), and the first-slice alias contract (`/api/chat`,
 `/api/chat/stream` SSE, `/api/events`, decide routes, `/api/health`,
 `/api/config`, brief file/session/provider shapes).
 
 Stubbed routes return honest `{error}` bodies (501) or well-formed
-empty shapes where the UI tolerates them (boot/panels degrade, the app
-still boots and chats). The full stub list: `POST
-/api/runtime/updates/apply`; `POST /api/claude/install{,/cancel}`,
-`POST|PATCH|DELETE /api/claude/accounts[/:id]`,
-`POST /api/claude/accounts/:id/{activate,signout,env}`,
-`POST /api/claude/signin/{start,submit}`;
-`POST /api/sessions/:id/compact`, `GET /api/sessions/:id/images/:imageId`;
-`PUT /api/runtime/subagents`,
-`GET|POST /api/sessions/:id/subagents/:workerId[/kill]`;
-swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
-`POST /api/secrets/:id/{answer,forget-saved}`;
-`POST|PUT|DELETE /api/ssh-hosts[/:id]`, `POST /api/ssh-hosts/:id/test`.
+empty shapes where the UI tolerates them. Remaining stubs: `POST
+/api/runtime/updates/apply` (501 by design — the Blood binary never
+self-replaces); claude install/accounts/sign-in; `POST
+/api/sessions/:id/compact`, session images; secrets answer/forget;
+ssh-host writes/test.
 
 ## Working now (verified)
 
@@ -106,15 +100,22 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
   (resolve-then-prefix), hashed `/assets/*` immutable, `index.html`
   no-store, other files `no-cache` + weak ETag `W/"<size-hex>-<mtime-hex>"`
   with `If-None-Match` → 304, MIME types for html/js/css/json/
-  webmanifest/svg/png/ico/woff2, HEAD supported (note: the http layer
-  reports `Content-Length: 0` on HEAD). Missing dist → embedded
-  `ui.blood` fallback page. **No gzip**: Blood 0.0.28 std has a gzip
-  decoder but no encoder, so assets are served identity-encoded
-  (~307 kB gzipped JS becomes ~1.27 MB raw on first load).
+  webmanifest/svg/png/ico/woff2, HEAD supported with correct
+  `Content-Length` (full body handed to the http layer, which strips
+  it for HEAD). Missing dist -> embedded `ui.blood` fallback page.
+  **Gzip**: text assets >1 KiB served `Content-Encoding: gzip` +
+  `Vary: Accept-Encoding` when accepted, via a hand-rolled
+  stored-DEFLATE-block encoder (`util.blood`; unit-tested CRC/structure
+  + python `gzip.decompress` and `curl --compressed` round-trips).
+  Stored blocks are valid gzip but do not compress; bandwidth win
+  awaits a real encoder or precompressed `.gz` siblings.
 - **Auth**: cookie session (`graviton_auth` opaque token, HttpOnly,
   SameSite=Strict, Max-Age 7 d; status/login/logout per contract,
-  `401 {"error":"Invalid UI password"}`, 5-failure 15 s lockout with
-  `429` + `Retry-After`), plus `x-graviton-password` / Bearer password
+  `401 {"error":"Invalid UI password"}`, per-IP 5-failure lockout (15 s, doubling, 15 min cap,
+  `429` + `Retry-After`; bucket = first `X-Forwarded-For` hop under
+  `GRAVITON_TRUST_PROXY=1`, else one global bucket since Blood 0.0.28
+  `http.Request` exposes no peer address), `Secure` cookie under
+  trusted-proxy `X-Forwarded-Proto: https`), plus `x-graviton-password` / Bearer password
   for programmatic use — accepted on every route including workspace
   routes. Static files public; `/api/*` + `/ws` gated. Logout closes
   WebSockets and invalidates the cookie. Mutating `/api/*` requests
@@ -130,7 +131,9 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
   `POST /api/runtime/refresh`, `POST /api/runtime/agy` (+`driver`
   alias), `GET|POST /api/runtime/env` (POST also returns runtime),
   `GET /api/runtime/quota` (real, below), `GET /api/runtime/resources`
-  (real /proc memory + load-average CPU proxy), `GET|PUT
+  (real /proc: memory, CPU% from `/proc/stat` tick deltas, cores,
+  loadAvg1m, storage via `df -kP`; throttled 5 s `system:resources`
+  WS events while a client is attached), `GET|PUT
   /api/cli-settings` (persisted), `GET|PUT /api/settings/compaction`
   (persisted, merged), `GET /api/secrets/pending` (`[]`),
   `GET /api/stats` (aggregated from sessions; byDay empty),
@@ -191,7 +194,32 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
 - **CLI/config**: Graviton flags + `GRAVITON_*` env including
   `--web-dir`, help/version, password file, non-loopback bind refusal
   without password. Unit-tested.
-- **Tests**: 24 Blood unit tests; `tests/smoke.py` 42 end-to-end checks
+- **Subagents/swarm** (`swarm.blood`): a worker is a real Graviton
+  session multiplexed on the persistent ACP child (own ACP session):
+  spawn/message (queued steer while running)/kill (ACP cancel)/
+  respawn/kill-all, board posts (+ target-worker delivery), detail/
+  transcript, `subagent:update|board` + `swarm:updated` WS events;
+  persisted to `<data-dir>/swarm.json` (running restores as `stopped`).
+  `GET|PUT /api/runtime/subagents` persisted, maxConcurrent clamped
+  1-8 and enforced, presets/defaultModel honored. No MCP coordinator
+  shim, no native board.jsonl ingestion, no worktree isolation
+  (non-inherit modes run in parent cwd; action note says so).
+- **Updates**: settings persisted; check fetches `GRAVITON_UPDATE_URL`
+  (GitHub-releases-style `{tag_name}` or `{version}` JSON), unset =
+  explicit no-remote state (Blood repo has no remote); apply = 501 by
+  design (never self-replace); `updates:status` WS event.
+- **Telemetry**: settings + install id persisted; **default off**
+  (original defaults on). Heartbeat from reactor tick (30 s after
+  opt-in, then daily) only when opted in AND `GRAVITON_TELEMETRY_URL`
+  set; `DO_NOT_TRACK`/`GRAVITON_TELEMETRY=0`/`CI` win
+  (`disabledByEnv`). Payload exactly `{installId,version,os,arch,node}`
+  (node `""`, arch `"unknown"`) — never workspace/user data.
+- **File search**: `GET /api/files/search` ripgrep-backed
+  (`rg --files`) when rg present, Blood walk fallback. Web search /
+  text grep have no contract HTTP route (builtin-MCP internals), so
+  none invented.
+- **Tests**: 27 Blood unit tests; `tests/smoke_swarm.py` (port 3467,
+  ~40 checks) passing; `tests/smoke.py` 42 end-to-end checks
   (ACP/streaming, port 3461) passing unmodified after the merge;
   integration verification on port 3464 (60 checks: static/ETag/HEAD/
   SPA/traversal, cookie auth + lockout message + cross-origin 403,
@@ -207,14 +235,12 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
   and echoed but not pushed into ACP config options.
 - **Compact projection** and image attachments (see above).
 - **Queue/steer** semantics, **compaction** execution (settings only).
-- **Subagent bridge / swarm / secrets / SSH**: shapes or 501 only.
-- **Claude** install/accounts/sign-in; **self-update**; **telemetry**
-  (preference stored, nothing sent, endpoint not configured).
-- **Gzip** static encoding (no std encoder), HEAD `Content-Length: 0`,
-  no delta throttling/coalescing, dead WS entries linger until restart,
-  auth tokens in memory only (restart logs everyone out; no per-IP
-  rate limiting — global failure lockout), cookie `Secure` flag not set
-  (plain HTTP server; terminate TLS at a reverse proxy).
+- **Secrets / SSH**: shapes or 501 only (other workstream).
+- **Claude** install/accounts/sign-in; **self-update apply** (501 by
+  design); swarm worktree isolation + MCP coordinator tools; gzip
+  compression ratio (stored blocks only).
+- No delta throttling/coalescing, dead WS entries linger until restart,
+  auth tokens in memory only (restart logs everyone out).
 
 ## Not ported yet (roadmap, roughly in order)
 
@@ -222,24 +248,24 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
    updates, compact projection, image/attachment prompts.
 2. Real-`agy` verification (sign-in, quota, permissions against the
    actual CLI) once agy is available in an environment.
-3. Claude install/accounts/sign-in; subagent bridge + swarm; secrets
-   tool; SSH hosts.
+3. Claude install/accounts/sign-in; secrets tool; SSH hosts; swarm
+   worktree isolation + MCP coordinator shim.
 4. Compaction execution, true queue/steer, session images endpoint.
-5. Interactive PTY terminal (needs FFI approval), gzip (needs std
-   encoder or precompressed dist), self-update, telemetry.
-6. Hardening: TLS termination guidance (Blood TLS unaudited — prefer a
-   reverse proxy), per-IP auth rate limiting, persisted auth sessions,
-   fuzz/property tests for framing and path safety.
+5. Interactive PTY terminal (needs FFI approval), real gzip encoder
+   or precompressed dist, self-update apply (deliberately manual).
+6. Hardening: TLS guidance (prefer reverse proxy), peer-IP exposure
+   from http layer, persisted auth sessions, fuzz/property tests.
 
 ## Coverage estimate
 
-Blood backend: ~8,200 lines (`server` 3,611 + `workspace_depth` 2,539 +
-`integration` 1,053 + `util` 705 + `config` 189 + `main` 62; plus
-1,000-line embedded fallback UI) against the original's ~116,500 lines
-of TypeScript, of which the kept frontend is no longer ported at all.
-By contract surface: 76/119 routes implemented, 13 well-formed
-empty/shape stubs, 30 honest 501/404 stubs; core boot + chat + files +
-terminal loop works end-to-end against the mock agent.
+Blood backend: ~9,900 lines (`server` 3,636 + `workspace_depth` 2,560 +
+`swarm` 1,322 + `integration` 999 + `util` 822 + `config` 215 +
+`main` 62; plus 1,000-line embedded fallback UI) against the
+original's ~116,500 lines of TypeScript, of which the kept frontend is
+no longer ported at all. By contract surface: 94/119 routes
+implemented, 6 well-formed empty/shape stubs, 19 honest 501/404
+stubs; core boot + chat + files + terminal + swarm loop works
+end-to-end against the mock agent.
 
 ## Build / run / test
 
@@ -253,6 +279,8 @@ blood build -o ./graviton-blood
 # serves ./web-dist (vendored kept UI) at http://127.0.0.1:3456
 # ACP/streaming smoke against the mock agent (port 3461):
 python3 tests/smoke.py
+# Swarm/updates/telemetry/gzip smoke (port 3467):
+python3 tests/smoke_swarm.py
 # Rebuild the vendored frontend from the read-only original:
 scripts/build-web.sh ~/workspace/graviton ~/workspace/.tmp-ui-build ./web-dist
 ```
