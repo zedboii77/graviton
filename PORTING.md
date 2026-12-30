@@ -11,6 +11,42 @@ rewrite only the backend in Blood.** The built frontend is vendored in
 authoritative inventory of what that UI expects. This document is the
 honest coverage ledger: what works, what is stubbed, and what remains.
 
+## Current status (feat/full-parity) - read this first
+
+The coverage tables below count route handlers, not working features. An
+audit against the original on 2026-12-31 found features that answered but
+did nothing. Where this section and the older text disagree, this one wins.
+
+**Fixed on this branch**
+
+- Runs natively on Windows as well as Linux: child processes use pipes
+  (`proc.blood`), not FIFOs, `setsid`, `/proc` or `/dev/urandom`.
+- Gemini API key, Agent Platform and Enterprise settings reach `agy`; the
+  agent runs on the active profile; logout is the native ACP `logout`.
+- agy conversations are reopened after a restart; UI, notes, search and
+  SSH guidance is sent; models are discovered at startup.
+- The terminal matches the original (one shell per command, pipes). The
+  original has no PTY either, so none is needed for parity.
+- Search uses Blood's `bgrep` (`scripts/build-search.sh`), else `rg`.
+
+**Still missing**
+
+1. Custom (OpenAI-compatible) providers cannot chat: the Gemini-to-OpenAI
+   bridge, its second agent process and per-session model routing.
+2. Provider settings that are accepted but dropped: model catalog, max
+   tokens, extra headers, system prompt, web search, fast model.
+3. Live web search for custom models.
+4. Claude: interactive permission prompts and questions, model and quota
+   discovery, installing the CLI.
+5. Subagent guidance in the system prompt, per-file worktree diffs, the
+   native `/swarm` view, and effort variants grouped per model.
+6. Smaller: folder download as zip, 600 s secret commands (30 s today),
+   gzip for large JSON, stats by day, self-update apply.
+7. The web UI is a prebuilt bundle; its source is not in this repo yet.
+
+Not verified: a signed-in Google account, a real Claude chat, a rendered
+browser page, and Linux since the process layer changed.
+
 ## Ground rules
 
 - **Separate repository.** The Blood version lives in its own repo
