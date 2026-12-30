@@ -1,6 +1,7 @@
 # Porting Graviton to Blood
 
-Status as of the integration merge (2026-12-31): the three workstreams —
+Status as of wave-2 ACP depth (`feat/acp-depth`, 2026-12-31), on top of
+the integration merge: the three workstreams —
 frontend contract/build (`feat/ui-depth`), workspace depth
 (`feat/workspace-depth`), persistent ACP/streaming (`feat/acp-stream`) —
 are merged on `main`. Master's direction: **keep the original React UI,
@@ -57,7 +58,9 @@ Layout: `server.blood` (HTTP app, ACP client, WS, auth),
 `workspace_depth.blood` (session persistence, file manager, git,
 terminal shells, providers/profiles/sign-in, quota, skills/MCP),
 `integration.blood` (static serving, boot routes, workspaces, notes,
-settings, stats, WS terminal binding), `config.blood`, `util.blood`,
+settings, stats, WS terminal binding), `acp_depth.blood` (model/mode
+    discovery, compact projection, image/attachment blocks, queue/steer,
+    compaction), `config.blood`, `util.blood`,
 `ui.blood` (fallback page), `main.blood`.
 
 ## Contract coverage (CONTRACT.md, ~119 route bindings + `/ws`)
@@ -67,17 +70,17 @@ settings, stats, WS terminal binding), `config.blood`, `util.blood`,
 | Auth (status/login/logout, cookie) | 3 | 0 | 0 |
 | Boot/runtime/settings (6.1) | 12 | 5 (updates GET/check/settings, telemetry GET/PUT) | 1 (updates/apply) |
 | Workspaces (6.2) | 5 | 0 | 0 |
-| Sessions & chat (6.3) | 16 | 1 (compaction/reset returns session) | 2 (compact, images) |
+| Sessions & chat (6.3) | 19 | 0 | 0 |
 | Files (6.4, both generations) | 19 | 0 | 0 |
 | Notes/stats/extensions (6.5) | 5 | 0 | 0 |
 | Providers/profiles/sign-in (6.6) | 16 | 2 (claude signin status/cancel = idle) | 10 (claude install/accounts/sign-in) |
 | Advanced (6.7) | 0 | 5 (secrets/pending `[]`, ssh list/discover `[]`, subagents status/list, swarm snapshot) | 17 (swarm/subagent actions, secrets answer/forget, ssh writes/test) |
-| **Total** | **76** | **13** | **30** |
+| **Total** | **79** | **12** | **28** |
 
 Plus: static/PWA serving, `/ws` (connected, subscribe, ping/pong,
-turn:added/delta/plan/finished, tool:update, session:patch/updated/
-deleted, permission/elicitation requested/resolved, terminal
-output/exit), and the first-slice alias contract (`/api/chat`,
+turn:added/delta/plan/finished/steered, tool:update, session:patch/
+updated/deleted/usage, permission/elicitation requested/resolved,
+compaction:notice/settings, terminal output/exit), and the first-slice alias contract (`/api/chat`,
 `/api/chat/stream` SSE, `/api/events`, decide routes, `/api/health`,
 `/api/config`, brief file/session/provider shapes).
 
@@ -88,7 +91,6 @@ still boots and chats). The full stub list: `POST
 `POST|PATCH|DELETE /api/claude/accounts[/:id]`,
 `POST /api/claude/accounts/:id/{activate,signout,env}`,
 `POST /api/claude/signin/{start,submit}`;
-`POST /api/sessions/:id/compact`, `GET /api/sessions/:id/images/:imageId`;
 `PUT /api/runtime/subagents`,
 `GET|POST /api/sessions/:id/subagents/:workerId[/kill]`;
 swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
@@ -126,7 +128,10 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
   probing — agyVersion from ACP `initialize` agentInfo once known,
   acpSupported, authRequired, profiles/active profile, openaiProvider,
   authMethod/gcp from provider config, min/recommended versions,
-  platform; `availableModels: []` honest until ACP model discovery),
+  platform; `availableModels`/`availableModes`/`defaultModelId`/
+  `defaultEffort`/`acpCapabilities` discovered live from ACP
+  `session/new` + `config_option_update`, honest empty until then;
+  `autoCompaction` settings embedded),
   `POST /api/runtime/refresh`, `POST /api/runtime/agy` (+`driver`
   alias), `GET|POST /api/runtime/env` (POST also returns runtime),
   `GET /api/runtime/quota` (real, below), `GET /api/runtime/resources`
@@ -147,17 +152,43 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
   queue; sessions run concurrently on the one child.
 - **Sessions/chat**: persisted to `<data-dir>/sessions.json` (atomic),
   loaded on first use, saved on create/patch/delete/fork/turn
-  start/finish; running statuses reset on restart; auto-title from the
-  first prompt. Frontend routes: list (summary, workspace filter),
-  create (workspaceId → cwd), get/patch/delete (+ WS
-  `session:patch`/`session:deleted`), prompt/queue/steer (queue/steer
-  alias prompt: turn materializes and queues behind a running turn;
-  no true mid-turn steering), cancel, permissions, elicitations,
-  fork (copies turns), rewind (truncates turns), search, export,
-  lazy tool details. `?compact=1` accepted; full session returned
-  (tool output/diff inline). Prompt attachments/images/quotes accepted
-  and ignored. Brief aliases kept (`/api/session?id=`, rename/delete/
-  fork POSTs, markdown export).
+  start/finish; running statuses/streaming turns reset on restart;
+  auto-title from the first prompt. Frontend routes: list (summary,
+  workspace filter), create (workspaceId → cwd, model/effort/mode
+  preset applied on ACP `session/new`), get/patch/delete (+ WS
+  `session:patch`/`session:deleted`; PATCH model/effort/mode validated
+  against discovered capabilities and pushed via `session/set_mode` /
+  `session/set_config_option` / `session/set_model`, ACP errors revert
+  the field with a notice), prompt/queue/steer, cancel, permissions,
+  elicitations, fork (copies turns), rewind (truncates turns), search,
+  export, lazy tool details, session images, manual/auto compaction +
+  reset. **Queue**: prompts submitted while a turn/compaction/permission
+  wait is active land in persisted `queuedPrompts` (no turn materializes),
+  drain FIFO on turn finish (and after restart), queue delete removes by
+  id. **Steer**: mid-turn steering is a concurrent ACP `session/prompt`
+  on the same session (original acp-driver semantics) recorded as a
+  `steeredMessages` entry with `turn:steered` events; if the agent
+  rejects it, or the session is waiting on permission/compaction, the
+  message queues to run next with a notice. **Compact projection**:
+  `?compact=1` (and WS turn/tool events) strip tool
+  output/diff/parameters (`hasOutput`/`hasDiff`/`hasParameters` +
+  `diffStats`) and image `dataBase64` (lazy `url` instead); full detail
+  via `GET turns/:tid/tools/:toolid` and `GET images/:imageId` (ETag/
+  immutable cache/304, CSP sandbox, safe-inline mimes only).
+  **Attachments**: prompt `images[]` (png/jpeg/gif/webp allowlist, ≤8,
+  ≤~8 MiB each, base64-validated) become ACP image blocks and persist
+  on the user turn; `attachments[]` become `resource_link` blocks;
+  `quotes[]` become embedded `resource` (file kind) or fenced-text
+  blocks. **Compaction**: `POST /compact` runs a `/compact …` summary
+  prompt via ACP as a system turn with a `compaction` marker
+  (trigger/strategy/before/after tokens), `compaction:notice` events,
+  queued prompts drain after; auto-compaction fires post-turn when
+  ACP `usage_update` context crosses the settings/session threshold
+  (circuit-breaker pause + `compaction/reset` clears it). **Usage**:
+  `session:usage` (live + context) and `contextUsage` from ACP usage
+  updates, cumulative input/output/thinking/cache tokens persisted.
+  Brief aliases kept (`/api/session?id=`, rename/delete/fork POSTs,
+  markdown export).
 - **File manager**: `list/tree/read/open/save/create/rename/delete/
   download/search` + `preview`, `preview/raw`, `stat`, chunked
   `upload/{init,chunk,status,finish}` + raw upload + `mkdir`.
@@ -191,8 +222,9 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
 - **CLI/config**: Graviton flags + `GRAVITON_*` env including
   `--web-dir`, help/version, password file, non-loopback bind refusal
   without password. Unit-tested.
-- **Tests**: 24 Blood unit tests; `tests/smoke.py` 42 end-to-end checks
-  (ACP/streaming, port 3461) passing unmodified after the merge;
+- **Tests**: 28 Blood unit tests; `tests/smoke.py` 76 end-to-end checks
+  (ACP/streaming + wave-2 depth: discovery, compact projection, images,
+  queue/steer, manual/auto compaction, usage; port 3461);
   integration verification on port 3464 (60 checks: static/ETag/HEAD/
   SPA/traversal, cookie auth + lockout message + cross-origin 403,
   boot routes, WS prompt events, files/notes/git/skills/profiles with
@@ -202,11 +234,12 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
 
 ## Stubbed / partial (beyond the route table)
 
-- **Models/modes discovery**: `availableModels: []`, no
-  `config_option_update` handling; session model/effort/mode are stored
-  and echoed but not pushed into ACP config options.
-- **Compact projection** and image attachments (see above).
-- **Queue/steer** semantics, **compaction** execution (settings only).
+- **Compaction depth**: native `/compact` tier only — no bridge-trimmed
+  or session-handoff fallback tiers, no overflow-recovery auto-retry,
+  no pre-turn guard; auto-compaction is post-turn threshold only.
+  Steer during a permission wait queues instead of flushing on resolve.
+  Model descriptors use family-estimated context windows (no observed
+  window learning, no effort-variant grouping of suffixed model ids).
 - **Subagent bridge / swarm / secrets / SSH**: shapes or 501 only.
 - **Claude** install/accounts/sign-in; **self-update**; **telemetry**
   (preference stored, nothing sent, endpoint not configured).
@@ -218,28 +251,27 @@ swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
 
 ## Not ported yet (roadmap, roughly in order)
 
-1. ACP depth: models/modes discovery + config options, subagent
-   updates, compact projection, image/attachment prompts.
-2. Real-`agy` verification (sign-in, quota, permissions against the
-   actual CLI) once agy is available in an environment.
-3. Claude install/accounts/sign-in; subagent bridge + swarm; secrets
-   tool; SSH hosts.
-4. Compaction execution, true queue/steer, session images endpoint.
-5. Interactive PTY terminal (needs FFI approval), gzip (needs std
+1. Real-`agy` verification (sign-in, quota, permissions, model/config
+   discovery, steer, native compaction against the actual CLI) once agy
+   is available in an environment.
+2. Claude install/accounts/sign-in; subagent bridge + swarm; secrets
+   tool; SSH hosts; subagent ACP updates.
+3. Compaction fallback tiers + overflow recovery; pre-turn guard.
+4. Interactive PTY terminal (needs FFI approval), gzip (needs std
    encoder or precompressed dist), self-update, telemetry.
-6. Hardening: TLS termination guidance (Blood TLS unaudited — prefer a
+5. Hardening: TLS termination guidance (Blood TLS unaudited — prefer a
    reverse proxy), per-IP auth rate limiting, persisted auth sessions,
    fuzz/property tests for framing and path safety.
 
 ## Coverage estimate
 
-Blood backend: ~8,200 lines (`server` 3,611 + `workspace_depth` 2,539 +
-`integration` 1,053 + `util` 705 + `config` 189 + `main` 62; plus
-1,000-line embedded fallback UI) against the original's ~116,500 lines
-of TypeScript, of which the kept frontend is no longer ported at all.
-By contract surface: 76/119 routes implemented, 13 well-formed
-empty/shape stubs, 30 honest 501/404 stubs; core boot + chat + files +
-terminal loop works end-to-end against the mock agent.
+Blood backend: ~10,100 lines (`server` 4,159 + `workspace_depth` 2,553 +
+`acp_depth` 1,133 + `integration` 1,081 + `util` 877 + `config` 189 +
+`main` 62; plus 1,000-line embedded fallback UI) against the original's
+~116,500 lines of TypeScript, of which the kept frontend is no longer
+ported at all. By contract surface: 79/119 routes implemented, 12
+well-formed empty/shape stubs, 28 honest 501/404 stubs; core boot +
+chat + files + terminal loop works end-to-end against the mock agent.
 
 ## Build / run / test
 

@@ -7,6 +7,12 @@
 //   "elicit"       elicitation/create (form); echoes the answer
 //   "slow"         one delta, then waits for session/cancel -> cancelled
 //   "crash"        exits mid-prompt (restart-on-crash smoke)
+//   "bigcontext"   usage_update at 90% (auto-compaction trigger)
+//   "/compact ..." summary chunk + usage_update shrinks to 500
+// session/new advertises models/modes/configOptions + available commands;
+// session/set_mode, session/set_model, session/set_config_option supported
+// (unknown model/mode/config value -> JSON-RPC error). A concurrent
+// session/prompt (steer) is answered like a normal prompt.
 // Set MOCK_AGY_LOG=/path to append spawn/rpc JSON lines for assertions.
 const fs = require('fs');
 const readline = require('readline');
@@ -24,6 +30,21 @@ let sessionCounter = 0;
 let pendingPermission = null; // { reqId, promptId, sessionId }
 let pendingElicitation = null;
 let slowPrompt = null; // { promptId, sessionId, timer }
+const sessionState = new Map(); // sessionId -> { model, mode, effort }
+const MODELS = [
+  { modelId: 'mock-model', name: 'Mock Model', description: 'Default mock model' },
+  { modelId: 'mock-model-fast', name: 'Mock Fast', description: 'Faster mock model' },
+];
+const MODES = [
+  { id: 'default', name: 'Default' }, { id: 'accept-edits', name: 'Accept Edits' },
+  { id: 'auto', name: 'Auto' }, { id: 'plan', name: 'Plan' },
+];
+const configOptionsFor = (st) => ([
+  { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: st.model,
+    options: MODELS.map((m) => ({ value: m.modelId, name: m.name, description: m.description })) },
+  { id: 'thought_level', name: 'Thinking', category: 'thought_level', type: 'select', currentValue: st.effort,
+    options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] },
+]);
 
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (!line.trim()) return;
@@ -72,13 +93,61 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     case 'session/new': {
       sessionCounter += 1;
       const sessionId = `mock-sess-${sessionCounter}`;
+      const st = { model: 'mock-model', mode: 'default', effort: 'medium' };
+      sessionState.set(sessionId, st);
       send({ id: msg.id, result: {
         sessionId,
-        modes: { currentModeId: 'default', availableModes: [
-          { id: 'default', name: 'Default' }, { id: 'accept-edits', name: 'Accept Edits' },
-          { id: 'auto', name: 'Auto' }, { id: 'plan', name: 'Plan' }] },
-        models: { currentModelId: 'mock-model', availableModels: [{ modelId: 'mock-model', name: 'Mock Model' }] },
+        modes: { currentModeId: st.mode, availableModes: MODES },
+        models: { currentModelId: st.model, availableModels: MODELS },
+        configOptions: configOptionsFor(st),
+        availableCommands: [
+          { name: 'compact', description: 'Compact conversation context' },
+          { name: 'plan', description: 'Plan mode' },
+        ],
       } });
+      setTimeout(() => {
+        update(sessionId, { sessionUpdate: 'available_commands_update', availableCommands: [
+          { name: 'compact', description: 'Compact conversation context' },
+          { name: 'plan', description: 'Plan mode' },
+          { name: 'mock-cmd', description: 'Mock command' },
+        ] });
+        update(sessionId, { sessionUpdate: 'config_option_update', configOptions: configOptionsFor(st) });
+      }, 15);
+      break;
+    }
+    case 'session/set_mode': {
+      const st = sessionState.get(msg.params.sessionId);
+      if (!st || !MODES.some((m) => m.id === msg.params.modeId)) {
+        send({ id: msg.id, error: { code: -32602, message: 'unknown mode' } });
+        break;
+      }
+      st.mode = msg.params.modeId;
+      update(msg.params.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: st.mode });
+      send({ id: msg.id, result: {} });
+      break;
+    }
+    case 'session/set_model': {
+      const st = sessionState.get(msg.params.sessionId);
+      if (!st || !MODELS.some((m) => m.modelId === msg.params.modelId)) {
+        send({ id: msg.id, error: { code: -32602, message: 'unknown model' } });
+        break;
+      }
+      st.model = msg.params.modelId;
+      send({ id: msg.id, result: { configOptions: configOptionsFor(st) } });
+      break;
+    }
+    case 'session/set_config_option': {
+      const st = sessionState.get(msg.params.sessionId);
+      const { configId, value } = msg.params;
+      const ok = st && ((configId === 'model' && MODELS.some((m) => m.modelId === value))
+        || (configId === 'thought_level' && ['low', 'medium', 'high'].includes(value)));
+      if (!ok) {
+        send({ id: msg.id, error: { code: -32602, message: 'unknown config option value' } });
+        break;
+      }
+      if (configId === 'model') st.model = value; else st.effort = value;
+      update(msg.params.sessionId, { sessionUpdate: 'config_option_update', configOptions: configOptionsFor(st) });
+      send({ id: msg.id, result: { configOptions: configOptionsFor(st) } });
       break;
     }
     case 'session/cancel': {
@@ -94,7 +163,18 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     }
     case 'session/prompt': {
       const sessionId = msg.params.sessionId;
-      const text = ((msg.params.prompt || []).map((b) => b.text || '').join(' '));
+      const blocks = msg.params.prompt || [];
+      const text = blocks.map((b) => b.text || (b.resource && b.resource.text) || '').join(' ');
+      const imageBlocks = blocks.filter((b) => b.type === 'image');
+      const linkBlocks = blocks.filter((b) => b.type === 'resource_link');
+      const resourceBlocks = blocks.filter((b) => b.type === 'resource');
+      if (text.trim().startsWith('/compact')) {
+        chunk(sessionId, 'agent_message_chunk', 'compact-summary: preserved goal, decisions, files');
+        update(sessionId, { sessionUpdate: 'usage_update', used: 500, size: 100000 });
+        send({ id: msg.id, result: { stopReason: 'end_turn',
+          usage: { inputTokens: 50, outputTokens: 10, thinkingTokens: 2, cacheReadTokens: 5, totalTokens: 60 } } });
+        break;
+      }
       if (text.includes('crash')) {
         chunk(sessionId, 'agent_message_chunk', 'before-crash');
         setTimeout(() => process.exit(3), 30);
@@ -153,9 +233,17 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         content: [{ type: 'content', content: { type: 'text', text: 'edited hello.txt' } }] });
       chunk(sessionId, 'agent_message_chunk', `mock pid=${process.pid} session=${sessionId}: Hello `);
       chunk(sessionId, 'agent_message_chunk', 'from mock');
-      update(sessionId, { sessionUpdate: 'usage_update', used: 1234, size: 100000 });
+      if (imageBlocks.length || linkBlocks.length || resourceBlocks.length) {
+        chunk(sessionId, 'agent_message_chunk',
+          ` blocks:images=${imageBlocks.map((b) => b.mimeType + ':' + String(b.data || '').length).join(',')}` +
+          ` links=${linkBlocks.map((b) => b.name).join(',')}` +
+          ` resources=${resourceBlocks.map((b) => b.resource.uri).join(',')}`);
+      }
+      const big = text.includes('bigcontext');
+      update(sessionId, { sessionUpdate: 'usage_update', used: big ? 90000 : 1234, size: 100000,
+        usage: { inputTokens: 100, outputTokens: 20, thinkingTokens: 3, cacheReadTokens: 7, totalTokens: 120 } });
       send({ id: msg.id, result: { stopReason: 'end_turn',
-        usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } } });
+        usage: { inputTokens: 100, outputTokens: 20, thinkingTokens: 3, cacheReadTokens: 7, totalTokens: 120 } } });
       break;
     }
     default:

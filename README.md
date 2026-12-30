@@ -10,7 +10,7 @@ kept as-is: its built dist is vendored in [`web-dist/`](web-dist/)
 server, which implements the frontend's REST + WebSocket contract
 ([CONTRACT.md](CONTRACT.md)). This is a **separate repository** from the
 original TypeScript Graviton; the original is untouched. See
-[PORTING.md](PORTING.md) for coverage (76/119 contract routes implemented,
+[PORTING.md](PORTING.md) for coverage (79/119 contract routes implemented,
 the rest honest stubs), gaps, and the roadmap.
 
 > Blood is early pre-alpha (pinned here to **0.0.28**) with no backward
@@ -74,11 +74,12 @@ only — never persisted or echoed.
 ## API
 
 The kept frontend's contract is implemented per [CONTRACT.md](CONTRACT.md):
-auth, runtime/boot, workspaces, sessions + prompt/cancel/permissions/
+auth, runtime/boot, workspaces, sessions + prompt/queue/steer/cancel/permissions/
 elicitations with `/ws` streaming events, file manager (both
 generations, chunked uploads, Range downloads), per-workspace notes,
 stats, skills/MCP, Google profiles/sign-in, Claude status,
-OpenAI-compatible provider, quota. Advanced panels (swarm, subagents,
+OpenAI-compatible provider, quota. model/mode discovery, compact projection, image attachments,
+compaction. Advanced panels (swarm, subagents,
 secrets, SSH, Claude accounts, self-update) return honest empty shapes
 or `501 {error}` — see the coverage table in PORTING.md.
 
@@ -97,10 +98,12 @@ terminal routes, `GET /api/git/{status,diff}`.
   terminal shells, providers/profiles/sign-in, quota, skills/MCP
 - `integration.blood` — static/PWA serving, boot routes, workspaces,
   notes, settings, stats, WS terminal binding
+- `acp_depth.blood` — model/mode discovery, compact projection,
+  image/attachment prompt blocks, queue/steer, compaction
 - `ui.blood` — embedded fallback page (only when `web-dist/` is absent)
 - `web-dist/` — vendored original frontend build (MIT, see ATTRIBUTION.md)
 - `scripts/build-web.sh` — reproducible frontend build from the original
-- `tests/mock-agy.sh`, `tests/smoke.py` — mock ACP agent + E2E smoke (42 checks)
+- `tests/mock-agy.sh`, `tests/smoke.py` — mock ACP agent + E2E smoke (76 checks)
 - `package.blood` / `package.lock` — Blood manifest, pinned toolchain 0.0.28
 
 ## License

@@ -50,6 +50,47 @@ pub struct ToolCall {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct ImageRec {
+    id: str = ""
+    name: str = ""
+    mime_type: str = ""
+    data_base64: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QuoteRec {
+    id: str = ""
+    source: str = ""
+    file_path: str = ""
+    line_range: str = ""
+    text: str = ""
+    kind: str = ""
+    mime_type: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QueuedRec {
+    id: str = ""
+    prompt: str = ""
+    attachments: Vec<str> = []
+    images: Vec<ImageRec> = []
+    quotes: Vec<QuoteRec> = []
+    created_at: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SteerRec {
+    id: str = ""
+    content: str = ""
+    attachments: Vec<str> = []
+    images: Vec<ImageRec> = []
+    quotes: Vec<QuoteRec> = []
+    created_at: u64 = 0
+    status: str = "pending_permission"
+    delivered_at: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
 pub struct Turn {
     id: str = ""
     role: str = "assistant"
@@ -60,6 +101,14 @@ pub struct Turn {
     status: str = "streaming"
     error: str = ""
     usage_json: str = ""
+    attachments: Vec<str> = []
+    images: Vec<ImageRec> = []
+    quotes: Vec<QuoteRec> = []
+    steered: Vec<SteerRec> = []
+    compaction_json: str = ""
+    model: str = ""
+    effort: str = ""
+    mode: str = ""
     created_at: u64 = 0
     finished_at: u64 = 0
 }
@@ -84,6 +133,15 @@ pub struct Session {
     in_tokens: u64 = 0
     out_tokens: u64 = 0
     total_tokens: u64 = 0
+    think_tokens: u64 = 0
+    cache_tokens: u64 = 0
+    queued: Vec<QueuedRec> = []
+    available_commands_json: str = "[]"
+    inject_ui: bool = false
+    auto_compaction: str = ""
+    auto_compaction_threshold: u64 = 0
+    compaction_paused: str = ""
+    context_updated_at: u64 = 0
     created_at: u64 = 0
     updated_at: u64 = 0
 }
@@ -98,6 +156,47 @@ pub struct PendingPrompt {
     stage: str = "queued"
     rpc_id: u64 = 0
     cancel_deadline_ms: u64 = 0
+    // ACP prompt content blocks JSON array; "" = single text block.
+    blocks_json: str = ""
+    // prompt | compact
+    kind: str = "prompt"
+    trigger: str = ""
+    before_tokens: u64 = 0
+}
+
+// In-flight concurrent session/prompt used for mid-turn steering.
+@derive(Eq, Show)
+pub struct SteerRpc {
+    rpc_id: u64 = 0
+    session_id: u64 = 0
+    turn_id: str = ""
+    steer_id: str = ""
+    prompt: str = ""
+    blocks_json: str = ""
+    attachments: Vec<str> = []
+    images: Vec<ImageRec> = []
+    quotes: Vec<QuoteRec> = []
+}
+
+// In-flight session/set_mode | set_model | set_config_option; on an ACP
+// error response the stored field reverts to `previous` (honest failure).
+@derive(Eq, Show)
+pub struct ConfigRpc {
+    rpc_id: u64 = 0
+    session_id: u64 = 0
+    field: str = ""
+    previous: str = ""
+    value: str = ""
+}
+
+// Parsed prompt/queue/steer request payload.
+@derive(Eq, Show)
+pub struct PromptPayload {
+    prompt: str = ""
+    attachments: Vec<str> = []
+    images: Vec<ImageRec> = []
+    quotes: Vec<QuoteRec> = []
+    error: str = ""
 }
 
 @derive(Eq, Show)
@@ -182,6 +281,16 @@ pub struct AcpState {
     pending: Vec<PendingPrompt> = []
     perms: Vec<PermReq> = []
     elics: Vec<ElicReq> = []
+    steer_rpcs: Vec<SteerRpc> = []
+    config_rpcs: Vec<ConfigRpc> = []
+    // Model/mode discovery captured from ACP session/new, config_option_update.
+    models_json: str = "[]"
+    default_model: str = ""
+    default_effort: str = ""
+    available_modes_json: str = "[]"
+    config_options_json: str = "[]"
+    models_source: str = ""
+    capabilities_json: str = ""
 }
 
 pub struct State {
@@ -515,19 +624,46 @@ fn handle_notes(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request
 // --- Frontend (original Graviton) JSON projections ---
 
 fn usage_json(in_tokens: u64, out_tokens: u64, total_tokens: u64) -> str {
-    "{\"inputTokens\":$in_tokens,\"outputTokens\":$out_tokens,\"thinkingTokens\":0,\"cacheReadTokens\":0,\"totalTokens\":$total_tokens}"
+    usage_json_full(in_tokens, out_tokens, 0, 0, total_tokens)
+}
+
+fn usage_json_full(in_tokens: u64, out_tokens: u64, think_tokens: u64, cache_tokens: u64, total_tokens: u64) -> str {
+    "{\"inputTokens\":$in_tokens,\"outputTokens\":$out_tokens,\"thinkingTokens\":$think_tokens,\"cacheReadTokens\":$cache_tokens,\"totalTokens\":$total_tokens}"
 }
 
 fn tool_json(tool: ToolCall) -> str {
+    tool_json_mode(tool, false)
+}
+
+// Compact projection (?compact=1 and WS events): strip output/diff/
+// parameters, keep has* flags + diffStats; full detail via the lazy
+// GET turns/:tid/tools/:toolid route.
+fn tool_json_mode(tool: ToolCall, compact: bool) -> str {
     let out = "{\"id\":${json_str(tool.id)},\"name\":${json_str(tool.name)},\"kind\":${json_str(tool.kind)},\"status\":${json_str(tool.status)},\"title\":${json_str(tool.title)}"
-    if !tool.parameters_json.is_empty() {
-        out.push(",\"parameters\":${tool.parameters_json},\"hasParameters\":true")
+    if !tool.parameters_json.is_empty() && tool.parameters_json != "{}" {
+        if !compact {
+            out.push(",\"parameters\":${tool.parameters_json}")
+        }
+        out.push(",\"hasParameters\":true")
+    } else {
+        out.push(",\"hasParameters\":false")
     }
     if !tool.output.is_empty() {
-        out.push(",\"output\":${json_str(tool.output)},\"hasOutput\":true")
+        if !compact {
+            out.push(",\"output\":${json_str(tool.output)}")
+        }
+        out.push(",\"hasOutput\":true")
+    } else {
+        out.push(",\"hasOutput\":false")
     }
     if !tool.diff.is_empty() {
-        out.push(",\"diff\":${json_str(tool.diff)},\"hasDiff\":true")
+        if !compact {
+            out.push(",\"diff\":${json_str(tool.diff)}")
+        }
+        let stats = diff_stats(tool.diff)
+        out.push(",\"hasDiff\":true,\"diffStats\":{\"add\":${stats.0},\"del\":${stats.1}}")
+    } else {
+        out.push(",\"hasDiff\":false")
     }
     if !tool.file_path.is_empty() {
         out.push(",\"filePath\":${json_str(tool.file_path)}")
@@ -540,7 +676,124 @@ fn tool_json(tool: ToolCall) -> str {
     out
 }
 
+fn image_json(session_id: u64, image: ImageRec, compact: bool) -> str {
+    let data = if compact { "" } else { image.data_base64.clone() }
+    "{\"id\":${json_str(image.id)},\"name\":${json_str(image.name)},\"mimeType\":${json_str(image.mime_type)},\"dataBase64\":${json_str(data)},\"url\":${json_str("/api/sessions/$session_id/images/${image.id}")}}"
+}
+
+fn images_json(session_id: u64, images: Vec<ImageRec>, compact: bool) -> str {
+    let out = "["
+    let first = true
+    for image in images {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(image_json(session_id, image, compact))
+    }
+    out.push("]")
+    out
+}
+
+fn quotes_json(quotes: Vec<QuoteRec>) -> str {
+    let out = "["
+    let first = true
+    for quote in quotes {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"id\":${json_str(quote.id)},\"source\":${json_str(quote.source)}")
+        if !quote.file_path.is_empty() {
+            out.push(",\"filePath\":${json_str(quote.file_path)}")
+        }
+        if !quote.line_range.is_empty() {
+            out.push(",\"lineRange\":${json_str(quote.line_range)}")
+        }
+        out.push(",\"text\":${json_str(quote.text)}")
+        if !quote.kind.is_empty() {
+            out.push(",\"kind\":${json_str(quote.kind)}")
+        }
+        if !quote.mime_type.is_empty() {
+            out.push(",\"mimeType\":${json_str(quote.mime_type)}")
+        }
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+fn str_list_json(items: Vec<str>) -> str {
+    let out = "["
+    let first = true
+    for item in items {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(json_str(item))
+    }
+    out.push("]")
+    out
+}
+
+fn steered_json(session_id: u64, steered: Vec<SteerRec>, compact: bool) -> str {
+    let out = "["
+    let first = true
+    for item in steered {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"id\":${json_str(item.id)},\"content\":${json_str(item.content)}")
+        if item.attachments.len() > 0 {
+            out.push(",\"attachments\":${str_list_json(item.attachments)}")
+        }
+        if item.images.len() > 0 {
+            out.push(",\"images\":${images_json(session_id, item.images, compact)}")
+        }
+        if item.quotes.len() > 0 {
+            out.push(",\"quotes\":${quotes_json(item.quotes)}")
+        }
+        out.push(",\"createdAt\":${item.created_at},\"status\":${json_str(item.status)}")
+        if item.delivered_at > 0 {
+            out.push(",\"deliveredAt\":${item.delivered_at}")
+        }
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+fn queued_json(session_id: u64, queued: Vec<QueuedRec>, compact: bool) -> str {
+    let out = "["
+    let first = true
+    for item in queued {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"id\":${json_str(item.id)},\"prompt\":${json_str(item.prompt)}")
+        if item.attachments.len() > 0 {
+            out.push(",\"attachments\":${str_list_json(item.attachments)}")
+        }
+        if item.images.len() > 0 {
+            out.push(",\"images\":${images_json(session_id, item.images, compact)}")
+        }
+        if item.quotes.len() > 0 {
+            out.push(",\"quotes\":${quotes_json(item.quotes)}")
+        }
+        out.push(",\"createdAt\":${item.created_at}}")
+    }
+    out.push("]")
+    out
+}
+
 fn turn_json(turn: Turn) -> str {
+    turn_json_mode(0, turn, false)
+}
+
+fn turn_json_mode(session_id: u64, turn: Turn, compact: bool) -> str {
     let tools = ""
     let first = true
     for tool in turn.tool_calls {
@@ -548,15 +801,39 @@ fn turn_json(turn: Turn) -> str {
             tools.push(",")
         }
         first = false
-        tools.push(tool_json(tool))
+        tools.push(tool_json_mode(tool, compact))
     }
     let out = "{\"id\":${json_str(turn.id)},\"role\":${json_str(turn.role)},\"content\":${json_str(turn.content)}"
     if !turn.thinking.is_empty() {
         out.push(",\"thinking\":${json_str(turn.thinking)}")
     }
+    if !turn.compaction_json.is_empty() {
+        out.push(",\"compaction\":${turn.compaction_json}")
+    }
     out.push(",\"toolCalls\":[$tools],\"subagents\":[]")
+    if turn.steered.len() > 0 {
+        out.push(",\"steeredMessages\":${steered_json(session_id, turn.steered, compact)}")
+    }
     if turn.plan_json != "[]" && !turn.plan_json.is_empty() {
         out.push(",\"plan\":${turn.plan_json}")
+    }
+    if turn.attachments.len() > 0 {
+        out.push(",\"attachments\":${str_list_json(turn.attachments)}")
+    }
+    if turn.images.len() > 0 {
+        out.push(",\"images\":${images_json(session_id, turn.images, compact)}")
+    }
+    if turn.quotes.len() > 0 {
+        out.push(",\"quotes\":${quotes_json(turn.quotes)}")
+    }
+    if !turn.model.is_empty() {
+        out.push(",\"model\":${json_str(turn.model)}")
+    }
+    if !turn.effort.is_empty() {
+        out.push(",\"effort\":${json_str(turn.effort)}")
+    }
+    if !turn.mode.is_empty() {
+        out.push(",\"mode\":${json_str(turn.mode)}")
     }
     out.push(",\"status\":${json_str(turn.status)}")
     if !turn.error.is_empty() {
@@ -628,6 +905,10 @@ fn elicitation_json(elic: ElicReq) -> str {
 // are the unresolved records for this session; `acp_session` is the mapped
 // ACP session id (cliConversationId) or "".
 fn session_json(cfg: Config, session: Session, perms: Vec<PermReq>, elics: Vec<ElicReq>, acp_session: str) -> str {
+    session_json_mode(cfg, session, perms, elics, acp_session, false)
+}
+
+fn session_json_mode(cfg: Config, session: Session, perms: Vec<PermReq>, elics: Vec<ElicReq>, acp_session: str, compact: bool) -> str {
     let turns = ""
     let first = true
     for turn in session.turns {
@@ -635,7 +916,7 @@ fn session_json(cfg: Config, session: Session, perms: Vec<PermReq>, elics: Vec<E
             turns.push(",")
         }
         first = false
-        turns.push(turn_json(turn))
+        turns.push(turn_json_mode(session.id, turn, compact))
     }
     let perm_list = ""
     first = true
@@ -667,11 +948,22 @@ fn session_json(cfg: Config, session: Session, perms: Vec<PermReq>, elics: Vec<E
     if !acp_session.is_empty() {
         out.push(",\"cliConversationId\":${json_str(acp_session)}")
     }
-    out.push(",\"workspaceId\":${json_str(session.workspace_id)},\"cwd\":${json_str(cwd)},\"title\":${json_str(session.title)},\"pinned\":${session.pinned},\"archived\":${session.archived},\"model\":${json_str(model)},\"effort\":${json_str(session.effort)},\"mode\":${json_str(session.mode)},\"status\":${json_str(session.status)},\"turns\":[$turns],\"pendingPermissions\":[$perm_list],\"pendingElicitations\":[$elic_list],\"queuedPrompts\":[]")
-    if session.context_size > 0 {
-        out.push(",\"contextUsage\":{\"used\":${session.context_used},\"size\":${session.context_size},\"source\":\"acp\"}")
+    out.push(",\"workspaceId\":${json_str(session.workspace_id)},\"cwd\":${json_str(cwd)},\"title\":${json_str(session.title)},\"pinned\":${session.pinned},\"archived\":${session.archived},\"model\":${json_str(model)},\"effort\":${json_str(session.effort)},\"mode\":${json_str(session.mode)},\"injectUiGuidance\":${session.inject_ui}")
+    if !session.auto_compaction.is_empty() {
+        out.push(",\"autoCompaction\":${json_str(session.auto_compaction)}")
     }
-    out.push(",\"cumulativeUsage\":${usage_json(session.in_tokens, session.out_tokens, session.total_tokens)},\"numTurns\":${session.num_turns},\"createdAt\":${session.created_at},\"updatedAt\":${session.updated_at}}")
+    if session.auto_compaction_threshold > 0 {
+        out.push(",\"autoCompactionThresholdPercent\":${session.auto_compaction_threshold}")
+    }
+    if !session.compaction_paused.is_empty() {
+        out.push(",\"compactionPausedReason\":${json_str(session.compaction_paused)}")
+    }
+    let commands = if session.available_commands_json.is_empty() { "[]" } else { session.available_commands_json.clone() }
+    out.push(",\"status\":${json_str(session.status)},\"turns\":[$turns],\"pendingPermissions\":[$perm_list],\"pendingElicitations\":[$elic_list],\"availableCommands\":$commands,\"queuedPrompts\":${queued_json(session.id, session.queued, compact)}")
+    if session.context_size > 0 {
+        out.push(",\"contextUsage\":{\"used\":${session.context_used},\"size\":${session.context_size},\"source\":\"acp\",\"updatedAt\":${session.context_updated_at}}")
+    }
+    out.push(",\"cumulativeUsage\":${usage_json_full(session.in_tokens, session.out_tokens, session.think_tokens, session.cache_tokens, session.total_tokens)},\"numTurns\":${session.num_turns},\"createdAt\":${session.created_at},\"updatedAt\":${session.updated_at}}")
     out
 }
 
@@ -700,6 +992,15 @@ fn find_session(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) 
 }
 
 fn session_snapshot_json(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> Option<str> {
+    session_snapshot_json_mode(state, session_id, false)
+}
+
+fn compact_requested(req: http.Request) -> bool {
+    let flag = qparam(req, "compact")
+    flag == "1" || flag == "true"
+}
+
+fn session_snapshot_json_mode(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, compact: bool) -> Option<str> {
     std.sync.Shared.with_mutex(state, { st =>
         let out: Option<str> = .None
         for session in st.sessions {
@@ -717,7 +1018,7 @@ fn session_snapshot_json(state: std.sync.Shared<std.sync.Mutex<State>>, session_
                     }
                 }
                 let acp_session = session_map_get(st.acp.session_map, session_id) ?? ""
-                out = .Some(session_json(st.cfg, session, perms, elics, acp_session))
+                out = .Some(session_json_mode(st.cfg, session, perms, elics, acp_session, compact))
             }
         }
         out
@@ -732,6 +1033,7 @@ pub struct SessionSpec {
     mode: str = "",
     cwd: str = "",
     workspace_id: str = "",
+    inject_ui: bool = false,
 }
 
 fn create_session(state: std.sync.Shared<std.sync.Mutex<State>>, spec: SessionSpec) -> Session needs { std.sys.Clock } {
@@ -754,6 +1056,7 @@ fn create_session(state: std.sync.Shared<std.sync.Mutex<State>>, spec: SessionSp
             effort: if effort.is_empty() { "medium" } else { effort.clone() },
             mode: if mode.is_empty() { "default" } else { mode.clone() },
             cwd: cwd.clone(),
+            inject_ui: spec.inject_ui,
             workspace_id: if workspace_id.is_empty() { "default" } else { workspace_id.clone() },
             created_at: now,
             updated_at: now,
@@ -779,9 +1082,10 @@ fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
             mode: body_field(req, "mode"),
             cwd,
             workspace_id,
+            inject_ui: body_field_bool(req, "injectUiGuidance") ?? false,
         })
         save_sessions(state)
-        let body = session_snapshot_json(state, made.id) ?? "{}"
+        let body = session_snapshot_json_mode(state, made.id, compact_requested(req)) ?? "{}"
         return reply(201, body)
     }
     let filter_workspace = qparam(req, "workspaceId")
@@ -810,7 +1114,7 @@ fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Requ
     reply(200, body)
 }
 
-fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     load_sessions(state)
     // Literal routes win in the router, but guard anyway: a param capture
     // of "search"/"export" must never be treated as a session id.
@@ -850,7 +1154,59 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
         let mode = body_field(req, "mode")
         let pinned = body_field_bool(req, "pinned")
         let archived = body_field_bool(req, "archived")
+        let inject_ui = body_field_bool(req, "injectUiGuidance")
+        let auto_compaction = body_field(req, "autoCompaction")
+        let threshold = body_field_u64(req, "autoCompactionThresholdPercent")
+        if !effort.is_empty() && !valid_effort(effort) {
+            return reply_error(400, "Invalid effort: $effort")
+        }
+        if !mode.is_empty() && !valid_mode(mode) {
+            return reply_error(400, "Invalid mode: $mode")
+        }
+        if !auto_compaction.is_empty() && auto_compaction != "inherit" && auto_compaction != "on" && auto_compaction != "off" {
+            return reply_error(400, "Invalid autoCompaction: $auto_compaction")
+        }
+        if threshold > 0 && (threshold < 50 || threshold > 95) {
+            return reply_error(400, "autoCompactionThresholdPercent must be 50..95")
+        }
+        // Honest validation against discovered ACP capabilities: a model /
+        // effort / mode the agent did not advertise is rejected, not
+        // silently stored. Namespaced provider models (openai:..., claude-*)
+        // belong to other backends and are stored without ACP application.
+        let discovery = std.sync.Shared.with_mutex(state, { st => (st.acp.models_json.clone(), st.acp.available_modes_json.clone(), st.acp.config_options_json.clone()) })
+        if !model.is_empty() && discovery.0 != "[]" && !model.contains(":") && !model.starts_with("claude-") {
+            let known = false
+            let parsed = std.json.Value.parse(discovery.0) ?? std.json.Value.Null
+            let i: u64 = 0
+            while i < parsed.len() {
+                if parsed.at_view(i) is .Some(item) {
+                    if jstr(item.clone(), "id") == model {
+                        known = true
+                    }
+                }
+                i += 1
+            }
+            if !known {
+                return reply_error(400, "Model not available from the agent: $model")
+            }
+        }
+        if !effort.is_empty() {
+            let info = config_option_info(discovery.2)
+            if !info.2.is_empty() && info.4 != "[]" && !info.4.contains("\"$effort\"") {
+                return reply_error(400, "Effort not available from the agent: $effort")
+            }
+        }
+        if !mode.is_empty() && mode != "turbo" && discovery.1 != "[]" && !discovery.1.contains("\"$mode\"") {
+            return reply_error(400, "Mode not available from the agent: $mode")
+        }
         let now = now_ms()
+        let previous = std.sync.Shared.with_mutex(state, { st =>
+            let out = ("", "", "")
+            if session_index(st, session_id) is .Some(idx) {
+                out = (st.sessions[idx].model.clone(), st.sessions[idx].effort.clone(), st.sessions[idx].mode.clone())
+            }
+            out
+        })
         let found = std.sync.Shared.with_mutex(state, { mut st =>
             let ok = false
             let i: u64 = 0
@@ -875,6 +1231,18 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
                     if archived is .Some(v) {
                         st.sessions[i].archived = v
                     }
+                    if inject_ui is .Some(v) {
+                        st.sessions[i].inject_ui = v
+                    }
+                    if !auto_compaction.is_empty() {
+                        st.sessions[i].auto_compaction = auto_compaction.clone()
+                        if auto_compaction != "off" {
+                            st.sessions[i].compaction_paused = ""
+                        }
+                    }
+                    if threshold > 0 {
+                        st.sessions[i].auto_compaction_threshold = threshold
+                    }
                     st.sessions[i].updated_at = now
                 }
                 i += 1
@@ -885,6 +1253,14 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
             return reply_error(404, "Session not found")
         }
         save_sessions(state)
+        // Push into the live ACP session (set_mode / set_config_option /
+        // set_model); unmapped sessions apply on session/new. ACP errors
+        // revert the field via handle_config_rpc_response.
+        if !model.contains(":") && !model.starts_with("claude-") {
+            apply_session_options(state, session_id, SessionOptions { model: model.clone(), effort: effort.clone(), mode: mode.clone(), prev_model: previous.0.clone(), prev_effort: previous.1.clone(), prev_mode: previous.2.clone() })
+        } else if !mode.is_empty() || !effort.is_empty() {
+            apply_session_options(state, session_id, SessionOptions { effort: effort.clone(), mode: mode.clone(), prev_model: previous.0.clone(), prev_effort: previous.1.clone(), prev_mode: previous.2.clone() })
+        }
         let patch = "{\"updatedAt\":$now"
         if !title.is_empty() {
             patch.push(",\"title\":${json_str(title)}")
@@ -904,10 +1280,19 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
         if archived is .Some(v) {
             patch.push(",\"archived\":$v")
         }
+        if inject_ui is .Some(v) {
+            patch.push(",\"injectUiGuidance\":$v")
+        }
+        if !auto_compaction.is_empty() {
+            patch.push(",\"autoCompaction\":${json_str(auto_compaction)}")
+        }
+        if threshold > 0 {
+            patch.push(",\"autoCompactionThresholdPercent\":$threshold")
+        }
         patch.push("}")
         broadcast_ws(state, session_patch_json(session_id, patch))
     }
-    let body = session_snapshot_json(state, session_id) ?? return reply_error(404, "Session not found")
+    let body = session_snapshot_json_mode(state, session_id, compact_requested(req)) ?? return reply_error(404, "Session not found")
     reply(200, body)
 }
 
@@ -956,9 +1341,24 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
             }
         }
         out.push("],\"minAgyVersion\":\"1.5.1\",\"recommendedAgyVersion\":\"1.5.25\",\"authRequired\":${!cfg.password.is_empty()}")
-        // Model discovery from ACP config options is not ported yet:
-        // honest empty list rather than invented models.
-        out.push(",\"availableModels\":[],\"availableModes\":[\"default\",\"accept-edits\",\"auto\",\"plan\",\"turbo\"],\"serverPort\":${cfg.port},\"hostname\":${json_str(cfg.host)},\"platform\":\"linux\"}")
+        // Models/modes discovered live from ACP session/new +
+        // config_option_update; honest empty list until first discovery.
+        let compaction = if st.compaction_json.is_empty() { compaction_default_json() } else { st.compaction_json.clone() }
+        out.push(",\"autoCompaction\":$compaction,\"availableModels\":${st.acp.models_json}")
+        if !st.acp.models_source.is_empty() {
+            out.push(",\"modelsSource\":${json_str(st.acp.models_source)}")
+        }
+        if !st.acp.default_model.is_empty() {
+            out.push(",\"defaultModelId\":${json_str(st.acp.default_model)},\"currentModel\":${json_str(st.acp.default_model)}")
+        }
+        if !st.acp.capabilities_json.is_empty() {
+            out.push(",\"acpCapabilities\":${st.acp.capabilities_json}")
+        }
+        if !st.acp.default_effort.is_empty() {
+            out.push(",\"defaultEffort\":${json_str(st.acp.default_effort)}")
+        }
+        let modes = if st.acp.available_modes_json == "[]" { "[\"default\",\"accept-edits\",\"auto\",\"plan\",\"turbo\"]" } else { st.acp.available_modes_json.clone() }
+        out.push(",\"availableModes\":$modes,\"serverPort\":${cfg.port},\"hostname\":${json_str(cfg.host)},\"platform\":\"linux\"}")
         out
     })
 }
@@ -1255,6 +1655,11 @@ fn active_pending_for(st: State, session_id: u64) -> Option<PendingPrompt> {
 }
 
 fn start_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, prompt: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    start_turn_payload(state, session_id, PromptPayload { prompt: prompt.clone() })
+}
+
+fn start_turn_payload(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, payload: PromptPayload) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let prompt = payload.prompt.clone()
     let now = now_ms()
     let made: Option<(str, Turn, Turn, u64, str)> = std.sync.Shared.with_mutex(state, { mut st =>
         let idx = session_index(st, session_id) ?? 0
@@ -1270,14 +1675,16 @@ fn start_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, pr
             st.sessions[idx].title = auto_title(prompt)
             title = st.sessions[idx].title.clone()
         }
-        let user_turn = Turn { id: user_id, role: "user", content: prompt.clone(), status: "done", created_at: now, finished_at: now }
-        let assistant_turn = Turn { id: assistant_id.clone(), role: "assistant", content: "", thinking: "", status: "streaming", created_at: now }
+        let cwd = if st.sessions[idx].cwd.is_empty() { st.cfg.dir.clone() } else { st.sessions[idx].cwd.clone() }
+        let blocks = prompt_blocks_json(cwd, payload)
+        let user_turn = Turn { id: user_id, role: "user", content: prompt.clone(), status: "done", attachments: payload.attachments.clone(), images: payload.images.clone(), quotes: payload.quotes.clone(), model: st.sessions[idx].model.clone(), effort: st.sessions[idx].effort.clone(), mode: st.sessions[idx].mode.clone(), created_at: now, finished_at: now }
+        let assistant_turn = Turn { id: assistant_id.clone(), role: "assistant", content: "", thinking: "", status: "streaming", model: st.sessions[idx].model.clone(), effort: st.sessions[idx].effort.clone(), mode: st.sessions[idx].mode.clone(), created_at: now }
         st.sessions[idx].turns.push(user_turn.clone())
         st.sessions[idx].turns.push(assistant_turn.clone())
         st.sessions[idx].num_turns += 1
         st.sessions[idx].status = "running"
         st.sessions[idx].updated_at = now
-        st.acp.pending.push(PendingPrompt { session_id, turn_id: assistant_id.clone(), prompt: prompt.clone(), stage: "queued" })
+        st.acp.pending.push(PendingPrompt { session_id, turn_id: assistant_id.clone(), prompt: prompt.clone(), stage: "queued", blocks_json: blocks })
         .Some((assistant_id, user_turn, assistant_turn, st.sessions[idx].num_turns, title))
     })
     if made is .None {
@@ -1288,7 +1695,7 @@ fn start_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, pr
     if !info.4.is_empty() {
         title_part = ",\"title\":${json_str(info.4)}"
     }
-    broadcast_ws(state, "{\"type\":\"turn:added\",\"sessionId\":\"$session_id\",\"turns\":[${turn_json(info.1)},${turn_json(info.2)}],\"status\":\"running\",\"numTurns\":${info.3}$title_part,\"updatedAt\":$now}")
+    broadcast_ws(state, "{\"type\":\"turn:added\",\"sessionId\":\"$session_id\",\"turns\":[${turn_json_mode(session_id, info.1, true)},${turn_json_mode(session_id, info.2, true)}],\"status\":\"running\",\"numTurns\":${info.3}$title_part,\"updatedAt\":$now}")
     save_sessions(state)
     ensure_acp(state)
     activate_pending(state)
@@ -1365,7 +1772,8 @@ fn activate_pending(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
                     i += 1
                 }
             })
-            let params = "{\"sessionId\":${json_str(sid)},\"prompt\":[{\"type\":\"text\",\"text\":${json_str(pending.prompt)}}]}"
+            let blocks = if pending.blocks_json.is_empty() { "[{\"type\":\"text\",\"text\":${json_str(pending.prompt)}}]" } else { pending.blocks_json.clone() }
+            let params = "{\"sessionId\":${json_str(sid)},\"prompt\":$blocks}"
             acp_write(state, acp_request(rpc, "session/prompt", params))
         } else {
             let cwd = std.sync.Shared.with_mutex(state, { st =>
@@ -1400,6 +1808,8 @@ pub struct TurnFinish {
     status: str = "",
     stop_reason: str = "",
     error_message: str = "",
+    thinking_tokens: u64 = 0,
+    cache_tokens: u64 = 0,
 }
 
 fn finish_turn(state: std.sync.Shared<std.sync.Mutex<State>>, finish: TurnFinish) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -1434,7 +1844,7 @@ fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: Turn
         // Another queued/active turn for this session keeps it running.
         for other in st.acp.pending {
             if other.session_id == item.session_id {
-                session_status = "running"
+                session_status = if other.kind == "compact" { "compacting" } else { "running" }
             }
         }
         let turn_snapshot: Option<Turn> = .None
@@ -1449,7 +1859,18 @@ fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: Turn
                         st.sessions[idx].turns[t].error = error_message.clone()
                     }
                     if total_tokens > 0 || in_tokens > 0 || out_tokens > 0 {
-                        st.sessions[idx].turns[t].usage_json = usage_json(in_tokens, out_tokens, total_tokens)
+                        st.sessions[idx].turns[t].usage_json = usage_json_full(in_tokens, out_tokens, finish.thinking_tokens, finish.cache_tokens, total_tokens)
+                    }
+                    if item.kind == "compact" {
+                        let threshold: u64 = 80
+                        let prior = std.json.Value.parse(st.sessions[idx].turns[t].compaction_json) ?? std.json.Value.Null
+                        if ju64(prior, "thresholdPercent") > 0 {
+                            threshold = ju64(prior, "thresholdPercent")
+                        }
+                        st.sessions[idx].turns[t].compaction_json = "{\"trigger\":${json_str(item.trigger)},\"strategy\":\"native_acp\",\"beforeTokens\":${item.before_tokens},\"afterTokens\":${st.sessions[idx].context_used},\"contextSize\":${st.sessions[idx].context_size},\"thresholdPercent\":$threshold}"
+                        if status == "error" {
+                            st.sessions[idx].compaction_paused = "Auto-compaction paused after a failure; reset it from session settings to retry."
+                        }
                     }
                     turn_snapshot = .Some(st.sessions[idx].turns[t].clone())
                 }
@@ -1457,8 +1878,10 @@ fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: Turn
             }
             st.sessions[idx].in_tokens += in_tokens
             st.sessions[idx].out_tokens += out_tokens
+            st.sessions[idx].think_tokens += finish.thinking_tokens
+            st.sessions[idx].cache_tokens += finish.cache_tokens
             st.sessions[idx].total_tokens += total_tokens
-            cumulative = usage_json(st.sessions[idx].in_tokens, st.sessions[idx].out_tokens, st.sessions[idx].total_tokens)
+            cumulative = usage_json_full(st.sessions[idx].in_tokens, st.sessions[idx].out_tokens, st.sessions[idx].think_tokens, st.sessions[idx].cache_tokens, st.sessions[idx].total_tokens)
             st.sessions[idx].status = session_status.clone()
             st.sessions[idx].updated_at = now
             let reply = ""
@@ -1468,8 +1891,10 @@ fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: Turn
                     reply = error_message.clone()
                 }
             }
-            st.sessions[idx].messages.push(ChatMessage { role: "user", text: item.prompt.clone() })
-            st.sessions[idx].messages.push(ChatMessage { role: "assistant", text: reply })
+            if item.kind != "compact" {
+                st.sessions[idx].messages.push(ChatMessage { role: "user", text: item.prompt.clone() })
+                st.sessions[idx].messages.push(ChatMessage { role: "assistant", text: reply })
+            }
         }
         // Resolve any permission/elicitation still open for this turn.
         let i: u64 = 0
@@ -1500,17 +1925,69 @@ fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: Turn
     }
     let info = done ?? return
     let session_id = info.0.session_id
+    let context_part = ""
+    if find_session(state, session_id) is .Some(session) {
+        if session.context_size > 0 {
+            context_part = ",\"contextUsage\":{\"used\":${session.context_used},\"size\":${session.context_size},\"source\":\"acp\",\"updatedAt\":${session.context_updated_at}}"
+        }
+    }
     if info.1 is .Some(turn) {
-        broadcast_ws(state, "{\"type\":\"turn:finished\",\"sessionId\":\"$session_id\",\"turn\":${turn_json(turn)},\"status\":${json_str(info.2)},\"cumulativeUsage\":${info.3},\"updatedAt\":$now}")
+        broadcast_ws(state, "{\"type\":\"turn:finished\",\"sessionId\":\"$session_id\",\"turn\":${turn_json_mode(session_id, turn, true)},\"status\":${json_str(info.2)},\"cumulativeUsage\":${info.3}$context_part,\"updatedAt\":$now}")
+        if total_tokens > 0 || in_tokens > 0 || out_tokens > 0 {
+            broadcast_ws(state, "{\"type\":\"session:usage\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"liveUsage\":${usage_json_full(in_tokens, out_tokens, finish.thinking_tokens, finish.cache_tokens, total_tokens)}$context_part}")
+        }
         if status == "error" {
             emit_event(state, session_id, event_error(session_id, turn_id, error_message))
         } else {
             emit_event(state, session_id, event_done(session_id, turn_id, turn.content, if stop_reason.is_empty() { "end_turn" } else { stop_reason.clone() }))
         }
     }
-    broadcast_ws(state, session_patch_json(session_id, "{\"status\":${json_str(info.2)},\"pendingPermissions\":[],\"pendingElicitations\":[],\"updatedAt\":$now}"))
+    let patch_extra = std.sync.Shared.with_mutex(state, { st =>
+        let extra = ""
+        if session_index(st, session_id) is .Some(idx) {
+            extra.push(",\"numTurns\":${st.sessions[idx].num_turns},\"cumulativeUsage\":${info.3},\"queuedPrompts\":${queued_json(session_id, st.sessions[idx].queued, true)}")
+            if !st.sessions[idx].compaction_paused.is_empty() {
+                extra.push(",\"compactionPausedReason\":${json_str(st.sessions[idx].compaction_paused)}")
+            }
+        }
+        extra
+    })
+    broadcast_ws(state, session_patch_json(session_id, "{\"status\":${json_str(info.2)},\"pendingPermissions\":[],\"pendingElicitations\":[]$patch_extra$context_part,\"updatedAt\":$now}"))
     save_sessions(state)
     activate_pending(state)
+    if info.0.kind == "compact" {
+        if status == "done" {
+            let after: u64 = 0
+            if find_session(state, session_id) is .Some(session) {
+                after = session.context_used
+            }
+            broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"$session_id\",\"level\":\"info\",\"message\":${json_str("Context compacted (${info.0.before_tokens} -> $after tokens)")}}")
+            // Circuit breaker: still over threshold after a compaction
+            // means compacting again would loop; pause and say so.
+            let settings = compaction_settings(state)
+            if find_session(state, session_id) is .Some(session) {
+                let threshold = if session.auto_compaction_threshold > 0 { session.auto_compaction_threshold } else { settings.1 }
+                if should_auto_compact(session.context_used, session.context_size, threshold) && session.compaction_paused.is_empty() {
+                    std.sync.Shared.with_mutex(state, { mut st =>
+                        if session_index(st, session_id) is .Some(idx) {
+                            st.sessions[idx].compaction_paused = "Auto-compaction paused: context stayed over the threshold after compacting."
+                        }
+                    })
+                    save_sessions(state)
+                    broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"$session_id\",\"level\":\"warning\",\"message\":\"Context stayed over the threshold after compaction; auto-compaction paused for this session\"}")
+                }
+            }
+        } else if status == "error" {
+            broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"$session_id\",\"level\":\"error\",\"message\":${json_str("Compaction failed: $error_message")}}")
+        } else {
+            broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"$session_id\",\"level\":\"warning\",\"message\":\"Compaction was canceled\"}")
+        }
+        drain_queue(state, session_id)
+    } else if status == "done" && maybe_auto_compact(state, session_id) {
+        // Queued prompts drain after the compaction turn finishes.
+    } else {
+        drain_queue(state, session_id)
+    }
 }
 
 fn cancel_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -1739,15 +2216,38 @@ fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
     if kind == "usage_update" {
         let used = ju64(update, "used")
         let size = ju64(update, "size")
+        if size == 0 {
+            if jobj(update, "contextUsage") is .Some(ctx) {
+                used = ju64(ctx, "used")
+                size = ju64(ctx, "size")
+            }
+        }
+        let live_part = ""
+        if jobj(update, "usage") is .Some(usage) {
+            live_part = ",\"liveUsage\":${usage_json_full(ju64(usage, "inputTokens"), ju64(usage, "outputTokens"), ju64(usage, "thinkingTokens"), ju64(usage, "cacheReadTokens"), ju64(usage, "totalTokens"))}"
+        }
+        let turn_part = ""
+        let active = std.sync.Shared.with_mutex(state, { st => active_pending_for(st, session_id) })
+        if active is .Some(pending) {
+            turn_part = ",\"turnId\":${json_str(pending.turn_id)}"
+        }
         if size > 0 {
             std.sync.Shared.with_mutex(state, { mut st =>
                 if session_index(st, session_id) is .Some(idx) {
                     st.sessions[idx].context_used = used
                     st.sessions[idx].context_size = size
+                    st.sessions[idx].context_updated_at = now
                 }
             })
-            broadcast_ws(state, "{\"type\":\"session:usage\",\"sessionId\":\"$session_id\",\"contextUsage\":{\"used\":$used,\"size\":$size,\"source\":\"acp\"}}")
+            broadcast_ws(state, "{\"type\":\"session:usage\",\"sessionId\":\"$session_id\"$turn_part$live_part,\"contextUsage\":{\"used\":$used,\"size\":$size,\"source\":\"acp\",\"updatedAt\":$now}}")
+            broadcast_ws(state, session_patch_json(session_id, "{\"contextUsage\":{\"used\":$used,\"size\":$size,\"source\":\"acp\",\"updatedAt\":$now},\"updatedAt\":$now}"))
+        } else if !live_part.is_empty() {
+            broadcast_ws(state, "{\"type\":\"session:usage\",\"sessionId\":\"$session_id\"$turn_part$live_part}")
         }
+        return
+    }
+    if kind == "config_option_update" {
+        capture_discovery(state, session_id, update, true)
         return
     }
     if kind == "session_info_update" {
@@ -1768,36 +2268,33 @@ fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
         if mode.is_empty() {
             mode = jstr(update, "modeId")
         }
-        if mode == "default" || mode == "accept-edits" || mode == "auto" || mode == "plan" {
-            std.sync.Shared.with_mutex(state, { mut st =>
+        if valid_mode(mode) {
+            let applied = std.sync.Shared.with_mutex(state, { mut st =>
+                let changed = false
                 if session_index(st, session_id) is .Some(idx) {
-                    st.sessions[idx].mode = mode.clone()
+                    if !(st.sessions[idx].mode == "turbo" && mode == "default") {
+                        st.sessions[idx].mode = mode.clone()
+                        changed = true
+                    }
                 }
+                changed
             })
-            broadcast_ws(state, session_patch_json(session_id, "{\"mode\":${json_str(mode)},\"updatedAt\":$now}"))
+            if applied {
+                broadcast_ws(state, session_patch_json(session_id, "{\"mode\":${json_str(mode)},\"updatedAt\":$now}"))
+            }
         }
         return
     }
     if kind == "available_commands_update" {
         let commands = match jobj(update, "availableCommands") {  .Some(v) => Option<std.json.Value>.Some(v), .None => jobj(update, "commands") }
         if commands is .Some(list) {
-            let out = "["
-            let first = true
-            let i: u64 = 0
-            while i < list.len() {
-                if list.at_view(i) is .Some(item) {
-                    let name = jstr(item.clone(), "name")
-                    if !name.is_empty() {
-                        if !first {
-                            out.push(",")
-                        }
-                        first = false
-                        out.push("{\"command\":${json_str(name)},\"category\":\"Tools & Tasks\",\"description\":${json_str(jstr(item.clone(), "description"))}}")
-                    }
+            let out = commands_json_from(list)
+            std.sync.Shared.with_mutex(state, { mut st =>
+                if session_index(st, session_id) is .Some(idx) {
+                    st.sessions[idx].available_commands_json = out.clone()
+                    st.sessions[idx].updated_at = now
                 }
-                i += 1
-            }
-            out.push("]")
+            })
             broadcast_ws(state, session_patch_json(session_id, "{\"availableCommands\":$out,\"updatedAt\":$now}"))
         }
         return
@@ -1808,6 +2305,9 @@ fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
         return
     }
     let turn_id = (pending ?? return).turn_id
+    if jobj(update, "usage") is .Some(usage) {
+        broadcast_ws(state, "{\"type\":\"session:usage\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"liveUsage\":${usage_json_full(ju64(usage, "inputTokens"), ju64(usage, "outputTokens"), ju64(usage, "thinkingTokens"), ju64(usage, "cacheReadTokens"), ju64(usage, "totalTokens"))}}")
+    }
     if kind == "agent_message_chunk" || kind == "agent_thought_chunk" {
         let text = ""
         if jobj(update, "content") is .Some(content) {
@@ -1918,7 +2418,7 @@ fn handle_update(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64,
         })
         if snapshot is .Some(tool) {
             let tool_str = tool_json(tool)
-            broadcast_ws(state, "{\"type\":\"tool:update\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"toolCall\":$tool_str}")
+            broadcast_ws(state, "{\"type\":\"tool:update\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"toolCall\":${tool_json_mode(tool, true)}}")
             emit_event(state, session_id, "{\"type\":\"tool\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"tool_call\":$tool_str,\"toolCall\":$tool_str}")
         }
         return
@@ -2259,9 +2759,23 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
         }
         let rpc = next_rpc_id(state)
         let agent_version = ""
+        let capabilities = ""
         if jobj(value, "result") is .Some(result) {
             if jobj(result, "agentInfo") is .Some(info) {
                 agent_version = jstr(info, "version")
+            }
+            if jobj(result, "agentCapabilities") is .Some(caps) {
+                let load = false
+                if caps.get_view("loadSession") is .Some(field) {
+                    load = field.as_bool() ?? false
+                }
+                let embedded = false
+                if jobj(caps, "promptCapabilities") is .Some(prompt_caps) {
+                    if prompt_caps.get_view("embeddedContext") is .Some(field) {
+                        embedded = field.as_bool() ?? false
+                    }
+                }
+                capabilities = "{\"load\":$load,\"embeddedContext\":$embedded}"
             }
         }
         std.sync.Shared.with_mutex(state, { mut st =>
@@ -2270,6 +2784,9 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
             st.acp.detail = "agy acp initialized, authenticating"
             if !agent_version.is_empty() {
                 st.acp.agent_version = agent_version.clone()
+            }
+            if !capabilities.is_empty() {
+                st.acp.capabilities_json = capabilities.clone()
             }
             st.agy_installed = true
             st.agy_probed = true
@@ -2324,6 +2841,15 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
         if acp_session.is_empty() {
             return
         }
+        // Capture preset before discovery fills unset fields, so a user
+        // preset differing from the agent default gets applied below.
+        let preset = std.sync.Shared.with_mutex(state, { st =>
+            let out = ("", "", "")
+            if session_index(st, new_session_for) is .Some(idx) {
+                out = (st.sessions[idx].model.clone(), st.sessions[idx].effort.clone(), st.sessions[idx].mode.clone())
+            }
+            out
+        })
         std.sync.Shared.with_mutex(state, { mut st =>
             st.acp.session_map = session_map_put(st.acp.session_map, new_session_for, acp_session)
             // Back to queued so activate_pending sends the prompt now mapped.
@@ -2335,7 +2861,29 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
                 i += 1
             }
         })
+        capture_discovery(state, new_session_for, result, false)
+        // Apply stored preset options that differ from agent defaults;
+        // wire order keeps them ahead of the prompt activate sends next.
+        let info = config_option_info(std.sync.Shared.with_mutex(state, { st => st.acp.config_options_json.clone() }))
+        let want_model = if preset.0.is_empty() || preset.0 == "default" || preset.0 == info.1 || preset.0.contains(":") || preset.0.starts_with("claude-") { "" } else { preset.0.clone() }
+        let want_effort = if preset.1.is_empty() || preset.1 == info.3 { "" } else { preset.1.clone() }
+        let want_mode = if preset.2.is_empty() || preset.2 == "default" { "" } else { preset.2.clone() }
+        if !want_model.is_empty() || !want_effort.is_empty() || !want_mode.is_empty() {
+            apply_session_options(state, new_session_for, SessionOptions { model: want_model, effort: want_effort, mode: want_mode, prev_model: info.1.clone(), prev_effort: info.3.clone(), prev_mode: "default" })
+        }
+        if find_session(state, new_session_for) is .Some(session) {
+            broadcast_ws(state, session_patch_json(new_session_for, "{\"cliConversationId\":${json_str(acp_session)},\"model\":${json_str(session.model)},\"effort\":${json_str(session.effort)},\"mode\":${json_str(session.mode)}}"))
+        }
+        save_sessions(state)
         activate_pending(state)
+        return
+    }
+    // session/set_* response?
+    if handle_config_rpc_response(state, rpc_id, msg.is_error, jobj(value, "result") ?? std.json.Value.Null) {
+        return
+    }
+    // concurrent steer session/prompt response?
+    if handle_steer_rpc_response(state, rpc_id, msg.is_error, jobj(value, "result") ?? std.json.Value.Null) {
         return
     }
     // session/prompt response?
@@ -2365,18 +2913,22 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
         let in_tokens: u64 = 0
         let out_tokens: u64 = 0
         let total_tokens: u64 = 0
+        let think_tokens: u64 = 0
+        let cache_tokens: u64 = 0
         if jobj(result, "usage") is .Some(usage) {
             in_tokens = ju64(usage, "inputTokens")
             out_tokens = ju64(usage, "outputTokens")
+            think_tokens = ju64(usage, "thinkingTokens")
+            cache_tokens = ju64(usage, "cacheReadTokens")
             total_tokens = ju64(usage, "totalTokens")
             if total_tokens == 0 {
                 total_tokens = in_tokens + out_tokens
             }
         }
         if stop_reason == "cancelled" || item.stage == "cancelling" {
-            finish_turn_usage(state, TurnFinish { turn_id: item.turn_id.clone(), status: "canceled", stop_reason: "cancelled" }, in_tokens, out_tokens, total_tokens)
+            finish_turn_usage(state, TurnFinish { turn_id: item.turn_id.clone(), status: "canceled", stop_reason: "cancelled", thinking_tokens: think_tokens, cache_tokens }, in_tokens, out_tokens, total_tokens)
         } else {
-            finish_turn_usage(state, TurnFinish { turn_id: item.turn_id.clone(), status: "done", stop_reason: if stop_reason.is_empty() { "end_turn" } else { stop_reason.clone() } }, in_tokens, out_tokens, total_tokens)
+            finish_turn_usage(state, TurnFinish { turn_id: item.turn_id.clone(), status: "done", stop_reason: if stop_reason.is_empty() { "end_turn" } else { stop_reason.clone() }, thinking_tokens: think_tokens, cache_tokens }, in_tokens, out_tokens, total_tokens)
         }
     }
 }
@@ -2419,6 +2971,7 @@ fn check_timeouts(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys
     for pending in expired_cancels {
         finish_turn(state, TurnFinish { turn_id: pending.turn_id.clone(), status: "canceled", stop_reason: "cancelled", error_message: "" })
     }
+    drain_all_queues(state)
 }
 
 fn handle_child_exit(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -2427,6 +2980,8 @@ fn handle_child_exit(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.
         st.acp.pid = 0
         st.acp.session_map = []
         st.acp.session_new_rpc = []
+        st.acp.steer_rpcs = []
+        st.acp.config_rpcs = []
         st.acp.buffer = ""
         st.acp.detail = "agy acp exited; will restart on next prompt"
         st.acp.detail.clone()
@@ -2795,18 +3350,7 @@ fn handle_events(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Reques
 // POST /api/sessions/{id}/prompt {prompt,...} — kept-frontend contract:
 // returns the Session immediately (status running); streaming arrives on /ws.
 fn handle_prompt(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    load_sessions(state)
-    let session_id = parse_u64_or(req.param(0) ?? "", 0)
-    if find_session(state, session_id).is_none() {
-        return reply_error(404, "Session not found")
-    }
-    let prompt = body_field(req, "prompt")
-    if prompt.trim().is_empty() {
-        return reply_error(400, "Prompt cannot be empty")
-    }
-    start_turn(state, session_id, prompt)
-    let body = session_snapshot_json(state, session_id) ?? "{}"
-    reply(200, body)
+    handle_prompt_mode(state, req, "prompt")
 }
 
 fn handle_cancel(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> http.Outcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -2944,6 +3488,10 @@ fn handle_tool_details(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
                             }
                             if !tool.parameters_json.is_empty() {
                                 out.push(",\"parameters\":${tool.parameters_json}")
+                            }
+                            if !tool.diff.is_empty() {
+                                let stats = diff_stats(tool.diff)
+                                out.push(",\"diffStats\":{\"add\":${stats.0},\"del\":${stats.1}}")
                             }
                             out.push("}")
                         }
@@ -3188,16 +3736,16 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
         29 => handle_ws_upgrade(state, req),
         30 => handle_runtime(state, false),
         34 => handle_workspaces(state, req),
-        35 => handle_prompt(state, req),
-        36 => handle_prompt(state, req),
+        35 => handle_prompt_mode(state, req, "queue"),
+        36 => handle_prompt_mode(state, req, "steer"),
         37 => handle_tool_details(state, req),
         100 => http.Outcome.Reply(ws_handle_session_get(state, parse_id_text(qparam(req, "id")))),
         101 => http.Outcome.Reply(ws_session_rename(state, body_field_u64(req, "id"), body_field(req, "title"))),
         102 => http.Outcome.Reply(ws_session_delete(state, body_field_u64(req, "id"))),
-        103 => http.Outcome.Reply(ws_session_fork(state, body_field_u64(req, "id"))),
+        103 => http.Outcome.Reply(ws_session_fork(state, body_field_u64(req, "id"), compact_requested(req))),
         104 => http.Outcome.Reply(ws_sessions_search(state, req)),
         105 => http.Outcome.Reply(ws_session_export(state, parse_id_text(qparam(req, "id")), false)),
-        106 => http.Outcome.Reply(ws_session_fork(state, parse_id_text(req.param(0) ?? ""))),
+        106 => http.Outcome.Reply(ws_session_fork(state, parse_id_text(req.param(0) ?? ""), compact_requested(req))),
         107 => http.Outcome.Reply(ws_session_export(state, parse_id_text(req.param(0) ?? ""), true)),
         108 => http.Outcome.Reply(ws_files_create(cfg, req, true)),
         109 => http.Outcome.Reply(ws_files_rename(cfg, req)),
@@ -3285,9 +3833,9 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
         217 => http.Outcome.Reply(handle_files_stat(cfg, req)),
         218 => handle_queue_delete(state, req),
         219 => handle_session_rewind(state, req),
-        220 => reply_error(501, "session compaction not ported yet"),
-        221 => handle_session_snapshot(state, req),
-        222 => reply_error(404, "Image not found"),
+        220 => handle_compact(state, req),
+        221 => handle_compaction_reset(state, req),
+        222 => handle_session_image(state, req),
         223 => http.Outcome.Reply(handle_compaction_settings(state, req)),
         224 => http.Outcome.Reply(handle_compaction_settings(state, req)),
         225 => reply(200, updates_json(state)),

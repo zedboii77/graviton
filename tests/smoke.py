@@ -59,6 +59,17 @@ def jreq(method, path, body=None, headers=None, timeout=20):
         return status, {"_raw": text}
 
 
+def wait_session(sid, predicate, timeout=15):
+    deadline = time.time() + timeout
+    last = {}
+    while time.time() < deadline:
+        _, last = jreq("GET", f"/api/sessions/{sid}?compact=1", headers=PW)
+        if predicate(last):
+            return last
+        time.sleep(0.25)
+    return last
+
+
 class Ws:
     def __init__(self, cookie):
         self.sock = socket.create_connection(("127.0.0.1", 3461), timeout=10)
@@ -204,8 +215,11 @@ def main():
         for want in ["turn:added", "turn:delta", "tool:update", "turn:plan", "turn:finished"]:
             check(f"ws event {want}", want in types, str(types))
         tool_events = [e for e in ws.events if e.get("type") == "tool:update"]
-        check("tool diff streamed", any("hello mock" in (e["toolCall"].get("diff") or "")
-                                        for e in tool_events), str(tool_events)[:300])
+        check("tool update compact projection", any(
+            e["toolCall"].get("hasDiff") is True and "diff" not in e["toolCall"]
+            and e["toolCall"].get("diffStats", {}).get("add", 0) >= 1
+            for e in tool_events), str(tool_events)[:300])
+        check("ws session usage event", "session:usage" in types, str(types))
         status, fetched = jreq("GET", f"/api/sessions/{sid}?compact=1", headers=PW)
         assistant = [t for t in fetched.get("turns", []) if t["role"] == "assistant"]
         check("session turn done with toolCalls", assistant and assistant[0]["status"] == "done"
@@ -278,6 +292,180 @@ def main():
         check("elicitation echoed", any("elicited:" in (e.get("text") or "")
                                         and "Master" in (e.get("text") or "") for e in events),
               str(events)[:400])
+
+        # --- Wave-2 ACP depth: discovery, compact, images, queue/steer,
+        # compaction, usage ---
+        status, runtime = jreq("GET", "/api/runtime", headers=PW)
+        models = runtime.get("availableModels", [])
+        check("runtime models discovered", status == 200
+              and [m["id"] for m in models] == ["mock-model", "mock-model-fast"]
+              and runtime.get("defaultModelId") == "mock-model"
+              and runtime.get("modelsSource") == "account"
+              and "plan" in runtime.get("availableModes", []), str(runtime)[:400])
+        check("model descriptor shape", models and models[0]["label"] == "Mock Model"
+              and models[0]["contextWindow"] == 100000
+              and "high" in models[0]["efforts"], str(models)[:300])
+        _, fetched = jreq("GET", f"/api/sessions/{sid}?compact=1", headers=PW)
+        check("available commands captured", any(
+            c["command"] == "mock-cmd" for c in fetched.get("availableCommands", [])),
+            str(fetched.get("availableCommands")))
+        check("context usage persisted", fetched.get("contextUsage", {}).get("used") == 1234
+              and fetched["contextUsage"]["size"] == 100000, str(fetched.get("contextUsage")))
+        check("cumulative usage thinking/cache", fetched["cumulativeUsage"]["thinkingTokens"] > 0
+              and fetched["cumulativeUsage"]["cacheReadTokens"] > 0
+              and fetched["cumulativeUsage"]["totalTokens"] > 0, str(fetched["cumulativeUsage"]))
+        compact_tools = [t for turn in fetched["turns"] for t in turn["toolCalls"]]
+        check("compact strips tool payloads", compact_tools and all(
+            "output" not in t and "diff" not in t and "parameters" not in t
+            for t in compact_tools)
+            and any(t.get("hasDiff") and t.get("diffStats") for t in compact_tools),
+            str(compact_tools)[:300])
+        _, full = jreq("GET", f"/api/sessions/{sid}", headers=PW)
+        full_tools = [t for turn in full["turns"] for t in turn["toolCalls"]]
+        check("full session keeps tool payloads", any(
+            "hello mock" in (t.get("diff") or "") and t.get("output")
+            and t.get("parameters") for t in full_tools), str(full_tools)[:300])
+        tool_turn = next(turn for turn in full["turns"] if turn["toolCalls"])
+        status, detail = jreq(
+            "GET", f"/api/sessions/{sid}/turns/{tool_turn['id']}/tools/{tool_turn['toolCalls'][0]['id']}",
+            headers=PW)
+        check("lazy tool detail", status == 200 and "hello mock" in detail.get("diff", "")
+              and detail.get("output") and detail.get("parameters"), str(detail)[:300])
+
+        status, patched = jreq("PATCH", f"/api/sessions/{sid}?compact=1",
+                               {"model": "mock-model-fast", "effort": "high", "mode": "plan"}, PW)
+        check("patch model/effort/mode", status == 200 and patched["model"] == "mock-model-fast"
+              and patched["effort"] == "high" and patched["mode"] == "plan", str(patched)[:300])
+        time.sleep(0.5)
+        with open(os.path.join(tmp, "mock.log")) as f:
+            rpc_methods = [json.loads(line).get("method") for line in f if '"rpc"' in line]
+        check("patch pushed to ACP", "session/set_mode" in rpc_methods
+              and rpc_methods.count("session/set_config_option") >= 2, str(rpc_methods))
+        status, body = jreq("PATCH", f"/api/sessions/{sid}", {"model": "no-such-model"}, PW)
+        check("patch unknown model rejected", status == 400, str(body))
+        status, body = jreq("PATCH", f"/api/sessions/{sid}", {"effort": "xhigh"}, PW)
+        check("patch unadvertised effort rejected", status == 400, str(body))
+        status, body = jreq("PATCH", f"/api/sessions/{sid}", {"mode": "yolo"}, PW)
+        check("patch invalid mode rejected", status == 400, str(body))
+        jreq("PATCH", f"/api/sessions/{sid}", {"model": "mock-model", "effort": "medium", "mode": "default"}, PW)
+        time.sleep(0.3)
+
+        png_b64 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1s"
+                   "AAAAASUVORK5CYII=")
+        status, body = jreq("POST", f"/api/sessions/{sid}/prompt",
+                            {"prompt": "bad image", "images": [
+                                {"id": "bad-1", "name": "x.svg", "mimeType": "image/svg+xml",
+                                 "dataBase64": png_b64}]}, PW)
+        check("image mime allowlist", status == 400, str(body))
+        status, body = jreq("POST", f"/api/sessions/{sid}/prompt",
+                            {"prompt": "bad b64", "images": [
+                                {"id": "bad-2", "name": "x.png", "mimeType": "image/png",
+                                 "dataBase64": "not!base64"}]}, PW)
+        check("image base64 validated", status == 400, str(body))
+        status, prompted = jreq("POST", f"/api/sessions/{sid}/prompt?compact=1", {
+            "prompt": "look at this",
+            "attachments": ["notes.md"],
+            "images": [{"id": "img-smoke-1", "name": "dot.png", "mimeType": "image/png",
+                        "dataBase64": png_b64}],
+            "quotes": [
+                {"id": "q1", "source": "src", "filePath": "src/main.ts", "lineRange": "3-5",
+                 "text": "quoted code", "kind": "file"},
+                {"id": "q2", "source": "note", "text": "remember this", "kind": "note"},
+            ]}, PW)
+        user_turn = [t for t in prompted.get("turns", []) if t["role"] == "user"][-1]
+        check("compact image strips base64", status == 200
+              and user_turn["images"][0]["dataBase64"] == ""
+              and user_turn["images"][0]["url"] == f"/api/sessions/{sid}/images/img-smoke-1"
+              and user_turn["attachments"] == ["notes.md"]
+              and len(user_turn["quotes"]) == 2, str(user_turn)[:400])
+        fetched = wait_session(sid, lambda s_: s_["status"] == "idle" and any(
+            "blocks:images=image/png:" in t["content"] and "links=notes.md" in t["content"]
+            and "resources=file://" in t["content"] for t in s_["turns"]))
+        check("image/attachment/quote blocks reached ACP", any(
+            "blocks:images=image/png:" in t["content"] for t in fetched["turns"]),
+            str([t["content"][-120:] for t in fetched["turns"]])[:400])
+        img_req = urllib.request.Request(BASE + f"/api/sessions/{sid}/images/img-smoke-1")
+        img_req.add_header("x-graviton-password", PASSWORD)
+        with urllib.request.urlopen(img_req, timeout=10) as resp:
+            img_bytes = resp.read()
+            img_headers = resp.headers
+        check("image bytes served", img_headers.get("Content-Type") == "image/png"
+              and img_headers.get("ETag") == f'"img-{sid}-img-smoke-1"'
+              and "immutable" in img_headers.get("Cache-Control", ""), str(img_headers))
+        check("image bytes exact", img_bytes == base64.b64decode(png_b64), str(img_bytes[:20]))
+        status, _, _ = req("GET", f"/api/sessions/{sid}/images/img-smoke-1",
+                           headers={**PW, "If-None-Match": f'"img-{sid}-img-smoke-1"'})
+        check("image etag 304", status == 304, str(status))
+        status, _ = jreq("GET", f"/api/sessions/{sid}/images/nope", headers=PW)
+        check("image 404", status == 404)
+
+        # True queue + steer against a slow turn.
+        jreq("POST", f"/api/sessions/{sid}/prompt", {"prompt": "slow please"}, PW)
+        time.sleep(0.7)
+        status, queued = jreq("POST", f"/api/sessions/{sid}/queue?compact=1",
+                              {"prompt": "queued hello"}, PW)
+        check("queue while running", status == 200 and len(queued.get("queuedPrompts", [])) == 1
+              and queued["queuedPrompts"][0]["prompt"] == "queued hello", str(queued)[:300])
+        _, queued = jreq("POST", f"/api/sessions/{sid}/queue", {"prompt": "queued delete me"}, PW)
+        delete_id = queued["queuedPrompts"][-1]["id"]
+        status, queued = jreq("DELETE", f"/api/sessions/{sid}/queue/{delete_id}?compact=1", headers=PW)
+        check("queue delete", status == 200 and len(queued.get("queuedPrompts", [])) == 1,
+              str(queued.get("queuedPrompts")))
+        status, steered = jreq("POST", f"/api/sessions/{sid}/steer?compact=1",
+                               {"prompt": "steer direction"}, PW)
+        check("steer recorded on running turn", status == 200 and any(
+            sm["content"] == "steer direction"
+            for t in steered["turns"] for sm in t.get("steeredMessages", [])), str(steered)[:300])
+        fetched = wait_session(sid, lambda s_: any(
+            sm["status"] == "delivered"
+            for t in s_["turns"] for sm in t.get("steeredMessages", [])), timeout=10)
+        check("steer delivered via concurrent prompt", any(
+            sm["status"] == "delivered" and sm.get("deliveredAt")
+            for t in fetched["turns"] for sm in t.get("steeredMessages", [])), str(fetched)[:300])
+        ws.pump(1.0)
+        check("ws turn:steered event", "turn:steered" in ws.types(), str(ws.types()))
+        jreq("POST", f"/api/sessions/{sid}/cancel", {}, PW)
+        fetched = wait_session(sid, lambda s_: s_["status"] == "idle"
+                               and not s_.get("queuedPrompts")
+                               and any(t["role"] == "user" and t["content"] == "queued hello"
+                                       for t in s_["turns"])
+                               and any(t["role"] == "assistant" and "from mock" in t["content"]
+                                       and t["status"] == "done" for t in s_["turns"][-2:]),
+                               timeout=15)
+        check("queued prompt auto-ran after cancel", fetched["status"] == "idle"
+              and not fetched.get("queuedPrompts")
+              and any(t["content"] == "queued hello" for t in fetched["turns"]),
+              str(fetched)[:300])
+
+        # Manual compaction + reset.
+        status, compacting = jreq("POST", f"/api/sessions/{sid}/compact?compact=1",
+                                  {"instructions": "keep the plan"}, PW)
+        check("manual compact accepted", status == 200
+              and compacting["status"] in ("compacting", "idle"), str(compacting)[:200])
+        fetched = wait_session(sid, lambda s_: s_["status"] == "idle" and any(
+            t["role"] == "system" and t.get("compaction", {}).get("trigger") == "manual"
+            and t["status"] == "done" for t in s_["turns"]), timeout=15)
+        compaction_turn = [t for t in fetched["turns"] if t.get("compaction")][-1]
+        check("compaction turn marker", "compact-summary" in compaction_turn["content"]
+              and compaction_turn["compaction"]["strategy"] == "native_acp"
+              and compaction_turn["compaction"]["afterTokens"] == 500,
+              str(compaction_turn)[:400])
+        check("context shrank after compact", fetched["contextUsage"]["used"] == 500,
+              str(fetched.get("contextUsage")))
+        ws.pump(1.0)
+        check("ws compaction notice", "compaction:notice" in ws.types(), str(ws.types()))
+        status, reset = jreq("POST", f"/api/sessions/{sid}/compaction/reset?compact=1", {}, PW)
+        check("compaction reset", status == 200 and not reset.get("compactionPausedReason"),
+              str(reset)[:200])
+
+        # Auto-compaction after a turn crosses the threshold (90% > 80%).
+        jreq("POST", f"/api/sessions/{sid}/prompt", {"prompt": "bigcontext please"}, PW)
+        fetched = wait_session(sid, lambda s_: s_["status"] == "idle" and any(
+            t.get("compaction", {}).get("trigger") == "auto_post_turn"
+            and t["status"] == "done" for t in s_["turns"]), timeout=20)
+        check("auto-compaction after threshold turn", any(
+            t.get("compaction", {}).get("trigger") == "auto_post_turn" for t in fetched["turns"])
+            and fetched["contextUsage"]["used"] == 500, str(fetched.get("contextUsage")))
 
         # Cancel a slow turn via frontend route; stream observes done/cancelled.
         result = {}

@@ -250,6 +250,13 @@ pub fn load_sessions(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.
                 if st.sessions[i].status == "running" || st.sessions[i].status == "waiting_permission" || st.sessions[i].status == "compacting" {
                     st.sessions[i].status = "idle"
                 }
+                let t: u64 = 0
+                while t < st.sessions[i].turns.len() {
+                    if st.sessions[i].turns[t].status == "streaming" {
+                        st.sessions[i].turns[t].status = "canceled"
+                    }
+                    t += 1
+                }
                 for turn in st.sessions[i].turns {
                     if turn.id.starts_with("turn-") && turn.id.len() > 5 {
                         let n = parse_id_text(turn.id[5..turn.id.len()].clone())
@@ -407,7 +414,7 @@ fn ws_session_delete(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> 
     json_response(200, "{\"ok\":true,\"id\":$id}")
 }
 
-fn ws_session_fork(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+fn ws_session_fork(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, compact: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     load_sessions(state)
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let source = find_session(state, id) ?? return error_response(404, "session not found")
@@ -425,6 +432,13 @@ fn ws_session_fork(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> ht
             in_tokens: source.in_tokens,
             out_tokens: source.out_tokens,
             total_tokens: source.total_tokens,
+            think_tokens: source.think_tokens,
+            cache_tokens: source.cache_tokens,
+            available_commands_json: source.available_commands_json.clone(),
+            inject_ui: source.inject_ui,
+            auto_compaction: source.auto_compaction.clone(),
+            auto_compaction_threshold: source.auto_compaction_threshold,
+            context_updated_at: source.context_updated_at,
             pinned: false,
             archived: false,
             model: source.model.clone(),
@@ -440,7 +454,7 @@ fn ws_session_fork(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> ht
         made
     })
     save_sessions(state)
-    let body = session_snapshot_json(state, forked.id) ?? legacy_session_json(cfg, forked)
+    let body = session_snapshot_json_mode(state, forked.id, compact) ?? legacy_session_json(cfg, forked)
     json_response(201, body)
 }
 

@@ -632,7 +632,7 @@ fn handle_cli_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
 }
 
 fn compaction_default_json() -> str {
-    "{\"enabled\":true,\"thresholdPercent\":80,\"reserveTokens\":24000,\"timing\":\"both\",\"recoverOnOverflow\":true,\"autoRetryOnOverflow\":true,\"preserveWorkContext\":true}"
+    "{\"enabled\":true,\"thresholdPercent\":80,\"reserveTokens\":24000,\"timing\":\"both\",\"recoverOnOverflow\":true,\"autoRetryOnOverflow\":true,\"preserveWorkContext\":true,\"applyToSubagents\":true}"
 }
 
 fn compaction_settings_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs } {
@@ -653,7 +653,7 @@ fn handle_compaction_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req
     if req.method() == http.Method.Put {
         let merged = std.json.Value.parse(compaction_settings_json(state)) ?? std.json.Value.Null
         let patch = body_value(req)
-        let keys = ["enabled", "thresholdPercent", "reserveTokens", "maxContextTokens", "timing", "recoverOnOverflow", "autoRetryOnOverflow", "preserveWorkContext", "customInstructions"]
+        let keys = ["enabled", "thresholdPercent", "reserveTokens", "maxContextTokens", "timing", "recoverOnOverflow", "autoRetryOnOverflow", "preserveWorkContext", "customInstructions", "applyToSubagents", "openaiThresholdPercent"]
         let out = "{"
         let first = true
         for key in keys {
@@ -674,6 +674,7 @@ fn handle_compaction_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req
         out.push("}")
         std.sync.Shared.with_mutex(state, { mut st => st.compaction_json = out.clone() })
         save_blob(state, "compaction.json", out)
+        broadcast_ws(state, "{\"type\":\"compaction:settings\",\"settings\":$out}")
         return json_response(200, "{\"settings\":$out,\"runtime\":${runtime_json(state)}}")
     }
     json_response(200, compaction_settings_json(state))
@@ -837,13 +838,40 @@ fn handle_files_stat(cfg: Config, req: http.Request) -> http.Response needs { st
 fn handle_session_snapshot(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
     load_sessions(state)
     let session_id = parse_u64_or(req.param(0) ?? "", 0)
-    let body = session_snapshot_json(state, session_id) ?? return reply_error(404, "Session not found")
+    let body = session_snapshot_json_mode(state, session_id, compact_requested(req)) ?? return reply_error(404, "Session not found")
     reply(200, body)
 }
 
-fn handle_queue_delete(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
-    // Queue aliases prompt (turns materialize immediately), so there is
-    // no separate queued prompt to remove; return the session as-is.
+fn handle_queue_delete(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    load_sessions(state)
+    let session_id = parse_u64_or(req.param(0) ?? "", 0)
+    let queue_id = req.param(1) ?? ""
+    if find_session(state, session_id).is_none() {
+        return reply_error(404, "Session not found")
+    }
+    let now = now_ms()
+    let removed = std.sync.Shared.with_mutex(state, { mut st =>
+        let found = false
+        if session_index(st, session_id) is .Some(idx) {
+            let kept: Vec<QueuedRec> = []
+            for item in st.sessions[idx].queued {
+                if item.id == queue_id {
+                    found = true
+                } else {
+                    kept.push(item.clone())
+                }
+            }
+            if found {
+                st.sessions[idx].queued = kept
+                st.sessions[idx].updated_at = now
+            }
+        }
+        found
+    })
+    if removed {
+        save_sessions(state)
+        queued_patch(state, session_id, now)
+    }
     handle_session_snapshot(state, req)
 }
 
