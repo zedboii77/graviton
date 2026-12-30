@@ -11,6 +11,7 @@ pub struct Config {
     data_dir: str = ""
     agy_bin: str = "agy"
     claude_bin: str = "claude"
+    web_dir: str = "./web-dist"
     password: str = ""
     password_file: str = ""
     help: bool = false
@@ -27,7 +28,7 @@ pub fn default_config() -> Config {
 }
 
 pub fn usage() -> str {
-    "Graviton (Blood) — Antigravity WebUI\n\nUsage: graviton-blood [options]\n\n  --port <number>          HTTP server port (default 3456, env GRAVITON_PORT)\n  --host <address>         Bind address (default 127.0.0.1, env GRAVITON_HOST)\n  --dir <path>             Workspace directory (default ., env GRAVITON_CWD)\n  --data-dir <path>        Data directory (env GRAVITON_DATA_DIR)\n  --agy-bin <path>         Path to the agy binary (env GRAVITON_AGY_BIN)\n  --claude-bin <path>      Path to the claude binary (env GRAVITON_CLAUDE_BIN)\n  --ui-password <secret>   Password gate for the WebUI (prefer GRAVITON_PASSWORD)\n  --ui-password-file <p>   Read the WebUI password from a file\n  -h, --help               Show this help\n  -V, --version            Show version\n"
+    "Graviton (Blood) — Antigravity WebUI\n\nUsage: graviton-blood [options]\n\n  --port <number>          HTTP server port (default 3456, env GRAVITON_PORT)\n  --host <address>         Bind address (default 127.0.0.1, env GRAVITON_HOST)\n  --dir <path>             Workspace directory (default ., env GRAVITON_CWD)\n  --data-dir <path>        Data directory (env GRAVITON_DATA_DIR)\n  --agy-bin <path>         Path to the agy binary (env GRAVITON_AGY_BIN)\n  --claude-bin <path>      Path to the claude binary (env GRAVITON_CLAUDE_BIN)\n  --web-dir <path>         Built frontend dist to serve (default ./web-dist, env GRAVITON_WEB_DIR)\n  --ui-password <secret>   Password gate for the WebUI (prefer GRAVITON_PASSWORD)\n  --ui-password-file <p>   Read the WebUI password from a file\n  -h, --help               Show this help\n  -V, --version            Show version\n"
 }
 
 fn bad(message: str) -> ConfigError {
@@ -59,6 +60,8 @@ pub fn apply_env(move cfg: Config, pairs: Vec<(str, str)>) -> Config fails { Con
             cfg.agy_bin = value.clone()
         } else if key == "GRAVITON_CLAUDE_BIN" {
             cfg.claude_bin = value.clone()
+        } else if key == "GRAVITON_WEB_DIR" {
+            cfg.web_dir = value.clone()
         } else if key == "GRAVITON_PASSWORD" {
             cfg.password = value.clone()
         } else if key == "GRAVITON_PASSWORD_FILE" {
@@ -117,7 +120,7 @@ fn find_eq(arg: str) -> Option<u64> {
 }
 
 fn is_value_flag(flag: str) -> bool {
-    flag == "--port" || flag == "--host" || flag == "--dir" || flag == "--data-dir" || flag == "--agy-bin" || flag == "--claude-bin" || flag == "--ui-password" || flag == "--ui-password-file"
+    flag == "--port" || flag == "--host" || flag == "--dir" || flag == "--data-dir" || flag == "--agy-bin" || flag == "--claude-bin" || flag == "--web-dir" || flag == "--ui-password" || flag == "--ui-password-file"
 }
 
 fn set_value(move cfg: Config, flag: str, value: str) -> Config fails { ConfigError } {
@@ -133,6 +136,8 @@ fn set_value(move cfg: Config, flag: str, value: str) -> Config fails { ConfigEr
         cfg.agy_bin = value.clone()
     } else if flag == "--claude-bin" {
         cfg.claude_bin = value.clone()
+    } else if flag == "--web-dir" {
+        cfg.web_dir = value.clone()
     } else if flag == "--ui-password" {
         cfg.password = value.clone()
     } else if flag == "--ui-password-file" {
@@ -162,10 +167,12 @@ test "config defaults" {
 test "config args and env" {
     let cfg = apply_env(default_config(), [("GRAVITON_PORT", "4000"), ("GRAVITON_HOST", "127.0.0.1")])?
     assert cfg.port == 4000
-    let cfg2 = apply_args(cfg, ["--port=4567", "--dir", "/tmp/ws", "--agy-bin", "/opt/agy"])?
+    let cfg2 = apply_args(cfg, ["--port=4567", "--dir", "/tmp/ws", "--agy-bin", "/opt/agy", "--web-dir", "/srv/dist"])?
     assert cfg2.port == 4567
     assert cfg2.dir == "/tmp/ws"
     assert cfg2.agy_bin == "/opt/agy"
+    assert cfg2.web_dir == "/srv/dist"
+    assert default_config().web_dir == "./web-dist"
 }
 
 test "config rejects bad input" {

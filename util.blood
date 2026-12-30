@@ -178,6 +178,293 @@ test "safe_relative rejects escapes" {
     assert join_workspace("/ws", "../x").is_none()
 }
 
+// --- Chat event encoding (invented SSE contract + frontend aliases) ---
+
+// One SSE frame carrying a single-line JSON event.
+pub fn sse_frame(json: str) -> str {
+    "data: $json\n\n"
+}
+
+pub fn event_delta(session_id: u64, turn_id: str, text: str) -> str {
+    "{\"type\":\"delta\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"text\":${json_str(text)},\"textDelta\":${json_str(text)}}"
+}
+
+pub fn event_thought(session_id: u64, turn_id: str, text: str) -> str {
+    "{\"type\":\"thought\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"text\":${json_str(text)},\"thinkingDelta\":${json_str(text)}}"
+}
+
+pub fn event_done(session_id: u64, turn_id: str, reply: str, stop_reason: str) -> str {
+    "{\"type\":\"done\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"reply\":${json_str(reply)},\"stop_reason\":${json_str(stop_reason)},\"stopReason\":${json_str(stop_reason)}}"
+}
+
+pub fn event_error(session_id: u64, turn_id: str, message: str) -> str {
+    "{\"type\":\"error\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"error\":${json_str(message)},\"message\":${json_str(message)}}"
+}
+
+// --- Permission decision mapping ---
+
+// options are (optionId, kind) pairs as advertised by the agent. A coarse
+// decision maps to the best matching option: allow_session prefers
+// allow_always, reject prefers reject_once then reject_always. Returns
+// .None when nothing matches (caller answers ACP `cancelled`).
+pub fn choose_permission_option(options: Vec<(str, str)>, decision: str) -> Option<str> {
+    let wants: Vec<str> = match decision {
+        "allow_once" => ["allow_once", "allow_always"],
+        "allow_session" | "allow_always" => ["allow_always", "allow_once"],
+        "reject" | "reject_once" => ["reject_once", "reject_always"],
+        "reject_always" => ["reject_always", "reject_once"],
+        _ => [],
+    }
+    for want in wants {
+        for opt in options {
+            if opt.1 == want {
+                return .Some(opt.0.clone())
+            }
+        }
+    }
+    // An exact optionId passed as the decision selects itself.
+    for opt in options {
+        if opt.0 == decision {
+            return .Some(opt.0.clone())
+        }
+    }
+    .None
+}
+
+// --- Graviton session -> ACP session map (small Vec, linear scan) ---
+
+pub fn session_map_get(map: Vec<(u64, str)>, session_id: u64) -> Option<str> {
+    for pair in map {
+        if pair.0 == session_id {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn session_map_put(map: Vec<(u64, str)>, session_id: u64, acp_session: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for pair in map {
+        if pair.0 != session_id {
+            out.push(pair.clone())
+        }
+    }
+    out.push((session_id, acp_session.clone()))
+    out
+}
+
+pub fn session_map_remove(map: Vec<(u64, str)>, session_id: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for pair in map {
+        if pair.0 != session_id {
+            out.push(pair.clone())
+        }
+    }
+    out
+}
+
+// --- ACP update mapping (mirrors the original acp-driver) ---
+
+// ACP tool status -> frontend ToolCallStatus.
+pub fn map_tool_status(status: str) -> str {
+    match status {
+        "completed" | "done" => "done",
+        "failed" | "error" => "error",
+        "denied" | "rejected" | "cancelled" | "canceled" => "denied",
+        "pending" | "waiting_permission" => "waiting_permission",
+        _ => "running",
+    }
+}
+
+// ACP tool kind/name hint -> frontend ToolCallItem.kind.
+pub fn infer_tool_kind(hint: str) -> str {
+    let h = std.text.ascii_lower_str(hint)
+    if h.contains("edit") || h.contains("write") || h.contains("patch") {
+        return "edit"
+    }
+    if h.contains("read") || h.contains("view") || h.contains("fetch") {
+        return "read"
+    }
+    if h.contains("search") || h.contains("grep") || h.contains("find") {
+        return "search"
+    }
+    if h.contains("execute") || h.contains("command") || h.contains("shell") || h.contains("bash") || h.contains("terminal") {
+        return "command"
+    }
+    if h.contains("subagent") || h.contains("swarm") {
+        return "subagent"
+    }
+    if h.contains("mcp") {
+        return "mcp"
+    }
+    "other"
+}
+
+pub fn map_plan_status(status: str) -> str {
+    match status {
+        "completed" => "completed",
+        "in_progress" => "in_progress",
+        _ => "pending",
+    }
+}
+
+// Text of an ACP content value: {type:"text",text} or a list of blocks
+// ({type:"content",content:{...}} wrappers included). Diff blocks are
+// skipped here; see acp_content_diff.
+pub fn acp_content_text(content: std.json.Value) -> str {
+    if content.is_str() {
+        return content.as_str() ?? ""
+    }
+    if content.is_array() {
+        let out = ""
+        let i: u64 = 0
+        while i < content.len() {
+            if content.at_view(i) is .Some(item) {
+                out.push(acp_content_text(item.clone()))
+            }
+            i += 1
+        }
+        return out
+    }
+    if content.is_object() {
+        if content.get_view("type") is .Some(t) {
+            if (t.as_str() ?? "") == "diff" {
+                return ""
+            }
+        }
+        if content.get_view("text") is .Some(t) {
+            return t.as_str() ?? ""
+        }
+        if content.get_view("content") is .Some(inner) {
+            return acp_content_text(inner.clone())
+        }
+    }
+    ""
+}
+
+// Unified-diff-ish rendering of ACP diff blocks ({type:"diff",path,
+// oldText,newText}); "" when the content carries no diff.
+pub fn acp_content_diff(content: std.json.Value) -> str {
+    if content.is_array() {
+        let out = ""
+        let i: u64 = 0
+        while i < content.len() {
+            if content.at_view(i) is .Some(item) {
+                out.push(acp_content_diff(item.clone()))
+            }
+            i += 1
+        }
+        return out
+    }
+    if content.is_object() {
+        let kind = ""
+        if content.get_view("type") is .Some(t) {
+            kind = t.as_str() ?? ""
+        }
+        if kind == "diff" {
+            let path = ""
+            if content.get_view("path") is .Some(p) {
+                path = p.as_str() ?? ""
+            }
+            let old_text = ""
+            if content.get_view("oldText") is .Some(p) {
+                old_text = p.as_str() ?? ""
+            }
+            let new_text = ""
+            if content.get_view("newText") is .Some(p) {
+                new_text = p.as_str() ?? ""
+            }
+            let out = "--- $path\n+++ $path\n"
+            for line in old_text.lines() {
+                out.push("-$line\n")
+            }
+            for line in new_text.lines() {
+                out.push("+$line\n")
+            }
+            return out
+        }
+        if content.get_view("content") is .Some(inner) {
+            return acp_content_diff(inner.clone())
+        }
+    }
+    ""
+}
+
+// Value of one cookie in a Cookie header, or "".
+pub fn cookie_value(header: str, name: str) -> str {
+    for part in header.split(";") {
+        let pair = part.trim()
+        let eq = find_char(pair, 61)
+        if eq is .Some(at) {
+            if pair[0..at].trim() == name {
+                return pair[at + 1..pair.len()].trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+pub fn parse_u64_or(text: str, fallback: u64) -> u64 {
+    std.num.parse_u64(text.trim()) ?? fallback
+}
+
+test "chat event encoding" {
+    let d = event_delta(3, "turn-1", "hi \"there\"\n")
+    let v = std.json.Value.parse(d) ?? fail std.NotFound {}
+    assert (v.get("type")?.as_str() ?? "") == "delta"
+    assert (v.get("session_id")?.as_u64() ?? 0) == 3
+    assert (v.get("textDelta")?.as_str() ?? "") == "hi \"there\"\n"
+    assert sse_frame(d).starts_with("data: {")
+    assert sse_frame(d).ends_with("}\n\n")
+    let done = std.json.Value.parse(event_done(3, "t", "ok", "end_turn")) ?? fail std.NotFound {}
+    assert (done.get("type")?.as_str() ?? "") == "done"
+    let err = std.json.Value.parse(event_error(3, "t", "boom")) ?? fail std.NotFound {}
+    assert (err.get("error")?.as_str() ?? "") == "boom"
+}
+
+test "permission decision mapping" {
+    let options: Vec<(str, str)> = [("a1", "allow_once"), ("a2", "allow_always"), ("r1", "reject_once")]
+    assert (choose_permission_option(options, "allow_once") ?? "?") == "a1"
+    assert (choose_permission_option(options, "allow_session") ?? "?") == "a2"
+    assert (choose_permission_option(options, "reject") ?? "?") == "r1"
+    assert (choose_permission_option(options, "a2") ?? "?") == "a2"
+    assert choose_permission_option(options, "bogus").is_none()
+    let only_allow: Vec<(str, str)> = [("x", "allow_once")]
+    assert (choose_permission_option(only_allow, "allow_session") ?? "?") == "x"
+    assert choose_permission_option(only_allow, "reject").is_none()
+}
+
+test "session map" {
+    let map: Vec<(u64, str)> = []
+    map = session_map_put(map, 1, "acp-1")
+    map = session_map_put(map, 2, "acp-2")
+    map = session_map_put(map, 1, "acp-1b")
+    assert map.len() == 2
+    assert (session_map_get(map, 1) ?? "?") == "acp-1b"
+    assert session_map_get(map, 9).is_none()
+    map = session_map_remove(map, 1)
+    assert session_map_get(map, 1).is_none()
+    assert (session_map_get(map, 2) ?? "?") == "acp-2"
+}
+
+test "acp update mapping" {
+    assert map_tool_status("completed") == "done"
+    assert map_tool_status("in_progress") == "running"
+    assert map_tool_status("pending") == "waiting_permission"
+    assert map_tool_status("failed") == "error"
+    assert infer_tool_kind("execute") == "command"
+    assert infer_tool_kind("edit") == "edit"
+    assert infer_tool_kind("read") == "read"
+    assert map_plan_status("in_progress") == "in_progress"
+    assert map_plan_status("weird") == "pending"
+    let content = std.json.Value.parse("[{\"type\":\"diff\",\"path\":\"a.txt\",\"oldText\":\"x\",\"newText\":\"y\"},{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"done\"}}]") ?? fail std.NotFound {}
+    assert acp_content_text(content) == "done"
+    assert acp_content_diff(content).contains("-x")
+    assert acp_content_diff(content).contains("+y")
+    assert cookie_value("a=1; graviton_auth=tok123; b=2", "graviton_auth") == "tok123"
+    assert cookie_value("a=1", "graviton_auth") == ""
+}
+
 test "query_param decodes" {
     assert (query_param("path=src%2Fmain.ts&x=1", "path") ?? "?") == "src/main.ts"
     assert (query_param("q=hello+world", "q") ?? "?") == "hello world"
@@ -203,4 +490,216 @@ test "acp framing" {
     let err = acp_classify("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-1}}") ?? fail std.NotFound {}
     assert err.is_error
     assert acp_classify("not json").is_none()
+}
+
+// --- Kept-UI integration helpers (pure, tested) ---
+
+// Lowercase hex without leading zeros ("0" for zero), for ETags.
+pub fn hex_lower(value: u64) -> str {
+    if value == 0 {
+        return "0"
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let v = value
+    while v > 0 {
+        let nibble = v & 15
+        out = "${digits[nibble..nibble + 1].clone()}$out"
+        v = v >> 4
+    }
+    out
+}
+
+// Weak ETag in the original server's format: W/"<size-hex>-<mtime-hex>".
+pub fn weak_etag(size: u64, mtime_ns: u64) -> str {
+    "W/\"${hex_lower(size)}-${hex_lower(mtime_ns)}\""
+}
+
+// Asset-like paths 404 when missing; extensionless paths are SPA routes.
+pub fn is_asset_like(path: str) -> bool {
+    if path.starts_with("/assets/") {
+        return true
+    }
+    let leaf = path.clone()
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47 {
+            leaf = path[i + 1..path.len()].clone()
+            break
+        }
+    }
+    leaf.contains(".")
+}
+
+// Hidden path segments (other than .well-known) are never served.
+pub fn has_hidden_segment(path: str) -> bool {
+    for segment in path.split("/") {
+        if segment.starts_with(".") && segment != "." && segment != ".well-known" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn static_mime(path: str) -> str {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".html") {
+        return "text/html; charset=utf-8"
+    }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        return "text/javascript; charset=utf-8"
+    }
+    if lower.ends_with(".css") {
+        return "text/css; charset=utf-8"
+    }
+    if lower.ends_with(".json") {
+        return "application/json"
+    }
+    if lower.ends_with(".webmanifest") {
+        return "application/manifest+json"
+    }
+    if lower.ends_with(".svg") {
+        return "image/svg+xml"
+    }
+    if lower.ends_with(".png") {
+        return "image/png"
+    }
+    if lower.ends_with(".ico") {
+        return "image/x-icon"
+    }
+    if lower.ends_with(".woff2") {
+        return "font/woff2"
+    }
+    if lower.ends_with(".woff") {
+        return "font/woff"
+    }
+    if lower.ends_with(".map") {
+        return "application/json"
+    }
+    if lower.ends_with(".txt") || lower.ends_with(".md") {
+        return "text/plain; charset=utf-8"
+    }
+    "application/octet-stream"
+}
+
+pub fn cache_control_for(path: str) -> str {
+    if path.starts_with("/assets/") {
+        return "public, max-age=31536000, immutable"
+    }
+    if path.ends_with(".html") || path == "/" {
+        return "no-cache, no-store, must-revalidate"
+    }
+    "no-cache"
+}
+
+// Same-origin check for mutating /api requests: an Origin or Referer
+// whose host differs from the Host header is cross-origin. Absent
+// headers (curl, API clients) pass, like the original.
+pub fn origin_allowed(origin: str, referer: str, host: str) -> bool {
+    let source = if !origin.is_empty() { origin } else { referer }
+    if source.is_empty() || host.is_empty() {
+        return true
+    }
+    let rest = source.clone()
+    if rest.starts_with("http://") {
+        rest = rest[7..rest.len()].clone()
+    } else if rest.starts_with("https://") {
+        rest = rest[8..rest.len()].clone()
+    } else {
+        return false
+    }
+    let authority = rest.clone()
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest.byte(i) == 47 {
+            authority = rest[0..i].clone()
+            break
+        }
+        i += 1
+    }
+    authority == host
+}
+
+// Find the WS-terminal exit marker `__GB_EXIT_<code>__` in shell output.
+// Returns (output_end, code, consumed_end): output is text[0..output_end]
+// (one trailing newline stripped), consumed is past the marker line.
+pub fn find_exit_marker(text: str) -> Option<(u64, i64, u64)> {
+    let needle = "__GB_EXIT_"
+    let start: u64 = 0
+    let found_at = false
+    let scan: u64 = 0
+    while scan + needle.len() <= text.len() {
+        if text[scan..scan + needle.len()] == needle {
+            start = scan
+            found_at = true
+            break
+        }
+        scan += 1
+    }
+    if !found_at {
+        return .None
+    }
+    let i = start + needle.len()
+    let negative = false
+    if i < text.len() && text.byte(i) == 45 {
+        negative = true
+        i += 1
+    }
+    let digits_start = i
+    let code: i64 = 0
+    while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 {
+        code = code * 10 + (text.byte(i) - 48).to_i64()
+        i += 1
+    }
+    if i == digits_start {
+        return .None
+    }
+    if i + 2 > text.len() || text[i..i + 2] != "__" {
+        return .None
+    }
+    let consumed = i + 2
+    if consumed < text.len() && text.byte(consumed) == 10 {
+        consumed += 1
+    }
+    let output_end = start
+    if output_end > 0 && text.byte(output_end - 1) == 10 {
+        output_end -= 1
+    }
+    .Some((output_end, if negative { -code } else { code }, consumed))
+}
+
+test "static serving helpers" {
+    assert is_asset_like("/assets/index-abc.js")
+    assert is_asset_like("/favicon.svg")
+    assert !is_asset_like("/sessions/123")
+    assert !is_asset_like("/")
+    assert has_hidden_segment("/.git/config")
+    assert !has_hidden_segment("/.well-known/security.txt")
+    assert !has_hidden_segment("/assets/index.js")
+    assert static_mime("/assets/index.js").starts_with("text/javascript")
+    assert static_mime("/manifest.webmanifest") == "application/manifest+json"
+    assert static_mime("/icon-192.png") == "image/png"
+    assert cache_control_for("/assets/index-abc.js").contains("immutable")
+    assert cache_control_for("/index.html").contains("no-store")
+    assert weak_etag(255, 16) == "W/\"ff-10\""
+}
+
+test "same-origin check" {
+    assert origin_allowed("", "", "127.0.0.1:3464")
+    assert origin_allowed("http://127.0.0.1:3464", "", "127.0.0.1:3464")
+    assert !origin_allowed("http://evil.example", "", "127.0.0.1:3464")
+    assert origin_allowed("", "http://localhost:3456/sessions", "localhost:3456")
+    assert !origin_allowed("https://evil.example/x", "", "localhost:3456")
+}
+
+test "terminal exit marker" {
+    let found = find_exit_marker("hello\n__GB_EXIT_0__\n") ?? (0, -99, 0)
+    assert found.0 == 5
+    assert found.1 == 0
+    assert found.2 == 20
+    let failed = find_exit_marker("oops__GB_EXIT_127__\nrest") ?? (0, -99, 0)
+    assert failed.1 == 127
+    assert find_exit_marker("no marker here").is_none()
+    assert find_exit_marker("__GB_EXIT___\n").is_none()
 }

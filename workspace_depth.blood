@@ -50,14 +50,6 @@ pub struct SigninSlot {
     started_at: u64 = 0
 }
 
-pub fn now_ms() -> u64 needs { std.sys.Clock } {
-    let ns = std.sys.Clock.wall().ns
-    if ns <= 0 {
-        return 0
-    }
-    (ns / 1000000).to_u64()
-}
-
 fn sleep_ms(ms: u64) needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1000000).to_i64() })
 }
@@ -232,6 +224,10 @@ fn sessions_path(cfg: Config) -> str {
 }
 
 pub fn load_sessions(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let already = std.sync.Shared.with_mutex(state, { st => st.sessions_loaded })
+    if already {
+        return
+    }
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let path = sessions_path(cfg)
     if path.is_empty() {
@@ -244,13 +240,31 @@ pub fn load_sessions(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.
         if !st.sessions_loaded {
             st.sessions = loaded.clone()
             let max_id: u64 = 0
-            for session in loaded {
-                if session.id >= max_id {
-                    max_id = session.id + 1
+            let max_turn: u64 = 0
+            let i: u64 = 0
+            while i < st.sessions.len() {
+                if st.sessions[i].id >= max_id {
+                    max_id = st.sessions[i].id + 1
                 }
+                // A turn cannot still be running after a restart.
+                if st.sessions[i].status == "running" || st.sessions[i].status == "waiting_permission" || st.sessions[i].status == "compacting" {
+                    st.sessions[i].status = "idle"
+                }
+                for turn in st.sessions[i].turns {
+                    if turn.id.starts_with("turn-") && turn.id.len() > 5 {
+                        let n = parse_id_text(turn.id[5..turn.id.len()].clone())
+                        if n >= max_turn {
+                            max_turn = n + 1
+                        }
+                    }
+                }
+                i += 1
             }
             if max_id > 0 {
                 st.next_session = max_id
+            }
+            if max_turn > st.next_turn {
+                st.next_turn = max_turn
             }
             st.sessions_loaded = true
         }
@@ -267,8 +281,9 @@ pub fn save_sessions(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.
     write_atomic_text(path, std.json.encode(snapshot.1))
 }
 
-// Original-UI Session shape (shared/types.ts) + brief's messages[] kept.
-fn session_json(cfg: Config, session: Session) -> str {
+// Legacy brief-shape Session projection (messages[] based). The kept
+// frontend routes use server.blood's turn-based session_json instead.
+fn legacy_session_json(cfg: Config, session: Session) -> str {
     let turns = "["
     let first = true
     let i: u64 = 0
@@ -282,84 +297,17 @@ fn session_json(cfg: Config, session: Session) -> str {
     }
     turns.push("]")
     let cwd = if session.cwd.is_empty() { cfg.dir.clone() } else { session.cwd.clone() }
-    "{\"id\":\"${session.id}\",\"numericId\":${session.id},\"workspaceId\":${json_str(session.workspace_id)},\"cwd\":${json_str(cwd)},\"title\":${json_str(session.title)},\"pinned\":${session.pinned},\"archived\":${session.archived},\"model\":${json_str(session.model)},\"effort\":${json_str(session.effort)},\"mode\":${json_str(session.mode)},\"status\":\"idle\",\"turns\":$turns,\"messages\":${std.json.encode(session.messages)},\"pendingPermissions\":[],\"cumulativeUsage\":{\"inputTokens\":0,\"outputTokens\":0,\"thinkingTokens\":0,\"cacheReadTokens\":0,\"totalTokens\":0},\"numTurns\":${session.messages.len()},\"createdAt\":${session.created_at},\"updatedAt\":${session.updated_at}}"
-}
-
-fn session_summary_json(cfg: Config, session: Session) -> str {
-    let cwd = if session.cwd.is_empty() { cfg.dir.clone() } else { session.cwd.clone() }
-    "{\"id\":\"${session.id}\",\"numericId\":${session.id},\"workspaceId\":${json_str(session.workspace_id)},\"cwd\":${json_str(cwd)},\"title\":${json_str(session.title)},\"pinned\":${session.pinned},\"archived\":${session.archived},\"model\":${json_str(session.model)},\"effort\":${json_str(session.effort)},\"mode\":${json_str(session.mode)},\"status\":\"idle\",\"numTurns\":${session.messages.len()},\"pendingPermissionCount\":0,\"totalTokens\":0,\"createdAt\":${session.created_at},\"updatedAt\":${session.updated_at},\"messages\":${std.json.encode(session.messages)}}"
-}
-
-fn find_session(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> Option<Session> {
-    std.sync.Shared.with_mutex(state, { st =>
-        let found: Option<Session> = .None
-        for session in st.sessions {
-            if session.id == id {
-                found = .Some(session.clone())
-            }
-        }
-        found
-    })
+    "{\"id\":\"${session.id}\",\"numericId\":${session.id},\"workspaceId\":${json_str(session.workspace_id)},\"cwd\":${json_str(cwd)},\"title\":${json_str(session.title)},\"pinned\":${session.pinned},\"archived\":${session.archived},\"model\":${json_str(session.model)},\"effort\":${json_str(session.effort)},\"mode\":${json_str(session.mode)},\"status\":${json_str(session.status)},\"turns\":$turns,\"messages\":${std.json.encode(session.messages)},\"pendingPermissions\":[],\"cumulativeUsage\":{\"inputTokens\":${session.in_tokens},\"outputTokens\":${session.out_tokens},\"thinkingTokens\":0,\"cacheReadTokens\":0,\"totalTokens\":${session.total_tokens}},\"numTurns\":${session.num_turns},\"createdAt\":${session.created_at},\"updatedAt\":${session.updated_at}}"
 }
 
 fn parse_id_text(text: str) -> u64 {
     std.num.parse_u64(text.trim()) ?? 0
 }
 
-fn ws_handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    load_sessions(state)
-    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    if req.method() == http.Method.Post {
-        let title = body_field(req, "title")
-        let model = body_field(req, "model")
-        let effort = body_field(req, "effort")
-        let mode = body_field(req, "mode")
-        let workspace_id = body_field(req, "workspaceId")
-        let cwd = body_field(req, "cwd")
-        let now = now_ms()
-        let session = std.sync.Shared.with_mutex(state, { mut st =>
-            let name = title.clone()
-            if name.trim().is_empty() {
-                name = "Session ${st.next_session}"
-            }
-            let made = Session {
-                id: st.next_session,
-                title: name,
-                messages: [],
-                model: model.clone(),
-                effort: if effort.is_empty() { "medium" } else { effort.clone() },
-                mode: if mode.is_empty() { "default" } else { mode.clone() },
-                workspace_id: if workspace_id.is_empty() { "default" } else { workspace_id.clone() },
-                cwd: cwd.clone(),
-                created_at: now,
-                updated_at: now,
-            }
-            st.next_session += 1
-            st.sessions.push(made.clone())
-            made
-        })
-        save_sessions(state)
-        return json_response(201, session_json(cfg, session))
-    }
-    let sessions = std.sync.Shared.with_mutex(state, { st => st.sessions.clone() })
-    let out = "["
-    let first = true
-    for session in sessions {
-        if !first {
-            out.push(",")
-        }
-        first = false
-        out.push(session_summary_json(cfg, session))
-    }
-    out.push("]")
-    json_response(200, out)
-}
-
 fn ws_handle_session_get(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> http.Response needs { std.sys.Fs } {
     load_sessions(state)
-    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    let session = find_session(state, id) ?? return error_response(404, "session not found")
-    json_response(200, session_json(cfg, session))
+    let body = session_snapshot_json(state, id) ?? return error_response(404, "session not found")
+    json_response(200, body)
 }
 
 fn ws_session_rename(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, title: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
@@ -455,6 +403,7 @@ fn ws_session_delete(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> 
         return error_response(404, "session not found")
     }
     save_sessions(state)
+    broadcast_ws(state, "{\"type\":\"session:deleted\",\"sessionId\":\"$id\"}")
     json_response(200, "{\"ok\":true,\"id\":$id}")
 }
 
@@ -468,6 +417,14 @@ fn ws_session_fork(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> ht
             id: st.next_session,
             title: "${source.title} (fork)",
             messages: source.messages.clone(),
+            turns: source.turns.clone(),
+            status: "idle",
+            num_turns: source.num_turns,
+            context_used: source.context_used,
+            context_size: source.context_size,
+            in_tokens: source.in_tokens,
+            out_tokens: source.out_tokens,
+            total_tokens: source.total_tokens,
             pinned: false,
             archived: false,
             model: source.model.clone(),
@@ -483,7 +440,8 @@ fn ws_session_fork(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> ht
         made
     })
     save_sessions(state)
-    json_response(201, session_json(cfg, forked))
+    let body = session_snapshot_json(state, forked.id) ?? legacy_session_json(cfg, forked)
+    json_response(201, body)
 }
 
 fn ws_sessions_search(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
@@ -679,7 +637,25 @@ fn mime_of(path: str) -> str {
     if lower.ends_with(".pdf") {
         return "application/pdf"
     }
-    if lower.ends_with(".txt") || lower.ends_with(".ts") || lower.ends_with(".js") || lower.ends_with(".blood") || lower.ends_with(".py") || lower.ends_with(".rs") || lower.ends_with(".toml") || lower.ends_with(".yaml") || lower.ends_with(".yml") {
+    if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        return "text/javascript"
+    }
+    if lower.ends_with(".css") {
+        return "text/css"
+    }
+    if lower.ends_with(".webmanifest") {
+        return "application/manifest+json"
+    }
+    if lower.ends_with(".ico") {
+        return "image/x-icon"
+    }
+    if lower.ends_with(".woff2") {
+        return "font/woff2"
+    }
+    if lower.ends_with(".woff") {
+        return "font/woff"
+    }
+    if lower.ends_with(".txt") || lower.ends_with(".ts") || lower.ends_with(".blood") || lower.ends_with(".py") || lower.ends_with(".rs") || lower.ends_with(".toml") || lower.ends_with(".yaml") || lower.ends_with(".yml") {
         return "text/plain"
     }
     "application/octet-stream"
@@ -826,9 +802,53 @@ fn ws_files_download(cfg: Config, req: http.Request) -> http.Response needs { st
     }
     let bytes = std.sys.Fs.read(target) ?? return error_response(500, "read failed")
     let disposition = if qparam(req, "inline") == "1" { "inline" } else { "attachment" }
+    let range = req.header("range") ?? ""
+    if range.starts_with("bytes=") && stat.len > 0 {
+        let spec = range[6..range.len()].clone()
+        let dash = spec.len()
+        let di: u64 = 0
+        while di < spec.len() {
+            if spec.byte(di) == 45 {
+                dash = di
+                break
+            }
+            di += 1
+        }
+        let start_text = spec[0..dash].clone()
+        let end_text = if dash < spec.len() { spec[dash + 1..spec.len()].clone() } else { "" }
+        let from: u64 = 0
+        let to: u64 = stat.len - 1
+        if start_text.is_empty() {
+            // Suffix range: last N bytes.
+            let suffix = parse_id_text(end_text)
+            if suffix == 0 {
+                return http.Response.text(416, "range not satisfiable").with_header("content-range", "bytes */${stat.len}")
+            }
+            from = if suffix >= stat.len { 0 } else { stat.len - suffix }
+        } else {
+            from = parse_id_text(start_text)
+            if !end_text.is_empty() {
+                to = parse_id_text(end_text)
+            }
+            if to >= stat.len {
+                to = stat.len - 1
+            }
+        }
+        if from > to || from >= stat.len {
+            return http.Response.text(416, "range not satisfiable").with_header("content-range", "bytes */${stat.len}")
+        }
+        return http.Response.bytes(206, bytes.slice(from, to + 1))
+            .with_content_type(mime_of(rel))
+            .with_header("content-disposition", "$disposition; filename=\"${leaf_of(rel)}\"")
+            .with_header("accept-ranges", "bytes")
+            .with_header("content-range", "bytes $from-$to/${stat.len}")
+            .with_header("x-content-type-options", "nosniff")
+    }
     http.Response.bytes(200, bytes)
         .with_content_type(mime_of(rel))
         .with_header("content-disposition", "$disposition; filename=\"${leaf_of(rel)}\"")
+        .with_header("accept-ranges", "bytes")
+        .with_header("x-content-type-options", "nosniff")
 }
 
 fn ws_files_upload_raw(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
@@ -1135,12 +1155,22 @@ fn write_fifo(path: str, text: str) -> bool needs { std.sys.Process, std.sys.Env
     }
 }
 
-fn ws_terminal_create(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+// Create a persistent FIFO shell in cwd (must resolve inside the
+// workspace or be the workspace itself). Shared by the HTTP terminal
+// routes and the kept UI's WS terminal:exec.
+fn create_terminal_slot(state: std.sync.Shared<std.sync.Mutex<State>>, cwd: str) -> Option<TermSlot> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let workdir = root.clone()
+    if !cwd.is_empty() {
+        let resolved = std.sys.Fs.resolve(cwd) ?? ""
+        if resolved == root || resolved.starts_with("$root/") {
+            workdir = resolved
+        }
+    }
     let base = term_base_dir(cfg)
-    if !shell_quote_ok(base) || !shell_quote_ok(root) {
-        return error_response(500, "workspace path cannot be used for terminal sessions")
+    if !shell_quote_ok(base) || !shell_quote_ok(workdir) {
+        return .None
     }
     let slot = std.sync.Shared.with_mutex(state, { mut st =>
         let made = TermSlot { id: st.next_terminal, pid: 0, dir: "$base/${st.next_terminal}" }
@@ -1148,26 +1178,26 @@ fn ws_terminal_create(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Res
         st.terminals.push(made.clone())
         made
     })
-    std.sys.Fs.make_dir_all(slot.dir) ?? return error_response(500, "terminal storage unavailable")
+    std.sys.Fs.make_dir_all(slot.dir) ?? return .None
     let fifo = "${slot.dir}/in"
     let log = "${slot.dir}/log"
     let mk = run_capture("mkfifo", [fifo.clone()], "", 5, [])
     if !mk.ok || mk.code != 0 {
-        return error_response(500, "mkfifo failed")
+        return .None
     }
     std.sys.Fs.write(log, []) ?? ()
-    let script = "setsid sh -c 'exec 3<>\"$1\"; cd \"$3\" || exit 1; exec sh <\"$1\" >>\"$2\" 2>&1' sh '$fifo' '$log' '$root' >/dev/null 2>&1 & echo $!"
+    let script = "setsid sh -c 'exec 3<>\"$1\"; cd \"$3\" || exit 1; exec sh <\"$1\" >>\"$2\" 2>&1' sh '$fifo' '$log' '$workdir' >/dev/null 2>&1 & echo $!"
     let cmd = std.sys.shell_command(script)
     cmd.env = .Some(scrubbed_env([]))
     cmd.timeout_ns = 5000000000
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
     let spawned = try std.sys.spawn_io(cmd, options)
-    let child = spawned.ok() ?? return error_response(500, "failed to start shell")
+    let child = spawned.ok() ?? return .None
     let finished = try std.sys.IoChild.close(move child)
-    let out = finished.ok() ?? return error_response(500, "failed to start shell")
+    let out = finished.ok() ?? return .None
     let pid = parse_id_text(out.stdout)
     if pid == 0 {
-        return error_response(500, "failed to start shell")
+        return .None
     }
     std.sync.Shared.with_mutex(state, { mut st =>
         let i: u64 = 0
@@ -1178,7 +1208,31 @@ fn ws_terminal_create(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Res
             i += 1
         }
     })
-    json_response(201, "{\"id\":${slot.id},\"pid\":$pid,\"cwd\":${json_str(root)},\"pty\":false}")
+    .Some(TermSlot { id: slot.id, pid, dir: slot.dir.clone() })
+}
+
+fn kill_terminal_slot(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let slot = find_terminal(state, id) ?? return
+    if slot.pid > 0 {
+        run_capture("kill", ["-TERM", "--", "-${slot.pid}"], "", 5, [])
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<TermSlot> = []
+        for item in st.terminals {
+            if item.id != id {
+                kept.push(item.clone())
+            }
+        }
+        st.terminals = kept
+    })
+    std.sys.Fs.remove_tree(slot.dir) ?? ()
+}
+
+fn ws_terminal_create(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    let slot = create_terminal_slot(state, "") ?? return error_response(500, "failed to start shell")
+    json_response(201, "{\"id\":${slot.id},\"pid\":${slot.pid},\"cwd\":${json_str(root)},\"pty\":false}")
 }
 
 fn find_terminal(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> Option<TermSlot> {
@@ -1236,21 +1290,10 @@ fn ws_terminal_output(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.R
 
 fn ws_terminal_close(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let id = body_field_u64(req, "id")
-    let slot = find_terminal(state, id) ?? return error_response(404, "terminal session not found")
-    if slot.pid > 0 {
-        // setsid made the shell a process-group leader: kill the group.
-        run_capture("kill", ["-TERM", "--", "-${slot.pid}"], "", 5, [])
+    if find_terminal(state, id).is_none() {
+        return error_response(404, "terminal session not found")
     }
-    std.sync.Shared.with_mutex(state, { mut st =>
-        let kept: Vec<TermSlot> = []
-        for item in st.terminals {
-            if item.id != id {
-                kept.push(item.clone())
-            }
-        }
-        st.terminals = kept
-    })
-    std.sys.Fs.remove_tree(slot.dir) ?? ()
+    kill_terminal_slot(state, id)
     json_response(200, "{\"ok\":true,\"id\":$id}")
 }
 
@@ -1570,7 +1613,7 @@ fn ws_runtime_openai(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
         }
         upsert_config(state, item)
         save_providers(state)
-        return json_response(200, "{\"openaiProvider\":${openai_public_json(state)},\"runtime\":{}}")
+        return json_response(200, "{\"openaiProvider\":${openai_public_json(state)},\"runtime\":${runtime_json(state)}}")
     }
     json_response(200, openai_public_json(state))
 }
@@ -1739,7 +1782,7 @@ fn ws_profile_switch(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> 
     }
     std.sync.Shared.with_mutex(state, { mut st => st.active_profile = id.clone() })
     save_providers(state)
-    json_response(200, "{\"ok\":true,\"activeProfile\":${json_str(id)},\"activeProfileId\":${json_str(id)},\"profiles\":${profiles_array_json(state)},\"runtime\":{}}")
+    json_response(200, "{\"ok\":true,\"activeProfile\":${json_str(id)},\"activeProfileId\":${json_str(id)},\"profiles\":${profiles_array_json(state)},\"runtime\":${runtime_json(state)}}")
 }
 
 fn ws_profile_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
@@ -1762,7 +1805,7 @@ fn ws_profile_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
         }
     })
     save_providers(state)
-    json_response(201, "{\"profile\":{\"id\":${json_str(id)},\"name\":${json_str(name)},\"isPrimary\":false,\"active\":${body_bool(req, "activate")},\"profilePath\":${json_str(dir)},\"createdAt\":0},\"activeProfileId\":${json_str(std.sync.Shared.with_mutex(state, { st => st.active_profile.clone() }))},\"profiles\":${profiles_array_json(state)},\"runtime\":{}}")
+    json_response(201, "{\"profile\":{\"id\":${json_str(id)},\"name\":${json_str(name)},\"isPrimary\":false,\"active\":${body_bool(req, "activate")},\"profilePath\":${json_str(dir)},\"createdAt\":0},\"activeProfileId\":${json_str(std.sync.Shared.with_mutex(state, { st => st.active_profile.clone() }))},\"profiles\":${profiles_array_json(state)},\"runtime\":${runtime_json(state)}}")
 }
 
 fn ws_profile_rename(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, id: str) -> http.Response needs { std.sys.Fs } {
@@ -1787,7 +1830,7 @@ fn ws_profile_rename(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
     save_providers(state)
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let active = std.sync.Shared.with_mutex(state, { st => st.active_profile.clone() })
-    json_response(200, "{\"profile\":{\"id\":${json_str(id)},\"name\":${json_str(name)},\"isPrimary\":${id == "default"},\"active\":${active == id},\"profilePath\":${json_str(profile_dir(cfg, id))},\"createdAt\":0},\"activeProfileId\":${json_str(active)},\"profiles\":${profiles_array_json(state)},\"runtime\":{}}")
+    json_response(200, "{\"profile\":{\"id\":${json_str(id)},\"name\":${json_str(name)},\"isPrimary\":${id == "default"},\"active\":${active == id},\"profilePath\":${json_str(profile_dir(cfg, id))},\"createdAt\":0},\"activeProfileId\":${json_str(active)},\"profiles\":${profiles_array_json(state)},\"runtime\":${runtime_json(state)}}")
 }
 
 fn ws_profile_delete(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> http.Response needs { std.sys.Fs } {
@@ -1806,7 +1849,13 @@ fn ws_profile_delete(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> 
         return error_response(400, "profile path escapes profiles directory")
     }
     std.sys.Fs.remove_tree(target) ?? return error_response(500, "profile delete failed")
-    json_response(200, "{\"ok\":true,\"activeProfileId\":${json_str(snapshot.1)},\"profiles\":${profiles_array_json(state)},\"runtime\":{}}")
+    json_response(200, "{\"ok\":true,\"activeProfileId\":${json_str(snapshot.1)},\"profiles\":${profiles_array_json(state)},\"runtime\":${runtime_json(state)}}")
+}
+
+fn ws_profile_logout(state: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> http.Response needs { std.sys.Fs } {
+    load_providers(state)
+    let active = std.sync.Shared.with_mutex(state, { st => st.active_profile.clone() })
+    json_response(200, "{\"ok\":true,\"activeProfileId\":${json_str(active)},\"profiles\":${profiles_array_json(state)},\"runtime\":${runtime_json(state)}}")
 }
 
 // --- Google sign-in (agy acp --login, original google-signin.ts flow) ---

@@ -47,13 +47,16 @@ fn run() -> u8 needs { std.sys.Host, http.Client } fails { std.sys.IoError, http
     }
     let port = cfg.port.to_u16()
     let any = cfg.host == "0.0.0.0" || cfg.host == "::" || cfg.host == "*"
-    std.sys.Stdio.eprintln("Graviton (Blood) listening on http://${cfg.host}:${cfg.port}  workspace=${cfg.dir}")
-    provide { App.Live(cfg.clone()) } {
+    std.sys.Stdio.eprintln("Graviton (Blood) listening on http://${cfg.host}:${cfg.port}  workspace=${cfg.dir}  web=${cfg.web_dir}")
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    provide { App.Live(cfg.clone(), move signals), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None } {
         let listener = if any { http.listen_on(http.ANY_ADDR, port)? } else { http.listen(port)? }
         defer { std.sys.Net.close(move listener) ?? () }
-        let signals = std.sys.Signals.open([.Int, .Term])?
-        defer signals.close() ?? ()
-        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+        // Exchange (not App) so /ws upgrades and SSE Pull flights work; the
+        // 25ms tick pumps the persistent ACP child and WS sockets, and the
+        // layer's Ticker turns SIGINT/SIGTERM into a clean drain + ACP
+        // child shutdown.
+        http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(25) })?
     }
     0
 }

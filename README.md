@@ -4,9 +4,14 @@ A rewrite of [Graviton](https://github.com/zedboii77/graviton) — the WebUI
 for Google Antigravity CLI (`agy`) over the Agent Client Protocol (ACP) —
 in the [Blood](https://github.com/anomalyco/blood) programming language.
 
-This is a **separate repository** from the original TypeScript Graviton.
-The original is untouched; this project ports it feature by feature.
-See [PORTING.md](PORTING.md) for coverage, gaps, and the roadmap.
+**Keep the UI, rewrite the backend.** The original React/Vite frontend is
+kept as-is: its built dist is vendored in [`web-dist/`](web-dist/)
+(30 files, 1.4 MB; see `web-dist/ATTRIBUTION.md`) and served by the Blood
+server, which implements the frontend's REST + WebSocket contract
+([CONTRACT.md](CONTRACT.md)). This is a **separate repository** from the
+original TypeScript Graviton; the original is untouched. See
+[PORTING.md](PORTING.md) for coverage (76/119 contract routes implemented,
+the rest honest stubs), gaps, and the roadmap.
 
 > Blood is early pre-alpha (pinned here to **0.0.28**) with no backward
 > compatibility before 1.0, and its crypto/TLS are unaudited. Treat this
@@ -21,19 +26,30 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 blood test                 # unit tests
 blood build -o ./graviton-blood
-./graviton-blood --port 3456 --dir /path/to/your/project
-# open http://127.0.0.1:3456
+./graviton-blood --port 3456 --dir /path/to/your/project --data-dir ./data
+# open http://127.0.0.1:3456  (serves ./web-dist, the kept original UI)
 ```
 
 Or run without building a binary first:
 
 ```sh
-blood run -- --port 3456 --dir /path/to/your/project
+blood run -- --port 3456 --dir /path/to/your/project --data-dir ./data
 ```
 
 Even without `agy` installed, the WebUI, file explorer/editor, notes,
 sessions, and terminal run normally; agent chat lights up when
-`agy acp` is available (initialize + session/new + session/prompt).
+`agy acp` is available (one persistent child, ACP session per Graviton
+session, streaming over `/ws`).
+
+Rebuild the vendored frontend from the read-only original checkout
+(stages a copy; never modifies the original):
+
+```sh
+scripts/build-web.sh ~/workspace/graviton ~/workspace/.tmp-ui-build ./web-dist
+```
+
+If `web-dist/` is missing, the server falls back to a minimal embedded
+page (`ui.blood`) so the API stays reachable.
 
 ## CLI
 
@@ -42,48 +58,52 @@ sessions, and terminal run normally; agent chat lights up when
 | `--port <number>` | `GRAVITON_PORT` | `3456` |
 | `--host <address>` | `GRAVITON_HOST` | `127.0.0.1` |
 | `--dir <path>` | `GRAVITON_CWD` | `.` |
-| `--data-dir <path>` | `GRAVITON_DATA_DIR` | _(notes in memory)_ |
+| `--data-dir <path>` | `GRAVITON_DATA_DIR` | _(in-memory only)_ |
+| `--web-dir <path>` | `GRAVITON_WEB_DIR` | `./web-dist` |
 | `--agy-bin <path>` | `GRAVITON_AGY_BIN` | `agy` |
 | `--claude-bin <path>` | `GRAVITON_CLAUDE_BIN` | `claude` |
 | `--ui-password <secret>` | `GRAVITON_PASSWORD` | _(none)_ |
 | `--ui-password-file <path>` | `GRAVITON_PASSWORD_FILE` | _(none)_ |
 
-Binding a non-loopback host without a password is refused. API clients
-send the password as `x-graviton-password: <secret>` or
-`Authorization: Bearer <secret>`. Provider API keys posted to
-`/api/providers/key` are kept in memory only — never persisted or echoed.
+Binding a non-loopback host without a password is refused. The WebUI
+logs in with a cookie session (`POST /api/auth/login`); API clients may
+instead send `x-graviton-password: <secret>` or
+`Authorization: Bearer <secret>`. Provider API keys are kept in memory
+only — never persisted or echoed.
 
-## API (current slice)
+## API
 
-- `GET /` — WebUI (dark/light themes, file browser, chat, notes)
-- `GET /api/health`, `GET /api/config`, `GET /manifest.webmanifest`
-- `GET /api/files?path=` — list workspace directory (symlink-safe)
-- `GET /api/file?path=` / `PUT /api/file` — read/write workspace file
-- `GET|POST /api/notes` — notes (persisted to `<data-dir>/notes.json`)
-- `GET|POST /api/sessions`, `POST /api/chat`
-- `GET /api/acp/status` — spawns `agy acp`, runs ACP `initialize`
-- `POST /api/terminal` — one-shot command in the workspace
-- `GET /api/providers`, `POST /api/providers/key` (memory-only keys)
-- Sessions depth: `GET/PATCH/DELETE /api/sessions/:id`, fork, search,
-  export, persistence to `<data-dir>/sessions.json` (+ brief aliases)
-- File manager: `/api/files/{list,tree,read,open,save,create,mkdir,rename,delete,download,search,upload*}`
-- `GET /api/git/status`, `GET /api/git/diff?path=`
-- Persistent terminal shells: `POST /api/terminal/{session,input,close}`,
-  `GET /api/terminal/output` (FIFO pipes, no PTY)
-- Providers/profiles/sign-in: `/api/providers/*`, `/api/agy/profiles`,
-  `/api/agy/signin/*`, `/api/claude`, `/api/runtime/{env,openai,quota}`
-- `GET /api/quota` (real `agy usage --json`), `/api/extensions/{skills,mcp}`
+The kept frontend's contract is implemented per [CONTRACT.md](CONTRACT.md):
+auth, runtime/boot, workspaces, sessions + prompt/cancel/permissions/
+elicitations with `/ws` streaming events, file manager (both
+generations, chunked uploads, Range downloads), per-workspace notes,
+stats, skills/MCP, Google profiles/sign-in, Claude status,
+OpenAI-compatible provider, quota. Advanced panels (swarm, subagents,
+secrets, SSH, Claude accounts, self-update) return honest empty shapes
+or `501 {error}` — see the coverage table in PORTING.md.
+
+First-slice aliases also remain: `GET /api/health`, `GET /api/config`,
+`POST /api/chat`, `POST /api/chat/stream` (SSE), `GET /api/events`,
+`GET /api/acp/status`, brief file/session/provider shapes, HTTP
+terminal routes, `GET /api/git/{status,diff}`.
 
 ## Layout
 
 - `main.blood` — entry point, config wiring, signal-aware serving
 - `config.blood` — CLI/env parsing (pure, tested)
-- `util.blood` — path safety, query parsing, ACP JSON-RPC framing (tested)
-- `server.blood` — HTTP app layer, state, file API, ACP probe
-- `workspace_depth.blood` — sessions/files/git/terminal/providers/quota/skills-MCP
-- `ui.blood` — embedded WebUI (no external assets)
+- `util.blood` — path safety, query parsing, ACP framing, static helpers (tested)
+- `server.blood` — HTTP/WS app layer, state, auth, persistent ACP client
+- `workspace_depth.blood` — session persistence, file manager, git,
+  terminal shells, providers/profiles/sign-in, quota, skills/MCP
+- `integration.blood` — static/PWA serving, boot routes, workspaces,
+  notes, settings, stats, WS terminal binding
+- `ui.blood` — embedded fallback page (only when `web-dist/` is absent)
+- `web-dist/` — vendored original frontend build (MIT, see ATTRIBUTION.md)
+- `scripts/build-web.sh` — reproducible frontend build from the original
+- `tests/mock-agy.sh`, `tests/smoke.py` — mock ACP agent + E2E smoke (42 checks)
 - `package.blood` / `package.lock` — Blood manifest, pinned toolchain 0.0.28
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). The vendored frontend in `web-dist/` is
+built from the original Graviton (also MIT).

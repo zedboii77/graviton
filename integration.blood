@@ -1,0 +1,1053 @@
+namespace graviton_blood
+
+// Kept-UI integration workstream: the original React frontend is kept
+// (vendored in web-dist/, see CONTRACT.md) and this file plus the merged
+// server/workspace code implement its backend contract: static/PWA
+// serving, boot routes (runtime/workspaces/cli-settings/secrets/stats),
+// per-workspace notes, settings blobs, honest stubs for the advanced
+// panels, and the WS terminal binding over the persistent FIFO shells.
+
+@derive(std.Json, Eq, Show)
+pub struct WorkspaceRec {
+    id: str
+    name: str
+    path: str
+    added_at: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WsNote {
+    workspace_id: str
+    content: str = ""
+    updated_at: u64 = 0
+}
+
+// Binding from the frontend's terminalId to a persistent FIFO shell slot.
+pub struct WsTerm {
+    terminal_id: str
+    slot_id: u64 = 0
+    conn_id: u64 = 0
+    offset: u64 = 0
+    pending: u64 = 0
+    cwd: str = ""
+}
+
+fn request_path(req: http.Request) -> str {
+    let raw = std.text.from_utf8_slice(req.path()) ?? "/"
+    if raw.is_empty() {
+        return "/"
+    }
+    url_decode(raw)
+}
+
+fn is_mutating(req: http.Request) -> bool {
+    let method = req.method()
+    method == http.Method.Post || method == http.Method.Put || method == http.Method.Patch || method == http.Method.Delete
+}
+
+// --- Static / PWA serving (CONTRACT.md section 3) ---
+
+fn static_not_found() -> http.Response {
+    http.Response.text(404, "not found")
+        .with_content_type("text/plain; charset=utf-8")
+        .with_header("cache-control", "no-store")
+}
+
+// Serve one file from the web dist. Returns .None when the dist or file
+// is missing so the caller can SPA-fallback or 404 by path class.
+fn serve_static_file(cfg: Config, req: http.Request, rel: str) -> Option<http.Response> needs { std.sys.Fs } {
+    let safe = safe_relative(rel) ?? return .None
+    if safe.is_empty() {
+        return .None
+    }
+    let root = std.sys.Fs.resolve(cfg.web_dir) ?? return .None
+    let target = std.sys.Fs.resolve("$root/$safe") ?? return .None
+    if target != root && !target.starts_with("$root/") {
+        return .None
+    }
+    let stat = std.sys.Fs.stat(target) ?? return .None
+    if stat.kind != std.sys.FileKind.File || stat.len > 16777216 {
+        return .None
+    }
+    let etag = weak_etag(stat.len, if stat.modified.ns > 0 { stat.modified.ns.to_u64() } else { 0 })
+    let cache = cache_control_for("/$safe")
+    let if_none = req.header("if-none-match") ?? ""
+    if !safe.ends_with(".html") && (if_none == etag || if_none == "*") {
+        return .Some(http.Response.bytes(304, [])
+            .with_header("etag", etag)
+            .with_header("cache-control", cache))
+    }
+    let bytes = std.sys.Fs.read(target) ?? return .None
+    let head_only = req.method() == http.Method.Head
+    let body: Vec<u8> = if head_only { [] } else { bytes }
+    let response = http.Response.bytes(200, body)
+        .with_content_type(static_mime(safe))
+        .with_header("cache-control", cache)
+        .with_header("etag", etag)
+        .with_header("x-content-type-options", "nosniff")
+    if head_only {
+        response = response.with_header("content-length", "${stat.len}")
+    }
+    .Some(response)
+}
+
+fn serve_index(cfg: Config, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+    if serve_static_file(cfg, req, "index.html") is .Some(response) {
+        return http.Outcome.Reply(response)
+    }
+    // No vendored dist: embedded fallback page from the first slice.
+    let body = if req.method() == http.Method.Head { "" } else { index_html() }
+    http.Outcome.Reply(http.Response.text(200, body)
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("cache-control", "no-cache, no-store, must-revalidate"))
+}
+
+// Public static surface: SPA fallback for extensionless paths, 404 for
+// missing asset-like or hidden paths, traversal never served.
+fn handle_static(cfg: Config, req: http.Request, path: str) -> http.Outcome needs { std.sys.Fs } {
+    if path == "/" || path == "/index.html" {
+        return serve_index(cfg, req)
+    }
+    if has_hidden_segment(path) {
+        return http.Outcome.Reply(static_not_found())
+    }
+    let rel = path[1..path.len()].clone()
+    if serve_static_file(cfg, req, rel) is .Some(response) {
+        return http.Outcome.Reply(response)
+    }
+    if is_asset_like(path) {
+        return http.Outcome.Reply(static_not_found())
+    }
+    serve_index(cfg, req)
+}
+
+// --- Workspaces ---
+
+fn workspaces_path(cfg: Config) -> str {
+    if cfg.data_dir.is_empty() {
+        return ""
+    }
+    "${cfg.data_dir}/workspaces.json"
+}
+
+fn load_workspaces(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let already = std.sync.Shared.with_mutex(state, { st => st.workspaces_loaded })
+    if already {
+        return
+    }
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let loaded: Vec<WorkspaceRec> = []
+    let path = workspaces_path(cfg)
+    if !path.is_empty() {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        loaded = std.json.decode<Vec<WorkspaceRec>>(text) ?? []
+    }
+    let root = std.sys.Fs.resolve(cfg.dir) ?? cfg.dir.clone()
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if !st.workspaces_loaded {
+            let has_default = false
+            for item in loaded {
+                if item.id == "default" {
+                    has_default = true
+                }
+            }
+            if !has_default {
+                st.workspaces.push(WorkspaceRec { id: "default", name: leaf_of(root), path: root.clone(), added_at: 0 })
+            }
+            for item in loaded {
+                st.workspaces.push(item.clone())
+            }
+            st.workspaces_loaded = true
+        }
+    })
+    if !path.is_empty() && !(std.sys.Fs.exists(path) ?? false) {
+        save_workspaces(state)
+    }
+}
+
+fn save_workspaces(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.workspaces.clone()) })
+    let path = workspaces_path(snapshot.0)
+    if path.is_empty() {
+        return
+    }
+    std.sys.Fs.make_dir_all(snapshot.0.data_dir) ?? ()
+    write_atomic_text(path, std.json.encode(snapshot.1))
+}
+
+fn workspace_json(item: WorkspaceRec) -> str {
+    "{\"id\":${json_str(item.id)},\"name\":${json_str(item.name)},\"path\":${json_str(item.path)},\"addedAt\":${item.added_at}}"
+}
+
+fn handle_workspaces(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    load_workspaces(state)
+    if req.method() == http.Method.Post {
+        let given = body_field(req, "path").trim()
+        if given.is_empty() {
+            return reply_error(400, "path is required")
+        }
+        let resolved = std.sys.Fs.resolve(given) ?? return reply_error(400, "path does not exist")
+        let stat = std.sys.Fs.stat(resolved) ?? return reply_error(400, "path does not exist")
+        if stat.kind != std.sys.FileKind.Dir {
+            return reply_error(400, "path is not a directory")
+        }
+        let name = body_field(req, "name").trim()
+        let now = now_ms()
+        let made = std.sync.Shared.with_mutex(state, { mut st =>
+            for item in st.workspaces {
+                if item.path == resolved {
+                    return item.clone()
+                }
+            }
+            let rec = WorkspaceRec {
+                id: "ws-${st.workspaces.len()}-$now",
+                name: if name.is_empty() { leaf_of(resolved) } else { name.clone() },
+                path: resolved.clone(),
+                added_at: now,
+            }
+            st.workspaces.push(rec.clone())
+            rec
+        })
+        save_workspaces(state)
+        return reply(201, workspace_json(made))
+    }
+    let items = std.sync.Shared.with_mutex(state, { st => st.workspaces.clone() })
+    let out = "["
+    let first = true
+    for item in items {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(workspace_json(item))
+    }
+    out.push("]")
+    reply(200, out)
+}
+
+fn handle_workspace_delete(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+    load_workspaces(state)
+    let id = req.param(0) ?? ""
+    if id == "default" {
+        return reply_error(400, "cannot delete the default workspace")
+    }
+    let found = std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<WorkspaceRec> = []
+        let hit = false
+        for item in st.workspaces {
+            if item.id == id {
+                hit = true
+            } else {
+                kept.push(item.clone())
+            }
+        }
+        st.workspaces = kept
+        hit
+    })
+    if !found {
+        return reply_error(404, "Workspace not found")
+    }
+    save_workspaces(state)
+    reply(200, "{\"ok\":true}")
+}
+
+fn handle_workspaces_browse(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Env } {
+    load_workspaces(state)
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let given = qparam(req, "path")
+    let show_hidden = qparam(req, "showHidden") == "1" || qparam(req, "showHidden") == "true"
+    let target = if given.is_empty() { cfg.dir.clone() } else { given.clone() }
+    let resolved = std.sys.Fs.resolve(target) ?? return reply_error(404, "path does not exist")
+    let stat = std.sys.Fs.stat(resolved) ?? return reply_error(404, "path does not exist")
+    if stat.kind != std.sys.FileKind.Dir {
+        return reply_error(400, "path is not a directory")
+    }
+    let known = std.sync.Shared.with_mutex(state, { st => st.workspaces.clone() })
+    let already = false
+    for item in known {
+        if item.path == resolved {
+            already = true
+        }
+    }
+    let entries = std.sys.Fs.list(resolved) ?? []
+    let out = "{\"path\":${json_str(resolved)},\"parent\":"
+    let parent = parent_of(resolved)
+    if parent.is_empty() || parent == resolved {
+        out.push("null")
+    } else {
+        out.push(json_str(parent))
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    out.push(",\"roots\":[{\"label\":\"Workspace\",\"path\":${json_str(cfg.dir)}}")
+    if !home.is_empty() {
+        out.push(",{\"label\":\"Home\",\"path\":${json_str(home)}}")
+    }
+    out.push("],\"entries\":[")
+    let first = true
+    for entry in entries {
+        if entry.kind != std.sys.FileKind.Dir {
+            continue
+        }
+        if entry.hidden && !show_hidden {
+            continue
+        }
+        let child = if resolved == "/" { "/${entry.name}" } else { "$resolved/${entry.name}" }
+        let is_ws = false
+        for item in known {
+            if item.path == child {
+                is_ws = true
+            }
+        }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"name\":${json_str(entry.name)},\"path\":${json_str(child)},\"hidden\":${entry.hidden},\"isWorkspace\":$is_ws}")
+    }
+    out.push("],\"alreadyAdded\":$already}")
+    reply(200, out)
+}
+
+fn handle_workspaces_mkdir(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+    let parent_given = body_field(req, "parentPath").trim()
+    let name = body_field(req, "name").trim()
+    if parent_given.is_empty() || name.is_empty() || name.contains("/") || name == "." || name == ".." {
+        return reply_error(400, "parentPath and a plain name are required")
+    }
+    let parent = std.sys.Fs.resolve(parent_given) ?? return reply_error(400, "parentPath does not exist")
+    let target = "$parent/$name"
+    if std.sys.Fs.exists(target) ?? false {
+        return reply_error(409, "already exists")
+    }
+    std.sys.Fs.make_dir_all(target) ?? return reply_error(500, "mkdir failed")
+    reply(201, "{\"path\":${json_str(target)},\"name\":${json_str(name)}}")
+}
+
+// File routes carry cwd=<workspace path>; when it names a registered
+// workspace, serve from that root instead of the configured --dir.
+fn effective_cfg(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, req: http.Request) -> Config needs { std.sys.Fs } {
+    load_workspaces(state)
+    let cwd = qparam(req, "cwd")
+    if cwd.is_empty() {
+        cwd = body_field(req, "cwd")
+    }
+    if cwd.is_empty() {
+        return cfg.clone()
+    }
+    let resolved = std.sys.Fs.resolve(cwd) ?? return cfg.clone()
+    let items = std.sync.Shared.with_mutex(state, { st => st.workspaces.clone() })
+    for item in items {
+        if item.path == resolved {
+            let adjusted = cfg.clone()
+            adjusted.dir = item.path.clone()
+            return adjusted
+        }
+    }
+    cfg.clone()
+}
+
+fn workspace_cwd(state: std.sync.Shared<std.sync.Mutex<State>>, workspace_id: str) -> str needs { std.sys.Fs } {
+    load_workspaces(state)
+    std.sync.Shared.with_mutex(state, { st =>
+        let out = ""
+        for item in st.workspaces {
+            if item.id == workspace_id {
+                out = item.path.clone()
+            }
+        }
+        out
+    })
+}
+
+// --- Per-workspace notes (CONTRACT.md 6.5) ---
+
+fn ws_notes_path(cfg: Config) -> str {
+    if cfg.data_dir.is_empty() {
+        return ""
+    }
+    "${cfg.data_dir}/workspace-notes.json"
+}
+
+fn load_ws_notes(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let already = std.sync.Shared.with_mutex(state, { st => st.ws_notes_loaded })
+    if already {
+        return
+    }
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let path = ws_notes_path(cfg)
+    let loaded: Vec<WsNote> = []
+    if !path.is_empty() {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        loaded = std.json.decode<Vec<WsNote>>(text) ?? []
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if !st.ws_notes_loaded {
+            st.ws_notes = loaded.clone()
+            st.ws_notes_loaded = true
+        }
+    })
+}
+
+fn save_ws_notes(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.ws_notes.clone()) })
+    let path = ws_notes_path(snapshot.0)
+    if path.is_empty() {
+        return
+    }
+    std.sys.Fs.make_dir_all(snapshot.0.data_dir) ?? ()
+    write_atomic_text(path, std.json.encode(snapshot.1))
+}
+
+fn note_json(workspace_id: str, content: str, updated_at: u64, has_value: bool) -> str {
+    let stamp = if has_value { "$updated_at" } else { "null" }
+    "{\"workspaceId\":${json_str(workspace_id)},\"content\":${json_str(content)},\"updatedAt\":$stamp}"
+}
+
+fn handle_notes_contract(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    load_ws_notes(state)
+    if req.method() == http.Method.Put {
+        let workspace_id = body_field(req, "workspaceId")
+        if workspace_id.is_empty() {
+            return error_response(400, "workspaceId is required")
+        }
+        let content = body_field(req, "content")
+        let base = body_field_u64(req, "baseUpdatedAt")
+        let now = now_ms()
+        let result = std.sync.Shared.with_mutex(state, { mut st =>
+            let i: u64 = 0
+            let found = false
+            while i < st.ws_notes.len() {
+                if st.ws_notes[i].workspace_id == workspace_id {
+                    found = true
+                    if base > 0 && st.ws_notes[i].updated_at != base {
+                        return (false, st.ws_notes[i].updated_at)
+                    }
+                    st.ws_notes[i].content = content.clone()
+                    st.ws_notes[i].updated_at = now
+                }
+                i += 1
+            }
+            if !found {
+                st.ws_notes.push(WsNote { workspace_id: workspace_id.clone(), content: content.clone(), updated_at: now })
+            }
+            (true, now)
+        })
+        if !result.0 {
+            return json_response(409, "{\"error\":\"note changed since it was loaded\",\"updatedAt\":${result.1}}")
+        }
+        save_ws_notes(state)
+        return json_response(200, note_json(workspace_id, content, now, true))
+    }
+    let workspace_id = qparam(req, "workspaceId")
+    if workspace_id.is_empty() {
+        return error_response(400, "workspaceId is required")
+    }
+    let found = std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<WsNote> = .None
+        for item in st.ws_notes {
+            if item.workspace_id == workspace_id {
+                out = .Some(item.clone())
+            }
+        }
+        out
+    })
+    if found is .Some(note) {
+        return json_response(200, note_json(note.workspace_id, note.content, note.updated_at, true))
+    }
+    json_response(200, note_json(workspace_id, "", 0, false))
+}
+
+// --- Runtime probe + boot routes ---
+
+// Existence probe only: never executes agy (a --version exec would be a
+// side effect; version comes from the ACP initialize agentInfo instead).
+fn probe_agy_installed(state: std.sync.Shared<std.sync.Mutex<State>>, force: bool) needs { std.sys.Fs, std.sys.Env } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.agy_probed, st.acp.pid) })
+    if snapshot.1 && !force {
+        return
+    }
+    let bin = snapshot.0.agy_bin
+    let installed = snapshot.2 > 0
+    if !installed {
+        if bin.contains("/") {
+            installed = std.sys.Fs.exists(bin) ?? false
+        } else {
+            let path_var = std.sys.Env.var("PATH") ?? ""
+            for dir in path_var.split(":") {
+                if !dir.is_empty() && (std.sys.Fs.exists("$dir/$bin") ?? false) {
+                    installed = true
+                }
+            }
+        }
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.agy_installed = installed
+        st.agy_probed = true
+    })
+}
+
+fn handle_runtime(state: std.sync.Shared<std.sync.Mutex<State>>, refresh: bool) -> http.Outcome needs { std.sys.Fs, std.sys.Env } {
+    load_providers(state)
+    load_workspaces(state)
+    probe_agy_installed(state, refresh)
+    reply(200, runtime_json(state))
+}
+
+fn handle_runtime_agy(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Env } {
+    let bin = body_field(req, "agyBin").trim()
+    if !bin.is_empty() {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.cfg.agy_bin = bin.clone()
+            st.agy_probed = false
+        })
+    }
+    handle_runtime(state, true)
+}
+
+// POST /api/runtime/env: workspace env write + runtime in the response.
+fn handle_runtime_env_post(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Env } {
+    ws_runtime_env(state, req)
+    let item = get_config(state, "gemini")
+    let has_key = !provider_key(state, ["gemini", "google"]).is_empty()
+    probe_agy_installed(state, false)
+    reply(200, "{\"hasGeminiApiKey\":$has_key,\"authMethod\":${json_str(item.auth_method)},\"gcpProject\":${json_str(item.project)},\"gcpLocation\":${json_str(item.location)},\"runtime\":${runtime_json(state)}}")
+}
+
+fn parse_kb(text: str, key: str) -> u64 {
+    for line in text.lines() {
+        if line.starts_with(key) {
+            let digits = ""
+            let i: u64 = 0
+            while i < line.len() {
+                let c = line.byte(i)
+                if c >= 48 && c <= 57 {
+                    digits.push(line[i..i + 1].clone())
+                }
+                i += 1
+            }
+            return parse_id_text(digits) * 1024
+        }
+    }
+    0
+}
+
+fn resources_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let meminfo = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    let total = parse_kb(meminfo, "MemTotal:")
+    let available = parse_kb(meminfo, "MemAvailable:")
+    let used = if total > available { total - available } else { 0 }
+    let mem_percent = if total > 0 { (used * 100) / total } else { 0 }
+    let cpuinfo = std.sys.Fs.read_text("/proc/cpuinfo") ?? ""
+    let cores: u64 = 0
+    for line in cpuinfo.lines() {
+        if line.starts_with("processor") {
+            cores += 1
+        }
+    }
+    if cores == 0 {
+        cores = 1
+    }
+    let loadavg = std.sys.Fs.read_text("/proc/loadavg") ?? ""
+    let load_text = ""
+    for part in loadavg.split(" ") {
+        if load_text.is_empty() {
+            load_text = part.clone()
+        }
+    }
+    // Load average as a rough utilization proxy (no sampling window).
+    let load_milli: u64 = 0
+    let seen_dot = false
+    let frac_digits: u64 = 0
+    let i: u64 = 0
+    while i < load_text.len() {
+        let c = load_text.byte(i)
+        if c == 46 {
+            seen_dot = true
+        } else if c >= 48 && c <= 57 {
+            if !seen_dot {
+                load_milli = load_milli * 10 + (c - 48).to_u64()
+            } else if frac_digits < 2 {
+                load_milli = load_milli * 10 + (c - 48).to_u64()
+                frac_digits += 1
+            }
+        }
+        i += 1
+    }
+    while frac_digits < 2 {
+        load_milli = load_milli * 10
+        frac_digits += 1
+    }
+    let cpu_percent = load_milli / cores
+    let capped = if cpu_percent > 100 { 100 } else { cpu_percent }
+    "{\"cpu\":{\"usagePercent\":$capped,\"cores\":$cores},\"memory\":{\"usedBytes\":$used,\"totalBytes\":$total,\"availableBytes\":$available,\"usagePercent\":$mem_percent},\"sampledAt\":${now_ms()}}"
+}
+
+// --- Settings blobs (cli-settings, compaction, updates, telemetry) ---
+
+fn settings_blob_path(cfg: Config, name: str) -> str {
+    if cfg.data_dir.is_empty() {
+        return ""
+    }
+    "${cfg.data_dir}/$name"
+}
+
+fn load_blob(state: std.sync.Shared<std.sync.Mutex<State>>, name: str) -> str needs { std.sys.Fs } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let path = settings_blob_path(cfg, name)
+    if path.is_empty() {
+        return ""
+    }
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+fn save_blob(state: std.sync.Shared<std.sync.Mutex<State>>, name: str, text: str) needs { std.sys.Fs } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let path = settings_blob_path(cfg, name)
+    if path.is_empty() {
+        return
+    }
+    std.sys.Fs.make_dir_all(cfg.data_dir) ?? ()
+    write_atomic_text(path, text)
+}
+
+fn handle_cli_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let loaded = std.sync.Shared.with_mutex(state, { st => st.cli_settings_loaded })
+    if !loaded {
+        let text = load_blob(state, "cli-settings.json")
+        std.sync.Shared.with_mutex(state, { mut st =>
+            st.cli_settings_json = text.clone()
+            st.cli_settings_loaded = true
+        })
+    }
+    if req.method() == http.Method.Put {
+        let body = body_text(req).trim()
+        let value = std.json.Value.parse(body) ?? return error_response(400, "settings must be a JSON object")
+        let stored = value.encode()
+        std.sync.Shared.with_mutex(state, { mut st => st.cli_settings_json = stored.clone() })
+        save_blob(state, "cli-settings.json", stored)
+        return json_response(200, stored)
+    }
+    let current = std.sync.Shared.with_mutex(state, { st => st.cli_settings_json.clone() })
+    json_response(200, if current.is_empty() { "{}" } else { current })
+}
+
+fn compaction_default_json() -> str {
+    "{\"enabled\":true,\"thresholdPercent\":80,\"reserveTokens\":24000,\"timing\":\"both\",\"recoverOnOverflow\":true,\"autoRetryOnOverflow\":true,\"preserveWorkContext\":true}"
+}
+
+fn compaction_settings_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs } {
+    let current = std.sync.Shared.with_mutex(state, { st => st.compaction_json.clone() })
+    if current.is_empty() {
+        current = load_blob(state, "compaction.json")
+        if !current.is_empty() {
+            std.sync.Shared.with_mutex(state, { mut st => st.compaction_json = current.clone() })
+        }
+    }
+    if current.is_empty() {
+        return compaction_default_json()
+    }
+    current
+}
+
+fn handle_compaction_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if req.method() == http.Method.Put {
+        let merged = std.json.Value.parse(compaction_settings_json(state)) ?? std.json.Value.Null
+        let patch = body_value(req)
+        let keys = ["enabled", "thresholdPercent", "reserveTokens", "maxContextTokens", "timing", "recoverOnOverflow", "autoRetryOnOverflow", "preserveWorkContext", "customInstructions"]
+        let out = "{"
+        let first = true
+        for key in keys {
+            let encoded = ""
+            if patch.get_view(key) is .Some(field) {
+                encoded = field.encode()
+            } else if merged.get_view(key) is .Some(field) {
+                encoded = field.encode()
+            }
+            if !encoded.is_empty() {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                out.push("${json_str(key)}:$encoded")
+            }
+        }
+        out.push("}")
+        std.sync.Shared.with_mutex(state, { mut st => st.compaction_json = out.clone() })
+        save_blob(state, "compaction.json", out)
+        return json_response(200, "{\"settings\":$out,\"runtime\":${runtime_json(state)}}")
+    }
+    json_response(200, compaction_settings_json(state))
+}
+
+fn updates_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.updates_settings_json.clone(), st.agy_installed, st.acp.agent_version.clone()) })
+    let settings = if snapshot.0.is_empty() { "{\"autoUpdateAgy\":false,\"autoUpdateGraviton\":false}" } else { snapshot.0.clone() }
+    let version_part = if snapshot.2.is_empty() { "" } else { ",\"currentVersion\":${json_str(snapshot.2)}" }
+    "{\"settings\":$settings,\"checking\":false,\"agy\":{\"installed\":${snapshot.1}$version_part,\"updateAvailable\":false,\"updating\":false},\"graviton\":{\"currentVersion\":\"0.1.0\",\"source\":\"package\",\"updateAvailable\":false,\"canUpdate\":false,\"cannotUpdateReason\":\"Blood backend: self-update not ported\",\"updating\":false}}"
+}
+
+fn handle_updates_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome {
+    let auto_agy = body_field_bool(req, "autoUpdateAgy") ?? false
+    let auto_graviton = body_field_bool(req, "autoUpdateGraviton") ?? false
+    std.sync.Shared.with_mutex(state, { mut st =>
+        st.updates_settings_json = "{\"autoUpdateAgy\":$auto_agy,\"autoUpdateGraviton\":$auto_graviton}"
+    })
+    reply(200, updates_json(state))
+}
+
+fn telemetry_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
+    let enabled = std.sync.Shared.with_mutex(state, { st => st.telemetry_enabled })
+    "{\"enabled\":$enabled,\"active\":false,\"endpointConfigured\":false,\"previewPayload\":{\"installId\":\"graviton-blood\",\"version\":\"0.1.0\",\"os\":\"linux\",\"arch\":\"unknown\",\"node\":\"\"}}"
+}
+
+fn handle_telemetry_put(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome {
+    let enabled = body_field_bool(req, "enabled") ?? false
+    std.sync.Shared.with_mutex(state, { mut st => st.telemetry_enabled = enabled })
+    reply(200, telemetry_json(state))
+}
+
+fn subagents_status_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
+    "{\"config\":{\"enabled\":false,\"defaultModel\":\"\",\"defaultWorkspace\":\"shared\",\"presets\":[],\"maxConcurrent\":4,\"defaultTimeoutMs\":300000},\"providerReady\":false,\"providerIssue\":\"subagent bridge not ported yet\",\"googleReady\":false,\"availableModels\":[]}"
+}
+
+fn handle_subagents_put(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome {
+    reply_error(501, "subagent bridge not ported yet")
+}
+
+// --- Stats ---
+
+fn stats_json(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> str needs { std.sys.Fs } {
+    load_sessions(state)
+    let workspace_id = qparam(req, "workspaceId")
+    let sessions = std.sync.Shared.with_mutex(state, { st => st.sessions.clone() })
+    let total_sessions: u64 = 0
+    let active: u64 = 0
+    let archived: u64 = 0
+    let total_turns: u64 = 0
+    let total_tokens: u64 = 0
+    let in_tokens: u64 = 0
+    let out_tokens: u64 = 0
+    let tool_calls: u64 = 0
+    let by_model: Vec<(str, u64, u64, u64)> = []
+    for session in sessions {
+        if !workspace_id.is_empty() && session.workspace_id != workspace_id {
+            continue
+        }
+        total_sessions += 1
+        if session.archived {
+            archived += 1
+        } else {
+            active += 1
+        }
+        total_turns += session.num_turns
+        total_tokens += session.total_tokens
+        in_tokens += session.in_tokens
+        out_tokens += session.out_tokens
+        for turn in session.turns {
+            tool_calls += turn.tool_calls.len()
+        }
+        let model = if session.model.is_empty() { "default" } else { session.model.clone() }
+        let hit = false
+        let i: u64 = 0
+        while i < by_model.len() {
+            if by_model[i].0 == model {
+                by_model[i] = (model.clone(), by_model[i].1 + 1, by_model[i].2 + session.num_turns, by_model[i].3 + session.total_tokens)
+                hit = true
+            }
+            i += 1
+        }
+        if !hit {
+            by_model.push((model, 1, session.num_turns, session.total_tokens))
+        }
+    }
+    let models = "["
+    let first = true
+    for entry in by_model {
+        if !first {
+            models.push(",")
+        }
+        first = false
+        models.push("{\"model\":${json_str(entry.0)},\"sessions\":${entry.1},\"turns\":${entry.2},\"tokens\":${entry.3}}")
+    }
+    models.push("]")
+    "{\"totalSessions\":$total_sessions,\"activeSessions\":$active,\"archivedSessions\":$archived,\"totalTurns\":$total_turns,\"totalTokens\":$total_tokens,\"inputTokens\":$in_tokens,\"outputTokens\":$out_tokens,\"thinkingTokens\":0,\"cacheReadTokens\":0,\"cacheHitRate\":0,\"totalToolCalls\":$tool_calls,\"byModel\":$models,\"byDay\":[]}"
+}
+
+// --- File preview / stat (absolute paths, authenticated) ---
+
+fn handle_files_preview(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let given = qparam(req, "path")
+    if given.is_empty() {
+        return error_response(400, "path is required")
+    }
+    let target = std.sys.Fs.resolve(given) ?? return error_response(404, "not found")
+    let stat = std.sys.Fs.stat(target) ?? return error_response(404, "not found")
+    if stat.kind != std.sys.FileKind.File {
+        return error_response(400, "not a file")
+    }
+    let too_large = stat.len > 1048576
+    let bytes: Vec<u8> = if too_large { [] } else { std.sys.Fs.read(target) ?? [] }
+    let binary = false
+    let i: u64 = 0
+    while i < bytes.len() && i < 8192 {
+        if bytes[i] == 0 {
+            binary = true
+            break
+        }
+        i += 1
+    }
+    let content = if binary || too_large { "" } else { std.text.from_utf8(bytes) ?? "" }
+    json_response(200, "{\"path\":${json_str(target)},\"name\":${json_str(leaf_of(target))},\"size\":${stat.len},\"mtimeMs\":${mtime_ms(stat)},\"etag\":${json_str(etag_of(stat))},\"mime\":${json_str(mime_of(target))},\"binary\":$binary,\"tooLarge\":$too_large,\"content\":${json_str(content)}}")
+}
+
+fn handle_files_preview_raw(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let given = qparam(req, "path")
+    if given.is_empty() {
+        return error_response(400, "path is required")
+    }
+    let target = std.sys.Fs.resolve(given) ?? return error_response(404, "not found")
+    let stat = std.sys.Fs.stat(target) ?? return error_response(404, "not found")
+    if stat.kind != std.sys.FileKind.File {
+        return error_response(400, "not a file")
+    }
+    if stat.len > 67108864 {
+        return error_response(413, "file too large (64 MiB cap)")
+    }
+    let bytes = std.sys.Fs.read(target) ?? return error_response(500, "read failed")
+    let disposition = if qparam(req, "inline") == "1" { "inline" } else { "attachment" }
+    http.Response.bytes(200, bytes)
+        .with_content_type(mime_of(target))
+        .with_header("content-disposition", "$disposition; filename=\"${leaf_of(target)}\"")
+        .with_header("accept-ranges", "bytes")
+        .with_header("x-content-type-options", "nosniff")
+        .with_header("content-security-policy", "sandbox")
+}
+
+fn handle_files_stat(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if !cwd_ok(cfg, qparam(req, "cwd")) {
+        return error_response(403, "cwd is not the configured workspace")
+    }
+    let rel = qparam(req, "path")
+    let entry = entry_json(cfg, rel) ?? return error_response(404, "not found or outside workspace")
+    json_response(200, entry)
+}
+
+// --- Session misc (queue delete, rewind, snapshot, swarm stub) ---
+
+fn handle_session_snapshot(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+    load_sessions(state)
+    let session_id = parse_u64_or(req.param(0) ?? "", 0)
+    let body = session_snapshot_json(state, session_id) ?? return reply_error(404, "Session not found")
+    reply(200, body)
+}
+
+fn handle_queue_delete(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
+    // Queue aliases prompt (turns materialize immediately), so there is
+    // no separate queued prompt to remove; return the session as-is.
+    handle_session_snapshot(state, req)
+}
+
+fn handle_session_rewind(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    load_sessions(state)
+    let session_id = parse_u64_or(req.param(0) ?? "", 0)
+    let up_to = body_field(req, "upToTurnId")
+    if up_to.is_empty() {
+        return reply_error(400, "upToTurnId is required")
+    }
+    let now = now_ms()
+    let found = std.sync.Shared.with_mutex(state, { mut st =>
+        let ok = false
+        let i: u64 = 0
+        while i < st.sessions.len() {
+            if st.sessions[i].id == session_id {
+                let kept: Vec<Turn> = []
+                let seen = false
+                for turn in st.sessions[i].turns {
+                    if !seen {
+                        kept.push(turn.clone())
+                    }
+                    if turn.id == up_to {
+                        seen = true
+                    }
+                }
+                if seen {
+                    ok = true
+                    st.sessions[i].turns = kept.clone()
+                    let messages: Vec<ChatMessage> = []
+                    let user_turns: u64 = 0
+                    for turn in kept {
+                        messages.push(ChatMessage { role: turn.role.clone(), text: turn.content.clone() })
+                        if turn.role == "user" {
+                            user_turns += 1
+                        }
+                    }
+                    st.sessions[i].messages = messages
+                    st.sessions[i].num_turns = user_turns
+                    st.sessions[i].status = "idle"
+                    st.sessions[i].updated_at = now
+                }
+            }
+            i += 1
+        }
+        ok
+    })
+    if !found {
+        return reply_error(404, "Session or turn not found")
+    }
+    save_sessions(state)
+    handle_session_snapshot(state, req)
+}
+
+fn swarm_snapshot_json(req: http.Request) -> str {
+    let session_id = req.param(0) ?? ""
+    "{\"sessionId\":${json_str(session_id)},\"sources\":[],\"runningCount\":0,\"waitingCount\":0,\"totalWorkers\":0,\"cswarmAvailable\":false,\"workers\":[],\"messages\":[],\"channels\":[]}"
+}
+
+// --- WS terminal over persistent FIFO shells ---
+
+fn ws_terminal_exec(state: std.sync.Shared<std.sync.Mutex<State>>, conn_id: u64, terminal_id: str, cwd: str, command: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    if command.trim().is_empty() {
+        ws_send_json(state, conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(terminal_id)},\"code\":0,\"cwd\":${json_str(cfg.dir)}}")
+        return
+    }
+    let binding = std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<WsTerm> = .None
+        for item in st.ws_terms {
+            if item.terminal_id == terminal_id {
+                out = .Some(item.clone())
+            }
+        }
+        out
+    })
+    let slot_id: u64 = 0
+    if binding is .Some(found) {
+        if find_terminal(state, found.slot_id).is_some() {
+            slot_id = found.slot_id
+        }
+    }
+    if slot_id == 0 {
+        let slot = create_terminal_slot(state, cwd) ?? {
+            ws_send_json(state, conn_id, "{\"type\":\"terminal:output\",\"terminalId\":${json_str(terminal_id)},\"stream\":\"system\",\"data\":\"failed to start shell\\n\"}")
+            ws_send_json(state, conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(terminal_id)},\"code\":null,\"cwd\":${json_str(cfg.dir)}}")
+            return
+        }
+        slot_id = slot.id
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let kept: Vec<WsTerm> = []
+            for item in st.ws_terms {
+                if item.terminal_id != terminal_id {
+                    kept.push(item.clone())
+                }
+            }
+            kept.push(WsTerm { terminal_id: terminal_id.clone(), slot_id, conn_id, offset: 0, pending: 0, cwd: cwd.clone() })
+            st.ws_terms = kept
+        })
+    }
+    let slot = find_terminal(state, slot_id) ?? return
+    let marker = "printf '\\n__GB_EXIT_%s__\\n' \"$?\"\n"
+    if !write_fifo("${slot.dir}/in", "$command\n$marker") {
+        ws_send_json(state, conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(terminal_id)},\"code\":null,\"cwd\":${json_str(cfg.dir)}}")
+        return
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.ws_terms.len() {
+            if st.ws_terms[i].terminal_id == terminal_id {
+                st.ws_terms[i].conn_id = conn_id
+                st.ws_terms[i].pending += 1
+            }
+            i += 1
+        }
+    })
+}
+
+fn ws_terminal_kill(state: std.sync.Shared<std.sync.Mutex<State>>, conn_id: u64, terminal_id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let binding = std.sync.Shared.with_mutex(state, { mut st =>
+        let out: Option<WsTerm> = .None
+        let kept: Vec<WsTerm> = []
+        for item in st.ws_terms {
+            if item.terminal_id == terminal_id {
+                out = .Some(item.clone())
+            } else {
+                kept.push(item.clone())
+            }
+        }
+        st.ws_terms = kept
+        out
+    })
+    if binding is .Some(found) {
+        kill_terminal_slot(state, found.slot_id)
+        ws_send_json(state, conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(terminal_id)},\"code\":null}")
+    }
+}
+
+// Pump shell logs to owning sockets; called from the reactor tick.
+fn terminal_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let bindings = std.sync.Shared.with_mutex(state, { st => st.ws_terms.clone() })
+    for binding in bindings {
+        if binding.pending == 0 {
+            continue
+        }
+        let slot = find_terminal(state, binding.slot_id) ?? continue
+        let log = "${slot.dir}/log"
+        let bytes = std.sys.Fs.read(log) ?? []
+        let offset = binding.offset
+        if offset > bytes.len() {
+            offset = 0
+        }
+        if offset >= bytes.len() {
+            continue
+        }
+        let chunk = std.text.from_utf8(bytes.slice(offset, bytes.len())) ?? ""
+        if chunk.is_empty() {
+            continue
+        }
+        let pending = binding.pending
+        let rest = chunk.clone()
+        let consumed_total: u64 = 0
+        while pending > 0 {
+            if find_exit_marker(rest) is .Some(marker) {
+                let output = rest[0..marker.0].clone()
+                if !output.is_empty() {
+                    ws_send_json(state, binding.conn_id, "{\"type\":\"terminal:output\",\"terminalId\":${json_str(binding.terminal_id)},\"stream\":\"stdout\",\"data\":${json_str(output)}}")
+                }
+                ws_send_json(state, binding.conn_id, "{\"type\":\"terminal:exit\",\"terminalId\":${json_str(binding.terminal_id)},\"code\":${marker.1}}")
+                pending -= 1
+                consumed_total += marker.2
+                rest = rest[marker.2..rest.len()].clone()
+            } else {
+                break
+            }
+        }
+        if pending > 0 && !rest.is_empty() && !rest.contains("__GB_EXIT_") {
+            // Stream complete lines; hold the partial tail (it may be
+            // half of the exit marker) for the next pump.
+            let last_newline: u64 = 0
+            let i: u64 = 0
+            while i < rest.len() {
+                if rest.byte(i) == 10 {
+                    last_newline = i + 1
+                }
+                i += 1
+            }
+            if last_newline > 0 {
+                let output = rest[0..last_newline].clone()
+                ws_send_json(state, binding.conn_id, "{\"type\":\"terminal:output\",\"terminalId\":${json_str(binding.terminal_id)},\"stream\":\"stdout\",\"data\":${json_str(output)}}")
+                consumed_total += last_newline
+            }
+        }
+        if consumed_total > 0 || pending != binding.pending {
+            std.sync.Shared.with_mutex(state, { mut st =>
+                let i: u64 = 0
+                while i < st.ws_terms.len() {
+                    if st.ws_terms[i].terminal_id == binding.terminal_id && st.ws_terms[i].slot_id == binding.slot_id {
+                        st.ws_terms[i].offset = offset + consumed_total
+                        st.ws_terms[i].pending = pending
+                    }
+                    i += 1
+                }
+            })
+        }
+    }
+}

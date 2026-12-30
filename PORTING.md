@@ -1,6 +1,12 @@
 # Porting Graviton to Blood
 
-Status as of the first working slice (2026-12-30). This document is the
+Status as of the integration merge (2026-12-31): the three workstreams —
+frontend contract/build (`feat/ui-depth`), workspace depth
+(`feat/workspace-depth`), persistent ACP/streaming (`feat/acp-stream`) —
+are merged on `main`. Master's direction: **keep the original React UI,
+rewrite only the backend in Blood.** The built frontend is vendored in
+`web-dist/` and served by the Blood server; `CONTRACT.md` is the
+authoritative inventory of what that UI expects. This document is the
 honest coverage ledger: what works, what is stubbed, and what remains.
 
 ## Ground rules
@@ -15,7 +21,10 @@ honest coverage ledger: what works, what is stubbed, and what remains.
   breaks APIs; upgrades go through `blood rewrite --to X.Y.Z` deliberately.
 - **Verified, not claimed.** A feature counts as ported only after it
   compiles (`blood check`), passes tests (`blood test`), and — for server
-  behavior — answers a real HTTP request in a smoke test.
+  behavior — answers a real HTTP request in a smoke test. Real `agy` is
+  not installed in this environment, so ACP behavior is verified against
+  `tests/mock-agy.sh` only; there is no headless browser here, so the
+  kept UI is verified by HTTP/WS evidence, not a rendered page.
 
 ## The original
 
@@ -34,203 +43,203 @@ docked file tree + editor, multi-shell terminal, notes, quota monitor,
 
 | Original | Blood |
 | --- | --- |
-| Node HTTP + WebSocket server | `http` package (HTTP/1.1+2, routing, SSE, WebSockets) |
-| React + Vite WebUI | Embedded HTML/CSS/JS served by the binary (`ui.blood`); no build step |
+| Node HTTP + WebSocket server | `http` package (HTTP/1.1+2, routing, SSE, WebSockets), Exchange + Ticker reactor |
+| React + Vite WebUI | **Kept as-is**, built by `scripts/build-web.sh`, vendored in `web-dist/` (30 files, 1.4 MB), served at `/`; embedded `ui.blood` page is only a fallback when the dist is missing |
 | ACP JSON-RPC over stdio | `std.sys.spawn_io` full-duplex child + hand-rolled NDJSON framing (`util.blood`); `jsonrpc` package available |
 | JSON | `std.json` (`@derive(std.Json)`, `Value` DOM) |
 | Filesystem / file API | `std.sys.Fs` + symlink-resolving path checks |
-| Terminal (PTY) | one-shot shell now; `pty` package for interactive PTY later |
-| SQLite / persistence | JSON files under `--data-dir` now; `sql`/`bsqlite` later |
-| CLI parsing | hand-rolled pure parser mirroring Graviton flags (`config.blood`); `cli.Command` derive available |
-| Tests (vitest) | inline Blood `test` blocks, `blood test` |
+| Terminal (PTY) | persistent FIFO shells (no PTY yet; `pty` package needs FFI approval) |
+| SQLite / persistence | JSON files under `--data-dir`; `sql`/`bsqlite` later |
+| CLI parsing | hand-rolled pure parser mirroring Graviton flags (`config.blood`) |
+| Tests (vitest) | inline Blood `test` blocks + `tests/smoke.py` end-to-end |
+
+Layout: `server.blood` (HTTP app, ACP client, WS, auth),
+`workspace_depth.blood` (session persistence, file manager, git,
+terminal shells, providers/profiles/sign-in, quota, skills/MCP),
+`integration.blood` (static serving, boot routes, workspaces, notes,
+settings, stats, WS terminal binding), `config.blood`, `util.blood`,
+`ui.blood` (fallback page), `main.blood`.
+
+## Contract coverage (CONTRACT.md, ~119 route bindings + `/ws`)
+
+| Area | Implemented | Shape/empty stub | 501/404 stub |
+| --- | ---: | ---: | ---: |
+| Auth (status/login/logout, cookie) | 3 | 0 | 0 |
+| Boot/runtime/settings (6.1) | 12 | 5 (updates GET/check/settings, telemetry GET/PUT) | 1 (updates/apply) |
+| Workspaces (6.2) | 5 | 0 | 0 |
+| Sessions & chat (6.3) | 16 | 1 (compaction/reset returns session) | 2 (compact, images) |
+| Files (6.4, both generations) | 19 | 0 | 0 |
+| Notes/stats/extensions (6.5) | 5 | 0 | 0 |
+| Providers/profiles/sign-in (6.6) | 16 | 2 (claude signin status/cancel = idle) | 10 (claude install/accounts/sign-in) |
+| Advanced (6.7) | 0 | 5 (secrets/pending `[]`, ssh list/discover `[]`, subagents status/list, swarm snapshot) | 17 (swarm/subagent actions, secrets answer/forget, ssh writes/test) |
+| **Total** | **76** | **13** | **30** |
+
+Plus: static/PWA serving, `/ws` (connected, subscribe, ping/pong,
+turn:added/delta/plan/finished, tool:update, session:patch/updated/
+deleted, permission/elicitation requested/resolved, terminal
+output/exit), and the first-slice alias contract (`/api/chat`,
+`/api/chat/stream` SSE, `/api/events`, decide routes, `/api/health`,
+`/api/config`, brief file/session/provider shapes).
+
+Stubbed routes return honest `{error}` bodies (501) or well-formed
+empty shapes where the UI tolerates them (boot/panels degrade, the app
+still boots and chats). The full stub list: `POST
+/api/runtime/updates/apply`; `POST /api/claude/install{,/cancel}`,
+`POST|PATCH|DELETE /api/claude/accounts[/:id]`,
+`POST /api/claude/accounts/:id/{activate,signout,env}`,
+`POST /api/claude/signin/{start,submit}`;
+`POST /api/sessions/:id/compact`, `GET /api/sessions/:id/images/:imageId`;
+`PUT /api/runtime/subagents`,
+`GET|POST /api/sessions/:id/subagents/:workerId[/kill]`;
+swarm worker detail + `board|workers|message|kill|respawn|kill-all`;
+`POST /api/secrets/:id/{answer,forget-saved}`;
+`POST|PUT|DELETE /api/ssh-hosts[/:id]`, `POST /api/ssh-hosts/:id/test`.
 
 ## Working now (verified)
 
-- **CLI/config**: all Graviton flags + `GRAVITON_*` env, `--flag=value`,
-  help/version, password file, refusal to bind non-loopback without a
-  password. Unit-tested.
-- **HTTP server**: `http` package App layer, signal-aware shutdown
-  (SIGINT/SIGTERM drain), loopback vs any-address bind.
-- **WebUI**: embedded single page — dark/light themes, file browser +
-  viewer, sessions, chat, notes, password field, responsive layout.
-- **File API**: list/read/write inside the workspace; `..`, absolute
-  paths, and symlink escapes are rejected (resolve-then-prefix check);
-  1 MiB inline-read cap.
-- **Password gate**: `x-graviton-password` / Bearer, constant-time-ish
-  compare; health and index stay public, API requires auth when set.
-- **Notes**: create/list, persisted to `<data-dir>/notes.json`.
-- **Sessions/chat**: in-memory sessions with message history; chat
-  records messages and reports provider state honestly.
-- **ACP client**: spawns `agy acp --gemini-dir <data-dir>/agy-profile
-  --app-data-dir antigravity-acp` with the original's scrubbed
-  environment (ambient Gemini/Google/GCP/password vars removed,
-  `GEMINI_HOME` + file credential storage set) and managed
-  `settings.json`. `GET /api/acp/status` runs `initialize` +
-  `authenticate` (oauth-personal). Chat performs a full round-trip per
-  message: `initialize` -> `authenticate` -> `session/new` ->
-  `session/prompt`, collecting `agent_message_chunk` updates;
-  `session/request_permission` is answered `cancelled` and
-  `elicitation/create` cancelled until the approval UI lands; the
-  plain-text sign-in line is detected. Capabilities advertised match
-  the original (fs/terminal false, elicitation form). Verified end to
-  end against a mock `agy` speaking NDJSON JSON-RPC (real `agy` is not
-  installed in this environment).
-- **Terminal**: one-shot command execution in the workspace with
-  captured stdout/stderr/exit code.
-- **Providers**: list + memory-only API key storage (never persisted
-  or echoed), mirroring the original's credential policy.
-- **Tests**: 8 unit tests (config, path safety, query decoding, secret
-  compare, ACP framing) — `blood test` green, `blood lint` clean.
+- **Kept UI serving**: `web-dist/` vendored (built from original
+  Graviton v0.11.0 `packages/web` + `@graviton/shared` by
+  `scripts/build-web.sh`; see `web-dist/ATTRIBUTION.md`), served at `/`
+  via `--web-dir` / `GRAVITON_WEB_DIR` (default `./web-dist` relative to
+  cwd). SPA fallback for extensionless paths, 404 (no-store) for
+  missing asset-like/hidden paths, traversal rejected
+  (resolve-then-prefix), hashed `/assets/*` immutable, `index.html`
+  no-store, other files `no-cache` + weak ETag `W/"<size-hex>-<mtime-hex>"`
+  with `If-None-Match` → 304, MIME types for html/js/css/json/
+  webmanifest/svg/png/ico/woff2, HEAD supported (note: the http layer
+  reports `Content-Length: 0` on HEAD). Missing dist → embedded
+  `ui.blood` fallback page. **No gzip**: Blood 0.0.28 std has a gzip
+  decoder but no encoder, so assets are served identity-encoded
+  (~307 kB gzipped JS becomes ~1.27 MB raw on first load).
+- **Auth**: cookie session (`graviton_auth` opaque token, HttpOnly,
+  SameSite=Strict, Max-Age 7 d; status/login/logout per contract,
+  `401 {"error":"Invalid UI password"}`, 5-failure 15 s lockout with
+  `429` + `Retry-After`), plus `x-graviton-password` / Bearer password
+  for programmatic use — accepted on every route including workspace
+  routes. Static files public; `/api/*` + `/ws` gated. Logout closes
+  WebSockets and invalidates the cookie. Mutating `/api/*` requests
+  pass a same-origin check (Origin/Referer host == Host) → 403.
+  Unknown `/api/*` → `404 {error:"Unknown API route: …"}`; `OPTIONS`
+  → bare 204.
+- **Boot routes**: `GET /api/runtime` (real RuntimeStatus shape:
+  agyInstalled from a PATH/existence probe — agy is never executed for
+  probing — agyVersion from ACP `initialize` agentInfo once known,
+  acpSupported, authRequired, profiles/active profile, openaiProvider,
+  authMethod/gcp from provider config, min/recommended versions,
+  platform; `availableModels: []` honest until ACP model discovery),
+  `POST /api/runtime/refresh`, `POST /api/runtime/agy` (+`driver`
+  alias), `GET|POST /api/runtime/env` (POST also returns runtime),
+  `GET /api/runtime/quota` (real, below), `GET /api/runtime/resources`
+  (real /proc memory + load-average CPU proxy), `GET|PUT
+  /api/cli-settings` (persisted), `GET|PUT /api/settings/compaction`
+  (persisted, merged), `GET /api/secrets/pending` (`[]`),
+  `GET /api/stats` (aggregated from sessions; byDay empty),
+  `GET|POST|DELETE /api/workspaces`, `GET /api/workspaces/browse`,
+  `POST /api/workspaces/mkdir` (persisted to
+  `<data-dir>/workspaces.json`; default workspace = `--dir`). File
+  routes honor `cwd=` naming any registered workspace.
+- **Persistent ACP client**: one `agy acp` child multiplexes every
+  session (ACP `session/new` per Graviton session, exposed as
+  `cliConversationId`); isolated profile, managed settings, scrubbed
+  env, `initialize` → `authenticate`, sign-in line detection,
+  crash/EOF restart, cancel with 5 s grace, permission/elicitation
+  blocking with 120 s timeouts. One active prompt per session, others
+  queue; sessions run concurrently on the one child.
+- **Sessions/chat**: persisted to `<data-dir>/sessions.json` (atomic),
+  loaded on first use, saved on create/patch/delete/fork/turn
+  start/finish; running statuses reset on restart; auto-title from the
+  first prompt. Frontend routes: list (summary, workspace filter),
+  create (workspaceId → cwd), get/patch/delete (+ WS
+  `session:patch`/`session:deleted`), prompt/queue/steer (queue/steer
+  alias prompt: turn materializes and queues behind a running turn;
+  no true mid-turn steering), cancel, permissions, elicitations,
+  fork (copies turns), rewind (truncates turns), search, export,
+  lazy tool details. `?compact=1` accepted; full session returned
+  (tool output/diff inline). Prompt attachments/images/quotes accepted
+  and ignored. Brief aliases kept (`/api/session?id=`, rename/delete/
+  fork POSTs, markdown export).
+- **File manager**: `list/tree/read/open/save/create/rename/delete/
+  download/search` + `preview`, `preview/raw`, `stat`, chunked
+  `upload/{init,chunk,status,finish}` + raw upload + `mkdir`.
+  Containment-checked (symlink escapes rejected); preview routes take
+  absolute paths (authenticated, like the original). Download supports
+  `Range` → 206/416 and HEAD route; directory→zip not ported (400).
+  Caps: save 8 MiB, raw upload 32 MiB, chunked/download 64 MiB.
+- **Notes**: per-workspace contract shape `GET /api/notes?workspaceId=`
+  / `PUT /api/notes` with `baseUpdatedAt` conflict → 409, persisted to
+  `<data-dir>/workspace-notes.json`; legacy list/create notes kept.
+- **Terminal**: WS `terminal:exec|kill` bound to persistent FIFO shells
+  (one per terminalId, cwd/env state persists across execs, exit codes
+  via marker line, output streamed from the shell log on the reactor
+  tick to the owning socket; kill tears the shell down). HTTP terminal
+  routes (session/input/output/close) and one-shot `POST /api/terminal`
+  kept. No PTY (FFI approval), so no TTY/job control/ANSI addressing;
+  stderr merges into stdout on the WS path.
+- **Git** (no original HTTP routes): status/diff via subprocess,
+  scrubbed env, timeout, capped output.
+- **Providers/profiles/sign-in**: provider list/config (non-secret
+  persisted, keys memory-only, never echoed), Gemini env, OpenAI-
+  compatible config + real `/models` fetch + chat forwarding via Blood
+  http client (unaudited TLS), Google profiles CRUD/activate/logout
+  (logout is an honest no-op shape), Google sign-in spawn + URL capture
+  + code submit. Claude: binary detection + status shape,
+  enabled/customModels stored; install/accounts/sign-in stubbed.
+- **Quota**: `agy usage --json` with profile env, fallback
+  `agy -p /usage --output-format json`, normalized
+  AccountQuotaSnapshot; agy missing → `available:false` with reason.
+- **Skills/MCP**: scanned/parsed read-only, capped, secrets redacted.
+- **CLI/config**: Graviton flags + `GRAVITON_*` env including
+  `--web-dir`, help/version, password file, non-loopback bind refusal
+  without password. Unit-tested.
+- **Tests**: 24 Blood unit tests; `tests/smoke.py` 42 end-to-end checks
+  (ACP/streaming, port 3461) passing unmodified after the merge;
+  integration verification on port 3464 (60 checks: static/ETag/HEAD/
+  SPA/traversal, cookie auth + lockout message + cross-origin 403,
+  boot routes, WS prompt events, files/notes/git/skills/profiles with
+  cookie auth, persistent WS terminal incl. cwd + exit codes, logout
+  invalidation, persistence files, restart persistence, fallback page).
+  Workspace-depth branch additionally verified 73 curl checks pre-merge.
 
+## Stubbed / partial (beyond the route table)
 
-## Workspace-depth workstream (2026-12-31, feat/workspace-depth)
-
-Master's direction: **keep the original React UI, rewrite the backend.**
-Endpoints therefore serve the original frontend's routes/shapes
-(`packages/web/src/lib/api.ts`, `files-api.ts`, shared types; see
-CONTRACT.md in the UI worktree) *and* the brief's simpler contract as
-aliases. All logic is in `workspace_depth.blood` (Blood reserves
-`workspace.blood` for the workspace manifest, so that filename cannot be
-a source file) with dispatch/state hooks in `server.blood` and HTTP-client
-wiring in `main.blood` (`http.ClientFetch` + `tls.Unaudited`; `tls` is now
-a direct dep, replacing the `http`→`tls` grant).
-
-Working and smoke-verified (73 curl checks, mock agy + mock
-OpenAI-compatible server, restart persistence, password 401):
-
-- **Sessions**: persisted to `<data-dir>/sessions.json` (atomic write via
-  `Fs.write_atomic`), loaded on first use, saved on every mutation
-  including chat. Auto-title from the first user message (chat hook).
-  Original: `GET/POST /api/sessions` (SessionSummary[] / Session with
-  turns[]), `GET/PATCH/DELETE /api/sessions/:id`, `POST .../:id/fork`,
-  `GET /api/sessions/search?q=` (MessageSearchHit[]), `GET .../:id/export`
-  ({filename, markdown}). Brief aliases: `GET /api/session?id=`,
-  `POST /api/sessions/{rename,delete,fork}`, `GET /api/sessions/export?id=`
-  (markdown download). Session ids are strings in original-shape payloads
-  (numericId also emitted); brief payloads keep messages[].
-- **File manager**: original `list/tree/read/open/save/create/rename/
-  delete/download/search` + chunked `upload/{init,chunk,status,finish}` +
-  brief `mkdir`, raw `POST /api/files/upload?path=`. All containment-checked
-  (resolve-then-prefix, symlink escapes rejected). `cwd` must resolve to
-  the configured workspace (single-workspace server). Caps: save 8 MiB,
-  raw upload 32 MiB, chunked/download 64 MiB. Delete: recursive only with
-  `{recursive:true}` (brief) or `{confirm:true}` (original UI spelling).
-  Not ported: `files/preview*` absolute external paths (deliberate —
-  containment), download Range/zip-of-directory/HEAD semantics.
-- **Git** (no original HTTP routes): `GET /api/git/status` →
-  {branch, isRepo, entries:[{path,status}]}, `GET /api/git/diff?path=` →
-  {path, diff}. Subprocess, scrubbed env, timeout, capped output.
-- **Terminal**: `POST /api/terminal/session|input|close`,
-  `GET /api/terminal/output?id=&since=` → {output, next, alive}. The
-  `pty` package needs FFI approval (`allow_ffi`), so **no real PTY**:
-  each session is a persistent `sh` process with FIFO stdin (held open
-  read-write on fd 3) and append-log stdout/stderr; cwd/env/shell state
-  persist, multiple sessions, buffer rotates at 1 MiB. No TTY/job
-  control/ANSI addressing. Original UI terminal is WebSocket
-  (`terminal:exec/kill` → `terminal:output/exit`) — that transport is the
-  ACP/WS workstream's; these HTTP endpoints are the brief contract.
-- **Providers**: `GET /api/providers` (configured flags, never keys),
-  `POST /api/providers/key` (memory-only), `POST /api/providers/config`
-  (non-secret config persisted to `<data-dir>/providers.json`),
-  original `GET/POST /api/runtime/env` (Gemini key memory-only, Vertex
-  project/location), `GET/POST /api/runtime/openai`,
-  `POST /api/runtime/openai/models` (real upstream /models fetch),
-  `POST /api/providers/openai/chat` (real forwarding to
-  `<base_url>/chat/completions` via Blood http client, bearer key from
-  memory, 2 MiB cap, 60 s timeout; ClientFetch allows http+private IPs
-  for local endpoints — base_url is operator-configured, route is
-  password-gated; TLS is Blood's unaudited TLS 1.3).
-- **Profiles/sign-in**: `GET/POST /api/agy/profiles`,
-  `PATCH/DELETE /api/agy/profiles/:id`, `POST .../:id/activate` +
-  brief `GET /api/providers/profiles`, `POST .../switch`. Named profiles
-  are `<data-dir>/agy-profiles/<id>`, default is `<data-dir>/agy-profile`;
-  active profile persisted in `<data-dir>/active-profile.txt`, display
-  names in `profile-names.json`; no token copying. Profile responses
-  include `runtime:{}` placeholder (RuntimeStatus is another workstream).
-  Logout → 501. Google sign-in: `POST /api/providers/google/login` +
-  original `POST /api/agy/signin/{start,submit,cancel}`,
-  `GET /api/agy/signin/status` — spawns `agy acp --gemini-dir <profile>
-  --app-data-dir antigravity-acp --login` (scrubbed env, no DISPLAY),
-  captures the accounts.google.com URL from its output, code submitted
-  via FIFO stdin. Honest 502 when agy is missing.
-- **Claude**: `GET /api/claude` + `GET /api/providers/claude` detect the
-  binary and `--version`, full ClaudeProviderStatus shape, honest
-  not-installed; `POST /api/claude` stores enabled/customModels in memory,
-  `POST /api/claude/refresh` re-detects. Install/accounts/sign-in → 501
-  (signin status returns idle).
-- **Quota**: `GET /api/quota` + `GET /api/runtime/quota` — real:
-  `agy usage --json` with profile env, fallback
-  `agy -p /usage --output-format json`, normalized to
-  AccountQuotaSnapshot {available, groups, fetchedAt, error?} plus brief
-  {reason, windows[]}. TSV `/usage` parsing not ported; agy missing →
-  available:false with reason.
-- **Skills/MCP**: `GET /api/extensions/{skills,mcp}` + brief
-  `/api/{skills,mcp}`. Skills scanned from `~/.gemini/config/skills`,
-  `~/.gemini/antigravity-cli/skills`, `~/.agents/skills`, workspace
-  `.gemini/skills` (SKILL.md frontmatter, capped 200). MCP parsed from
-  profile `config/mcp_config.json`, `~/.gemini/config/mcp_config.json`,
-  settings files, workspace `.mcp.json` — names/transport/command only,
-  env/headers never emitted.
-
-Auth note: all new routes sit behind the existing password gate
-(`x-graviton-password`/Bearer). The original UI's cookie login
-(`/api/auth/*`) is not in this workstream; until it lands the kept UI
-cannot log in with a password set (no-password loopback works).
-
-## Stubbed / partial
-
-- **Chat streaming**: agent text is collected server-side and returned
-  whole; token-by-token streaming to the browser (WS/SSE) and a
-  persistent agent process across messages are not done yet.
-- **Providers**: Claude install/accounts/sign-in and profile logout are 501.
-- **Sessions**: rewind/queue/steer/compact not in this workstream.
-- **Terminal**: persistent shells over FIFO pipes; no PTY (FFI approval), no WS transport here.
-
-## Original scope notes (from full inventory)
-
-The original is larger than its README headline: ~110 HTTP routes, a
-WebSocket event protocol (`turn:delta`, `tool:update`,
-`permission:requested`, terminal streaming, …), Claude provider,
-Gemini->OpenAI bridge (~3.5k LOC), Graviton-managed subagents/swarm
-(~4.3k LOC) + native swarm inspection, SSH hosts, secrets tool,
-builtin MCP tools (search/ssh/secrets/subagents), auto-compaction,
-self-update, telemetry, and ~18.5k LOC of server tests with a fake
-agy. Tier 1 for parity: session store + ACP driver depth + Google
-sign-in + chat UI depth. Tier 2: profiles, other providers, notes/
-terminal/file-manager depth, fork/rewind/search, compaction, themes.
-Tier 3: swarm/subagents, SSH, secrets, theme editor, self-update.
+- **Models/modes discovery**: `availableModels: []`, no
+  `config_option_update` handling; session model/effort/mode are stored
+  and echoed but not pushed into ACP config options.
+- **Compact projection** and image attachments (see above).
+- **Queue/steer** semantics, **compaction** execution (settings only).
+- **Subagent bridge / swarm / secrets / SSH**: shapes or 501 only.
+- **Claude** install/accounts/sign-in; **self-update**; **telemetry**
+  (preference stored, nothing sent, endpoint not configured).
+- **Gzip** static encoding (no std encoder), HEAD `Content-Length: 0`,
+  no delta throttling/coalescing, dead WS entries linger until restart,
+  auth tokens in memory only (restart logs everyone out; no per-IP
+  rate limiting — global failure lockout), cookie `Secure` flag not set
+  (plain HTTP server; terminate TLS at a reverse proxy).
 
 ## Not ported yet (roadmap, roughly in order)
 
-1. **Persistent ACP client**: keep `agy acp` alive across messages,
-   stream `session/update` to the browser (WebSocket or SSE via
-   `http`), interactive `session/request_permission` approvals,
-   cancel, models/modes, tool-call/diff rendering.
-2. **Provider sign-in**: Google account profiles (isolated profile
-   dirs, remote login link), Gemini API key / Vertex env injection,
-   OpenAI-compatible localhost bridge, Claude CLI provider.
-3. **Session depth**: persistence, titles, fork/rewind, full-text
-   search, Markdown export, context-window usage, queue/steer,
-   image paste/drag-drop.
-4. **Workspace tools**: file tree with git status, inline editor
-   (save, diffs), notes per workspace, skills/MCP inspector.
-5. **Terminal**: interactive PTY (`pty` package), persistent CWD,
-   multiple shells, ANSI rendering.
-6. **Quota & profiles**: 5h/weekly quota monitor, manual profile
-   switching, AI-credits fallback toggle.
-7. **Polish**: 8 themes, command palette, keyboard shortcuts,
-   `openui-lang` visual reports, PWA install/offline, telemetry opt-out.
-8. **Hardening**: TLS termination guidance (Blood TLS is unaudited —
-   prefer a reverse proxy), rate limiting, audit of password/session
-   handling, fuzz/property tests for framing and path safety.
+1. ACP depth: models/modes discovery + config options, subagent
+   updates, compact projection, image/attachment prompts.
+2. Real-`agy` verification (sign-in, quota, permissions against the
+   actual CLI) once agy is available in an environment.
+3. Claude install/accounts/sign-in; subagent bridge + swarm; secrets
+   tool; SSH hosts.
+4. Compaction execution, true queue/steer, session images endpoint.
+5. Interactive PTY terminal (needs FFI approval), gzip (needs std
+   encoder or precompressed dist), self-update, telemetry.
+6. Hardening: TLS termination guidance (Blood TLS unaudited — prefer a
+   reverse proxy), per-IP auth rate limiting, persisted auth sessions,
+   fuzz/property tests for framing and path safety.
 
 ## Coverage estimate
 
-By lines, this slice is ~2,000 lines of Blood against ~116,500 lines of
-TypeScript — under 2%. By user-visible surface it covers the shell
-(server, UI, files, notes, sessions, auth, ACP handshake) but not the
-agent depth that makes Graviton Graviton. The ACP client (roadmap #1)
-is the critical path; everything else layers on it.
+Blood backend: ~8,200 lines (`server` 3,611 + `workspace_depth` 2,539 +
+`integration` 1,053 + `util` 705 + `config` 189 + `main` 62; plus
+1,000-line embedded fallback UI) against the original's ~116,500 lines
+of TypeScript, of which the kept frontend is no longer ported at all.
+By contract surface: 76/119 routes implemented, 13 well-formed
+empty/shape stubs, 30 honest 501/404 stubs; core boot + chat + files +
+terminal loop works end-to-end against the mock agent.
 
 ## Build / run / test
 
@@ -241,4 +250,36 @@ blood test
 blood lint
 blood build -o ./graviton-blood
 ./graviton-blood --port 3456 --dir /path/to/project --data-dir ./data
+# serves ./web-dist (vendored kept UI) at http://127.0.0.1:3456
+# ACP/streaming smoke against the mock agent (port 3461):
+python3 tests/smoke.py
+# Rebuild the vendored frontend from the read-only original:
+scripts/build-web.sh ~/workspace/graviton ~/workspace/.tmp-ui-build ./web-dist
 ```
+
+## Streaming mechanism (why Exchange + Ticker)
+
+The first slice used the `http` package's `App` layer, whose handler
+returns one whole `http.Response`. That cannot stream, and a handler
+that blocks waiting for a permission decision would block the very
+request that carries the decision. The server therefore uses
+`http.Exchange`:
+
+- `POST /api/chat` and `POST /api/chat/stream` return
+  `http.Outcome.Pull {head, flight}`; the reactor calls `pull` for
+  each chunk. Chat waits cooperatively, then emits its JSON; stream
+  emits SSE frames from the per-session event queue as ACP updates
+  land. `GET /api/events` is the same Pull mechanism as a 25 s
+  long-poll over that queue.
+- `/ws` is an `http.Outcome.Upgrade` route; the detached fd is kept
+  in state and frames are encoded/decoded with the `http` package's
+  WebSocket helpers.
+- Turns run asynchronously in state, never inside a request handler.
+  A 25 ms `http.Ticker` (`ServeOptions {tick_ms: .Some(25)}`) pumps
+  the ACP child's stdout/stderr non-blockingly, flushes/reads
+  WebSocket sockets, pumps WS terminal shell logs, enforces
+  permission/elicitation/cancel deadlines, and converts
+  SIGINT/SIGTERM into a clean drain + child/terminal teardown.
+  `PullStep.Wait` suspends a stream until a later reactor turn, which
+  the tick guarantees. This keeps one cooperative thread owning the
+  child and all sockets — no worker lanes, no locks held across waits.
