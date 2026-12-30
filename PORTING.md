@@ -61,9 +61,13 @@ docked file tree + editor, multi-shell terminal, notes, quota monitor,
 - **Notes**: create/list, persisted to `<data-dir>/notes.json`.
 - **Sessions/chat**: in-memory sessions with message history; chat
   records messages and reports provider state honestly.
-- **ACP probe**: `GET /api/acp/status` spawns `agy acp`, sends the ACP
-  `initialize` request (protocolVersion 1, clientInfo, fs/terminal
-  capabilities), and reports handshake success/failure/absence.
+- **ACP client**: `GET /api/acp/status` spawns `agy acp` and runs the
+  `initialize` handshake. Chat performs a full round-trip per message:
+  `initialize` -> `session/new` -> `session/prompt`, collecting
+  `agent_message_chunk` updates; `session/request_permission` is
+  answered `cancelled` until the approval UI lands. Verified end to
+  end against a mock `agy` speaking NDJSON JSON-RPC (real `agy` is not
+  installed in this environment).
 - **Terminal**: one-shot command execution in the workspace with
   captured stdout/stderr/exit code.
 - **Providers**: list + memory-only API key storage (never persisted
@@ -73,8 +77,9 @@ docked file tree + editor, multi-shell terminal, notes, quota monitor,
 
 ## Stubbed / partial
 
-- **Chat streaming**: no `session/prompt` streaming yet; chat answers
-  with provider status instead of agent output.
+- **Chat streaming**: agent text is collected server-side and returned
+  whole; token-by-token streaming to the browser (WS/SSE) and a
+  persistent agent process across messages are not done yet.
 - **Quota**: `/api/quota` returns a stub.
 - **Providers**: keys are stored but no provider calls are made;
   Google/Claude sign-in flows not ported.
@@ -83,10 +88,10 @@ docked file tree + editor, multi-shell terminal, notes, quota monitor,
 
 ## Not ported yet (roadmap, roughly in order)
 
-1. **Full ACP client**: persistent `agy acp` process, `session/new`,
-   `session/prompt`, `session/update` streaming to the browser
-   (WebSocket or SSE via `http`), `session/request_permission`
-   approval prompts, cancel, models/modes.
+1. **Persistent ACP client**: keep `agy acp` alive across messages,
+   stream `session/update` to the browser (WebSocket or SSE via
+   `http`), interactive `session/request_permission` approvals,
+   cancel, models/modes, tool-call/diff rendering.
 2. **Provider sign-in**: Google account profiles (isolated profile
    dirs, remote login link), Gemini API key / Vertex env injection,
    OpenAI-compatible localhost bridge, Claude CLI provider.
@@ -107,7 +112,7 @@ docked file tree + editor, multi-shell terminal, notes, quota monitor,
 
 ## Coverage estimate
 
-By lines, this slice is ~1,900 lines of Blood against ~116,500 lines of
+By lines, this slice is ~2,000 lines of Blood against ~116,500 lines of
 TypeScript — under 2%. By user-visible surface it covers the shell
 (server, UI, files, notes, sessions, auth, ACP handshake) but not the
 agent depth that makes Graviton Graviton. The ACP client (roadmap #1)

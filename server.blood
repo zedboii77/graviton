@@ -307,6 +307,109 @@ pub fn probe_agy(cfg: Config) -> (bool, str) needs { std.sys.Process } {
     (available, detail)
 }
 
+
+// One ACP round-trip: spawn `agy acp`, initialize, session/new,
+// session/prompt, collect agent_message_chunk text until the prompt
+// response arrives. Permission requests are answered "cancelled" for now
+// (safe default until the approval UI is ported). Returns (ok, text).
+pub fn acp_prompt(cfg: Config, message: str) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(cfg.agy_bin)
+    std.sys.arg(mut cmd, "acp")
+    std.sys.in_dir(mut cmd, cfg.dir)
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let child = spawned.ok() ?? return (false, "agy binary not available: ${cfg.agy_bin}")
+    std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(1, "initialize", acp_initialize_params()))) ?? ()
+    let stage: u64 = 0
+    let agent_session = ""
+    let reply = ""
+    let buffer = ""
+    let done = false
+    let failed = ""
+    let rounds: u64 = 0
+    while rounds < 60 && !done {
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.IoChild.read_stdout_within(mut child, mut buf, 500000000) ?? 0
+        rounds += 1
+        if n == 0 {
+            continue
+        }
+        buffer.push(buf.into_str_lossy())
+        while true {
+            let nl = find_char(buffer, 10) ?? break
+            let line = buffer[0..nl].clone()
+            buffer = buffer[nl + 1..buffer.len()].clone()
+            if line.trim().is_empty() {
+                continue
+            }
+            let value = std.json.Value.parse(line.trim()) ?? continue
+            let msg = acp_classify(line) ?? continue
+            if msg.method == "session/request_permission" {
+                let rid = msg.id ?? 0
+                let answer = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n"
+                std.sys.IoChild.write_all(mut child, std.bytes.of_str(answer)) ?? ()
+                continue
+            }
+            if msg.method == "session/update" {
+                if value.get_view("params") is .Some(params) {
+                    if params.get_view("update") is .Some(update) {
+                        let kind = ""
+                        if update.get_view("sessionUpdate") is .Some(k) {
+                            kind = k.as_str() ?? ""
+                        }
+                        if kind == "agent_message_chunk" {
+                            if update.get_view("content") is .Some(content) {
+                                if content.get_view("text") is .Some(t) {
+                                    reply.push(t.as_str() ?? "")
+                                }
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            if msg.is_response {
+                if msg.is_error {
+                    failed = "agy acp returned an error at stage $stage"
+                    done = true
+                } else if stage == 0 && (msg.id ?? 0) == 1 {
+                    stage = 1
+                    let params = "{\"cwd\":${json_str(cfg.dir)},\"mcpServers\":[]}"
+                    std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(2, "session/new", params))) ?? ()
+                } else if stage == 1 && (msg.id ?? 0) == 2 {
+                    stage = 2
+                    if value.get_view("result") is .Some(result) {
+                        if result.get_view("sessionId") is .Some(sid) {
+                            agent_session = sid.as_str() ?? ""
+                        }
+                    }
+                    let params = "{\"sessionId\":${json_str(agent_session)},\"prompt\":[{\"type\":\"text\",\"text\":${json_str(message)}}]}"
+                    std.sys.IoChild.write_all(mut child, std.bytes.of_str(acp_request(3, "session/prompt", params))) ?? ()
+                } else if stage == 2 && (msg.id ?? 0) == 3 {
+                    done = true
+                }
+            }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    if !failed.is_empty() {
+        return (false, failed)
+    }
+    if stage < 2 {
+        return (false, "agy acp did not complete the handshake (stage $stage)")
+    }
+    if reply.is_empty() {
+        return (true, "(agent returned no text)")
+    }
+    (true, reply)
+}
+
 fn handle_chat(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Process } {
     let message = body_field(req, "message")
     if message.trim().is_empty() {
@@ -314,14 +417,14 @@ fn handle_chat(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request)
     }
     let wanted = body_field_u64(req, "session_id")
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
-    let probe = probe_agy(cfg)
+    let result = acp_prompt(cfg, message)
     let reply = ""
     let provider = "offline"
-    if probe.0 {
+    if result.0 {
         provider = "agy-acp"
-        reply = "Connected to agy over ACP. Full session/prompt streaming is the next porting step; your message was recorded in this session."
+        reply = result.1.clone()
     } else {
-        reply = "No agent provider is connected yet (${probe.1}). Install agy or add a provider key, then try again. Your message was recorded in this session."
+        reply = "No agent provider is connected yet (${result.1}). Install agy or add a provider key, then try again. Your message was recorded in this session."
     }
     let session_id = std.sync.Shared.with_mutex(state, { mut st =>
         let idx: Option<u64> = .None

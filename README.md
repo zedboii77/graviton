@@ -33,7 +33,7 @@ blood run -- --port 3456 --dir /path/to/your/project
 
 Even without `agy` installed, the WebUI, file explorer/editor, notes,
 sessions, and terminal run normally; agent chat lights up when
-`agy acp` answers the ACP initialize handshake.
+`agy acp` is available (initialize + session/new + session/prompt).
 
 ## CLI
 
