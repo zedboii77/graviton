@@ -1,0 +1,1 @@
+import{r as d,j as s}from"./react-vendor-CycvGi9z.js";function n({label:e,optional:i,hint:l,action:a,children:o}){const r=d.useId();return s.jsxs("div",{className:"pform-field",children:[s.jsxs("div",{className:"pform-label",children:[s.jsxs("label",{htmlFor:r,children:[e,i&&s.jsx("small",{children:" optional"})]}),a]}),o(r),l&&s.jsx("p",{children:l})]})}export{n as F};
