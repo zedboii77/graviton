@@ -1,1 +1,5 @@
 * text=auto eol=lf
+# The built UI is the same on every system.
+/web/** text=auto eol=lf
+/web-dist/** text=auto eol=lf
+*.sh text eol=lf

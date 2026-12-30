@@ -1,71 +1,25 @@
 #!/bin/sh
-# Build the ORIGINAL Graviton frontend (packages/web) without modifying it.
+# Build the web UI (web/, the original Graviton frontend) into web-dist/,
+# which the server serves at /. Works in Git Bash on Windows too.
+# Usage: scripts/build-web.sh [OUT]        (default OUT: web-dist)
 #
-# Master's direction: keep the UI, rewrite the backend in Blood. This script
-# stages a copy of the original repo, installs deps there, and builds
-# @graviton/shared + @graviton/web. The resulting dist is what the Blood
-# server must serve at / (see CONTRACT.md sections 3 and 9).
-#
-# Usage:
-#   scripts/build-web.sh [SRC] [STAGE] [OUT]
-# Defaults:
-#   SRC   = ~/workspace/graviton          (read-only original)
-#   STAGE = ~/workspace/.tmp-ui-build     (scratch copy; /tmp is only 512MB)
-#   OUT   = $STAGE/packages/web/dist      (pass e.g. ./web-dist to vendor)
-#
-# Env: TMPDIR and the npm cache are forced under ~/workspace so a small
-# /tmp cannot break npm/Vite. Set GRAVITON_CLEAN_DIST=0 to keep the
-# upstream retain-previous-hashed-assets behavior (default: clean,
-# reproducible dist).
+# npm works in web/.build, a copy: `blood build` reads the whole repository
+# except dot folders and refuses the links npm puts in node_modules.
 set -eu
-
-SRC="${1:-$HOME/workspace/graviton}"
-STAGE="${2:-$HOME/workspace/.tmp-ui-build}"
-OUT="${3:-}"
-
-if [ ! -f "$SRC/packages/web/package.json" ]; then
-  echo "error: $SRC does not look like the original graviton repo" >&2
-  exit 1
-fi
-case "$STAGE" in
-  "$SRC"|"$SRC"/*) echo "error: STAGE must not be inside SRC (original is read-only)" >&2; exit 1 ;;
+root=$(cd "$(dirname "$0")/.." && pwd)
+out=${1:-$root/web-dist}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+case "$(uname -s)" in
+    MINGW* | MSYS*) out=$(cygpath -m "$out") ;;
 esac
-
-export TMPDIR="${TMPDIR:-$HOME/workspace/.tmp-ui}"
-export npm_config_cache="${npm_config_cache:-$HOME/workspace/.tmp-ui/npm-cache}"
-mkdir -p "$TMPDIR" "$npm_config_cache"
-
-echo ">> staging $SRC -> $STAGE"
-rm -rf "$STAGE"
-mkdir -p "$STAGE"
-# Root manifests + all packages + tools (claude-native-stub is referenced by
-# root package.json overrides; server sources are copied only so npm ci sees
-# the full workspace/lockfile — they are not built).
-tar -C "$SRC" --exclude=node_modules --exclude=dist --exclude=.git \
-  -cf - package.json package-lock.json tsconfig.base.json packages tools \
-  | tar -xf - -C "$STAGE"
-
-cd "$STAGE"
-echo ">> npm ci (node $(node -v), npm $(npm -v))"
-npm ci --no-audit --no-fund
-
-echo ">> build @graviton/shared"
+work=$root/web/.build
+mkdir -p "$work"
+cmp -s "$root/web/package-lock.json" "$work/package-lock.json" || rm -rf "$work/node_modules"
+rm -rf "$work/packages"
+cp -R "$root/web/packages" "$root/web/package.json" "$root/web/package-lock.json" "$root/web/tsconfig.base.json" "$work/"
+cd "$work"
+[ -d node_modules ] || npm ci --no-audit --no-fund
 npm run build --workspace=@graviton/shared
-
-echo ">> build @graviton/web"
-if [ "${GRAVITON_CLEAN_DIST:-1}" = "1" ]; then
-  GRAVITON_CLEAN_DIST=1 npm run build --workspace=@graviton/web
-else
-  npm run build --workspace=@graviton/web
-fi
-
-DIST="$STAGE/packages/web/dist"
-echo ">> dist: $(find "$DIST" -type f | wc -l) files, $(du -sh "$DIST" | cut -f1)"
-find "$DIST" -type f | sort
-
-if [ -n "$OUT" ]; then
-  echo ">> vendoring dist -> $OUT"
-  rm -rf "$OUT"
-  mkdir -p "$(dirname "$OUT")"
-  cp -R "$DIST" "$OUT"
-fi
+# Old hashed files are removed; the rest of OUT stays.
+GRAVITON_CLEAN_DIST=1 npm run build --workspace=@graviton/web -- --outDir "$out"

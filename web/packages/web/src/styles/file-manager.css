@@ -1,0 +1,410 @@
+/* =========================================================
+   File manager (FileExplorer + components/files/*)
+   ========================================================= */
+
+.fm {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  /* Columns adapt to the panel, not the window */
+  container: fm / inline-size;
+}
+
+/* ---------- Path and search ---------- */
+.fm-path-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 10px 6px 8px;
+}
+
+.fm-path-bar .icon-btn { flex: none; }
+.fm-path-bar .icon-btn:disabled { opacity: 0.35; }
+
+.fm-crumbs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  overflow-x: auto;
+  scrollbar-width: none;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.fm-crumbs > span { flex: none; display: flex; align-items: center; }
+
+.fm-crumbs button {
+  flex: none;
+  height: 28px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+  cursor: pointer;
+}
+
+.fm-crumbs button:hover { background: var(--bg-hover); color: var(--text-primary); }
+.fm-crumbs button[aria-current] { color: var(--text-primary); font-weight: 600; }
+.fm-crumbs button:focus-visible { outline-offset: -2px; }
+
+/* ---------- List ---------- */
+.fm-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 8px 12px;
+  scrollbar-gutter: stable;
+}
+
+.fm-columns {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 34px 0 8px;
+  background: var(--bg-surface);
+}
+
+.fm-columns button {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.fm-columns button:hover,
+.fm-columns button[aria-pressed='true'] { color: var(--text-primary); }
+.fm-columns .is-name { flex: 1; }
+.fm-columns .is-size { width: 72px; justify-content: flex-end; }
+.fm-columns .is-mtimeMs { width: 72px; justify-content: flex-end; }
+
+.fm-list { margin: 0; padding: 0; list-style: none; }
+
+.fm-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: 9px;
+  scroll-margin: 32px 0 8px;
+  /* Long folders stay cheap to lay out */
+  content-visibility: auto;
+  contain-intrinsic-height: auto 32px;
+}
+
+.fm-row:hover,
+.fm-row.is-menu-open { background: var(--bg-hover); }
+
+.fm-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 32px;
+  padding: 0 0 0 8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+  scroll-margin: 32px 0 8px;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+
+.fm-row-main:active { background: var(--bg-active); }
+.fm-row-main:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.fm-glyph { flex: none; color: var(--text-secondary); }
+.is-dir .fm-glyph { color: var(--accent); fill: color-mix(in srgb, var(--accent) 14%, transparent); }
+.is-hidden .fm-glyph,
+.is-hidden .fm-name { opacity: 0.65; }
+
+.fm-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-name small { margin-left: 8px; font-size: 12px; color: var(--text-muted); }
+
+.fm-size,
+.fm-time {
+  flex: none;
+  width: 72px;
+  margin-left: -9px;
+  text-align: right;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.fm-size { margin-left: 0; }
+
+.fm-diff {
+  flex: none;
+  display: flex;
+  gap: 5px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.fm-diff .is-add { color: var(--ok); }
+.fm-diff .is-del { color: var(--danger); }
+.fm-changed-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+
+.fm-row-more {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin: 0 2px 0 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  opacity: 0;
+}
+
+.fm-row:hover .fm-row-more,
+.fm-row:focus-within .fm-row-more,
+.is-menu-open .fm-row-more { opacity: 1; }
+.fm-row-more:hover { background: var(--bg-active); color: var(--text-primary); }
+.fm-row-more:focus-visible { outline-offset: -2px; }
+
+@container fm (max-width: 379px) {
+  .fm-size,
+  .fm-columns .is-size { display: none; }
+  .fm-time { width: 58px; margin-left: 0; }
+}
+
+.fm-group { margin: 6px 0 2px; padding: 0 8px; font-size: 12.5px; font-weight: 600; color: var(--text-secondary); }
+
+.fm-show-all {
+  margin: 4px 0 0 25px;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.fm-show-all:hover { background: var(--bg-hover); color: var(--text-primary); }
+
+/* ---------- Empty, loading and error ---------- */
+.fm-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 48px 28px;
+  text-align: center;
+  color: var(--text-primary);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.fm-state p { margin: 0; }
+.fm-state small { max-width: 34ch; font-size: 13px; line-height: 1.45; color: var(--text-muted); }
+.fm-state .btn { margin-top: 10px; text-decoration: none; }
+
+.fm-skeleton { display: flex; flex-direction: column; gap: 20px; padding: 18px 12px; }
+
+.fm-skeleton span {
+  height: 11px;
+  border-radius: 6px;
+  background: var(--bg-hover);
+  /* Fast folders never flash a placeholder */
+  opacity: 0;
+  animation: fm-appear 200ms 180ms forwards;
+}
+
+@keyframes fm-appear { to { opacity: 1; } }
+
+/* ---------- Upload queue ---------- */
+.fm-uploads {
+  flex: none;
+  max-height: 42%;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-default);
+}
+
+.fm-uploads-head { display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 0 8px 0 16px; }
+.fm-uploads-title { flex: 1; font-size: 13px; font-weight: 600; }
+.fm-uploads-pct { font-size: 12.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.fm-uploads-list { margin: 0; padding: 0 0 6px; list-style: none; overflow-y: auto; }
+.fm-upload { padding: 4px 8px 8px 16px; }
+.fm-upload-row { display: flex; align-items: center; gap: 4px; }
+.fm-upload-main { flex: 1; min-width: 0; }
+.fm-upload-name { font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-upload-sub { font-size: 12px; color: var(--text-muted); }
+.fm-upload-sub.err { color: var(--danger); }
+.fm-upload-ok { flex: none; margin-right: 8px; color: var(--ok); }
+.fm-upload-warn { flex: none; margin-right: 8px; color: var(--warn); }
+.fm-progress { height: 4px; margin: 4px 4px 0 0; border-radius: 2px; background: var(--bg-active); overflow: hidden; }
+.fm-progress-bar { height: 100%; background: var(--accent); transition: width 200ms linear; }
+.fm-upload-error .fm-progress-bar { background: var(--danger); }
+.fm-upload-choices { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+
+/* ---------- Viewer ---------- */
+.fm-viewer { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+
+.fm-viewer-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 10px 8px 8px;
+}
+
+.fm-viewer-head > .icon-btn { flex: none; }
+.fm-viewer-head .btn { flex: none; height: 30px; padding: 0 11px; gap: 6px; font-size: 13px; }
+
+.fm-viewer-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0 6px 0 4px;
+  line-height: 1.35;
+}
+
+.fm-viewer-title > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-viewer-title strong { font-size: 14px; font-weight: 600; }
+.fm-viewer-title span { font-size: 12px; color: var(--text-muted); }
+
+.fm-viewer-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.fm-code { width: max-content; min-width: 100%; margin: 6px 0 20px; font-size: 12.5px; }
+.fm-code .code-viewer-ln { width: 1%; padding: 0 10px 0 14px; border-right: 0; vertical-align: top; }
+.fm-plain { margin: 0; padding: 10px 16px 24px; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.55; tab-size: 2; }
+
+.is-wrapped .fm-code { width: 100%; }
+.is-wrapped .fm-code pre,
+.is-wrapped .fm-plain { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.fm-editor {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  padding: 10px 16px 24px;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  tab-size: 2;
+}
+
+.fm-markdown { padding: 14px 18px 28px; overflow-wrap: break-word; }
+.fm-markdown .md-root { font-size: 14px; line-height: 1.65; }
+
+.fm-media { flex: 1; display: grid; place-items: center; min-height: 0; padding: 16px; }
+.fm-media audio { width: 100%; }
+
+.fm-media img,
+.fm-media video {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 9px;
+  object-fit: contain;
+}
+
+/* Checkerboard, so transparent images read as transparent */
+.fm-media img { min-width: 48px; background: repeating-conic-gradient(var(--bg-hover) 0% 25%, transparent 0% 50%) 50% / 16px 16px; }
+
+/* ---------- Overlays ---------- */
+.fm-notice {
+  position: absolute;
+  z-index: 5;
+  left: 50%;
+  bottom: 44px;
+  max-width: calc(100% - 24px);
+  padding: 7px 14px;
+  border-radius: 11px;
+  background: var(--foreground);
+  color: var(--bg-canvas);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  translate: -50% 0;
+  pointer-events: none;
+}
+
+.fm-notice.is-err { background: var(--danger); color: #fff; }
+
+.fm-drop {
+  position: absolute;
+  inset: 8px;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  border: 1.5px dashed var(--accent);
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-surface));
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+/* ---------- Touch and phones ---------- */
+@media (hover: none), (pointer: coarse) {
+  .fm-row-more { opacity: 1; }
+}
+
+@media (max-width: 860px) {
+  .fm-crumbs button { height: 40px; font-size: 14.5px; }
+  .fm-row { contain-intrinsic-height: auto 44px; }
+  .fm-row-main { height: 44px; font-size: 15px; }
+  .fm-row-more { width: 40px; height: 40px; margin: 0; }
+  .fm-columns { height: 36px; padding-right: 42px; }
+  .fm-columns button { height: 36px; font-size: 13px; }
+  .fm-viewer-head .btn { height: 38px; }
+  /* 16px stops iOS zooming in on focus */
+  .fm-editor { font-size: 16px; }
+}

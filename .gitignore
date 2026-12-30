@@ -12,3 +12,7 @@
 /data/
 *.log
 __pycache__/
+/web/.build/
+/web/**/node_modules/
+/web/packages/*/dist/
+*.old

@@ -1,0 +1,164 @@
+/* Pieces shared by the side panel sections: search, switch, footer, notices and dialogs.
+   Loaded with the app, because any section can be the first one opened. */
+
+.panel-new { flex: none; height: 30px; margin-left: 4px; padding: 0 11px 0 8px; gap: 5px; font-size: 13px; }
+
+.panel-search {
+  flex: none;
+  position: relative;
+  margin: 0 12px 8px;
+}
+
+.panel-search > svg {
+  position: absolute;
+  top: 50%;
+  left: 11px;
+  translate: 0 -50%;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.panel-search input {
+  width: 100%;
+  height: 34px;
+  padding: 0 34px;
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13.5px;
+}
+
+.panel-search input::placeholder { color: var(--text-muted); }
+.panel-search input:focus { border-color: var(--accent); }
+
+.panel-search button {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.panel-search button:hover { background: var(--bg-hover); }
+
+.panel-tag {
+  flex: none;
+  padding: 0 7px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--attention) 20%, transparent);
+  font-size: 11.5px;
+  line-height: 18px;
+}
+.panel-hint { margin: 8px; font-size: 12.5px; color: var(--text-muted); }
+
+.panel-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 34px;
+  padding: 0 10px 0 16px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.panel-foot-error { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--danger); }
+
+.panel-foot button {
+  margin-left: auto;
+  flex: none;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.panel-foot button:hover { background: var(--bg-hover); color: var(--text-primary); }
+
+.panel-switch {
+  flex: none;
+  display: flex;
+  align-self: flex-start;
+  gap: 2px;
+  margin: 0 12px 8px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-hover);
+}
+
+.panel-switch button {
+  height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.panel-switch button[aria-pressed='true'] { background: var(--bg-surface); color: var(--text-primary); font-weight: 600; }
+
+.panel-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 12px 8px;
+  padding: 8px 8px 8px 12px;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--attention) 16%, var(--bg-surface));
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.panel-banner .btn { flex: none; height: 28px; padding: 0 11px; font-size: 13px; }
+.panel-dialog {
+  width: min(400px, calc(100vw - 32px));
+  max-width: none;
+  padding: 0;
+  border: 1px solid var(--border-default);
+  border-radius: 18px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-floating);
+  animation: pop-in 140ms cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+.panel-dialog::backdrop { background: rgb(20 14 18 / 0.36); }
+.panel-dialog-inner { padding: 20px; }
+.panel-dialog-title { margin: 0 0 8px; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+.panel-dialog-body { display: block; font-size: 14px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
+.panel-dialog-body p { margin: 0; }
+.panel-dialog-body strong { color: var(--text-primary); }
+.panel-dialog-label { display: block; margin-bottom: 6px; font-size: 13px; }
+.panel-dialog-input { width: 100%; height: 40px; font-size: 14px; }
+.panel-dialog-hint,
+.panel-dialog-error { margin: 8px 0 0; font-size: 13px; line-height: 1.45; color: var(--text-muted); overflow-wrap: anywhere; }
+.panel-dialog-error { color: var(--danger); }
+.panel-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.panel-dialog-actions .btn { height: 34px; padding: 0 15px; }
+@media (max-width: 860px) {
+  .panel-new { height: 38px; }
+  .panel-search input { height: 42px; font-size: 16px; }
+  .panel-search button { width: 36px; height: 36px; }
+  .panel-foot { min-height: 42px; }
+  .panel-foot button { height: 38px; }
+  .panel-switch button { height: 34px; }
+  .panel-dialog-input { height: 44px; font-size: 16px; }
+  .panel-dialog-actions .btn { height: 42px; } }

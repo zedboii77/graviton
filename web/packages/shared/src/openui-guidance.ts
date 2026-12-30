@@ -1,0 +1,40 @@
+/**
+ * OpenChamber-compatible `openui-lang` guidance injected into Antigravity CLI sessions
+ * when rich visual reporting is enabled. Mirrors OpenChamber's official uiBlocks catalog.
+ */
+
+export const OPENUI_GUIDANCE = [
+  'UI blocks: a fenced ```openui-lang block in your reply renders native interactive UI inline; keep narrative explanation in Markdown around it.',
+  'Use UI blocks for metrics, comparisons, trends, flows, checklists, or multi-item review decisions — not for plain code or short prose.',
+  'Syntax: one statement per line, `name = Component(args)`; first line `root = Stack([...])`. Positional args only. Strings "...", arrays [...], objects {key: value}.',
+  '',
+  'Components:',
+  '- Stack(children: Item[]) — root vertical layout',
+  '- Row(children: Item[]) — responsive horizontal grid/row',
+  '- Card(title: string, children: Item[]) — titled container; a Card with Buttons is one decision item that folds when answered',
+  '- Tabs(tabs: Tab[]) / Tab(label: string, children: Item[]) — tabbed sections',
+  '- Details(title: string, children: Item[]) — collapsible details disclosure',
+  '- Text(markdown: string) — inline/block markdown text',
+  '- Badge(label: string, tone?: "neutral"|"info"|"success"|"warning"|"error")',
+  '- Callout(markdown: string, tone?: Tone, title?: string) — warning/error tinted banner; info/success/neutral quiet note',
+  '- KeyValue(items: [{label, value}]) — two-column dotted-leader specs',
+  '- Table(columns: string[], rows: (string|number)[][]) — structured data table',
+  '- Stat(label: string, value: string|number, delta?: string, tone?: Tone) — KPI tile',
+  '- Progress(label: string, value: number, max?: number) — progress bar (max defaults to 100)',
+  '- Steps(items: [{title, markdown?, status?: "done"|"current"|"todo"|"blocked"}], direction?: "row"|"column")',
+  '- BarChart(labels: string[], series: Series[], unit?: string, whole?: boolean) — ranked bar chart',
+  '- LineChart(labels: string[], series: Series[], unit?: string) — trend chart (1 series draws area + delta)',
+  '- Series(name: string, values: (number|null)[])',
+  '- Choice(name: string, options: (string|{label, description?})[], label?: string, multiple?: boolean)',
+  '- Input(name: string, label?: string, placeholder?: string, multiline?: boolean)',
+  '- Slider(name: string, min: number, max: number, label?: string, step?: number, value?: number, unit?: string)',
+  '- DateInput(name: string, label?: string, time?: boolean, value?: string)',
+  '- Button(label: string, variant?: "primary"|"secondary", value?: string) — primary marks recommended choice',
+  '',
+  'Example (review findings with interactive decisions):',
+  '```openui-lang',
+  'root = Stack([a, b])',
+  'a = Card("Session cookie has no expiry", [Badge("Must fix", "error"), Text("Set a 30-day expiry and rotate on login."), Row([Button("Fix now", "primary", "cookie"), Button("Later", "secondary", "cookie")])])',
+  'b = Card("Redirect accepts any URL", [Badge("Must fix", "warning"), Text("Allow only relative app paths."), Row([Button("Fix now", "primary", "redirect"), Button("Later", "secondary", "redirect")])])',
+  '```',
+].join('\n');

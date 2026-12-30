@@ -1,0 +1,24 @@
+{
+  "name": "graviton-web",
+  "version": "0.11.0",
+  "license": "MIT",
+  "private": true,
+  "description": "The Graviton web UI, served by the Blood server",
+  "type": "module",
+  "workspaces": [
+    "packages/shared",
+    "packages/web"
+  ],
+  "scripts": {
+    "dev": "npm run build --workspace=@graviton/shared && npm run dev --workspace=@graviton/web",
+    "build": "npm run build --workspace=@graviton/shared && npm run build --workspace=@graviton/web",
+    "typecheck": "npm run typecheck --workspace=@graviton/shared && npm run typecheck --workspace=@graviton/web"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "esbuild@0.25.12": true
+  }
+}
