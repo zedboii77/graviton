@@ -142,10 +142,26 @@ def main_server():
         got = s.req("PATCH", f"/api/sessions/{sid}", {"model": "mock-model", "effort": "medium"})[1]
         check("new model, new context size", got["contextUsage"]["size"] != 0 and size == 100000, got["contextUsage"])
 
+        # --- settings agy itself reads ---
+        servers = {"files": {"command": "x"}}
+        code, got = s.req("PUT", "/api/cli-settings", {"toolPermission": "request-review", "auth": {"type": "evil"}, "mcpServers": servers})
+        check("settings saved", code == 200 and got == {"toolPermission": "request-review", "mcpServers": servers}, got)
+        rt = s.req("GET", "/api/runtime")[1]
+        with open(rt["settingsPath"]) as f:
+            on_disk = json.load(f)
+        with open(rt["mcpConfigPath"]) as f:
+            check("in agy's own files", on_disk == {"toolPermission": "request-review", "auth": {"type": "oauth-personal"}} and json.load(f) == {"mcpServers": servers}, on_disk)
+        check("what agy can do is listed", rt["acpCapabilities"]["resume"] and rt["acpCapabilities"]["additionalDirectories"] and rt["acpCapabilities"]["list"] is False, rt["acpCapabilities"])
+        check("too old agy is pointed out", not rt["agyVersionCompatible"] and "agy update" in rt["agyVersionWarning"], rt.get("agyVersionWarning"))
+
         # --- changed folders reopen the conversation ---
         s.req("PATCH", f"/api/sessions/{sid}", {"additionalDirectories": [TMP + "/two"]})
         s.ask(sid, "again")
         check("changed folders reach the same conversation", [p.get("additionalDirectories") for p in rpcs(log, "session/resume")][-1:] == [[TMP + "/two"]], rpcs(log, "session/resume"))
+
+        with open(log) as f:
+            spawns = [json.loads(line) for line in f if '"spawn"' in line]
+        check("agy restarted for the new servers", len(spawns) == 2, len(spawns))
 
         # --- statistics ---
         st = s.req("GET", "/api/stats")[1]

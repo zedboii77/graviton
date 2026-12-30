@@ -348,6 +348,8 @@ pub struct AcpHost {
     // Can copy a conversation (1.5.23+).
     can_fork: bool = false
     extra_dirs: bool = false
+    // Restart once its chats are quiet.
+    recycle: bool = false
     // session/resume | session/load | "" (cannot reopen conversations)
     reopen: str = ""
     last_used_ms: u64 = 0
@@ -478,8 +480,6 @@ pub struct State {
     workspaces_loaded: bool = false
     ws_notes: Vec<WsNote> = []
     ws_notes_loaded: bool = false
-    cli_settings_json: str = ""
-    cli_settings_loaded: bool = false
     compaction_json: str = ""
     updates_settings_json: str = ""
     telemetry_enabled: bool = false
@@ -1410,7 +1410,7 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
         return http.Outcome.Reply(ws_session_delete(state, session_id))
     }
     if req.method() == http.Method.Patch {
-        let title = body_field(req, "title")
+        let title = cap_text(clean_profile_name(body_field(req, "title")), 120)
         let model = body_field(req, "model")
         let provider = body_field(req, "provider")
         let effort = body_field(req, "effort")
@@ -1421,6 +1421,8 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
         let dirs = body_dirs(req)
         let auto_compaction = body_field(req, "autoCompaction")
         let threshold = body_field_u64(req, "autoCompactionThresholdPercent")
+        // null = follow the general setting again.
+        let threshold_off = (body_value(req).get_view("autoCompactionThresholdPercent") ?? std.json.Value.Bool(true)).is_null()
         if !effort.is_empty() && !valid_effort(effort) {
             return reply_error(400, "Invalid effort: $effort")
         }
@@ -1522,7 +1524,7 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
                             st.sessions[i].compaction_paused = ""
                         }
                     }
-                    if threshold > 0 {
+                    if threshold > 0 || threshold_off {
                         st.sessions[i].auto_compaction_threshold = threshold
                     }
                     st.sessions[i].updated_at = now
@@ -1535,8 +1537,18 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
             return reply_error(404, "Session not found")
         }
         save_sessions(state)
+        let new_agent = false
         if find_session(state, session_id) is .Some(after_patch) {
             arm_provider_handoff(state, session_id, previous_provider, session_provider(after_patch))
+            // Another agent has other commands; it names them when it starts.
+            new_agent = previous_provider != session_provider(after_patch) && after_patch.available_commands_json.len() > 2
+            if new_agent {
+                std.sync.Shared.with_mutex(state, { mut st =>
+                    if session_index(st, session_id) is .Some(idx) {
+                        st.sessions[idx].available_commands_json = "[]"
+                    }
+                })
+            }
         }
         // Push into the live ACP session (set_mode / set_config_option /
         // set_model); unmapped sessions apply on session/new. ACP errors
@@ -1584,8 +1596,11 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
         if !auto_compaction.is_empty() {
             patch.push(",\"autoCompaction\":${json_str(auto_compaction)}")
         }
-        if threshold > 0 {
-            patch.push(",\"autoCompactionThresholdPercent\":$threshold")
+        if threshold > 0 || threshold_off {
+            patch.push(",\"autoCompactionThresholdPercent\":${if threshold_off { "null" } else { "$threshold" }}")
+        }
+        if new_agent {
+            patch.push(",\"availableCommands\":[]")
         }
         patch.push("}")
         broadcast_ws(state, session_patch_json(session_id, patch))
@@ -1623,6 +1638,9 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { st
         if !st.acp.agent_version.is_empty() {
             out.push(",\"agyVersion\":${json_str(st.acp.agent_version)}")
         }
+        let note = agy_version_note(st.acp.agent_version)
+        out.push(",\"agyVersionCompatible\":${note.0}")
+        put_str(mut out, "agyVersionWarning", note.1)
         out.push(",\"acpSupported\":$installed")
         let gemini = agent_auth_of(st)
         out.push(",\"authMethod\":${json_str(gemini.method)}")
@@ -3444,7 +3462,17 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
                     st.acp.hosts[st.acp.cur].mcp_http = mcp_http
                     st.acp.hosts[st.acp.cur].mcp_stdio = mcp_stdio
                 })
-                capabilities = "{\"load\":$load,\"embeddedContext\":$embedded,\"mcpHttp\":$mcp_http,\"mcpStdio\":$mcp_stdio}"
+                let meta = jobj(jobj(caps.clone(), "_meta") ?? std.json.Value.Null, "antigravity") ?? std.json.Value.Null
+                let session_caps = jobj(caps.clone(), "sessionCapabilities") ?? std.json.Value.Null
+                capabilities = "{\"load\":${load || jbool(caps, "load_session") || acp_has_cap(session_caps, "load")}"
+                for key in ["resume", "close", "fork", "list", "additionalDirectories"] {
+                    capabilities.push(",\"$key\":${acp_has_cap(session_caps, key)}")
+                }
+                capabilities.push(",\"embeddedContext\":$embedded,\"systemPromptAppend\":$append,\"logout\":${acp_has_cap(jobj(caps, "auth") ?? std.json.Value.Null, "logout")}")
+                if meta.get_view("autoReview") is .Some(_) {
+                    capabilities.push(",\"autoReview\":${acp_has_cap(meta, "autoReview")}")
+                }
+                capabilities.push(",\"mcpHttp\":$mcp_http,\"mcpStdio\":$mcp_stdio}")
             }
         }
         std.sync.Shared.with_mutex(state, { mut st =>

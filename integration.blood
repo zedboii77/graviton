@@ -648,27 +648,6 @@ fn save_blob(state: std.sync.Shared<std.sync.Mutex<State>>, name: str, text: str
     write_atomic_text(path, text)
 }
 
-fn handle_cli_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
-    let loaded = std.sync.Shared.with_mutex(state, { st => st.cli_settings_loaded })
-    if !loaded {
-        let text = load_blob(state, "cli-settings.json")
-        std.sync.Shared.with_mutex(state, { mut st =>
-            st.cli_settings_json = text.clone()
-            st.cli_settings_loaded = true
-        })
-    }
-    if req.method() == http.Method.Put {
-        let body = body_text(req).trim()
-        let value = std.json.Value.parse(body) ?? return error_response(400, "settings must be a JSON object")
-        let stored = value.encode()
-        std.sync.Shared.with_mutex(state, { mut st => st.cli_settings_json = stored.clone() })
-        save_blob(state, "cli-settings.json", stored)
-        return json_response(200, stored)
-    }
-    let current = std.sync.Shared.with_mutex(state, { st => st.cli_settings_json.clone() })
-    json_response(200, if current.is_empty() { "{}" } else { current })
-}
-
 fn compaction_default_json() -> str {
     "{\"enabled\":true,\"thresholdPercent\":80,\"reserveTokens\":24000,\"timing\":\"both\",\"recoverOnOverflow\":true,\"autoRetryOnOverflow\":true,\"preserveWorkContext\":true,\"applyToSubagents\":true}"
 }

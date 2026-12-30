@@ -1,0 +1,135 @@
+namespace graviton_blood
+
+// Settings → Permissions and tools: the settings.json and MCP server list
+// agy itself reads from the active account's folder.
+
+fn is_object_text(text: str) -> bool {
+    text.trim().starts_with("{")
+}
+
+// The members of `mcpServers` that describe a server.
+fn mcp_members(document: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in json_object_entries(document) {
+        if entry.0 == "mcpServers" && is_object_text(entry.1) {
+            for server in json_object_entries(entry.1) {
+                if is_object_text(server.1) {
+                    out.push(server.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+fn object_text(entries: Vec<(str, str)>) -> str {
+    let out = "{"
+    for entry in entries {
+        if out.len() > 1 {
+            out.push(",")
+        }
+        out.push("${json_str(entry.0)}:${entry.1}")
+    }
+    out.push("}")
+    out
+}
+
+// What the user may see: not `auth`/`gcp`, which Graviton manages, and the
+// servers from the file agy loads them from (older ones from settings).
+pub fn visible_settings(settings: str, servers: str) -> str {
+    let out: Vec<(str, str)> = []
+    for entry in json_object_entries(settings) {
+        if entry.0 != "auth" && entry.0 != "gcp" && entry.0 != "mcpServers" {
+            out.push(entry.clone())
+        }
+    }
+    let merged = mcp_members(servers)
+    for old in mcp_members(settings) {
+        let known = false
+        for entry in merged {
+            known = known || entry.0 == old.0
+        }
+        if !known {
+            merged.push(old.clone())
+        }
+    }
+    if !merged.is_empty() {
+        out.push(("mcpServers", object_text(merged)))
+    }
+    object_text(out)
+}
+
+fn without_member(document: str, key: str) -> str {
+    let kept: Vec<(str, str)> = []
+    for entry in json_object_entries(document) {
+        if entry.0 != key {
+            kept.push(entry.clone())
+        }
+    }
+    object_text(kept)
+}
+
+fn read_cli_settings(profile: str) -> str needs { std.sys.Fs } {
+    visible_settings(std.sys.Fs.read_text("$profile/antigravity-acp/settings.json") ?? "", std.sys.Fs.read_text("$profile/config/mcp_config.json") ?? "")
+}
+
+fn handle_cli_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_providers(state)
+    let profile = std.sync.Shared.with_mutex(state, { st => profile_dir(st.cfg, st.active_profile) })
+    if req.method() == http.Method.Put {
+        let body = body_text(req)
+        if !body_value(req).is_object() {
+            return error_response(400, "settings must be a JSON object")
+        }
+        let settings = agent_settings_json(without_member(body, "mcpServers"), agent_auth(state))
+        if !css_write_secret_file("$profile/antigravity-acp/settings.json", settings) {
+            return error_response(500, "The settings could not be written to $profile")
+        }
+        if body_value(req).get_view("mcpServers") is .Some(_) {
+            let file = "$profile/config/mcp_config.json"
+            let rest = std.sys.Fs.read_text(file) ?? "{}"
+            let next = with_member(if is_object_text(rest) { without_member(rest, "mcpServers") } else { "{}" }, "mcpServers", object_text(mcp_members(body)))
+            if !css_write_secret_file(file, next) {
+                return error_response(500, "The MCP servers could not be written to $file")
+            }
+            agent_recycle(state)
+        }
+    }
+    json_response(200, read_cli_settings(profile))
+}
+
+// agy reads its servers when it starts: restart each agent once its chats
+// are quiet. The conversations are reopened by the next prompt.
+fn agent_recycle(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.acp.hosts.len() {
+            st.acp.hosts[i].recycle = st.acp.hosts[i].pid > 0 && !st.acp.hosts[i].reopen.is_empty()
+            i += 1
+        }
+    })
+    agent_idle_sweep(state)
+}
+
+// Too old, or only older than recommended: (usable, message).
+pub fn agy_version_note(version: str) -> (bool, str) {
+    let have = plain_version(version)
+    if have.is_empty() {
+        return (true, "")
+    }
+    if version_newer("1.5.1", have) {
+        return (false, "Antigravity CLI 1.5.1 or newer is required (1.5.25+ recommended). Run 'agy update' to upgrade.")
+    }
+    (true, if version_newer("1.5.25", have) { "Antigravity CLI 1.5.25+ is recommended. Run 'agy update' to upgrade." } else { "" })
+}
+
+test "settings the user sees" {
+    let shown = visible_settings("{\"auth\":{},\"toolPermission\":\"ask\",\"mcpServers\":{\"old\":{\"url\":\"o\"},\"both\":{\"url\":\"o\"},\"bad\":1}}", "{\"mcpServers\":{\"both\":{\"url\":\"n\"}}}")
+    assert shown == "{\"toolPermission\":\"ask\",\"mcpServers\":{\"both\":{\"url\":\"n\"},\"old\":{\"url\":\"o\"}}}"
+    assert visible_settings("", "") == "{}"
+}
+
+test "agy version notes" {
+    assert !agy_version_note("agy 1.4.9").0 && agy_version_note("1.5.2").1.contains("recommended")
+    assert agy_version_note("1.6.0") == (true, "") && agy_version_note("dev") == (true, "")
+}

@@ -159,9 +159,25 @@ fn agent_idle_sweep(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.s
     let stop = std.sync.Shared.with_mutex(state, { mut st =>
         let out: Vec<u64> = []
         let idle: Vec<u64> = []
+        let r: u64 = 0
+        while r < st.acp.hosts.len() {
+            if st.acp.hosts[r].recycle {
+                let quiet = st.acp.steer_rpcs.is_empty() && st.acp.config_rpcs.is_empty()
+                for pending in st.acp.pending {
+                    if pending.provider != "claude" && agent_host_of(st, pending.session_id) == r {
+                        quiet = false
+                    }
+                }
+                if quiet {
+                    st.acp.hosts[r].recycle = false
+                    out.push(r)
+                }
+            }
+            r += 1
+        }
         let i: u64 = 1
         while i < st.acp.hosts.len() {
-            if st.acp.hosts[i].pid > 0 {
+            if st.acp.hosts[i].pid > 0 && !out.contains(i) {
                 let id = st.acp.hosts[i].session_id
                 let busy = false
                 for pending in st.acp.pending {
