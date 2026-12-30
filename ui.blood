@@ -1,0 +1,1000 @@
+namespace graviton_blood
+
+pub fn index_html() -> str {
+    r#"<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Graviton (Blood)</title>
+<style>
+:root, html[data-theme="dark"] {
+  --bg: #0b0f17;
+  --panel: #111827;
+  --panel-2: #162033;
+  --panel-3: #1c2942;
+  --text: #e6edf7;
+  --muted: #94a3b8;
+  --border: #263449;
+  --accent: #22d3ee;
+  --accent-2: #818cf8;
+  --accent-text: #06202a;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --bad: #f87171;
+  --input: #0d1524;
+  --code-bg: #0a0f1a;
+  --user-bg: #164e63;
+  --shadow: rgba(0, 0, 0, 0.45);
+}
+html[data-theme="light"] {
+  --bg: #eef2f7;
+  --panel: #ffffff;
+  --panel-2: #f4f7fb;
+  --panel-3: #e6edf7;
+  --text: #17233a;
+  --muted: #5b6b82;
+  --border: #d3dde9;
+  --accent: #0891b2;
+  --accent-2: #6366f1;
+  --accent-text: #ffffff;
+  --ok: #059669;
+  --warn: #d97706;
+  --bad: #dc2626;
+  --input: #ffffff;
+  --code-bg: #f1f5f9;
+  --user-bg: #cffafe;
+  --shadow: rgba(30, 41, 59, 0.18);
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+}
+button, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; opacity: 0.55; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Header */
+header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex: 0 0 auto;
+  z-index: 30;
+}
+.logo {
+  width: 36px; height: 36px; flex: 0 0 auto;
+  display: grid; place-items: center;
+  border-radius: 10px;
+  font-weight: 800; font-size: 19px;
+  color: var(--accent-text);
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+}
+.title-wrap { min-width: 0; }
+h1 { font-size: 18px; margin: 0; line-height: 1.15; white-space: nowrap; }
+.subtitle { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.spacer { flex: 1; }
+.status {
+  display: flex; align-items: center; gap: 7px;
+  font-size: 13px; color: var(--muted); white-space: nowrap;
+}
+.dot {
+  width: 11px; height: 11px; border-radius: 50%;
+  background: var(--warn); flex: 0 0 auto;
+  box-shadow: 0 0 0 3px var(--panel-3);
+}
+.dot.ok { background: var(--ok); }
+.dot.bad { background: var(--bad); }
+.badge {
+  font-size: 12px; color: var(--muted);
+  border: 1px solid var(--border); border-radius: 999px;
+  padding: 3px 10px; background: var(--panel-2); white-space: nowrap;
+}
+.btn {
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  border-radius: 9px;
+  padding: 7px 12px;
+  font-size: 13px;
+}
+.btn:hover { background: var(--panel-3); }
+.btn.primary {
+  background: var(--accent); border-color: var(--accent);
+  color: var(--accent-text); font-weight: 700;
+}
+.btn.primary:hover { filter: brightness(1.08); background: var(--accent); }
+.btn.small { padding: 4px 9px; font-size: 12px; border-radius: 7px; }
+#menu-btn { display: none; }
+
+/* Layout */
+#app {
+  flex: 1; min-height: 0;
+  display: grid;
+  grid-template-columns: 288px minmax(0, 1fr) 340px;
+}
+aside {
+  background: var(--panel);
+  overflow-y: auto;
+  min-height: 0;
+}
+#sidebar { border-right: 1px solid var(--border); padding: 14px; }
+#right { border-left: 1px solid var(--border); padding: 14px; display: flex; flex-direction: column; gap: 18px; }
+main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+section { margin-bottom: 20px; }
+section:last-child { margin-bottom: 0; }
+.section-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 9px;
+}
+h2 {
+  font-size: 12px; margin: 0; letter-spacing: 0.09em;
+  text-transform: uppercase; color: var(--muted);
+}
+.hint { font-size: 12px; color: var(--muted); line-height: 1.45; }
+.list { display: flex; flex-direction: column; gap: 2px; }
+.empty { font-size: 13px; color: var(--muted); padding: 8px 6px; }
+.error-text { font-size: 13px; color: var(--bad); padding: 8px 6px; overflow-wrap: anywhere; }
+
+.path-row { display: flex; gap: 6px; margin-bottom: 9px; }
+.path-row input { flex: 1; min-width: 0; }
+input[type="text"], input[type="password"], textarea {
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+  font-size: 13px;
+  width: 100%;
+}
+input::placeholder, textarea::placeholder { color: var(--muted); }
+label { display: block; font-size: 13px; margin-bottom: 6px; }
+
+.row-btn {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%; text-align: left;
+  border: 1px solid transparent; background: transparent;
+  border-radius: 8px; padding: 7px 8px; font-size: 13px;
+}
+.row-btn:hover { background: var(--panel-2); }
+.row-btn.active { background: var(--panel-3); border-color: var(--border); }
+.row-btn .name {
+  flex: 1; min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.row-btn .meta { font-size: 11px; color: var(--muted); flex: 0 0 auto; }
+.icon { flex: 0 0 auto; width: 18px; text-align: center; }
+
+/* Chat */
+.chat-head {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 16px; border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+.chat-head .session-label {
+  flex: 1; min-width: 0; font-size: 13px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#messages {
+  flex: 1; min-height: 0; overflow-y: auto;
+  padding: 20px 16px; display: flex; flex-direction: column; gap: 14px;
+}
+.msg {
+  max-width: 820px; width: fit-content; min-width: 0;
+  padding: 11px 14px; border-radius: 14px;
+  border: 1px solid var(--border); background: var(--panel);
+  line-height: 1.55; font-size: 14.5px; overflow-wrap: anywhere;
+}
+.msg .who {
+  font-size: 11px; font-weight: 700; letter-spacing: 0.06em;
+  text-transform: uppercase; color: var(--muted); margin-bottom: 5px;
+}
+.msg.user { align-self: flex-end; background: var(--user-bg); }
+.msg.assistant { align-self: flex-start; }
+.msg.system { align-self: center; color: var(--muted); font-size: 13px; text-align: center; }
+.msg.error { border-color: var(--bad); color: var(--bad); }
+.msg pre, #file-content {
+  background: var(--code-bg); border: 1px solid var(--border);
+  border-radius: 9px; padding: 10px 12px; overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px; line-height: 1.5; white-space: pre;
+}
+.msg code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.92em; background: var(--code-bg);
+  border-radius: 5px; padding: 1px 5px;
+}
+.msg pre code { background: transparent; padding: 0; }
+.typing { color: var(--muted); font-style: italic; }
+#composer {
+  border-top: 1px solid var(--border); background: var(--panel);
+  padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+}
+.composer-row { display: flex; gap: 10px; align-items: flex-end; max-width: 960px; margin: 0 auto; }
+#chat-input { flex: 1; resize: vertical; min-height: 44px; max-height: 180px; font-size: 14.5px; }
+#send-btn { padding: 11px 20px; border-radius: 10px; }
+.composer-hint { max-width: 960px; margin: 7px auto 0; font-size: 12px; color: var(--muted); }
+
+/* File viewer + notes */
+#file-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; color: var(--muted); overflow-wrap: anywhere; margin-bottom: 8px;
+}
+#file-content {
+  margin: 0; max-height: 46vh; overflow: auto;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.viewer-actions { display: flex; gap: 6px; }
+.note {
+  border: 1px solid var(--border); background: var(--panel-2);
+  border-radius: 10px; padding: 9px 11px; margin-bottom: 8px;
+  font-size: 13.5px; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap;
+}
+.note .when { display: block; margin-top: 5px; font-size: 11px; color: var(--muted); }
+#note-input { resize: vertical; min-height: 58px; margin-bottom: 8px; }
+.note-form-row { display: flex; justify-content: flex-end; }
+
+#toast {
+  position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(16px);
+  background: var(--panel-3); color: var(--text);
+  border: 1px solid var(--border); border-radius: 10px;
+  padding: 10px 16px; font-size: 13.5px; max-width: min(92vw, 560px);
+  box-shadow: 0 10px 30px var(--shadow);
+  opacity: 0; pointer-events: none; transition: opacity 0.18s, transform 0.18s;
+  z-index: 60; text-align: center; overflow-wrap: anywhere;
+}
+#toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+#scrim { display: none; }
+
+/* Responsive */
+@media (max-width: 1180px) {
+  #app { grid-template-columns: 256px minmax(0, 1fr); }
+  #right {
+    grid-column: 1 / -1; border-left: none;
+    border-top: 1px solid var(--border);
+    flex-direction: row; align-items: flex-start;
+  }
+  #right section { flex: 1; min-width: 0; margin-bottom: 0; }
+  #file-content { max-height: 32vh; }
+}
+@media (max-width: 760px) {
+  header { padding: 9px 12px; gap: 9px; }
+  h1 { font-size: 16px; }
+  .subtitle, #provider-badge { display: none; }
+  #menu-btn { display: inline-block; }
+  #app { display: flex; flex-direction: column; overflow-y: auto; }
+  main { flex: 0 0 auto; min-height: 72vh; }
+  #messages { min-height: 300px; }
+  #sidebar {
+    position: fixed; top: 0; left: 0; bottom: 0; width: min(86vw, 320px);
+    z-index: 50; transform: translateX(-105%);
+    transition: transform 0.2s; box-shadow: 12px 0 34px var(--shadow);
+    padding-top: 18px;
+  }
+  #sidebar.open { transform: translateX(0); }
+  #scrim {
+    display: block; position: fixed; inset: 0; z-index: 40;
+    background: rgba(0, 0, 0, 0.5); opacity: 0; pointer-events: none;
+    transition: opacity 0.2s;
+  }
+  #scrim.show { opacity: 1; pointer-events: auto; }
+  #right { flex-direction: column; }
+  #right section { width: 100%; }
+  .msg { max-width: 96%; }
+  #send-btn { padding: 11px 14px; }
+  .status .status-text { display: none; }
+}
+</style>
+</head>
+<body>
+<header>
+  <button id="menu-btn" class="btn" type="button" aria-label="Toggle sidebar">&#9776;</button>
+  <div class="logo" aria-hidden="true">G</div>
+  <div class="title-wrap">
+    <h1>Graviton (Blood)</h1>
+    <div class="subtitle">AI coding agent</div>
+  </div>
+  <div class="spacer"></div>
+  <span id="provider-badge" class="badge" hidden></span>
+  <div class="status" title="Server health">
+    <span id="health-dot" class="dot" aria-hidden="true"></span>
+    <span id="health-text" class="status-text">checking&hellip;</span>
+  </div>
+  <button id="theme-btn" class="btn" type="button" aria-label="Toggle color theme">&#9728; Light</button>
+</header>
+
+<div id="scrim"></div>
+
+<div id="app">
+  <aside id="sidebar" aria-label="Workspace and sessions">
+    <section>
+      <div class="section-head">
+        <h2>Workspace</h2>
+        <button id="files-refresh" class="btn small" type="button">Refresh</button>
+      </div>
+      <div class="path-row">
+        <button id="files-up" class="btn small" type="button" title="Parent directory" aria-label="Parent directory">&#8593;</button>
+        <input id="path-input" type="text" placeholder="path (blank = root)" autocomplete="off" spellcheck="false" aria-label="Workspace path">
+        <button id="files-go" class="btn small" type="button">Go</button>
+      </div>
+      <div id="file-list" class="list"><div class="empty">Loading files&hellip;</div></div>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <h2>Sessions</h2>
+        <button id="session-new" class="btn small" type="button">+ New</button>
+      </div>
+      <div id="session-list" class="list"><div class="empty">Loading sessions&hellip;</div></div>
+    </section>
+
+    <section>
+      <div class="section-head"><h2>Access</h2></div>
+      <label for="password-input">Password</label>
+      <input id="password-input" type="password" placeholder="sent as x-graviton-password" autocomplete="current-password">
+      <p class="hint">Stored only in this browser (localStorage) and sent with API requests. Leave blank if the server has no password.</p>
+    </section>
+  </aside>
+
+  <main aria-label="Chat">
+    <div class="chat-head">
+      <span id="session-label" class="session-label">No session selected &mdash; sending a message starts one.</span>
+      <button id="chat-clear" class="btn small" type="button">Clear view</button>
+    </div>
+    <div id="messages" aria-live="polite"></div>
+    <form id="composer">
+      <div class="composer-row">
+        <textarea id="chat-input" rows="2" placeholder="Ask Graviton to read, write, or fix code&hellip;" aria-label="Message"></textarea>
+        <button id="send-btn" class="btn primary" type="submit">Send</button>
+      </div>
+      <div class="composer-hint">Enter to send &middot; Shift+Enter for a new line</div>
+    </form>
+  </main>
+
+  <aside id="right" aria-label="File viewer and notes">
+    <section>
+      <div class="section-head">
+        <h2>File viewer</h2>
+        <span class="viewer-actions">
+          <button id="file-copy" class="btn small" type="button" disabled>Copy</button>
+          <button id="file-close" class="btn small" type="button" disabled>Close</button>
+        </span>
+      </div>
+      <div id="file-path">Select a file in the workspace list to view it here.</div>
+      <pre id="file-content" hidden></pre>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <h2>Notes</h2>
+        <button id="notes-refresh" class="btn small" type="button">Refresh</button>
+      </div>
+      <form id="note-form">
+        <textarea id="note-input" placeholder="Add a note&hellip;" aria-label="New note"></textarea>
+        <div class="note-form-row">
+          <button id="note-add" class="btn primary small" type="submit">Add note</button>
+        </div>
+      </form>
+      <div id="note-list" style="margin-top: 12px;"><div class="empty">Loading notes&hellip;</div></div>
+    </section>
+  </aside>
+</div>
+
+<div id="toast" role="status"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var LS_THEME = 'graviton-theme';
+  var LS_PASSWORD = 'graviton-password';
+  var LS_SESSION = 'graviton-session-id';
+
+  var state = {
+    path: '',
+    sessionId: localStorage.getItem(LS_SESSION) || null,
+    sessions: [],
+    fileContent: '',
+    sending: false,
+    history: {}
+  };
+
+  function el(id) { return document.getElementById(id); }
+  var messagesEl = el('messages');
+  var chatInput = el('chat-input');
+  var sendBtn = el('send-btn');
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  var toastTimer = null;
+  function toast(text) {
+    var t = el('toast');
+    t.textContent = text;
+    t.className = 'show';
+    if (toastTimer) { clearTimeout(toastTimer); }
+    toastTimer = setTimeout(function () { t.className = ''; }, 3600);
+  }
+
+  /* ---------- API ---------- */
+  function api(path, options) {
+    options = options || {};
+    var headers = {};
+    var pw = localStorage.getItem(LS_PASSWORD) || '';
+    if (pw) { headers['x-graviton-password'] = pw; }
+    var init = { method: options.method || 'GET', headers: headers };
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(options.body);
+    }
+    return fetch(path, init).then(function (res) {
+      return res.text().then(function (text) {
+        var data = null;
+        if (text) {
+          try { data = JSON.parse(text); } catch (e) { data = text; }
+        }
+        if (!res.ok) {
+          var msg = '';
+          if (data && typeof data === 'object') {
+            msg = data.error || data.message || data.detail || '';
+          } else if (typeof data === 'string') {
+            msg = data;
+          }
+          if (res.status === 401 || res.status === 403) {
+            msg = (msg ? msg + ' ' : '') + '(check the password in the sidebar)';
+          }
+          var err = new Error(msg || ('HTTP ' + res.status));
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      });
+    });
+  }
+
+  function asArray(data, keys) {
+    if (Array.isArray(data)) { return data; }
+    if (data && typeof data === 'object') {
+      for (var i = 0; i < keys.length; i++) {
+        if (Array.isArray(data[keys[i]])) { return data[keys[i]]; }
+      }
+    }
+    return [];
+  }
+
+  /* ---------- Theme ---------- */
+  function applyTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme);
+    el('theme-btn').innerHTML = theme === 'dark' ? '&#9728; Light' : '&#9790; Dark';
+  }
+  var savedTheme = localStorage.getItem(LS_THEME);
+  if (savedTheme !== 'dark' && savedTheme !== 'light') {
+    savedTheme = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+  }
+  applyTheme(savedTheme);
+  el('theme-btn').addEventListener('click', function () {
+    var next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    localStorage.setItem(LS_THEME, next);
+    applyTheme(next);
+  });
+
+  /* ---------- Password ---------- */
+  var passwordInput = el('password-input');
+  passwordInput.value = localStorage.getItem(LS_PASSWORD) || '';
+  var pwTimer = null;
+  passwordInput.addEventListener('input', function () {
+    if (pwTimer) { clearTimeout(pwTimer); }
+    pwTimer = setTimeout(function () {
+      var v = passwordInput.value;
+      if (v) { localStorage.setItem(LS_PASSWORD, v); }
+      else { localStorage.removeItem(LS_PASSWORD); }
+      toast(v ? 'Password saved in this browser.' : 'Password cleared.');
+      refreshAll();
+    }, 600);
+  });
+
+  /* ---------- Health ---------- */
+  function setHealth(stateName, text) {
+    el('health-dot').className = 'dot' + (stateName ? ' ' + stateName : '');
+    el('health-text').textContent = text;
+  }
+  function showProvider(provider) {
+    var badge = el('provider-badge');
+    if (provider) {
+      badge.textContent = 'provider: ' + provider;
+      badge.hidden = false;
+    }
+  }
+  function checkHealth() {
+    return api('/api/health').catch(function (err) {
+      if (err && err.status === 404) { return api('/health'); }
+      throw err;
+    }).then(function (data) {
+      var label = 'online';
+      if (data && typeof data === 'object') {
+        if (data.status) { label = String(data.status); }
+        showProvider(data.provider || data.model || '');
+      }
+      setHealth('ok', label);
+    }).catch(function () {
+      setHealth('bad', 'offline');
+    });
+  }
+
+  /* ---------- Workspace files ---------- */
+  function joinPath(base, name) {
+    if (!base) { return name; }
+    return base.replace(/\/+$/, '') + '/' + name;
+  }
+  function parentPath(p) {
+    var clean = String(p || '').replace(/\/+$/, '');
+    var idx = clean.lastIndexOf('/');
+    return idx <= 0 ? '' : clean.slice(0, idx);
+  }
+  function normalizeFile(entry) {
+    if (typeof entry === 'string') {
+      var isDirName = entry.charAt(entry.length - 1) === '/';
+      return {
+        name: entry.replace(/\/+$/, '').split('/').pop() || entry,
+        path: joinPath(state.path, entry.replace(/\/+$/, '')),
+        isDir: isDirName,
+        size: null
+      };
+    }
+    var name = entry.name || entry.filename || String(entry.path || '').split('/').pop() || '(unnamed)';
+    var type = String(entry.type || entry.kind || '').toLowerCase();
+    return {
+      name: name,
+      path: entry.path || joinPath(state.path, name),
+      isDir: entry.is_dir === true || entry.isDir === true || entry.directory === true ||
+             type === 'dir' || type === 'directory' || type === 'folder',
+      size: (typeof entry.size === 'number') ? entry.size : null
+    };
+  }
+  function formatSize(n) {
+    if (n === null || n === undefined) { return ''; }
+    if (n < 1024) { return n + ' B'; }
+    if (n < 1024 * 1024) { return (n / 1024).toFixed(1) + ' KB'; }
+    return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  }
+  function loadFiles(path) {
+    state.path = path || '';
+    el('path-input').value = state.path;
+    var list = el('file-list');
+    list.innerHTML = '<div class="empty">Loading files&hellip;</div>';
+    return api('/api/files?path=' + encodeURIComponent(state.path)).then(function (data) {
+      if (data && typeof data === 'object' && typeof data.path === 'string') {
+        state.path = data.path;
+        el('path-input').value = state.path;
+      }
+      var entries = asArray(data, ['files', 'entries', 'items']).map(normalizeFile);
+      entries.sort(function (a, b) {
+        if (a.isDir !== b.isDir) { return a.isDir ? -1 : 1; }
+        return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1;
+      });
+      list.innerHTML = '';
+      if (!entries.length) {
+        list.innerHTML = '<div class="empty">No files here.</div>';
+        return;
+      }
+      entries.forEach(function (entry) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'row-btn';
+        btn.title = entry.path;
+        var icon = document.createElement('span');
+        icon.className = 'icon';
+        icon.textContent = entry.isDir ? '\uD83D\uDCC1' : '\uD83D\uDCC4';
+        var name = document.createElement('span');
+        name.className = 'name';
+        name.textContent = entry.name + (entry.isDir ? '/' : '');
+        btn.appendChild(icon);
+        btn.appendChild(name);
+        if (!entry.isDir && entry.size !== null) {
+          var meta = document.createElement('span');
+          meta.className = 'meta';
+          meta.textContent = formatSize(entry.size);
+          btn.appendChild(meta);
+        }
+        btn.addEventListener('click', function () {
+          if (entry.isDir) { loadFiles(entry.path); }
+          else { openFile(entry.path); }
+        });
+        list.appendChild(btn);
+      });
+    }).catch(function (err) {
+      list.innerHTML = '';
+      var div = document.createElement('div');
+      div.className = 'error-text';
+      div.textContent = 'Could not list files: ' + err.message;
+      list.appendChild(div);
+    });
+  }
+  el('files-refresh').addEventListener('click', function () { loadFiles(state.path); });
+  el('files-up').addEventListener('click', function () { loadFiles(parentPath(state.path)); });
+  el('files-go').addEventListener('click', function () { loadFiles(el('path-input').value.trim()); });
+  el('path-input').addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter') { loadFiles(el('path-input').value.trim()); }
+  });
+
+  /* ---------- File viewer ---------- */
+  function openFile(path) {
+    el('file-path').textContent = 'Loading ' + path + '…';
+    var pre = el('file-content');
+    pre.hidden = false;
+    pre.textContent = '';
+    return api('/api/file?path=' + encodeURIComponent(path)).then(function (data) {
+      var content = '';
+      var shownPath = path;
+      if (data && typeof data === 'object') {
+        shownPath = data.path || path;
+        content = (data.content === undefined || data.content === null)
+          ? '' : (typeof data.content === 'string' ? data.content : JSON.stringify(data.content, null, 2));
+      } else if (typeof data === 'string') {
+        content = data;
+      }
+      state.fileContent = content;
+      el('file-path').textContent = shownPath;
+      pre.textContent = content || '(empty file)';
+      el('file-copy').disabled = false;
+      el('file-close').disabled = false;
+      if (window.innerWidth <= 1180) {
+        el('right').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }).catch(function (err) {
+      state.fileContent = '';
+      el('file-path').textContent = path;
+      pre.textContent = 'Could not open file: ' + err.message;
+      el('file-copy').disabled = true;
+      el('file-close').disabled = false;
+    });
+  }
+  el('file-close').addEventListener('click', function () {
+    state.fileContent = '';
+    el('file-path').textContent = 'Select a file in the workspace list to view it here.';
+    el('file-content').hidden = true;
+    el('file-content').textContent = '';
+    el('file-copy').disabled = true;
+    el('file-close').disabled = true;
+  });
+  el('file-copy').addEventListener('click', function () {
+    function done() { toast('File content copied.'); }
+    function fail() { toast('Copy failed in this browser.'); }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(state.fileContent).then(done, fail);
+    } else {
+      var ta = document.createElement('textarea');
+      ta.value = state.fileContent;
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); done(); } catch (e) { fail(); }
+      document.body.removeChild(ta);
+    }
+  });
+
+  /* ---------- Sessions ---------- */
+  function sessionIdOf(s) {
+    if (typeof s === 'string' || typeof s === 'number') { return String(s); }
+    if (s && typeof s === 'object') {
+      var id = s.id !== undefined ? s.id : s.session_id;
+      return (id === undefined || id === null) ? null : String(id);
+    }
+    return null;
+  }
+  function sessionTitleOf(s) {
+    if (s && typeof s === 'object') {
+      return s.title || s.name || s.summary || ('Session ' + sessionIdOf(s));
+    }
+    return 'Session ' + s;
+  }
+  function updateSessionLabel() {
+    var label = el('session-label');
+    if (!state.sessionId) {
+      label.textContent = 'No session selected — sending a message starts one.';
+      return;
+    }
+    var found = null;
+    state.sessions.forEach(function (s) {
+      if (sessionIdOf(s) === state.sessionId) { found = s; }
+    });
+    label.textContent = found
+      ? sessionTitleOf(found) + '  (' + state.sessionId + ')'
+      : 'Session ' + state.sessionId;
+  }
+  function selectSession(id, keepMessages) {
+    state.sessionId = id ? String(id) : null;
+    if (state.sessionId) { localStorage.setItem(LS_SESSION, state.sessionId); }
+    else { localStorage.removeItem(LS_SESSION); }
+    renderSessions();
+    updateSessionLabel();
+    if (!keepMessages) { renderHistory(); }
+  }
+  function renderSessions() {
+    var list = el('session-list');
+    list.innerHTML = '';
+    if (!state.sessions.length) {
+      list.innerHTML = '<div class="empty">No sessions yet. Create one, or just send a message.</div>';
+      return;
+    }
+    state.sessions.forEach(function (s) {
+      var id = sessionIdOf(s);
+      if (!id) { return; }
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'row-btn' + (id === state.sessionId ? ' active' : '');
+      btn.title = id;
+      var icon = document.createElement('span');
+      icon.className = 'icon';
+      icon.textContent = '\uD83D\uDCAC';
+      var name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = sessionTitleOf(s);
+      btn.appendChild(icon);
+      btn.appendChild(name);
+      btn.addEventListener('click', function () {
+        selectSession(id);
+        closeSidebarOnMobile();
+      });
+      list.appendChild(btn);
+    });
+  }
+  function loadSessions() {
+    return api('/api/sessions').then(function (data) {
+      state.sessions = asArray(data, ['sessions', 'items']);
+      renderSessions();
+      updateSessionLabel();
+    }).catch(function (err) {
+      var list = el('session-list');
+      list.innerHTML = '';
+      var div = document.createElement('div');
+      div.className = 'error-text';
+      div.textContent = 'Could not load sessions: ' + err.message;
+      list.appendChild(div);
+    });
+  }
+  el('session-new').addEventListener('click', function () {
+    var btn = el('session-new');
+    btn.disabled = true;
+    api('/api/sessions', { method: 'POST', body: {} }).then(function (data) {
+      var id = null;
+      if (data && typeof data === 'object') {
+        id = sessionIdOf(data) || sessionIdOf(data.session || {});
+      }
+      return loadSessions().then(function () {
+        if (id) {
+          if (!state.history[id]) { state.history[id] = []; }
+          selectSession(id);
+          toast('New session started.');
+        } else {
+          toast('Session created.');
+        }
+        chatInput.focus();
+      });
+    }).catch(function (err) {
+      toast('Could not create session: ' + err.message);
+    }).then(function () { btn.disabled = false; });
+  });
+
+  /* ---------- Chat ---------- */
+  function renderRich(text) {
+    var parts = String(text).split('```');
+    var html = '';
+    parts.forEach(function (part, i) {
+      if (i % 2 === 1) {
+        var code = part.replace(/^[a-zA-Z0-9_+-]*\n/, '');
+        html += '<pre><code>' + escapeHtml(code.replace(/\n$/, '')) + '</code></pre>';
+      } else {
+        var safe = escapeHtml(part);
+        safe = safe.replace(/`([^`]+)`/g, function (m, inner) {
+          return '<code>' + inner + '</code>';
+        });
+        safe = safe.replace(/\*\*([^*]+)\*\*/g, function (m, inner) {
+          return '<strong>' + inner + '</strong>';
+        });
+        html += safe.replace(/\n/g, '<br>');
+      }
+    });
+    return html;
+  }
+  function appendMessage(role, text, extraClass) {
+    var div = document.createElement('div');
+    div.className = 'msg ' + role + (extraClass ? ' ' + extraClass : '');
+    if (role === 'user' || role === 'assistant') {
+      var who = document.createElement('div');
+      who.className = 'who';
+      who.textContent = role === 'user' ? 'You' : 'Graviton';
+      div.appendChild(who);
+    }
+    var body = document.createElement('div');
+    if (role === 'assistant') { body.innerHTML = renderRich(text); }
+    else { body.innerHTML = escapeHtml(text).replace(/\n/g, '<br>'); }
+    div.appendChild(body);
+    messagesEl.appendChild(div);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    return div;
+  }
+  function historyKey() { return state.sessionId || '(new)'; }
+  function remember(role, text) {
+    var key = historyKey();
+    if (!state.history[key]) { state.history[key] = []; }
+    state.history[key].push({ role: role, text: text });
+  }
+  function renderHistory() {
+    messagesEl.innerHTML = '';
+    var items = state.history[historyKey()] || [];
+    if (!items.length) {
+      appendMessage('system', state.sessionId
+        ? 'Session selected. Messages you send here will appear in this view.'
+        : 'Welcome to Graviton. Ask about the workspace, or request a code change.');
+      return;
+    }
+    items.forEach(function (item) { appendMessage(item.role, item.text); });
+  }
+  el('chat-clear').addEventListener('click', function () {
+    state.history[historyKey()] = [];
+    renderHistory();
+  });
+
+  el('composer').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var message = chatInput.value.trim();
+    if (!message || state.sending) { return; }
+    state.sending = true;
+    sendBtn.disabled = true;
+    sendBtn.textContent = 'Sending…';
+    chatInput.value = '';
+    appendMessage('user', message);
+    remember('user', message);
+    var typing = appendMessage('assistant', 'Thinking…', 'typing');
+    var sentSession = state.sessionId;
+    api('/api/chat', {
+      method: 'POST',
+      body: { message: message, session_id: sentSession }
+    }).then(function (data) {
+      var reply = '';
+      var newSession = null;
+      if (data && typeof data === 'object') {
+        reply = data.reply || data.message || data.response || data.text || '';
+        if (data.session_id !== undefined && data.session_id !== null) {
+          newSession = String(data.session_id);
+        } else if (data.session && sessionIdOf(data.session)) {
+          newSession = sessionIdOf(data.session);
+        }
+        showProvider(data.provider || '');
+      } else if (typeof data === 'string') {
+        reply = data;
+      }
+      if (!reply) { reply = '(empty reply)'; }
+      if (newSession && newSession !== sentSession) {
+        var oldKey = sentSession || '(new)';
+        state.history[newSession] = state.history[oldKey] || [];
+        if (oldKey !== newSession) { delete state.history[oldKey]; }
+        state.sessionId = newSession;
+        localStorage.setItem(LS_SESSION, newSession);
+      }
+      typing.remove();
+      appendMessage('assistant', reply);
+      remember('assistant', reply);
+      setHealth('ok', 'online');
+      loadSessions();
+    }).catch(function (err) {
+      typing.remove();
+      appendMessage('system', 'Request failed: ' + err.message, 'error');
+      checkHealth();
+    }).then(function () {
+      state.sending = false;
+      sendBtn.disabled = false;
+      sendBtn.textContent = 'Send';
+      chatInput.focus();
+    });
+  });
+  chatInput.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault();
+      if (el('composer').requestSubmit) { el('composer').requestSubmit(); }
+      else { sendBtn.click(); }
+    }
+  });
+
+  /* ---------- Notes ---------- */
+  function noteTextOf(n) {
+    if (typeof n === 'string') { return n; }
+    if (n && typeof n === 'object') { return n.text || n.content || n.note || ''; }
+    return '';
+  }
+  function loadNotes() {
+    var list = el('note-list');
+    return api('/api/notes').then(function (data) {
+      var notes = asArray(data, ['notes', 'items']);
+      list.innerHTML = '';
+      if (!notes.length) {
+        list.innerHTML = '<div class="empty">No notes yet.</div>';
+        return;
+      }
+      notes.forEach(function (n) {
+        var text = noteTextOf(n);
+        if (!text) { return; }
+        var div = document.createElement('div');
+        div.className = 'note';
+        div.textContent = text;
+        var when = (n && typeof n === 'object') ? (n.created_at || n.createdAt || n.time || n.timestamp) : null;
+        if (when) {
+          var span = document.createElement('span');
+          span.className = 'when';
+          span.textContent = String(when);
+          div.appendChild(span);
+        }
+        list.appendChild(div);
+      });
+      if (!list.children.length) {
+        list.innerHTML = '<div class="empty">No notes yet.</div>';
+      }
+    }).catch(function (err) {
+      list.innerHTML = '';
+      var div = document.createElement('div');
+      div.className = 'error-text';
+      div.textContent = 'Could not load notes: ' + err.message;
+      list.appendChild(div);
+    });
+  }
+  el('notes-refresh').addEventListener('click', loadNotes);
+  el('note-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var input = el('note-input');
+    var text = input.value.trim();
+    if (!text) { return; }
+    var btn = el('note-add');
+    btn.disabled = true;
+    api('/api/notes', { method: 'POST', body: { text: text } }).then(function () {
+      input.value = '';
+      toast('Note added.');
+      return loadNotes();
+    }).catch(function (err) {
+      toast('Could not add note: ' + err.message);
+    }).then(function () { btn.disabled = false; });
+  });
+
+  /* ---------- Mobile sidebar ---------- */
+  function closeSidebarOnMobile() {
+    el('sidebar').className = '';
+    el('scrim').className = '';
+  }
+  el('menu-btn').addEventListener('click', function () {
+    var open = el('sidebar').className === 'open';
+    el('sidebar').className = open ? '' : 'open';
+    el('scrim').className = open ? '' : 'show';
+  });
+  el('scrim').addEventListener('click', closeSidebarOnMobile);
+
+  /* ---------- Init ---------- */
+  function refreshAll() {
+    checkHealth();
+    loadFiles(state.path);
+    loadSessions();
+    loadNotes();
+  }
+  renderHistory();
+  updateSessionLabel();
+  refreshAll();
+  setInterval(checkHealth, 15000);
+  chatInput.focus();
+})();
+</script>
+</body>
+</html>
+"#
+}

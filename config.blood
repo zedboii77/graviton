@@ -1,0 +1,182 @@
+namespace graviton_blood
+
+// CLI + environment configuration, mirroring the original Graviton flags.
+// Parsing is pure (args and env pairs are passed in) so it is unit-testable.
+
+@derive(std.Show)
+pub struct Config {
+    port: u64 = 3456
+    host: str = "127.0.0.1"
+    dir: str = "."
+    data_dir: str = ""
+    agy_bin: str = "agy"
+    claude_bin: str = "claude"
+    password: str = ""
+    password_file: str = ""
+    help: bool = false
+    version: bool = false
+}
+
+@derive(std.Show)
+pub struct ConfigError {
+    message: str
+}
+
+pub fn default_config() -> Config {
+    Config {}
+}
+
+pub fn usage() -> str {
+    "Graviton (Blood) — Antigravity WebUI\n\nUsage: graviton-blood [options]\n\n  --port <number>          HTTP server port (default 3456, env GRAVITON_PORT)\n  --host <address>         Bind address (default 127.0.0.1, env GRAVITON_HOST)\n  --dir <path>             Workspace directory (default ., env GRAVITON_CWD)\n  --data-dir <path>        Data directory (env GRAVITON_DATA_DIR)\n  --agy-bin <path>         Path to the agy binary (env GRAVITON_AGY_BIN)\n  --claude-bin <path>      Path to the claude binary (env GRAVITON_CLAUDE_BIN)\n  --ui-password <secret>   Password gate for the WebUI (prefer GRAVITON_PASSWORD)\n  --ui-password-file <p>   Read the WebUI password from a file\n  -h, --help               Show this help\n  -V, --version            Show version\n"
+}
+
+fn bad(message: str) -> ConfigError {
+    ConfigError { message: message.clone() }
+}
+
+fn parse_port(text: str) -> u64 fails { ConfigError } {
+    let n = std.num.parse_u64(text.trim()) ?? fail bad("invalid port: $text")
+    if n == 0 || n > 65535 {
+        fail bad("port out of range: $text")
+    }
+    n
+}
+
+// Apply GRAVITON_* environment pairs (KEY, VALUE) over the defaults.
+pub fn apply_env(move cfg: Config, pairs: Vec<(str, str)>) -> Config fails { ConfigError } {
+    for pair in pairs {
+        let key = pair.0
+        let value = pair.1
+        if key == "GRAVITON_PORT" {
+            cfg.port = parse_port(value)?
+        } else if key == "GRAVITON_HOST" {
+            cfg.host = value.clone()
+        } else if key == "GRAVITON_CWD" {
+            cfg.dir = value.clone()
+        } else if key == "GRAVITON_DATA_DIR" {
+            cfg.data_dir = value.clone()
+        } else if key == "GRAVITON_AGY_BIN" {
+            cfg.agy_bin = value.clone()
+        } else if key == "GRAVITON_CLAUDE_BIN" {
+            cfg.claude_bin = value.clone()
+        } else if key == "GRAVITON_PASSWORD" {
+            cfg.password = value.clone()
+        } else if key == "GRAVITON_PASSWORD_FILE" {
+            cfg.password_file = value.clone()
+        }
+    }
+    cfg
+}
+
+// Apply CLI args over cfg. Supports `--flag value` and `--flag=value`.
+pub fn apply_args(move cfg: Config, args: Vec<str>) -> Config fails { ConfigError } {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        let flag: str = arg.clone()
+        let inline: Option<str> = .None
+        if find_eq(arg) is .Some(eq) {
+            flag = arg[0..eq].clone()
+            inline = .Some(arg[eq + 1..arg.len()].clone())
+        }
+        if flag == "-h" || flag == "--help" {
+            cfg.help = true
+        } else if flag == "-V" || flag == "--version" {
+            cfg.version = true
+        } else if is_value_flag(flag) {
+            let value: str = ""
+            if inline is .Some(v) {
+                value = v.clone()
+            } else if i < args.len() {
+                value = args[i].clone()
+                i += 1
+            } else {
+                fail bad("missing value for $flag")
+            }
+            cfg = set_value(move cfg, flag, value)?
+        } else {
+            fail bad("unknown option: $arg")
+        }
+    }
+    cfg
+}
+
+fn find_eq(arg: str) -> Option<u64> {
+    if !arg.starts_with("--") {
+        return .None
+    }
+    let i: u64 = 0
+    while i < arg.len() {
+        if arg.byte(i) == 61 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn is_value_flag(flag: str) -> bool {
+    flag == "--port" || flag == "--host" || flag == "--dir" || flag == "--data-dir" || flag == "--agy-bin" || flag == "--claude-bin" || flag == "--ui-password" || flag == "--ui-password-file"
+}
+
+fn set_value(move cfg: Config, flag: str, value: str) -> Config fails { ConfigError } {
+    if flag == "--port" {
+        cfg.port = parse_port(value)?
+    } else if flag == "--host" {
+        cfg.host = value.clone()
+    } else if flag == "--dir" {
+        cfg.dir = value.clone()
+    } else if flag == "--data-dir" {
+        cfg.data_dir = value.clone()
+    } else if flag == "--agy-bin" {
+        cfg.agy_bin = value.clone()
+    } else if flag == "--claude-bin" {
+        cfg.claude_bin = value.clone()
+    } else if flag == "--ui-password" {
+        cfg.password = value.clone()
+    } else if flag == "--ui-password-file" {
+        cfg.password_file = value.clone()
+    }
+    cfg
+}
+
+// A non-loopback bind without a password is refused, like the original's
+// password gate for remote access.
+pub fn validate(cfg: Config) fails { ConfigError } {
+    if cfg.port == 0 || cfg.port > 65535 {
+        fail bad("port out of range")
+    }
+    let loopback = cfg.host == "127.0.0.1" || cfg.host == "localhost" || cfg.host == "::1"
+    if !loopback && cfg.password.is_empty() && cfg.password_file.is_empty() {
+        fail bad("refusing to bind ${cfg.host} without a password: set GRAVITON_PASSWORD or --ui-password-file")
+    }
+}
+
+test "config defaults" {
+    let cfg = default_config()
+    assert cfg.port == 3456
+    assert cfg.host == "127.0.0.1"
+}
+
+test "config args and env" {
+    let cfg = apply_env(default_config(), [("GRAVITON_PORT", "4000"), ("GRAVITON_HOST", "127.0.0.1")])?
+    assert cfg.port == 4000
+    let cfg2 = apply_args(cfg, ["--port=4567", "--dir", "/tmp/ws", "--agy-bin", "/opt/agy"])?
+    assert cfg2.port == 4567
+    assert cfg2.dir == "/tmp/ws"
+    assert cfg2.agy_bin == "/opt/agy"
+}
+
+test "config rejects bad input" {
+    assert (try apply_args(default_config(), ["--port", "99999"])).is_err()
+    assert (try apply_args(default_config(), ["--nope"])).is_err()
+    assert (try apply_args(default_config(), ["--port"])).is_err()
+}
+
+test "remote bind needs password" {
+    let cfg = apply_args(default_config(), ["--host", "0.0.0.0"])?
+    assert (try validate(cfg)).is_err()
+    let cfg2 = apply_args(cfg, ["--ui-password", "secret"])?
+    validate(cfg2)?
+}

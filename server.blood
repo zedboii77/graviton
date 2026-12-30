@@ -1,0 +1,476 @@
+namespace graviton_blood
+
+// HTTP application: WebUI, workspace file API, notes, sessions, chat,
+// provider keys (memory only), one-shot terminal, and an ACP probe that
+// spawns `agy acp` and performs the initialize handshake when present.
+
+@derive(std.Json, Eq, Show)
+pub struct Note {
+    id: u64
+    text: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatMessage {
+    role: str
+    text: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Session {
+    id: u64
+    title: str
+    messages: Vec<ChatMessage>
+}
+
+pub struct State {
+    cfg: Config
+    notes: Vec<Note> = []
+    notes_loaded: bool = false
+    sessions: Vec<Session> = []
+    next_note: u64 = 1
+    next_session: u64 = 1
+    provider_keys: Vec<(str, str)> = []
+}
+
+fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+fn error_response(status: u16, message: str) -> http.Response {
+    let m = json_str(message)
+    json_response(status, "{\"error\":$m}")
+}
+
+fn body_text(req: http.Request) -> str {
+    std.text.from_utf8_slice(req.body_bytes()) ?? ""
+}
+
+fn body_field(req: http.Request, key: str) -> str {
+    let value = std.json.Value.parse(body_text(req)) ?? return ""
+    if value.get_view(key) is .Some(field) {
+        return field.as_str() ?? ""
+    }
+    ""
+}
+
+fn body_field_u64(req: http.Request, key: str) -> u64 {
+    let value = std.json.Value.parse(body_text(req)) ?? return 0
+    if value.get_view(key) is .Some(field) {
+        return field.as_u64() ?? 0
+    }
+    0
+}
+
+fn authorized(cfg: Config, req: http.Request) -> bool {
+    if cfg.password.is_empty() {
+        return true
+    }
+    let given = req.header("x-graviton-password") ?? ""
+    if secret_eq(given, cfg.password) {
+        return true
+    }
+    let auth = req.header("authorization") ?? ""
+    if auth.starts_with("Bearer ") {
+        return secret_eq(auth[7..auth.len()].clone(), cfg.password)
+    }
+    false
+}
+
+// Resolve root and target through symlinks and require target under root.
+fn resolve_under(cfg: Config, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let joined = join_workspace(cfg.dir, rel) ?? return .None
+    let root = std.sys.Fs.resolve(cfg.dir) ?? return .None
+    let target = std.sys.Fs.resolve(joined) ?? return .None
+    if target == root {
+        return .Some(target)
+    }
+    let prefix = "$root/"
+    if target.starts_with(prefix) {
+        return .Some(target)
+    }
+    .None
+}
+
+fn kind_name(kind: std.sys.FileKind) -> str {
+    match kind {
+        std.sys.FileKind.Dir => "dir",
+        std.sys.FileKind.File => "file",
+        std.sys.FileKind.Symlink => "symlink",
+        std.sys.FileKind.Other => "other",
+    }
+}
+
+fn handle_files(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    let rel = query_param(query, "path") ?? ""
+    let target = resolve_under(cfg, rel) ?? return error_response(404, "not found or outside workspace")
+    let entries = std.sys.Fs.list(target) ?? return error_response(400, "cannot list directory")
+    let out = "{\"path\":${json_str(rel)},\"entries\":["
+    let first = true
+    for entry in entries {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        let child = entry.name.clone()
+        if !rel.is_empty() && rel != "." {
+            child = "$rel/${entry.name}"
+        }
+        out.push("{\"name\":${json_str(entry.name)},\"kind\":${json_str(kind_name(entry.kind))},\"path\":${json_str(child)},\"hidden\":${entry.hidden}}")
+    }
+    out.push("]}")
+    json_response(200, out)
+}
+
+fn handle_read_file(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    let rel = query_param(query, "path") ?? ""
+    if rel.is_empty() {
+        return error_response(400, "path is required")
+    }
+    let target = resolve_under(cfg, rel) ?? return error_response(404, "not found or outside workspace")
+    let stat = std.sys.Fs.stat(target) ?? return error_response(404, "not found")
+    if stat.kind != std.sys.FileKind.File {
+        return error_response(400, "not a file")
+    }
+    if stat.len > 1048576 {
+        return error_response(413, "file too large for inline viewer (1 MiB cap)")
+    }
+    let content = std.sys.Fs.read_text(target) ?? return error_response(415, "cannot read as UTF-8 text")
+    json_response(200, "{\"path\":${json_str(rel)},\"content\":${json_str(content)},\"size\":${stat.len}}")
+}
+
+fn handle_write_file(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let rel = body_field(req, "path")
+    let content = body_field(req, "content")
+    if rel.is_empty() {
+        return error_response(400, "path is required")
+    }
+    let safe = safe_relative(rel) ?? return error_response(400, "path escapes workspace")
+    if safe.is_empty() {
+        return error_response(400, "path is required")
+    }
+    // Parent must resolve inside the workspace (symlink-safe); the leaf is
+    // then written under that resolved parent.
+    let parent_rel = parent_of(safe)
+    let parent = resolve_under(cfg, parent_rel) ?? return error_response(404, "parent not found or outside workspace")
+    let leaf = leaf_of(safe)
+    let target = "$parent/$leaf"
+    std.sys.write_text(target, content) ?? return error_response(500, "write failed")
+    json_response(200, "{\"ok\":true,\"path\":${json_str(safe)}}")
+}
+
+fn parent_of(path: str) -> str {
+    let last: Option<u64> = .None
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 47 {
+            last = .Some(i)
+        }
+        i += 1
+    }
+    if last is .Some(at) {
+        return path[0..at].clone()
+    }
+    ""
+}
+
+fn leaf_of(path: str) -> str {
+    let parent = parent_of(path)
+    if parent.is_empty() {
+        return path.clone()
+    }
+    path[parent.len() + 1..path.len()].clone()
+}
+
+fn notes_path(cfg: Config) -> str {
+    if cfg.data_dir.is_empty() {
+        return ""
+    }
+    "${cfg.data_dir}/notes.json"
+}
+
+fn load_notes(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let path = notes_path(cfg)
+    if path.is_empty() {
+        std.sync.Shared.with_mutex(state, { mut st => st.notes_loaded = true })
+        return
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let loaded: Vec<Note> = std.json.decode<Vec<Note>>(text) ?? []
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if !st.notes_loaded {
+            st.notes = loaded.clone()
+            let max_id: u64 = 0
+            for note in loaded {
+                if note.id >= max_id {
+                    max_id = note.id + 1
+                }
+            }
+            if max_id > 0 {
+                st.next_note = max_id
+            }
+            st.notes_loaded = true
+        }
+    })
+}
+
+fn save_notes(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.notes.clone()) })
+    let path = notes_path(snapshot.0)
+    if path.is_empty() {
+        return
+    }
+    std.sys.Fs.make_dir_all(snapshot.0.data_dir) ?? ()
+    std.sys.write_text(path, std.json.encode(snapshot.1)) ?? ()
+}
+
+fn handle_notes(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    load_notes(state)
+    if req.method() == http.Method.Post {
+        let text = body_field(req, "text")
+        if text.trim().is_empty() {
+            return error_response(400, "text is required")
+        }
+        let note = std.sync.Shared.with_mutex(state, { mut st =>
+            let made = Note { id: st.next_note, text: text.clone() }
+            st.next_note += 1
+            st.notes.push(made.clone())
+            made
+        })
+        save_notes(state)
+        return json_response(201, std.json.encode(note))
+    }
+    let notes = std.sync.Shared.with_mutex(state, { st => st.notes.clone() })
+    json_response(200, std.json.encode(notes))
+}
+
+fn handle_sessions(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response {
+    if req.method() == http.Method.Post {
+        let title = body_field(req, "title")
+        let session = std.sync.Shared.with_mutex(state, { mut st =>
+            let name = title.clone()
+            if name.trim().is_empty() {
+                name = "Session ${st.next_session}"
+            }
+            let made = Session { id: st.next_session, title: name, messages: [] }
+            st.next_session += 1
+            st.sessions.push(made.clone())
+            made
+        })
+        return json_response(201, std.json.encode(session))
+    }
+    let sessions = std.sync.Shared.with_mutex(state, { st => st.sessions.clone() })
+    json_response(200, std.json.encode(sessions))
+}
+
+// Spawn `agy acp`, send initialize, wait briefly for the response line.
+// Returns (available, detail). Never logs credentials; agy manages its own.
+pub fn probe_agy(cfg: Config) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(cfg.agy_bin)
+    std.sys.arg(mut cmd, "acp")
+    std.sys.in_dir(mut cmd, cfg.dir)
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let child = spawned.ok() ?? return (false, "agy binary not available: ${cfg.agy_bin}")
+    let request = acp_request(1, "initialize", acp_initialize_params())
+    std.sys.IoChild.write_all(mut child, std.bytes.of_str(request)) ?? ()
+    let buf = std.bytes.Bytes.new()
+    let rounds: u64 = 0
+    let detail = "agy acp spawned but no initialize response within timeout"
+    let available = false
+    while rounds < 4 && !available {
+        let n = std.sys.IoChild.read_stdout_within(mut child, mut buf, 500000000) ?? 0
+        rounds += 1
+        if n == 0 {
+            continue
+        }
+        let text = buf.clone().into_str_lossy()
+        for line in text.lines() {
+            if acp_classify(line) is .Some(msg) {
+                if msg.is_response && (msg.id ?? 0) == 1 {
+                    available = !msg.is_error
+                    detail = if msg.is_error { "agy acp initialize returned an error" } else { "agy acp initialize handshake succeeded" }
+                }
+            }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    (available, detail)
+}
+
+fn handle_chat(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Process } {
+    let message = body_field(req, "message")
+    if message.trim().is_empty() {
+        return error_response(400, "message is required")
+    }
+    let wanted = body_field_u64(req, "session_id")
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let probe = probe_agy(cfg)
+    let reply = ""
+    let provider = "offline"
+    if probe.0 {
+        provider = "agy-acp"
+        reply = "Connected to agy over ACP. Full session/prompt streaming is the next porting step; your message was recorded in this session."
+    } else {
+        reply = "No agent provider is connected yet (${probe.1}). Install agy or add a provider key, then try again. Your message was recorded in this session."
+    }
+    let session_id = std.sync.Shared.with_mutex(state, { mut st =>
+        let idx: Option<u64> = .None
+        let i: u64 = 0
+        while i < st.sessions.len() {
+            if st.sessions[i].id == wanted {
+                idx = .Some(i)
+            }
+            i += 1
+        }
+        if idx is .None {
+            let made = Session { id: st.next_session, title: "Session ${st.next_session}", messages: [] }
+            st.next_session += 1
+            st.sessions.push(made)
+            idx = .Some(st.sessions.len() - 1)
+        }
+        let at = idx ?? 0
+        st.sessions[at].messages.push(ChatMessage { role: "user", text: message.clone() })
+        st.sessions[at].messages.push(ChatMessage { role: "assistant", text: reply.clone() })
+        st.sessions[at].id
+    })
+    json_response(200, "{\"reply\":${json_str(reply)},\"session_id\":$session_id,\"provider\":${json_str(provider)}}")
+}
+
+fn handle_terminal(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Process, std.sys.Env } {
+    let command = body_field(req, "command")
+    if command.trim().is_empty() {
+        return error_response(400, "command is required")
+    }
+    let cmd = std.sys.shell_command(command)
+    std.sys.in_dir(mut cmd, cfg.dir)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let child = spawned.ok() ?? return error_response(500, "failed to start command")
+    let finished = try std.sys.IoChild.close(move child)
+    let out = finished.ok() ?? return error_response(500, "command failed to run")
+    let code: i64 = -1
+    match out.status {
+        std.sys.Exit.Code { code: c } => code = c.to_i64(),
+        std.sys.Exit.Signal { number: n } => code = 128 + n.to_i64(),
+        std.sys.Exit.Unknown => code = -1,
+    }
+    json_response(200, "{\"stdout\":${json_str(out.stdout)},\"stderr\":${json_str(out.stderr)},\"exit_code\":$code}")
+}
+
+fn handle_providers(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response {
+    if req.method() == http.Method.Post {
+        let provider = body_field(req, "provider")
+        let key = body_field(req, "api_key")
+        if provider.is_empty() || key.is_empty() {
+            return error_response(400, "provider and api_key are required")
+        }
+        // Memory only: never persisted, never echoed back.
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let kept: Vec<(str, str)> = []
+            for pair in st.provider_keys {
+                if pair.0 != provider {
+                    kept.push(pair.clone())
+                }
+            }
+            kept.push((provider.clone(), key.clone()))
+            st.provider_keys = kept
+        })
+        return json_response(200, "{\"ok\":true,\"provider\":${json_str(provider)},\"stored\":\"memory\"}")
+    }
+    let names = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<str> = []
+        for pair in st.provider_keys {
+            out.push(pair.0.clone())
+        }
+        out
+    })
+    json_response(200, "{\"configured\":${std.json.encode(names)},\"available\":[\"google\",\"gemini\",\"claude\",\"openai-compatible\"]}")
+}
+
+fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if http.unmatched_response(req) is .Some(answer) {
+        return answer
+    }
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let rid = req.route_id()
+    if rid == 0 {
+        return http.Response.text(200, index_html()).with_content_type("text/html; charset=utf-8")
+    }
+    if rid == 15 {
+        return json_response(200, "{\"name\":\"Graviton\",\"short_name\":\"Graviton\",\"display\":\"standalone\",\"start_url\":\"/\"}")
+    }
+    if rid == 1 {
+        return json_response(200, "{\"ok\":true,\"service\":\"graviton-blood\",\"version\":\"0.1.0\"}")
+    }
+    if !authorized(cfg, req) {
+        return error_response(401, "password required")
+    }
+    match rid {
+        2 => handle_files(cfg, req),
+        3 => handle_read_file(cfg, req),
+        4 => handle_write_file(cfg, req),
+        5 => handle_notes(state, req),
+        6 => handle_notes(state, req),
+        7 => handle_sessions(state, req),
+        8 => handle_sessions(state, req),
+        9 => handle_chat(state, req),
+        10 => {
+            let probe = probe_agy(cfg)
+            json_response(200, "{\"available\":${probe.0},\"detail\":${json_str(probe.1)},\"agy_bin\":${json_str(cfg.agy_bin)}}")
+        },
+        11 => json_response(200, "{\"host\":${json_str(cfg.host)},\"port\":${cfg.port},\"dir\":${json_str(cfg.dir)},\"password_required\":${!cfg.password.is_empty()}}"),
+        12 => handle_terminal(cfg, req),
+        13 => handle_providers(state, req),
+        14 => handle_providers(state, req),
+        16 => json_response(200, "{\"quota\":null,\"detail\":\"quota profiles not ported yet\"}"),
+        _ => error_response(404, "not found"),
+    }
+}
+
+fn new_state(cfg: Config) -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex<State>(State { cfg: cfg.clone() })
+}
+
+pub layer App.Live(move cfg: Config): http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = new_state(cfg)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/api/health", 1)?
+        b.add(.Get, "/api/files", 2)?
+        b.add(.Get, "/api/file", 3)?
+        b.add(.Put, "/api/file", 4)?
+        b.add(.Get, "/api/notes", 5)?
+        b.add(.Post, "/api/notes", 6)?
+        b.add(.Get, "/api/sessions", 7)?
+        b.add(.Post, "/api/sessions", 8)?
+        b.add(.Post, "/api/chat", 9)?
+        b.add(.Get, "/api/acp/status", 10)?
+        b.add(.Get, "/api/config", 11)?
+        b.add(.Post, "/api/terminal", 12)?
+        b.add(.Get, "/api/providers", 13)?
+        b.add(.Post, "/api/providers/key", 14)?
+        b.add(.Get, "/manifest.webmanifest", 15)?
+        b.add(.Get, "/api/quota", 16)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch(state, mut req)
+    }
+}

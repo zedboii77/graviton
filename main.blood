@@ -1,0 +1,59 @@
+namespace graviton_blood
+
+// Graviton (Blood): a WebUI for Google Antigravity CLI (`agy`) over ACP,
+// rewritten in Blood. Runs without agy installed; agent features light up
+// when `agy acp` answers the initialize handshake.
+
+pub const VERSION: str = "0.1.0"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run() ?? 1
+    }
+}
+
+fn run() -> u8 needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
+    let cfg = default_config()
+    cfg = apply_env(cfg, std.sys.Env.vars()) catch { ConfigError { message } => {
+        std.sys.Stdio.eprintln("graviton: $message")
+        return 2
+    } }
+    cfg = apply_args(cfg, std.os.args()) catch { ConfigError { message } => {
+        std.sys.Stdio.eprintln("graviton: $message")
+        std.sys.Stdio.eprintln(usage())
+        return 2
+    } }
+    if cfg.help {
+        std.sys.Stdio.write_out(usage())?
+        return 0
+    }
+    if cfg.version {
+        std.sys.Stdio.write_out("graviton-blood $VERSION\n")?
+        return 0
+    }
+    if cfg.password.is_empty() && !cfg.password_file.is_empty() {
+        let secret = std.sys.Fs.read_text(cfg.password_file) ?? {
+            std.sys.Stdio.eprintln("graviton: cannot read password file")
+            return 2
+        }
+        cfg.password = secret.trim()
+    }
+    validate(cfg) catch { ConfigError { message } => {
+        std.sys.Stdio.eprintln("graviton: $message")
+        return 2
+    } }
+    if !cfg.data_dir.is_empty() {
+        std.sys.Fs.make_dir_all(cfg.data_dir) ?? ()
+    }
+    let port = cfg.port.to_u16()
+    let any = cfg.host == "0.0.0.0" || cfg.host == "::" || cfg.host == "*"
+    std.sys.Stdio.eprintln("Graviton (Blood) listening on http://${cfg.host}:${cfg.port}  workspace=${cfg.dir}")
+    provide { App.Live(cfg.clone()) } {
+        let listener = if any { http.listen_on(http.ANY_ADDR, port)? } else { http.listen(port)? }
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+    }
+    0
+}
