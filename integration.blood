@@ -4,8 +4,7 @@ namespace graviton_blood
 // (vendored in web-dist/, see CONTRACT.md) and this file plus the merged
 // server/workspace code implement its backend contract: static/PWA
 // serving, boot routes (runtime/workspaces/cli-settings/secrets/stats),
-// per-workspace notes, settings blobs, honest stubs for the advanced
-// panels, and the WS terminal binding over the persistent FIFO shells.
+// per-workspace notes, settings files and the WS terminal binding.
 
 @derive(std.Json, Eq, Show)
 pub struct WorkspaceRec {

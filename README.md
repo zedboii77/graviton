@@ -4,14 +4,12 @@ A rewrite of [Graviton](https://github.com/zedboii77/graviton) — the WebUI
 for Google Antigravity CLI (`agy`) over the Agent Client Protocol (ACP) —
 in the [Blood](https://github.com/anomalyco/blood) programming language.
 
-**Keep the UI, rewrite the backend.** The original React/Vite frontend is
-kept as-is: its built dist is vendored in [`web-dist/`](web-dist/)
-(30 files, 1.4 MB; see `web-dist/ATTRIBUTION.md`) and served by the Blood
-server, which implements the frontend's REST + WebSocket contract
-([CONTRACT.md](CONTRACT.md)). This is a **separate repository** from the
-original TypeScript Graviton; the original is untouched. See
-[PORTING.md](PORTING.md) for coverage (117/119 contract routes implemented;
-the only stubs are claude install + self-update apply, both honest 501s), gaps, and the roadmap.
+**Keep the UI, rewrite the backend.** The original React frontend is kept
+as-is (source in [`web/`](web/), built in [`web-dist/`](web-dist/)) and
+served by the Blood server, which implements everything it expects
+([CONTRACT.md](CONTRACT.md)). [PORTING.md](PORTING.md) lists the few
+deliberate differences and what has and has not been checked.
+Made for Windows and Linux; macOS is untested.
 
 > Blood is early pre-alpha (pinned here to **0.0.28**) with no backward
 > compatibility before 1.0, and its crypto/TLS are unaudited. Treat this
@@ -24,12 +22,12 @@ the only stubs are claude install + self-update apply, both honest 501s), gaps, 
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-blood check && blood lint  # typecheck + lint
-blood test                 # 47 unit tests
-python3 tests/smoke.py     # + smoke-css/swarm/mcp/depth3/hard (280 checks)
-blood build -o ./graviton-blood
+blood check                # typecheck
+blood test                 # unit tests
+blood build -o ./graviton-blood      # graviton-blood.exe on Windows
+scripts/build-search.sh              # optional: bundled code search (else `rg`)
 ./graviton-blood --port 3456 --dir /path/to/your/project --data-dir ./data
-# open http://127.0.0.1:3456  (serves ./web-dist, the kept original UI)
+# open http://127.0.0.1:3456
 ```
 
 Or run without building a binary first:
@@ -38,16 +36,21 @@ Or run without building a binary first:
 blood run -- --port 3456 --dir /path/to/your/project --data-dir ./data
 ```
 
-Even without `agy` installed, the WebUI, file explorer/editor, notes,
-sessions, and terminal run normally; agent chat lights up when
-`agy acp` is available (one persistent child, ACP session per Graviton
-session, streaming over `/ws`).
+It works with `agy`, with the Claude CLI (it can install it), or with any
+OpenAI-compatible provider through `agy`. Files, terminal and notes need
+none of them.
 
-Rebuild the vendored frontend from the read-only original checkout
-(stages a copy; never modifies the original):
+The end-to-end suites use scripted agents and need Python and Node:
 
 ```sh
-scripts/build-web.sh ~/workspace/graviton ~/workspace/.tmp-ui-build ./web-dist
+for t in tests/smoke*.py; do python3 $t || break; done
+```
+
+Rebuild the UI after changing `web/` (needs Node; the first run installs
+its packages):
+
+```sh
+scripts/build-web.sh
 ```
 
 If `web-dist/` is missing, the server falls back to a minimal embedded
@@ -66,13 +69,17 @@ page (`ui.blood`) so the API stays reachable.
 | `--claude-bin <path>` | `GRAVITON_CLAUDE_BIN` | `claude` |
 | `--ui-password <secret>` | `GRAVITON_PASSWORD` | _(none)_ |
 | `--ui-password-file <path>` | `GRAVITON_PASSWORD_FILE` | _(none)_ |
-| `--terminal-pty` | `GRAVITON_TERMINAL_PTY` | off (needs pty FFI grant, see PORTING.md) |
+| | `GRAVITON_MAX_UPLOAD_BYTES`, `GRAVITON_MAX_ZIP_BYTES` | 2 GB |
+| | `GRAVITON_RG_BIN` | bundled `bgrep`, else `rg` |
+| | `GRAVITON_UPDATE_URL` | _(none; for installs without git)_ |
+| | `GRAVITON_TELEMETRY_URL` | _(none; telemetry is off)_ |
 
 Binding a non-loopback host without a password is refused. The WebUI
 logs in with a cookie session (`POST /api/auth/login`); API clients may
 instead send `x-graviton-password: <secret>` or
-`Authorization: Bearer <secret>`. Provider API keys are kept in memory
-only — never persisted or echoed. Auth sessions persist across
+`Authorization: Bearer <secret>`. The Gemini API key is kept in memory
+only; other provider keys, SSH and saved secrets are files only you can
+read in the data folder, and none is ever sent back. Auth sessions persist across
 restarts when `--data-dir` is set (only token hashes, in a 0600
 `auth-sessions.json`; 7 d absolute / 24 h idle expiry), as do per-IP
 login lockouts.
@@ -99,71 +106,12 @@ too (Caddy and nginx `proxy_http_version 1.1` + Upgrade headers do
 this). Keep `--host 127.0.0.1` (default) so only the proxy can reach
 the backend.
 
-## API
+## Code
 
-The kept frontend's contract is implemented per [CONTRACT.md](CONTRACT.md):
-auth, runtime/boot, workspaces, sessions + prompt/queue/steer/cancel/permissions/
-elicitations with `/ws` streaming events, file manager (both
-generations, chunked uploads, Range downloads), per-workspace notes,
-stats, skills/MCP, Google profiles/sign-in, Claude status,
-OpenAI-compatible provider, quota, model/mode discovery, compact
-projection, image attachments, compaction, Claude
-accounts/sign-in/chat, SSH hosts, secrets cards, subagents/swarm,
-updates check + opt-in telemetry. Agent tooling: builtin MCP servers
-(search/SSH/secrets/subagents) are handed to `agy` via ACP
-`mcpServers` when it advertises HTTP MCP support, and to Claude via
-`--mcp-config`. Only claude install (large download) and self-update
-apply return `501 {error}` — see the coverage table in PORTING.md.
-
-First-slice aliases also remain: `GET /api/health`, `GET /api/config`,
-`POST /api/chat`, `POST /api/chat/stream` (SSE), `GET /api/events`,
-`GET /api/acp/status`, brief file/session/provider shapes, HTTP
-terminal routes, `GET /api/git/{status,diff}`.
-
-## Layout
-
-- `main.blood` — entry point, config wiring, signal-aware serving
-- `config.blood` — CLI/env parsing (pure, tested)
-- `util.blood` — path safety, query parsing, ACP framing, static helpers (tested)
-- `server.blood` — HTTP/WS app layer, state, auth, persistent ACP client
-- `workspace_depth.blood` — session persistence, file manager, git,
-  terminal shells, providers/profiles/sign-in, quota, skills/MCP
-- `integration.blood` — static/PWA serving, boot routes, workspaces,
-  notes, settings, stats, WS terminal binding
-- `acp_depth.blood` — model/mode discovery, compact projection,
-  image/attachment prompt blocks, queue/steer, compaction
-- `css.blood` — Claude accounts/sign-in/chat, SSH hosts, secrets
-- `swarm.blood` — subagents/swarm, updates, telemetry, resources
-- `mcp.blood` — builtin MCP HTTP endpoint + ACP/Claude wiring
-- `hardening.blood` — real gzip + cache, persisted auth sessions/lockout,
-  body limits, security headers, seeded fuzz/property tests
-- `depth3.blood` — swarm worktree isolation, board.jsonl, compaction
-  tiers/overflow/pre-turn guard, extensions, stdio MCP shim, provider
-  handoff
-- `ui.blood` — embedded fallback page (only when `web-dist/` is absent)
-- `web-dist/` — vendored original frontend build (MIT, see ATTRIBUTION.md)
-- `scripts/build-web.sh` — reproducible frontend build from the original
-- `tests/` — mock agy/Claude + smokes (280 checks): `smoke.py` (76),
-  `smoke-css.py` (58), `smoke_swarm.py` (36), `smoke_mcp.py` (44),
-  `smoke_depth3.py` (35), `smoke_hard.py` (31)
-- `package.blood` / `package.lock` — Blood manifest, pinned toolchain 0.0.28
-
-## Known deliberate gaps / decisions
-
-- **PTY terminal — decision needed:** `--terminal-pty` is parsed but
-  inert. Real PTY needs the Blood `pty` package, tagged `[ffi]`;
-  enabling it requires an explicit `allow_ffi: true` grant in
-  `package.blood` (Master's approval). Until then the terminal uses
-  FIFO shells (no TTY/job control/ANSI addressing) and the flag warns
-  at startup.
-- **Deliberate 501s:** `POST /api/claude/install` (no ~330 MB download)
-  and `POST /api/runtime/updates/apply` (self-update stays manual).
-  Everything else in the contract (117/119 routes) is implemented.
-- Real `agy`/Claude verification is still pending a live CLI
-  environment; development verification uses the mock agents in
-  `tests/`.
+[PORTING.md](PORTING.md#how-it-works) explains how the server works and
+what each file is for.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The vendored frontend in `web-dist/` is
-built from the original Graviton (also MIT).
+MIT — see [LICENSE](LICENSE). The frontend in `web/` and `web-dist/` is
+the original Graviton's (also MIT).

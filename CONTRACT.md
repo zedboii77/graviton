@@ -411,26 +411,8 @@ Every route above was cross-checked against the server's route table in
 the frontend never calls is `GET /api/files/stat` (plus the
 `/api/runtime/driver` alias).
 
-## 9. Frontend build (verified 2026-12-31)
+## 9. Frontend build
 
-- Build: `scripts/build-web.sh` stages a copy of the original repo
-  (root manifests + `packages/` + `tools/`) under
-  `~/workspace/.tmp-ui-build` (never modifies `~/workspace/graviton`),
-  `npm ci` with `TMPDIR`/npm-cache under `~/workspace` (`/tmp` is 512 MB),
-  builds `@graviton/shared` (tsc) then `@graviton/web` (Vite 6).
-  Node 24 / npm 10 in this environment; install added 215 packages.
-- Result: **30 files, 1.4 MB** total dist (index.html 1.7 kB; JS+CSS
-  assets ~1.27 MB, ~307 kB gzipped JS). Lazy chunks per panel
-  (Settings 160 kB, FileExplorer 35 kB, Swarm 39 kB, …), vendor splits
-  react/icons/openui-engine. No env vars or `base` config: absolute
-  `/assets/…` paths, API/WS same-origin — the Blood server just serves
-  the dist at `/` and implements §§2–6 on the same origin/port.
-  `GRAVITON_CLEAN_DIST=1` disables the retain-previous-assets plugin for
-  reproducible clean builds (otherwise up to 6 generations of hashed
-  assets accumulate in `dist/assets`).
-- Vendoring recommendation: **practical and preferred.** 1.4 MB / 30
-  files can be committed as `web-dist/` in graviton-blood (hashed names
-  churn per frontend change, but that's the price of a self-contained
-  binary/repo) or produced by `scripts/build-web.sh` in CI/release and
-  embedded/served from disk. Decide at integration; this branch
-  deliberately does not commit `node_modules` or the dist.
+The source is `web/`; `scripts/build-web.sh` builds it into `web-dist/`
+(about 30 files, 1.4 MB, absolute `/assets/…` paths, API and WebSocket on
+the same origin). Building unchanged source gives the same bytes.
