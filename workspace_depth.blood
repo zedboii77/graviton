@@ -411,19 +411,50 @@ fn ws_session_delete(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> 
     json_response(200, "{\"ok\":true,\"id\":$id}")
 }
 
-fn ws_session_fork(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, compact: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+fn ws_session_fork(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     load_sessions(state)
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let source = find_session(state, id) ?? return error_response(404, "session not found")
     let now = now_ms()
+    // Up to and including this turn; the whole chat without it.
+    let last = body_field(req, "upToTurnId")
+    let turns: Vec<Turn> = []
+    let asked: u64 = 0
+    let cut = false
+    for turn in source.turns {
+        if turn.status == "streaming" {
+            continue
+        }
+        turns.push(turn.clone())
+        if turn.role == "user" {
+            asked += 1
+        }
+        if turn.id == last {
+            cut = true
+            break
+        }
+    }
+    // The agent's own copy keeps the full context; a recap stands in where
+    // there is none.
+    let conversation = if cut { "" } else { claude_fork(state, source) }
+    let seed = ""
+    if conversation.is_empty() && turns.len() > 0 {
+        let shown = source.clone()
+        shown.turns = turns.clone()
+        seed = build_handoff_summary(shown, "session_fork")
+    }
     let forked = std.sync.Shared.with_mutex(state, { mut st =>
         let made = Session {
             id: st.next_session,
-            title: "${source.title} (fork)",
+            title: "${source.title} (Fork)",
             messages: source.messages.clone(),
-            turns: source.turns.clone(),
             status: "idle",
-            num_turns: source.num_turns,
+            provider: source.provider.clone(),
+            last_provider: source.last_provider.clone(),
+            claude_session_id: conversation.clone(),
+            handoff_seed: seed.clone(),
+            handoff_provider: if seed.is_empty() { "" } else if session_wants_bridge(st, source) { "openai" } else { session_provider(source) },
+            num_turns: asked,
             context_used: source.context_used,
             context_size: source.context_size,
             in_tokens: source.in_tokens,
@@ -447,11 +478,17 @@ fn ws_session_fork(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, compa
             updated_at: now,
         }
         st.next_session += 1
+        for turn in turns {
+            let copy = turn.clone()
+            copy.id = "turn-${st.next_turn}"
+            st.next_turn += 1
+            made.turns.push(copy)
+        }
         st.sessions.push(made.clone())
         made
     })
     save_sessions(state)
-    let body = session_snapshot_json_mode(state, forked.id, compact) ?? legacy_session_json(cfg, forked)
+    let body = session_snapshot_json_mode(state, forked.id, compact_requested(req)) ?? legacy_session_json(cfg, forked)
     json_response(201, body)
 }
 
@@ -1843,12 +1880,6 @@ fn ws_google_cancel(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Respo
     json_response(200, signin_status_json(slot))
 }
 
-// --- Claude detection (original /api/claude shape) ---
-
-fn ws_claude(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
-    css_claude_status(state, req)
-}
-
 // --- quota (original: `agy usage --json`, fallback `agy -p /usage`) ---
 
 fn quota_windows_json(groups_json: str) -> str {
@@ -2009,7 +2040,19 @@ pub fn parse_quota_groups(text: str) -> str {
     out
 }
 
-fn ws_quota(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+fn quota_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let agy = agy_quota_json(state)
+    let extra = std.sync.Shared.with_mutex(state, { st => if claude_ready(st) { st.claude_probe.quota.clone() } else { "" } })
+    if extra.is_empty() {
+        return agy
+    }
+    let doc = parsed(agy)
+    let groups = (doc.get_view("groups") ?? std.json.Value.Null).encode()
+    let all = if groups.len() > 2 && groups.starts_with("[") { "${groups[0..groups.len() - 1]},$extra]" } else { "[$extra]" }
+    with_member(with_member(agy, "available", "true"), "groups", all)
+}
+
+fn agy_quota_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     load_providers(state)
     let snapshot = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.active_profile.clone()) })
     let cfg = snapshot.0
@@ -2019,7 +2062,7 @@ fn ws_quota(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response need
     let primary = run_capture(cfg.agy_bin, ["usage", "--json"], cfg.dir, 15, env)
     if !primary.ok {
         let reason = "agy binary not available: ${cfg.agy_bin}"
-        return json_response(200, "{\"available\":false,\"reason\":${json_str(reason)},\"error\":${json_str(reason)},\"groups\":[],\"windows\":[],\"fetchedAt\":$fetched}")
+        return "{\"available\":false,\"reason\":${json_str(reason)},\"error\":${json_str(reason)},\"groups\":[],\"windows\":[],\"fetchedAt\":$fetched}"
     }
     let groups = parse_quota_groups(primary.stdout)
     if groups.is_empty() {
@@ -2030,14 +2073,14 @@ fn ws_quota(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response need
                 // -p /usage may wrap TSV in a response string; TSV parsing
                 // is not ported, report honestly.
                 let reason = "could not parse quota response from agy"
-                return json_response(200, "{\"available\":false,\"reason\":${json_str(reason)},\"error\":${json_str(reason)},\"groups\":[],\"windows\":[],\"fetchedAt\":$fetched}")
+                return "{\"available\":false,\"reason\":${json_str(reason)},\"error\":${json_str(reason)},\"groups\":[],\"windows\":[],\"fetchedAt\":$fetched}"
             }
         } else {
             let reason = "agy usage failed"
-            return json_response(200, "{\"available\":false,\"reason\":${json_str(reason)},\"error\":${json_str(reason)},\"groups\":[],\"windows\":[],\"fetchedAt\":$fetched}")
+            return "{\"available\":false,\"reason\":${json_str(reason)},\"error\":${json_str(reason)},\"groups\":[],\"windows\":[],\"fetchedAt\":$fetched}"
         }
     }
-    json_response(200, "{\"available\":true,\"groups\":$groups,\"windows\":${quota_windows_json(groups)},\"fetchedAt\":$fetched}")
+    "{\"available\":true,\"groups\":$groups,\"windows\":${quota_windows_json(groups)},\"fetchedAt\":$fetched}"
 }
 
 // --- skills / MCP inspector (read-only, capped, secrets redacted) ---

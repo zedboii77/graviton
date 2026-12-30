@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Wave-2 B smoke: Claude accounts/sign-in/chat, SSH hosts, secrets.
 
-Starts ./graviton-blood on port 3466 with tests/mock-claude.sh as the
+Starts ./graviton-blood on port 3466 with tests/mock-claude.js as the
 Claude CLI, a password, and a temp data dir under ~/workspace/.tmp-css.
 Asserts shapes, persistence file modes (0600), and that secret values
 never appear in any response. Prints PASS/FAIL per check.
@@ -17,7 +17,7 @@ import urllib.error
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
-from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base  # noqa: E402
+from platform_paths import CLAUDE_SIGNED_IN, MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base  # noqa: E402
 TMP = tmp_base("css-smoke")
 PORT = 3466
 BASE = f"http://127.0.0.1:{PORT}"
@@ -80,6 +80,7 @@ def main():
     with open(TMP + "/home/.ssh/config", "w") as f:
         f.write("Host prod\n  HostName 10.0.0.5\n  User deploy\n  Port 2222\n"
                 "  IdentityFile ~/.ssh/prod_key\nHost *.wild\n  User nobody\n")
+    os.remove(CLAUDE_SIGNED_IN)
     env = dict(os.environ)
     env.update({
         "HOME": TMP + "/home",
@@ -100,12 +101,14 @@ def main():
 
         # --- Claude status/accounts/env ---
         code, st = req("GET", "/api/claude")
+        check("claude off starts nothing", code == 200 and st["installed"] and "version" not in st and not st["ready"], str(st)[:300])
+        code, st = req("POST", "/api/claude", {"enabled": True})
         check("claude status installed", code == 200 and st["installed"] and st["version"] == "2.1.327" and st["versionOk"], str(st)[:300])
         check("claude status not signed in", st["signedIn"] is False and st["ready"] is False)
         check("claude default account", st["accounts"][0]["id"] == "default" and st["activeAccountId"] == "default")
         code, made = req("POST", "/api/claude/accounts", {"name": "Work"})
         acct = made.get("account", {})
-        check("account create", code == 200 and acct.get("id", "").startswith("acct-") and "claude-accounts" in acct.get("configDir", ""), str(made)[:300])
+        check("account create", code == 201 and acct.get("id", "").startswith("acct-") and "claude-accounts" in acct.get("configDir", ""), str(made)[:300])
         aid = acct["id"]
         check("account duplicate 409", req("POST", "/api/claude/accounts", {"name": "work"})[0] == 409)
         code, st = req("POST", f"/api/claude/accounts/{aid}/env", {"name": "ANTHROPIC_API_KEY", "value": SECRET})
@@ -117,7 +120,7 @@ def main():
         check("activate + api-key signedIn", code == 200 and st["activeAccountId"] == aid and st["signedIn"] is True and st["ready"] is True, str(st)[:300])
         code, st = req("PATCH", f"/api/claude/accounts/{aid}", {"name": "Work 2"})
         check("rename", code == 200 and any(a["name"] == "Work 2" for a in st["accounts"]))
-        check("install honest (installed)", req("POST", "/api/claude/install", {})[0] == 200)
+        check("install refused for a given CLI", req("POST", "/api/claude/install", {})[0] == 409)
         check("install cancel", req("POST", "/api/claude/install/cancel", {})[0] == 200)
 
         # --- Claude sign-in (default account) ---
@@ -129,10 +132,13 @@ def main():
         check("signin submit verifying", code == 200 and si.get("phase") == "verifying", str(si))
         si = wait_for(lambda: (lambda s: s if s.get("phase") in ("success", "error") else None)(req("GET", "/api/claude/signin/status")[1]))
         check("signin success", bool(si) and si["phase"] == "success", str(si))
-        code, st = req("GET", "/api/claude")
+        st = wait_for(lambda: (lambda s: s if s["ready"] else None)(req("GET", "/api/claude")[1])) or {"signedIn": False}
         check("signed in after login", st["signedIn"] is True and st.get("email") == "mock@example.com", str(st)[:300])
         code, st = req("POST", "/api/claude/accounts/default/signout", {})
         check("signout", code == 200 and st["signedIn"] is False, str(st)[:200])
+        open(CLAUDE_SIGNED_IN, "w").close()
+        code, st = req("POST", "/api/claude/refresh", {})
+        check("refresh sees a terminal sign-in", code == 200 and st["ready"] and st["modelCount"] == 3, str(st)[:300])
 
         # --- Claude chat turn ---
         code, st = req("POST", "/api/claude", {"enabled": True})
@@ -145,7 +151,7 @@ def main():
         turns = done["turns"] if done else []
         assistant = [t for t in turns if t["role"] == "assistant"]
         check("claude turn done", bool(done) and done["status"] == "idle" and assistant and assistant[0]["status"] == "done", str(done)[:400])
-        check("claude turn text streamed", bool(assistant) and assistant[0]["content"] == "Hello from mock claude", str(assistant)[:300])
+        check("claude turn text streamed", bool(assistant) and assistant[0]["content"] == "Hello \n\nfrom mock claude", str(assistant)[:300])
         check("claude tool mapped", bool(assistant) and assistant[0]["toolCalls"] and assistant[0]["toolCalls"][0]["name"] == "Read" and assistant[0]["toolCalls"][0]["status"] == "done")
         check("claude usage", bool(assistant) and assistant[0].get("usage", {}).get("totalTokens") == 15, str(assistant)[:300])
 
@@ -234,7 +240,7 @@ def main():
             out, _ = proc.communicate()
         log = out.decode(errors="replace")
         check("no secret in server log", SECRET not in log and SSH_PW not in log and TOKEN not in log)
-    # Missing-binary honesty: install 501 (no ~330MB download), sign-in 502.
+    # A given CLI that is not there: nothing is installed in its place.
     proc2 = subprocess.Popen(
         [SERVER, "--port", str(PORT),
          "--dir", ROOT, "--data-dir", TMP + "/data",
@@ -244,7 +250,7 @@ def main():
     try:
         wait_for(lambda: req("GET", "/api/health", auth=False)[0] == 200, 20)
         code, body = req("POST", "/api/claude/install", {})
-        check("install missing 501 documented", code == 501 and "330" in body.get("error", ""), str(body)[:200])
+        check("install missing given CLI", code == 409 and "/nonexistent/claude" in body.get("error", ""), str(body)[:200])
         code, body = req("POST", "/api/claude/signin/start", {"accountId": "default", "method": "claudeai"})
         check("signin missing 502", code == 502 and body.get("phase") == "error", str(body)[:200])
         code, st = req("GET", "/api/claude")

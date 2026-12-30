@@ -1,5 +1,7 @@
 """Program paths for the smoke suites on Windows and POSIX."""
+import atexit
 import os
+import shutil
 import stat
 import tempfile
 
@@ -7,7 +9,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WINDOWS = os.name == "nt"
 SERVER = os.path.join(ROOT, "graviton-blood" + (".exe" if WINDOWS else ""))
 MOCK_AGY = os.path.join(ROOT, "tests", "mock-agy" + (".cmd" if WINDOWS else ".sh"))
-MOCK_CLAUDE = os.path.join(ROOT, "tests", "mock-claude" + (".cmd" if WINDOWS else ".sh"))
+MOCK_CLAUDE = os.path.join(ROOT, "tests", "mock-claude.js")
 
 
 # Suites need no search tool on PATH when one was built beside the server.
@@ -26,3 +28,13 @@ def tmp_base(name):
 def private_file(path):
     """0600 on POSIX; Windows relies on the folder's ACL."""
     return WINDOWS or stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+# Never the sign-in of whoever runs the tests. Signed in for the mock.
+CLAUDE_CONFIG = tempfile.mkdtemp(prefix="claude-", dir=tmp_base("config"))
+CLAUDE_SIGNED_IN = os.path.join(CLAUDE_CONFIG, ".mock-signed-in")
+open(CLAUDE_SIGNED_IN, "w").close()
+os.environ["CLAUDE_CONFIG_DIR"] = CLAUDE_CONFIG
+for _name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+    os.environ.pop(_name, None)
+atexit.register(shutil.rmtree, CLAUDE_CONFIG, ignore_errors=True)

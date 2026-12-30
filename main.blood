@@ -70,7 +70,6 @@ fn run() -> u8 needs { std.sys.Host, http.Client } fails { std.sys.IoError, http
         cfg.self_path = std.sys.Fs.resolve("/proc/self/exe") ?? ""
     }
     cfg.agy_bin = launchable(cfg.agy_bin)
-    cfg.claude_bin = launchable(cfg.claude_bin)
     let port = cfg.port.to_u16()
     let any = cfg.host == "0.0.0.0" || cfg.host == "::" || cfg.host == "*"
     std.sys.Stdio.eprintln("Graviton (Blood) listening on http://${cfg.host}:${cfg.port}  workspace=${cfg.dir}  web=${cfg.web_dir}")

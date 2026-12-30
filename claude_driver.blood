@@ -1,0 +1,1940 @@
+namespace graviton_blood
+
+// Chats with the Claude CLI. Each has one CLI process that stays open
+// between turns and speaks line-delimited JSON both ways (the protocol
+// Anthropic's Agent SDK uses): prompts go in, events come out, and either
+// side can ask the other something with a `control_request`. That is how
+// approvals, questions, plan reviews, steering and stopping work.
+
+@derive(Eq, Show)
+pub struct ClaudeUsage {
+    input: u64 = 0
+    cached: u64 = 0
+    output: u64 = 0
+    thinking: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ClaudeTask {
+    id: str
+    title: str
+    status: str = "pending"
+}
+
+@derive(Eq, Show)
+pub struct ClaudeSub {
+    id: str
+    // Turn whose card shows it; that turn may be over.
+    turn_id: str
+    background: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ClaudeSlot {
+    session_id: u64 = 0
+    proc: u64 = 0
+    // Program, account and folder it was started with.
+    key: str = ""
+    // CLI conversation, "" until it told.
+    conversation: str = ""
+    resumed: bool = false
+    model: str = ""
+    effort: str = ""
+    mode: str = ""
+    root: bool = false
+    ready: bool = false
+    init_id: str = ""
+    next_id: u64 = 0
+    tail: str = ""
+    // The turn being answered; "" = idle.
+    turn_id: str = ""
+    turn_started: u64 = 0
+    // Prompt lines to send once the CLI is ready.
+    waiting: Vec<str> = []
+    // Prompts sent for this turn and not yet answered.
+    pending: Vec<str> = []
+    // Has it ever answered? Tells a failed resume from a failed turn.
+    answered: bool = false
+    canceled: bool = false
+    cancel_deadline: u64 = 0
+    compact: bool = false
+    api_error: str = ""
+    text_tail: str = ""
+    last_message: str = ""
+    last_model: str = ""
+    usage: ClaudeUsage = ClaudeUsage {}
+    calls: Vec<(str, ClaudeUsage)> = []
+    window: u64 = 0
+    denied: Vec<str> = []
+    tasks: Vec<ClaudeTask> = []
+    new_tasks: Vec<(str, str)> = []
+    subs: Vec<ClaudeSub> = []
+    // Commands still running after their turn; closing would stop them.
+    background: u64 = 0
+    rate_reset: u64 = 0
+    started_ms: u64 = 0
+    used_ms: u64 = 0
+    // Set while handling a line, acted on after it.
+    finish: Option<(TurnFinish, ClaudeUsage)> = .None
+    lost: bool = false
+}
+
+const CLAUDE_START_MS: u64 = 60000
+const CLAUDE_STOP_MS: u64 = 5000
+const CLAUDE_IDLE_MS: u64 = 900000
+const CLAUDE_MAX_IDLE: u64 = 4
+const CLAUDE_DENIED: str = "The user declined this action. Do not try to do it another way; ask what they want instead."
+
+// --- pure helpers ---
+
+pub fn claude_model_arg(model: str) -> str {
+    if model.starts_with("claude:") { model[7..model.len()].clone() } else { model.clone() }
+}
+
+pub fn claude_mode_arg(mode: str, root: bool, auto: bool) -> str {
+    match mode {
+        "accept-edits" => "acceptEdits",
+        "plan" => "plan",
+        "auto" => if auto { "auto" } else { "default" },
+        // The CLI refuses to skip its checks for root; calls are then
+        // approved here instead.
+        "turbo" => if root { "default" } else { "bypassPermissions" },
+        _ => "default",
+    }
+}
+
+pub fn claude_mode_name(mode: str) -> str {
+    match mode {
+        "default" | "dontAsk" | "manual" => "default",
+        "acceptEdits" => "accept-edits",
+        "plan" => "plan",
+        "auto" => "auto",
+        "bypassPermissions" => "turbo",
+        _ => "",
+    }
+}
+
+pub fn claude_tool_kind(name: str) -> str {
+    if name.starts_with("mcp__") {
+        return "mcp"
+    }
+    match name {
+        "Read" | "NotebookRead" => "read",
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "edit",
+        "Bash" | "PowerShell" | "BashOutput" | "KillShell" | "KillBash" | "TaskOutput" | "TaskStop" | "Monitor" => "command",
+        "Grep" | "Glob" | "LS" | "WebSearch" | "WebFetch" | "ToolSearch" => "search",
+        "Agent" | "Task" => "subagent",
+        _ => "other",
+    }
+}
+
+fn claude_tool_file(input: std.json.Value) -> str {
+    let file = v_str(input, "file_path")
+    if file.is_empty() { v_str(input, "notebook_path") } else { file }
+}
+
+pub fn claude_tool_title(name: str, input: std.json.Value, cwd: str) -> str {
+    let file = slash_path(claude_tool_file(input))
+    if !file.is_empty() {
+        let root = slash_path(cwd)
+        if path_within(root, file) && file.len() > root.len() + 1 {
+            file = file[root.len() + 1..file.len()].clone()
+        }
+        return "$name $file"
+    }
+    if name.starts_with("mcp__") {
+        let rest = name[5..name.len()].clone()
+        let at = std.text.find(rest, "__") ?? return name.clone()
+        return "${rest[0..at]}: ${rest[at + 2..rest.len()]}"
+    }
+    if name == "AskUserQuestion" {
+        let list = input.get_view("questions") ?? return "Question"
+        let first = list.at_view(0) ?? return "Question"
+        let text = v_str(first, "question")
+        return if text.is_empty() { "Question" } else { text }
+    }
+    for key in ["command", "pattern", "query", "url", "skill", "description"] {
+        let detail = v_str(input, key)
+        if !detail.is_empty() {
+            return if claude_tool_kind(name) == "command" { detail } else { "$name $detail" }
+        }
+    }
+    name.clone()
+}
+
+fn signed_lines(text: str, sign: str) -> str {
+    if text.is_empty() { "" } else { "\n$sign${text.replace("\n", "\n$sign")}" }
+}
+
+// The CLI's own patch when it ran, else the requested edit.
+pub fn claude_tool_diff(name: str, input: std.json.Value, result: std.json.Value) -> str {
+    let file = claude_tool_file(input)
+    if file.is_empty() || claude_tool_kind(name) != "edit" {
+        return ""
+    }
+    let out = "--- a/$file\n+++ b/$file"
+    let empty = out.len()
+    if result.get_view("structuredPatch") is .Some(patch) {
+        let i: u64 = 0
+        while i < patch.len() {
+            if patch.at_view(i) is .Some(hunk) {
+                out.push("\n@@ -${ju64(hunk, "oldStart")},${ju64(hunk, "oldLines")} +${ju64(hunk, "newStart")},${ju64(hunk, "newLines")} @@\n${std.text.join(string_items(hunk.get_view("lines") ?? std.json.Value.Null), "\n")}")
+            }
+            i += 1
+        }
+        if out.len() > empty {
+            return cap_diff(out)
+        }
+    }
+    let edits = input.get_view("edits") ?? std.json.Value.Null
+    let i: u64 = 0
+    while i == 0 || i < edits.len() {
+        let edit = edits.at_view(i) ?? input
+        let after = ""
+        for key in ["new_string", "content", "new_source"] {
+            if after.is_empty() {
+                after = v_str(edit, key)
+            }
+        }
+        let body = "${signed_lines(v_str(edit, "old_string"), "-")}${signed_lines(after, "+")}"
+        if !body.is_empty() {
+            out.push("\n@@ -1 +1 @@$body")
+        }
+        i += 1
+    }
+    if out.len() > empty { cap_diff(out) } else { "" }
+}
+
+fn cap_diff(diff: str) -> str {
+    if diff.len() <= 24000 { diff.clone() } else { "${clip(diff, 23980)}\n\n[Diff truncated]" }
+}
+
+fn cap_output(text: str) -> str {
+    if text.len() <= 16000 {
+        return text.clone()
+    }
+    let from = text.len() - 15970
+    while from < text.len() && !char_edge(text, from) {
+        from += 1
+    }
+    "[Earlier output truncated]\n\n${text[from..text.len()]}"
+}
+
+fn claude_result_text(content: std.json.Value) -> str {
+    if content.is_str() {
+        return content.as_str() ?? ""
+    }
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < content.len() {
+        if content.at_view(i) is .Some(block) {
+            let kind = v_str(block, "type")
+            if kind == "text" && !v_str(block, "text").is_empty() {
+                parts.push(v_str(block, "text"))
+            } else if kind == "image" {
+                parts.push("[image]")
+            }
+        }
+        i += 1
+    }
+    std.text.join(parts, "\n")
+}
+
+// Claude counts thinking inside its output; the two are shown apart.
+pub fn read_claude_usage(raw: std.json.Value) -> ClaudeUsage {
+    let output = ju64(raw, "output_tokens")
+    let detail = raw.get_view("output_tokens_details") ?? std.json.Value.Null
+    let thinking = std.num.min<u64>(output, ju64(detail, "thinking_tokens"))
+    ClaudeUsage { input: ju64(raw, "input_tokens") + ju64(raw, "cache_creation_input_tokens"), cached: ju64(raw, "cache_read_input_tokens"), output: output - thinking, thinking }
+}
+
+fn usage_total(u: ClaudeUsage) -> u64 {
+    u.input + u.cached + u.output + u.thinking
+}
+
+fn usage_sum(a: ClaudeUsage, b: ClaudeUsage) -> ClaudeUsage {
+    ClaudeUsage { input: a.input + b.input, cached: a.cached + b.cached, output: a.output + b.output, thinking: a.thinking + b.thinking }
+}
+
+fn usage_most(a: ClaudeUsage, b: ClaudeUsage) -> ClaudeUsage {
+    ClaudeUsage { input: std.num.max<u64>(a.input, b.input), cached: std.num.max<u64>(a.cached, b.cached), output: std.num.max<u64>(a.output, b.output), thinking: std.num.max<u64>(a.thinking, b.thinking) }
+}
+
+// Claude's questions as a form: its answers, plus room for one's own.
+pub fn question_fields(input: std.json.Value) -> str {
+    let list = input.get_view("questions") ?? return "[]"
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(q) {
+            let multi = v_bool(q, "multiSelect") ?? false
+            let options: Vec<str> = []
+            if q.get_view("options") is .Some(given) {
+                let j: u64 = 0
+                while j < given.len() {
+                    if given.at_view(j) is .Some(option) {
+                        let label = v_str(option, "label")
+                        let about = v_str(option, "description")
+                        if !label.is_empty() {
+                            options.push("{\"value\":${json_str(label)},\"label\":${json_str(if about.is_empty() { label.clone() } else { "$label: $about" })}}")
+                        }
+                    }
+                    j += 1
+                }
+            }
+            let title = v_str(q, "question")
+            let field = "{\"name\":\"q$i\",\"type\":\"${if multi { "array" } else { "string" }}\",\"title\":${json_str(if title.is_empty() { "Question ${i + 1}" } else { title })},\"required\":false"
+            put_str(mut field, "description", v_str(q, "header"))
+            if options.len() > 0 {
+                field.push(",\"options\":[${std.text.join(options, ",")}]")
+            }
+            if multi {
+                field.push(",\"multiSelect\":true")
+            }
+            out.push("$field}")
+            out.push("{\"name\":\"q${i}_other\",\"type\":\"string\",\"title\":\"Or answer in your own words\",\"required\":false}")
+        }
+        i += 1
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+// The filled form as Claude's {question: answer}; "" = nothing answered.
+pub fn question_answers(input: std.json.Value, content: std.json.Value) -> str {
+    let list = input.get_view("questions") ?? return ""
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(q) {
+            let own = v_str(content, "q${i}_other").trim()
+            let parts: Vec<str> = []
+            let multi = v_bool(q, "multiSelect") ?? false
+            if own.is_empty() || multi {
+                if content.get_view("q$i") is .Some(picked) {
+                    parts = if picked.is_array() { string_items(picked) } else { [picked.as_str() ?? ""] }
+                }
+            }
+            parts.push(own)
+            let said: Vec<str> = []
+            for part in parts {
+                if !part.is_empty() {
+                    said.push(part.clone())
+                }
+            }
+            if said.len() > 0 && !v_str(q, "question").is_empty() {
+                out.push("${json_str(v_str(q, "question"))}:${json_str(std.text.join(said, ", "))}")
+            }
+        }
+        i += 1
+    }
+    if out.len() == 0 { "" } else { "{${std.text.join(out, ",")}}" }
+}
+
+// An object with one member replaced or added.
+fn with_member(object: str, key: str, value: str) -> str {
+    let parts: Vec<str> = []
+    for entry in json_object_entries(object) {
+        if entry.0 != key {
+            parts.push("${json_str(entry.0)}:${entry.1}")
+        }
+    }
+    parts.push("${json_str(key)}:$value")
+    "{${std.text.join(parts, ",")}}"
+}
+
+// "Allow for this session": Claude's own suggestions, kept out of the
+// user's settings files. A suggested mode switch would allow far more than
+// the one tool that was asked about.
+pub fn session_rules(tool: str, suggestions: std.json.Value) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < suggestions.len() {
+        if suggestions.at_view(i) is .Some(rule) {
+            if v_str(rule, "type") != "setMode" {
+                out.push(with_member(rule.encode(), "destination", "\"session\""))
+            }
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        out.push("{\"type\":\"addRules\",\"rules\":[{\"toolName\":${json_str(tool)}}],\"behavior\":\"allow\",\"destination\":\"session\"}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn missing_conversation(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    low.contains("no conversation found") || low.contains("could not find session") || (low.contains("session") && low.contains("not found"))
+}
+
+// The blocks prepared for agy, in the form Claude takes.
+pub fn claude_content(prompt: str, blocks_json: str) -> str {
+    let blocks = std.json.Value.parse(blocks_json) ?? std.json.Value.Null
+    let out: Vec<str> = [text_block(prompt)]
+    let files: Vec<str> = []
+    let i: u64 = 1
+    while i < blocks.len() {
+        let block = blocks.at_view(i) ?? break
+        i += 1
+        match v_str(block, "type") {
+            "text" => out.push(text_block(v_str(block, "text").trim())),
+            "resource_link" => files.push(v_str(block, "uri")),
+            "resource" => {
+                let inner = block.get_view("resource") ?? continue
+                let text = v_str(inner, "text")
+                let fence = "```"
+                while text.contains(fence) {
+                    fence.push("`")
+                }
+                out.push(text_block("Context from `${v_str(inner, "uri").replace("file://", "")}`:\n$fence\n$text\n$fence"))
+            },
+            "image" => {
+                let kind = v_str(block, "mimeType")
+                if kind == "image/jpg" {
+                    kind = "image/jpeg"
+                }
+                if list_has(["image/png", "image/jpeg", "image/gif", "image/webp"], kind) {
+                    out.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${json_str(kind)},\"data\":${json_str(v_str(block, "data"))}}}")
+                } else {
+                    out.push(text_block("(An image was left out: Claude cannot read $kind.)"))
+                }
+            },
+            _ => (),
+        }
+    }
+    if files.len() > 0 {
+        let list = "Attached files:"
+        for file in files {
+            let path = file.replace("file://", "")
+            // file:///C:/x on Windows
+            if path.len() > 2 && path.byte(0) == 47 && path.byte(2) == 58 {
+                path = path[1..path.len()].clone()
+            }
+            list.push("\n- $path")
+        }
+        out.push(text_block(list))
+    }
+    if out.len() == 1 { json_str(prompt) } else { "[${std.text.join(out, ",")}]" }
+}
+
+// --- slots ---
+
+fn claude_slot(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> Option<ClaudeSlot> {
+    std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<ClaudeSlot> = .None
+        for slot in st.claude_slots {
+            if slot.session_id == session_id {
+                out = .Some(slot.clone())
+            }
+        }
+        out
+    })
+}
+
+fn claude_put(state: std.sync.Shared<std.sync.Mutex<State>>, slot: ClaudeSlot) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.claude_slots.len() {
+            if st.claude_slots[i].session_id == slot.session_id {
+                st.claude_slots[i] = slot.clone()
+                return
+            }
+            i += 1
+        }
+        st.claude_slots.push(slot.clone())
+    })
+}
+
+fn claude_close(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) needs { std.sys.Process } {
+    let slot = claude_slot(state, session_id) ?? return
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<ClaudeSlot> = []
+        for item in st.claude_slots {
+            if item.session_id != session_id {
+                kept.push(item.clone())
+            }
+        }
+        st.claude_slots = kept
+    })
+    proc_kill(state, slot.proc)
+}
+
+// After a settings change: idle processes go now, busy ones are replaced
+// before their next turn because their key no longer matches.
+fn claude_close_idle(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process } {
+    let idle = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<u64> = []
+        for slot in st.claude_slots {
+            if slot.turn_id.is_empty() {
+                out.push(slot.session_id)
+            }
+        }
+        out
+    })
+    for id in idle {
+        claude_close(state, id)
+    }
+}
+
+fn claude_send(state: std.sync.Shared<std.sync.Mutex<State>>, slot: ClaudeSlot, line: str) -> bool needs { std.sys.Process } {
+    proc_write(state, slot.proc, "$line\n")
+}
+
+fn claude_ask(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, request: str) -> str needs { std.sys.Process } {
+    slot.next_id += 1
+    let id = "graviton-${slot.next_id}"
+    let _ = claude_send(state, slot, "{\"type\":\"control_request\",\"request_id\":\"$id\",\"request\":$request}")
+    id
+}
+
+fn claude_reply(state: std.sync.Shared<std.sync.Mutex<State>>, slot: ClaudeSlot, request_id: str, response: str) needs { std.sys.Process } {
+    let _ = claude_send(state, slot, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${json_str(request_id)},\"response\":$response}}")
+}
+
+fn claude_fail_turn(state: std.sync.Shared<std.sync.Mutex<State>>, turn_id: str, message: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    finish_turn(state, TurnFinish { turn_id: turn_id.clone(), status: "error", error_message: message.clone() })
+}
+
+// The prompt as a stream-json line, with an id to match the answer to.
+fn claude_user_line(state: std.sync.Shared<std.sync.Mutex<State>>, content: str, now: bool) -> (str, str) {
+    let id = claude_uuid(state)
+    let first = if now { ",\"priority\":\"next\"" } else { "" }
+    (id.clone(), "{\"type\":\"user\",\"uuid\":\"$id\",\"parent_tool_use_id\":null,\"origin\":{\"kind\":\"human\"}$first,\"message\":{\"role\":\"user\",\"content\":$content}}")
+}
+
+fn claude_set_stage(state: std.sync.Shared<std.sync.Mutex<State>>, turn_id: str) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.acp.pending.len() {
+            if st.acp.pending[i].turn_id == turn_id {
+                st.acp.pending[i].stage = "running"
+            }
+            i += 1
+        }
+    })
+}
+
+fn claude_start_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, prompt: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    let info = std.sync.Shared.with_mutex(state, { st => (st.claude_enabled, !st.claude_check.stage.is_empty(), claude_usable_now(st)) })
+    if !info.0 {
+        claude_fail_turn(state, turn_id, "Claude is turned off. Turn it on in Settings, Claude.")
+        return
+    }
+    if info.2 && !info.1 {
+        claude_begin_turn(state, session_id, turn_id, prompt)
+        return
+    }
+    // It may have been installed or signed in from a terminal since the
+    // last look. The turn goes on, or fails, when the check is over.
+    if !info.1 {
+        claude_refresh(state)
+    }
+    std.sync.Shared.with_mutex(state, { mut st => st.claude_waiting.push((session_id, turn_id.clone(), prompt.clone())) })
+}
+
+fn claude_begin_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, prompt: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let session = find_session(state, session_id) ?? return
+    let info = std.sync.Shared.with_mutex(state, { st =>
+        let open = false
+        for item in st.acp.pending {
+            open = open || item.turn_id == turn_id
+        }
+        (st.cfg.clone(), open)
+    })
+    // Stopped while it waited.
+    if !info.1 {
+        return
+    }
+    let cfg = info.0
+    let program = claude_program(state)
+    claude_set_stage(state, turn_id)
+    let blocks = std.sync.Shared.with_mutex(state, { st =>
+        let out = ""
+        for item in st.acp.pending {
+            if item.turn_id == turn_id {
+                out = item.blocks_json.clone()
+            }
+        }
+        out
+    })
+    let cwd = if session.cwd.is_empty() { cfg.dir.clone() } else { session.cwd.clone() }
+    let key = claude_key(state, program, cwd)
+    let slot = ClaudeSlot {}
+    let reuse = false
+    if claude_slot(state, session_id) is .Some(have) {
+        if have.key == key && have.conversation == session.claude_session_id && proc_alive(state, have.proc) {
+            slot = have
+            reuse = true
+        } else {
+            claude_close(state, session_id)
+        }
+    }
+    if !reuse {
+        slot = claude_open(state, session, cfg, program, cwd, key)
+        if slot.proc == 0 {
+            claude_fail_turn(state, turn_id, "Could not start the Claude CLI.")
+            return
+        }
+    } else {
+        claude_configure(state, mut slot, session)
+    }
+    slot.turn_id = turn_id.clone()
+    slot.turn_started = now_ms()
+    slot.canceled = false
+    slot.cancel_deadline = 0
+    slot.api_error = ""
+    slot.text_tail = ""
+    slot.usage = ClaudeUsage {}
+    slot.calls = []
+    slot.compact = prompt == "/compact" || prompt.starts_with("/compact ")
+    slot.used_ms = now_ms()
+    let line = claude_user_line(state, claude_content(prompt, blocks), false)
+    slot.pending = [line.0]
+    if slot.ready {
+        let _ = claude_send(state, slot, line.1)
+    } else {
+        slot.waiting = [line.1]
+    }
+    claude_put(state, slot)
+}
+
+fn claude_is_root(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std.sys.Process, std.sys.Env } {
+    if on_windows() {
+        return false
+    }
+    let known = std.sync.Shared.with_mutex(state, { st => st.is_root })
+    if known is .Some(root) {
+        return root
+    }
+    let root = run_capture("id", ["-u"], "", 5, []).stdout.trim() == "0"
+    std.sync.Shared.with_mutex(state, { mut st => st.is_root = .Some(root) })
+    root
+}
+
+fn claude_key(state: std.sync.Shared<std.sync.Mutex<State>>, program: str, cwd: str) -> str {
+    std.sync.Shared.with_mutex(state, { st =>
+        let out = "$program|${st.claude_active}|${st.claude_fast}|$cwd"
+        for item in st.claude_env {
+            if item.account_id == st.claude_active {
+                out.push("|${item.name}=${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(item.value)))}")
+            }
+        }
+        out
+    })
+}
+
+fn claude_open(state: std.sync.Shared<std.sync.Mutex<State>>, session: Session, cfg: Config, program: str, cwd: str, key: str) -> ClaudeSlot needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let account = std.sync.Shared.with_mutex(state, { st => (st.claude_active.clone(), st.claude_fast) })
+    let model = claude_model_arg(session.model)
+    let info = claude_model_info(state, model)
+    let root = claude_is_root(state)
+    let args: Vec<str> = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json"]
+    if v_bool(info, "supportsAdaptiveThinking") ?? false {
+        args.push("--thinking=adaptive")
+        args.push("--thinking-display=summarized")
+    }
+    if claude_effort_ok(info, session.effort) {
+        args.push("--effort=${session.effort}")
+    }
+    if !model.is_empty() && model != "default" {
+        args.push("--model=$model")
+    }
+    args.push("--permission-prompt-tool=stdio")
+    if !session.claude_session_id.is_empty() {
+        args.push("--resume=${session.claude_session_id}")
+    }
+    args.push("--setting-sources=user,project,local")
+    args.push("--permission-mode=${claude_mode_arg(session.mode, root, v_bool(info, "supportsAutoMode") ?? true)}")
+    if !root {
+        args.push("--allow-dangerously-skip-permissions")
+    }
+    args.push("--include-partial-messages")
+    args.push("--await-initialize")
+    args.push("--initialize-fields=settings")
+    let env = claude_spawn_env(state, cfg, account.0)
+    // Graviton's own tools have to be there for the first prompt.
+    env.push(("MCP_CONNECTION_NONBLOCKING", "0"))
+    std.sys.Fs.make_dir_all(claude_config_dir(cfg, account.0)) ?? ()
+    let slot = ClaudeSlot { session_id: session.id, key: key.clone(), conversation: session.claude_session_id.clone(), resumed: !session.claude_session_id.is_empty(), model, effort: session.effort.clone(), mode: session.mode.clone(), root, started_ms: now_ms(), used_ms: now_ms() }
+    let command = claude_command(program, args)
+    slot.proc = proc_start(state, ProcSpec { program: command.0, args: command.1, cwd: cwd.clone(), env: css_env(env) })
+    if slot.proc == 0 {
+        return slot
+    }
+    // Over stdin: every user of the machine can read a command line.
+    let settings = if account.1 && (v_bool(info, "supportsFastMode") ?? false) { "{\"fastMode\":true}" } else { "{}" }
+    let servers = json_object_entries(mcp_claude_config_json(state, session.id))
+    let mcp = if servers.len() > 0 { servers[0].1.clone() } else { "{}" }
+    slot.init_id = claude_ask(state, mut slot, "{\"subtype\":\"initialize\",\"appendSystemPrompt\":${json_str(agent_guidance(state, session.id))},\"settings\":$settings,\"mcpServers\":$mcp}")
+    slot
+}
+
+// Bring a running CLI in line with what the chat is set to now.
+fn claude_configure(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, session: Session) needs { std.sys.Process } {
+    let model = claude_model_arg(session.model)
+    let info = claude_model_info(state, model)
+    let moved = model != slot.model
+    if moved {
+        let _ = claude_ask(state, mut slot, "{\"subtype\":\"set_model\",\"model\":${json_str(if model.is_empty() { "default" } else { model.clone() })}}")
+        slot.model = model
+        slot.window = 0
+    }
+    if moved || session.effort != slot.effort {
+        slot.effort = session.effort.clone()
+        if claude_effort_ok(info, slot.effort) {
+            let _ = claude_ask(state, mut slot, "{\"subtype\":\"apply_flag_settings\",\"settings\":{\"effortLevel\":${json_str(slot.effort)}}}")
+        }
+    }
+    if moved || session.mode != slot.mode {
+        slot.mode = session.mode.clone()
+        let _ = claude_ask(state, mut slot, "{\"subtype\":\"set_permission_mode\",\"mode\":\"${claude_mode_arg(slot.mode, slot.root, v_bool(info, "supportsAutoMode") ?? true)}\"}")
+    }
+}
+
+// Settings changed while a turn runs: apply them to it.
+fn claude_apply(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) needs { std.sys.Process } {
+    let slot = claude_slot(state, session_id) ?? return
+    let session = find_session(state, session_id) ?? return
+    if session_provider(session) != "claude" || !slot.ready {
+        return
+    }
+    claude_configure(state, mut slot, session)
+    claude_put(state, slot)
+}
+
+// Add a message to the running turn. False = there is none.
+fn claude_steer(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, prompt: str, blocks: str) -> bool needs { std.sys.Process } {
+    let slot = claude_slot(state, session_id) ?? return false
+    if slot.turn_id.is_empty() || slot.canceled {
+        return false
+    }
+    let line = claude_user_line(state, claude_content(prompt, blocks), true)
+    slot.pending.push(line.0)
+    if slot.ready {
+        if !claude_send(state, slot, line.1) {
+            return false
+        }
+    } else {
+        slot.waiting.push(line.1)
+    }
+    claude_put(state, slot)
+    true
+}
+
+// The user's message for the running turn, shown and sent. False = this is
+// not a turn of Claude's.
+fn claude_steer_message(state: std.sync.Shared<std.sync.Mutex<State>>, session: Session, payload: PromptPayload, now: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let slot = claude_slot(state, session.id) ?? return false
+    let cwd = if session.cwd.is_empty() { std.sync.Shared.with_mutex(state, { st => st.cfg.dir.clone() }) } else { session.cwd.clone() }
+    let blocks = prompt_blocks_json(cwd, payload)
+    if !claude_steer(state, session.id, payload.prompt, blocks) {
+        return false
+    }
+    let id = std.sync.Shared.with_mutex(state, { mut st =>
+        st.next_turn += 1
+        "steer-${st.next_turn - 1}"
+    })
+    let record = SteerRec { id, content: payload.prompt.clone(), attachments: payload.attachments.clone(), images: payload.images.clone(), quotes: payload.quotes.clone(), created_at: now, status: "delivered", delivered_at: now }
+    edit_turn(state, session.id, slot.turn_id, { old =>
+        let turn = old.clone()
+        turn.steered.push(record.clone())
+        turn
+    })
+    save_sessions(state)
+    let one = steered_json(session.id, [record], true)
+    broadcast_ws(state, "{\"type\":\"turn:steered\",\"sessionId\":\"${session.id}\",\"turnId\":${json_str(slot.turn_id)},\"steeredMessage\":${one[1..one.len() - 1]},\"updatedAt\":$now}")
+    true
+}
+
+// A copy of the conversation under a new id, "" when there is none.
+fn claude_fork(state: std.sync.Shared<std.sync.Mutex<State>>, session: Session) -> str needs { std.sys.Fs, std.sys.Env } {
+    let old = session.claude_session_id.clone()
+    if session_provider(session) != "claude" || old.is_empty() || old.contains("/") || old.contains("\\") {
+        return ""
+    }
+    let info = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.claude_active.clone()) })
+    let root = "${slash_path(claude_config_dir(info.0, info.1))}/projects"
+    for dir in sub_dirs(root, "", "") {
+        let text = std.sys.Fs.read_text("$dir/$old.jsonl") ?? continue
+        let id = claude_uuid(state)
+        write_atomic_text("$dir/$id.jsonl", text.replace("\"sessionId\":\"$old\"", "\"sessionId\":\"$id\""))
+        return if is_file("$dir/$id.jsonl") { id } else { "" }
+    }
+    ""
+}
+
+fn claude_uuid(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
+    let hex = fresh_token(state, "claude")
+    "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}"
+}
+
+// Ask the CLI to stop; the turn ends when it confirms. False = no such
+// turn is running.
+fn claude_cancel_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let slot = claude_slot(state, session_id) ?? return false
+    if slot.turn_id != turn_id {
+        return false
+    }
+    if !slot.ready {
+        claude_close(state, session_id)
+        return false
+    }
+    slot.canceled = true
+    slot.cancel_deadline = now_ms() + CLAUDE_STOP_MS
+    let _ = claude_ask(state, mut slot, "{\"subtype\":\"interrupt\"}")
+    claude_put(state, slot)
+    true
+}
+
+// --- turn records ---
+
+fn edit_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, change: |Turn| -> Turn) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if session_index(st, session_id) is .Some(idx) {
+            let i: u64 = 0
+            while i < st.sessions[idx].turns.len() {
+                if st.sessions[idx].turns[i].id == turn_id {
+                    st.sessions[idx].turns[i] = change(st.sessions[idx].turns[i].clone())
+                }
+                i += 1
+            }
+        }
+    })
+}
+
+fn turn_tool(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, tool_id: str) -> Option<ToolCall> {
+    std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<ToolCall> = .None
+        if session_index(st, session_id) is .Some(idx) {
+            for turn in st.sessions[idx].turns {
+                if turn.id == turn_id {
+                    for tool in turn.tool_calls {
+                        if tool.id == tool_id {
+                            out = .Some(tool.clone())
+                        }
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+fn put_turn_tool(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, tool: ToolCall) {
+    edit_turn(state, session_id, turn_id, { old =>
+        let turn = old.clone()
+        let i: u64 = 0
+        while i < turn.tool_calls.len() && turn.tool_calls[i].id != tool.id {
+            i += 1
+        }
+        if i < turn.tool_calls.len() {
+            turn.tool_calls[i] = tool.clone()
+        } else {
+            turn.tool_calls.push(tool.clone())
+        }
+        turn
+    })
+    let text = tool_json(tool)
+    broadcast_ws(state, "{\"type\":\"tool:update\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"toolCall\":$text}")
+    emit_event(state, session_id, "{\"type\":\"tool\",\"session_id\":$session_id,\"sessionId\":\"$session_id\",\"turn_id\":${json_str(turn_id)},\"turnId\":${json_str(turn_id)},\"tool_call\":$text,\"toolCall\":$text}")
+}
+
+pub fn subagent_json(sub: SubRec) -> str {
+    let out = "{\"id\":${json_str(sub.id)},\"typeName\":${json_str(sub.type_name)},\"role\":${json_str(sub.role)},\"status\":${json_str(sub.status)},\"startedAt\":${sub.started_at}"
+    put_str(mut out, "model", sub.model)
+    put_str(mut out, "conversationId", sub.conversation)
+    put_str(mut out, "logUri", sub.log_uri)
+    put_str(mut out, "summary", sub.summary)
+    put_str(mut out, "currentStep", sub.step)
+    put_str(mut out, "error", sub.error)
+    put_int(mut out, "toolCallCount", sub.tools)
+    put_int(mut out, "finishedAt", sub.finished_at)
+    out.push("}")
+    out
+}
+
+fn turn_subagent(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, id: str) -> Option<SubRec> {
+    std.sync.Shared.with_mutex(state, { st =>
+        let out: Option<SubRec> = .None
+        if session_index(st, session_id) is .Some(idx) {
+            for turn in st.sessions[idx].turns {
+                if turn.id == turn_id {
+                    for sub in turn.subagents {
+                        if sub.id == id {
+                            out = .Some(sub.clone())
+                        }
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+fn put_turn_subagent(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, sub: SubRec) {
+    edit_turn(state, session_id, turn_id, { old =>
+        let turn = old.clone()
+        let i: u64 = 0
+        while i < turn.subagents.len() && turn.subagents[i].id != sub.id {
+            i += 1
+        }
+        if i < turn.subagents.len() {
+            turn.subagents[i] = sub.clone()
+        } else {
+            turn.subagents.push(sub.clone())
+        }
+        turn
+    })
+    broadcast_ws(state, "{\"type\":\"subagent:update\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"subagent\":${subagent_json(sub)}}")
+}
+
+fn put_turn_plan(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, plan: str) needs { std.sys.Clock } {
+    edit_turn(state, session_id, turn_id, { old =>
+        let turn = old.clone()
+        turn.plan_json = plan.clone()
+        turn
+    })
+    broadcast_ws(state, "{\"type\":\"turn:plan\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"plan\":$plan,\"updatedAt\":${now_ms()}}")
+}
+
+fn put_turn_text(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, text: str, thinking: bool) {
+    if text.is_empty() {
+        return
+    }
+    edit_turn(state, session_id, turn_id, { old =>
+        let turn = old.clone()
+        if thinking {
+            turn.thinking.push(text)
+        } else {
+            turn.content.push(text)
+        }
+        turn
+    })
+    let key = if thinking { "thinkingDelta" } else { "textDelta" }
+    broadcast_ws(state, "{\"type\":\"turn:delta\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(turn_id)},\"$key\":${json_str(text)}}")
+    emit_event(state, session_id, if thinking { event_thought(session_id, turn_id, text) } else { event_delta(session_id, turn_id, text) })
+}
+
+fn put_context(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, used: u64, size: u64) needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if session_index(st, session_id) is .Some(idx) {
+            st.sessions[idx].context_used = used
+            st.sessions[idx].context_size = size
+            st.sessions[idx].context_updated_at = now
+        }
+    })
+    broadcast_ws(state, session_patch_json(session_id, "{\"contextUsage\":{\"used\":$used,\"size\":$size,\"source\":\"acp\",\"updatedAt\":$now},\"updatedAt\":$now}"))
+}
+
+fn claude_text(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, text: str) {
+    if text.is_empty() {
+        return
+    }
+    let tail = "${slot.text_tail}$text"
+    let from = if tail.len() > 2 { tail.len() - 2 } else { 0 }
+    while from > 0 && !char_edge(tail, from) {
+        from -= 1
+    }
+    slot.text_tail = tail[from..tail.len()].clone()
+    put_turn_text(state, slot.session_id, slot.turn_id, text, false)
+}
+
+// Text after a tool call is a new paragraph.
+fn claude_paragraph(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot) {
+    if !slot.text_tail.is_empty() && slot.text_tail != "\n\n" {
+        claude_text(state, mut slot, if slot.text_tail.ends_with("\n") { "\n" } else { "\n\n" })
+    }
+}
+
+// Claude speaks up by itself when something it left running has finished:
+// that becomes an assistant turn without a prompt.
+fn claude_ensure_turn(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if !slot.turn_id.is_empty() {
+        return true
+    }
+    let now = now_ms()
+    let session_id = slot.session_id
+    let made = std.sync.Shared.with_mutex(state, { mut st =>
+        let out: Option<(Turn, u64)> = .None
+        if session_index(st, session_id) is .Some(idx) {
+            if st.sessions[idx].status == "idle" || st.sessions[idx].status == "error" {
+                let turn = Turn { id: "turn-${st.next_turn}", model: st.sessions[idx].model.clone(), effort: st.sessions[idx].effort.clone(), mode: st.sessions[idx].mode.clone(), created_at: now }
+                st.next_turn += 1
+                st.sessions[idx].turns.push(turn.clone())
+                st.sessions[idx].status = "running"
+                st.sessions[idx].updated_at = now
+                st.acp.pending.push(PendingPrompt { session_id, turn_id: turn.id.clone(), prompt: "", stage: "running", provider: "claude" })
+                out = .Some((turn, st.sessions[idx].num_turns))
+            }
+        }
+        out
+    })
+    let info = made ?? return false
+    slot.turn_id = info.0.id.clone()
+    slot.turn_started = now
+    slot.canceled = false
+    slot.api_error = ""
+    slot.text_tail = ""
+    slot.usage = ClaudeUsage {}
+    slot.calls = []
+    slot.pending = []
+    slot.compact = false
+    broadcast_ws(state, "{\"type\":\"turn:added\",\"sessionId\":\"$session_id\",\"turns\":[${turn_json_mode(session_id, info.0, true)}],\"status\":\"running\",\"numTurns\":${info.1},\"updatedAt\":$now}")
+    save_sessions(state)
+    true
+}
+
+// --- events from the CLI ---
+
+fn claude_track(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, id: str, raw: std.json.Value) needs { std.sys.Clock } {
+    // Later reports of one call repeat its earlier numbers.
+    let next = read_claude_usage(raw)
+    let found = false
+    let i: u64 = 0
+    while i < slot.calls.len() {
+        if slot.calls[i].0 == id {
+            next = usage_most(slot.calls[i].1, next)
+            slot.calls[i] = (id.clone(), next.clone())
+            found = true
+        }
+        i += 1
+    }
+    if usage_total(next) == 0 {
+        return
+    }
+    if !found {
+        slot.calls.push((id.clone(), next.clone()))
+    }
+    let all = slot.usage.clone()
+    for call in slot.calls {
+        all = usage_sum(all, call.1)
+    }
+    broadcast_ws(state, "{\"type\":\"session:usage\",\"sessionId\":\"${slot.session_id}\",\"turnId\":${json_str(slot.turn_id)},\"liveUsage\":${usage_json_full(all.input, all.output, all.thinking, all.cached, usage_total(all))}}")
+    // Only with a size Claude itself told.
+    if slot.window > 0 {
+        put_context(state, slot.session_id, std.num.min<u64>(usage_total(next), slot.window), slot.window)
+    }
+}
+
+fn claude_on_stream(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, event: std.json.Value) needs { std.sys.Clock, std.sys.Fs } {
+    if !claude_ensure_turn(state, mut slot) {
+        return
+    }
+    slot.answered = true
+    let none = std.json.Value.Null
+    match v_str(event, "type") {
+        "message_start" => {
+            let message = event.get_view("message") ?? return
+            slot.last_message = v_str(message, "id")
+            slot.last_model = v_str(message, "model")
+            claude_track(state, mut slot, slot.last_message.clone(), message.get_view("usage") ?? none)
+        },
+        "content_block_start" => {
+            let block = event.get_view("content_block") ?? return
+            if v_str(block, "type") == "text" {
+                claude_paragraph(state, mut slot)
+            }
+        },
+        "content_block_delta" => {
+            let delta = event.get_view("delta") ?? return
+            if v_str(delta, "type") == "text_delta" {
+                claude_text(state, mut slot, v_str(delta, "text"))
+            } else if v_str(delta, "type") == "thinking_delta" {
+                put_turn_text(state, slot.session_id, slot.turn_id, v_str(delta, "thinking"), true)
+            }
+        },
+        "message_delta" => claude_track(state, mut slot, slot.last_message.clone(), event.get_view("usage") ?? none),
+        _ => (),
+    }
+}
+
+fn claude_sub_turn(slot: ClaudeSlot, id: str) -> str {
+    for sub in slot.subs {
+        if sub.id == id {
+            return sub.turn_id.clone()
+        }
+    }
+    ""
+}
+
+fn claude_drop_sub(mut slot: ClaudeSlot, id: str) {
+    let kept: Vec<ClaudeSub> = []
+    for sub in slot.subs {
+        if sub.id != id {
+            kept.push(sub.clone())
+        }
+    }
+    slot.subs = kept
+}
+
+fn claude_plan(state: std.sync.Shared<std.sync.Mutex<State>>, slot: ClaudeSlot) needs { std.sys.Clock } {
+    let steps: Vec<str> = []
+    for task in slot.tasks {
+        steps.push("{\"id\":${json_str(task.id)},\"title\":${json_str(task.title)},\"status\":${json_str(task.status)}}")
+    }
+    put_turn_plan(state, slot.session_id, slot.turn_id, "[${std.text.join(steps, ",")}]")
+}
+
+fn claude_on_tool(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, id: str, name: str, input: std.json.Value, cwd: str) needs { std.sys.Clock } {
+    let now = now_ms()
+    let status = v_str(input, "status")
+    if name == "Agent" || name == "Task" {
+        slot.subs.push(ClaudeSub { id: id.clone(), turn_id: slot.turn_id.clone(), background: v_bool(input, "run_in_background") ?? false })
+        let kind = v_str(input, "subagent_type")
+        let role = v_str(input, "description")
+        put_turn_subagent(state, slot.session_id, slot.turn_id, SubRec { id: id.clone(), type_name: if kind.is_empty() { "general-purpose" } else { kind }, role: if role.is_empty() { "Subagent" } else { role }, model: v_str(input, "model"), started_at: now })
+        return
+    }
+    if name == "TodoWrite" {
+        let steps: Vec<str> = []
+        let todos = input.get_view("todos") ?? return
+        let i: u64 = 0
+        while i < todos.len() {
+            if todos.at_view(i) is .Some(todo) {
+                let at = v_str(todo, "status")
+                steps.push("{\"id\":\"todo-$i\",\"title\":${json_str(v_str(todo, "content"))},\"status\":${json_str(if at == "completed" || at == "in_progress" { at } else { "pending" })}}")
+            }
+            i += 1
+        }
+        put_turn_plan(state, slot.session_id, slot.turn_id, "[${std.text.join(steps, ",")}]")
+        return
+    }
+    if name == "TaskCreate" {
+        let title = v_str(input, "subject")
+        slot.new_tasks.push((id.clone(), if title.is_empty() { "Task" } else { title }))
+    }
+    if name == "TaskUpdate" {
+        let task_id = v_str(input, "taskId")
+        let kept: Vec<ClaudeTask> = []
+        for task in slot.tasks {
+            let next = task.clone()
+            if task.id == task_id {
+                if status == "deleted" {
+                    continue
+                }
+                if !v_str(input, "subject").is_empty() {
+                    next.title = v_str(input, "subject")
+                }
+                if status == "pending" || status == "in_progress" || status == "completed" {
+                    next.status = status.clone()
+                }
+            }
+            kept.push(next)
+        }
+        slot.tasks = kept
+        claude_plan(state, slot)
+    }
+    // Shown as the plan or as a card instead.
+    if list_has(["TaskCreate", "TaskUpdate", "TaskGet", "TaskList", "ExitPlanMode"], name) {
+        return
+    }
+    put_turn_tool(state, slot.session_id, slot.turn_id, ToolCall { id: id.clone(), name: name.clone(), kind: claude_tool_kind(name), title: claude_tool_title(name, input, cwd), parameters_json: cap_params(input), file_path: claude_tool_file(input), diff: claude_tool_diff(name, input, std.json.Value.Null), started_at: now })
+}
+
+// Parameters small enough to show, long strings cut.
+pub fn cap_params(input: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    let total: u64 = 0
+    if input is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            let text = values[i].encode()
+            if values[i].as_str() is .Some(value) {
+                if value.len() > 2000 {
+                    text = json_str("${clip(value, 2000)}… [truncated]")
+                }
+            }
+            total += text.len()
+            if total <= 8192 {
+                parts.push("${json_str(keys[i])}:$text")
+            }
+            i += 1
+        }
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+fn claude_on_assistant(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, doc: std.json.Value) needs { std.sys.Clock, std.sys.Fs } {
+    let none = std.json.Value.Null
+    let message = doc.get_view("message") ?? return
+    let content = message.get_view("content") ?? none
+    let session = find_session(state, slot.session_id) ?? return
+    let cwd = if session.cwd.is_empty() { std.sync.Shared.with_mutex(state, { st => st.cfg.dir.clone() }) } else { session.cwd.clone() }
+    let parent = v_str(doc, "parent_tool_use_id")
+    let i: u64 = 0
+    if !parent.is_empty() {
+        let turn = claude_sub_turn(slot, parent)
+        while i < content.len() {
+            if content.at_view(i) is .Some(block) {
+                if v_str(block, "type") == "tool_use" {
+                    if turn_subagent(state, slot.session_id, turn, parent) is .Some(sub) {
+                        sub.step = claude_tool_title(v_str(block, "name"), block.get_view("input") ?? none, cwd)
+                        sub.tools += 1
+                        put_turn_subagent(state, slot.session_id, turn, sub)
+                    }
+                }
+            }
+            i += 1
+        }
+        return
+    }
+    if !claude_ensure_turn(state, mut slot) {
+        return
+    }
+    let error = v_str(doc, "error")
+    if !error.is_empty() {
+        // Its text is the error itself, reported once, at the end.
+        slot.api_error = error
+        return
+    }
+    slot.answered = true
+    let streamed = v_str(message, "id") == slot.last_message && !slot.last_message.is_empty()
+    while i < content.len() {
+        if content.at_view(i) is .Some(block) {
+            let kind = v_str(block, "type")
+            if kind == "text" && !streamed {
+                claude_paragraph(state, mut slot)
+                claude_text(state, mut slot, v_str(block, "text"))
+            } else if kind == "tool_use" {
+                claude_on_tool(state, mut slot, v_str(block, "id"), v_str(block, "name"), block.get_view("input") ?? none, cwd)
+            }
+        }
+        i += 1
+    }
+}
+
+fn claude_on_results(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, doc: std.json.Value) needs { std.sys.Clock } {
+    if !v_str(doc, "parent_tool_use_id").is_empty() {
+        return
+    }
+    let none = std.json.Value.Null
+    let message = doc.get_view("message") ?? return
+    let content = message.get_view("content") ?? return
+    let result = doc.get_view("tool_use_result") ?? none
+    let now = now_ms()
+    let i: u64 = 0
+    while i < content.len() {
+        let block = content.at_view(i) ?? break
+        i += 1
+        if v_str(block, "type") != "tool_result" {
+            continue
+        }
+        let id = v_str(block, "tool_use_id")
+        let text = claude_result_text(block.get_view("content") ?? none)
+        let failed = v_bool(block, "is_error") ?? false
+        let owner = claude_sub_turn(slot, id)
+        if !owner.is_empty() {
+            let background = v_str(result, "status") == "async_launched"
+            let s: u64 = 0
+            while s < slot.subs.len() {
+                if slot.subs[s].id == id {
+                    slot.subs[s].background = slot.subs[s].background || background
+                    background = slot.subs[s].background
+                }
+                s += 1
+            }
+            if background {
+                continue
+            }
+            if turn_subagent(state, slot.session_id, owner, id) is .Some(sub) {
+                sub.status = if failed { "error" } else { "done" }
+                sub.summary = cap_output(text)
+                sub.error = if failed { cap_output(text) } else { "" }
+                sub.finished_at = now
+                put_turn_subagent(state, slot.session_id, owner, sub)
+            }
+            claude_drop_sub(mut slot, id)
+            continue
+        }
+        let fresh: Vec<(str, str)> = []
+        let created = ""
+        for item in slot.new_tasks {
+            if item.0 == id {
+                created = item.1.clone()
+            } else {
+                fresh.push(item.clone())
+            }
+        }
+        if !created.is_empty() {
+            slot.new_tasks = fresh
+            let task = result.get_view("task") ?? none
+            let task_id = v_str(task, "id")
+            if task_id.is_empty() {
+                let at = (std.text.find(text, "#") ?? text.len()) + 1
+                let end = at
+                while end < text.len() && text.byte(end) >= 48 && text.byte(end) <= 57 {
+                    end += 1
+                }
+                task_id = if end > at { text[at..end].clone() } else { "" }
+            }
+            if !task_id.is_empty() && !failed {
+                slot.tasks.push(ClaudeTask { id: task_id, title: created })
+                claude_plan(state, slot)
+            }
+            continue
+        }
+        let tool = turn_tool(state, slot.session_id, slot.turn_id, id) ?? continue
+        tool.status = if list_has(slot.denied, id) { "denied" } else if failed { "error" } else { "done" }
+        tool.output = cap_output(text)
+        let patch = claude_tool_diff(tool.name, parsed("{\"file_path\":${json_str(tool.file_path)}}"), result)
+        if !patch.is_empty() {
+            tool.diff = patch
+        }
+        tool.finished_at = now
+        put_turn_tool(state, slot.session_id, slot.turn_id, tool)
+    }
+}
+
+fn claude_on_system(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, doc: std.json.Value) needs { std.sys.Clock, std.sys.Fs } {
+    let none = std.json.Value.Null
+    let id = v_str(doc, "tool_use_id")
+    match v_str(doc, "subtype") {
+        "init" => {
+            let told = v_str(doc, "session_id")
+            slot.conversation = told.clone()
+            std.sync.Shared.with_mutex(state, { mut st =>
+                if session_index(st, slot.session_id) is .Some(idx) {
+                    st.sessions[idx].claude_session_id = told.clone()
+                }
+            })
+            broadcast_ws(state, session_patch_json(slot.session_id, "{\"cliConversationId\":${json_str(told)}}"))
+        },
+        "status" => {
+            let mode = claude_mode_name(v_str(doc, "permissionMode"))
+            // Approving here for root, Claude rightly says it is asking.
+            if !mode.is_empty() && mode != slot.mode && !(slot.mode == "turbo" && slot.root && mode == "default") {
+                claude_mode_changed(state, mut slot, mode)
+            }
+            if v_str(doc, "compact_result") == "failed" {
+                let why = v_str(doc, "compact_error")
+                slot.api_error = if why.is_empty() { "Claude could not compact this conversation." } else { why }
+            }
+        },
+        "compact_boundary" => {
+            let meta = doc.get_view("compact_metadata") ?? return
+            if v_int(meta, "post_tokens", 0, 100000000) is .Some(used) {
+                if slot.window > 0 {
+                    put_context(state, slot.session_id, std.num.min<u64>(used, slot.window), slot.window)
+                }
+            }
+        },
+        "local_command_output" => {
+            if claude_ensure_turn(state, mut slot) {
+                claude_text(state, mut slot, v_str(doc, "content"))
+            }
+        },
+        "commands_changed" => claude_commands(state, slot.session_id, doc.get_view("commands") ?? none),
+        "permission_denied" => slot.denied.push(id),
+        "background_tasks_changed" => {
+            let tasks = doc.get_view("tasks") ?? return
+            slot.background = 0
+            let i: u64 = 0
+            while i < tasks.len() {
+                if tasks.at_view(i) is .Some(task) {
+                    if !(v_bool(task, "ambient") ?? false) {
+                        slot.background += 1
+                    }
+                }
+                i += 1
+            }
+        },
+        "task_progress" => {
+            let turn = claude_sub_turn(slot, id)
+            if turn_subagent(state, slot.session_id, turn, id) is .Some(sub) {
+                let step = v_str(doc, "summary")
+                sub.step = if step.is_empty() { v_str(doc, "description") } else { step }
+                sub.tools = ju64(doc.get_view("usage") ?? none, "tool_uses")
+                put_turn_subagent(state, slot.session_id, turn, sub)
+            }
+        },
+        "task_notification" => {
+            let turn = claude_sub_turn(slot, id)
+            if turn_subagent(state, slot.session_id, turn, id) is .Some(sub) {
+                let how = v_str(doc, "status")
+                sub.status = if how == "completed" { "done" } else if how == "failed" { "error" } else { "canceled" }
+                sub.summary = cap_output(v_str(doc, "summary"))
+                sub.finished_at = now_ms()
+                put_turn_subagent(state, slot.session_id, turn, sub)
+                claude_drop_sub(mut slot, id)
+            }
+        },
+        _ => (),
+    }
+}
+
+fn claude_mode_changed(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, mode: str) {
+    slot.mode = mode.clone()
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if session_index(st, slot.session_id) is .Some(idx) {
+            st.sessions[idx].mode = mode.clone()
+        }
+    })
+    broadcast_ws(state, session_patch_json(slot.session_id, "{\"mode\":${json_str(mode)}}"))
+}
+
+fn claude_commands(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, list: std.json.Value) {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if list.at_view(i) is .Some(item) {
+            let name = v_str(item, "name")
+            if !name.is_empty() {
+                let about = v_str(item, "description")
+                let entry = "{\"command\":${json_str("/$name")},\"category\":\"Tools & Tasks\",\"description\":${json_str(if about.is_empty() { "Claude command" } else { about })}"
+                put_str(mut entry, "argsHint", v_str(item, "argumentHint"))
+                out.push("$entry}")
+            }
+        }
+        i += 1
+    }
+    let text = "[${std.text.join(out, ",")}]"
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if session_index(st, session_id) is .Some(idx) {
+            st.sessions[idx].available_commands_json = text.clone()
+        }
+    })
+    broadcast_ws(state, session_patch_json(session_id, "{\"availableCommands\":$text}"))
+}
+
+fn claude_error_text(slot: ClaudeSlot, kind: str, text: str) -> str {
+    let said = text.trim()
+    if kind == "authentication_failed" {
+        return "Claude did not accept the sign-in or API key. Check it in Settings, Claude."
+    }
+    if !said.is_empty() {
+        return said
+    }
+    if kind == "rate_limit" {
+        return "The Claude usage limit is reached.${if slot.rate_reset > 0 { " It resets at ${std.time.format_rfc3339(std.time.Timestamp { ns: (slot.rate_reset * 1000000000).to_i64() })}." } else { "" }}"
+    }
+    if kind.is_empty() { "Claude could not finish this turn." } else { "Claude reported an error (${kind.replace("_", " ")})." }
+}
+
+fn claude_on_result(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, doc: std.json.Value) needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if slot.turn_id.is_empty() {
+        return
+    }
+    let none = std.json.Value.Null
+    let models = doc.get_view("modelUsage") ?? none
+    if models is .Object { keys, values } {
+        let i: u64 = 0
+        while i < keys.len() {
+            if keys.len() == 1 || keys[i] == slot.last_model || v_str(values[i], "canonicalModel") == slot.last_model {
+                let window = ju64(values[i], "contextWindow")
+                if window > 0 {
+                    slot.window = window
+                    claude_note_window(state, slot.model, window)
+                }
+            }
+            i += 1
+        }
+    }
+    if slot.pending.len() > 0 {
+        let answered = string_items(doc.get_view("user_message_uuids") ?? none)
+        answered.push(v_str(doc, "user_message_uuid"))
+        let left: Vec<str> = []
+        for id in slot.pending {
+            if !list_has(answered, id) {
+                left.push(id.clone())
+            }
+        }
+        let ours = left.len() < slot.pending.len()
+        let origin = v_str(doc.get_view("origin") ?? none, "kind")
+        // A turn Claude had begun by itself just ended; ours comes next.
+        if !ours && !slot.canceled && !origin.is_empty() && origin != "human" {
+            return
+        }
+        slot.pending = if ours { left } else { [] }
+    }
+    // The final count replaces the running one for what it covers.
+    let segment = read_claude_usage(doc.get_view("usage") ?? none)
+    if usage_total(segment) == 0 {
+        for call in slot.calls {
+            segment = usage_sum(segment, call.1)
+        }
+    }
+    slot.usage = usage_sum(slot.usage, segment)
+    if slot.calls.len() > 0 && !slot.compact && slot.window > 0 {
+        let last = usage_total(slot.calls[slot.calls.len() - 1].1)
+        put_context(state, slot.session_id, std.num.min<u64>(last, slot.window), slot.window)
+    }
+    slot.calls = []
+    let done = TurnFinish { turn_id: slot.turn_id.clone(), status: "done", stop_reason: "end_turn", thinking_tokens: slot.usage.thinking, cache_tokens: slot.usage.cached }
+    if slot.canceled || v_str(doc, "terminal_reason").starts_with("aborted") {
+        done.status = "canceled"
+        done.stop_reason = "cancelled"
+        slot.finish = .Some((done, slot.usage.clone()))
+        return
+    }
+    let success = v_str(doc, "subtype") == "success"
+    let text = if success { v_str(doc, "result") } else { std.text.join(string_items(doc.get_view("errors") ?? none), "\n") }
+    if !success || (v_bool(doc, "is_error") ?? false) || !slot.api_error.is_empty() {
+        if !slot.answered && slot.resumed && missing_conversation(text) {
+            slot.lost = true
+            return
+        }
+        done.status = "error"
+        done.stop_reason = ""
+        done.error_message = claude_error_text(slot, slot.api_error, text)
+        if slot.api_error == "authentication_failed" {
+            claude_refresh(state)
+        }
+        slot.finish = .Some((done, slot.usage.clone()))
+        return
+    }
+    // A steering message that came too late gets an answer of its own.
+    if slot.pending.len() > 0 && ju64(doc, "queued_turn_count") > 0 {
+        return
+    }
+    // Commands such as /context answer without streaming anything.
+    if slot.text_tail.is_empty() && !slot.compact {
+        claude_text(state, mut slot, text)
+    }
+    slot.finish = .Some((done, slot.usage.clone()))
+}
+
+// --- Claude asks ---
+
+fn claude_perm(state: std.sync.Shared<std.sync.Mutex<State>>, perm: PermReq) {
+    let session_id = perm.session_id
+    let now = perm.created_at
+    let made = std.sync.Shared.with_mutex(state, { mut st =>
+        let made = perm.clone()
+        made.id = "perm-${st.next_perm}"
+        st.next_perm += 1
+        st.acp.perms.push(made.clone())
+        if session_index(st, session_id) is .Some(idx) {
+            st.sessions[idx].status = "waiting_permission"
+            st.sessions[idx].updated_at = now
+        }
+        made
+    })
+    broadcast_ws(state, "{\"type\":\"permission:requested\",\"sessionId\":\"$session_id\",\"permission\":${permission_json(made)}}")
+    let list = std.sync.Shared.with_mutex(state, { st => pending_perms_json(st, session_id) })
+    broadcast_ws(state, session_patch_json(session_id, "{\"status\":\"waiting_permission\",\"pendingPermissions\":$list,\"updatedAt\":$now}"))
+}
+
+fn claude_elic(state: std.sync.Shared<std.sync.Mutex<State>>, elic: ElicReq) {
+    let session_id = elic.session_id
+    let now = elic.created_at
+    let made = std.sync.Shared.with_mutex(state, { mut st =>
+        let made = elic.clone()
+        made.id = "elic-${st.next_elic}"
+        st.next_elic += 1
+        st.acp.elics.push(made.clone())
+        if session_index(st, session_id) is .Some(idx) {
+            st.sessions[idx].status = "waiting_permission"
+            st.sessions[idx].updated_at = now
+        }
+        made
+    })
+    broadcast_ws(state, "{\"type\":\"elicitation:requested\",\"sessionId\":\"$session_id\",\"elicitation\":${elicitation_json(made)}}")
+    let list = std.sync.Shared.with_mutex(state, { st => pending_elics_json(st, session_id) })
+    broadcast_ws(state, session_patch_json(session_id, "{\"status\":\"waiting_permission\",\"pendingElicitations\":$list,\"updatedAt\":$now}"))
+}
+
+fn claude_deny(message: str, tool_use: str, stop: bool) -> str {
+    "{\"behavior\":\"deny\",\"message\":${json_str(message)}${if stop { ",\"interrupt\":true" } else { "" }},\"toolUseID\":${json_str(tool_use)}}"
+}
+
+fn claude_on_request(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, doc: std.json.Value) needs { std.sys.Process, std.sys.Clock } {
+    let none = std.json.Value.Null
+    let id = v_str(doc, "request_id")
+    let request = doc.get_view("request") ?? return
+    let kind = v_str(request, "subtype")
+    let now = now_ms()
+    if kind == "elicitation" {
+        let form = "{\"requestedSchema\":${(request.get_view("requested_schema") ?? none).encode()}}"
+        if slot.turn_id.is_empty() {
+            claude_reply(state, slot, id, "{\"action\":\"cancel\"}")
+            return
+        }
+        claude_elic(state, ElicReq { id: "", session_id: slot.session_id, turn_id: slot.turn_id.clone(), rpc_id: id, agent: "claude", elicitation_id: v_str(request, "elicitation_id"), mode: if v_str(request, "mode") == "url" { "url" } else { "form" }, message: "${v_str(request, "mcp_server_name")}: ${v_str(request, "message")}", url: v_str(request, "url"), fields_json: elicitation_fields_json(parsed(form)), created_at: now })
+        return
+    }
+    if kind != "can_use_tool" {
+        let _ = claude_send(state, slot, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":${json_str(id)},\"error\":\"Not supported by this client\"}}")
+        return
+    }
+    let name = v_str(request, "tool_name")
+    let tool_use = v_str(request, "tool_use_id")
+    let input = request.get_view("input") ?? none
+    let session = find_session(state, slot.session_id) ?? return
+    if slot.turn_id.is_empty() {
+        slot.denied.push(tool_use.clone())
+        claude_reply(state, slot, id, claude_deny("Nobody is here to approve this right now.", tool_use, false))
+        return
+    }
+    let ask = request.encode()
+    if name == "AskUserQuestion" {
+        let fields = question_fields(input)
+        if fields == "[]" {
+            claude_reply(state, slot, id, claude_deny("The user cannot answer questions here.", tool_use, false))
+            return
+        }
+        claude_elic(state, ElicReq { id: "", session_id: slot.session_id, turn_id: slot.turn_id.clone(), rpc_id: id, agent: "claude", ask, message: "Claude has a question", fields_json: fields, created_at: now })
+        return
+    }
+    let perm = PermReq { id: "", session_id: slot.session_id, turn_id: slot.turn_id.clone(), rpc_id: id.clone(), agent: "claude", ask, tool_call_id: tool_use.clone(), tool_name: name.clone(), created_at: now }
+    if name == "ExitPlanMode" {
+        let plan = v_str(input, "plan")
+        if !plan.is_empty() {
+            claude_paragraph(state, mut slot)
+            claude_text(state, mut slot, plan)
+        }
+        perm.tool_call_id = ""
+        perm.tool_name = "Plan"
+        perm.title = "Start working on this plan?"
+        perm.description = "Claude has finished planning and is ready to make the changes."
+        perm.user_input = true
+        perm.options = [("plan_accept_edits", "Start, accept edits", "allow_always"), ("plan_ask", "Start, ask before edits", "allow_once"), ("plan_keep", "Keep planning", "reject_once")]
+        claude_perm(state, perm)
+        return
+    }
+    let reason = v_str(request, "decision_reason")
+    let low = std.text.ascii_lower_str(reason)
+    let singled = request.get_view("matched_ask_rule") is .Some(_) || low.contains("dangerous") || low.contains("could not be checked")
+    if slot.mode == "turbo" && slot.root && !singled {
+        claude_reply(state, slot, id, "{\"behavior\":\"allow\",\"updatedInput\":${input.encode()},\"toolUseID\":${json_str(tool_use)}}")
+        return
+    }
+    let cwd = if session.cwd.is_empty() { std.sync.Shared.with_mutex(state, { st => st.cfg.dir.clone() }) } else { session.cwd.clone() }
+    perm.command = v_str(input, "command")
+    perm.file_path = claude_tool_file(input)
+    if perm.file_path.is_empty() {
+        perm.file_path = v_str(request, "blocked_path")
+    }
+    let title = v_str(request, "title")
+    perm.title = if title.is_empty() { claude_tool_title(name, input, cwd) } else { title }
+    perm.description = if !reason.is_empty() { reason } else if !perm.command.is_empty() { "Claude wants to run a command" } else if !perm.file_path.is_empty() { "Claude wants to use ${perm.file_path}" } else { "Claude asks for your approval" }
+    perm.diff_preview = claude_tool_diff(name, input, none)
+    perm.options = [("allow_once", "Allow once", "allow_once")]
+    if !(v_bool(request, "suppress_always_allow_rule") ?? false) {
+        perm.options.push(("allow_session", "Allow for this session", "allow_always"))
+    }
+    perm.options.push(("reject_once", "Deny", "reject_once"))
+    if turn_tool(state, slot.session_id, slot.turn_id, tool_use) is .Some(tool) {
+        tool.status = "waiting_permission"
+        put_turn_tool(state, slot.session_id, slot.turn_id, tool)
+    }
+    claude_perm(state, perm)
+}
+
+// The user decided; "" = the turn was stopped.
+fn claude_answer_permission(state: std.sync.Shared<std.sync.Mutex<State>>, perm: PermReq, option: str) needs { std.sys.Process } {
+    let slot = claude_slot(state, perm.session_id) ?? return
+    let ask = parsed(perm.ask)
+    let tool_use = v_str(ask, "tool_use_id")
+    let input = (ask.get_view("input") ?? std.json.Value.Null).encode()
+    let kind = ""
+    for item in perm.options {
+        if item.0 == option {
+            kind = item.2.clone()
+        }
+    }
+    let allowed = kind == "allow_once" || kind == "allow_always"
+    if !allowed {
+        slot.denied.push(tool_use.clone())
+        let why = if option.is_empty() { "The user stopped this turn." } else if perm.tool_name == "Plan" { "The user wants to keep planning. Stop here and wait for their feedback." } else { CLAUDE_DENIED.clone() }
+        claude_reply(state, slot, perm.rpc_id, claude_deny(why, tool_use, option.is_empty()))
+        claude_put(state, slot)
+        return
+    }
+    let extra = ""
+    if perm.tool_name == "Plan" {
+        let mode = if option == "plan_accept_edits" { "accept-edits" } else { "default" }
+        claude_mode_changed(state, mut slot, mode)
+        extra = ",\"updatedPermissions\":[{\"type\":\"setMode\",\"mode\":\"${claude_mode_arg(mode, slot.root, true)}\",\"destination\":\"session\"}]"
+    } else {
+        extra = if kind == "allow_always" { ",\"updatedPermissions\":${session_rules(perm.tool_name, ask.get_view("permission_suggestions") ?? std.json.Value.Null)},\"decisionClassification\":\"user_permanent\"" } else { ",\"decisionClassification\":\"user_temporary\"" }
+        if turn_tool(state, perm.session_id, perm.turn_id, tool_use) is .Some(tool) {
+            tool.status = "running"
+            put_turn_tool(state, perm.session_id, perm.turn_id, tool)
+        }
+    }
+    claude_reply(state, slot, perm.rpc_id, "{\"behavior\":\"allow\",\"updatedInput\":$input$extra,\"toolUseID\":${json_str(tool_use)}}")
+    claude_put(state, slot)
+}
+
+fn claude_answer_question(state: std.sync.Shared<std.sync.Mutex<State>>, elic: ElicReq, action: str, content: str) needs { std.sys.Process } {
+    let slot = claude_slot(state, elic.session_id) ?? return
+    if elic.ask.is_empty() {
+        // Asked by an MCP server, not by Claude.
+        claude_reply(state, slot, elic.rpc_id, "{\"action\":${json_str(action)}${if action == "accept" && !content.is_empty() { ",\"content\":$content" } else { "" }}}")
+        return
+    }
+    let ask = parsed(elic.ask)
+    let tool_use = v_str(ask, "tool_use_id")
+    let input = ask.get_view("input") ?? std.json.Value.Null
+    let answers = if action == "accept" { question_answers(input, parsed(content)) } else { "" }
+    if answers.is_empty() {
+        slot.denied.push(tool_use.clone())
+        claude_put(state, slot)
+        claude_reply(state, slot, elic.rpc_id, claude_deny("The user did not answer. Continue without the answer if you can, or stop here.", tool_use, action == "cancel"))
+        return
+    }
+    claude_reply(state, slot, elic.rpc_id, "{\"behavior\":\"allow\",\"updatedInput\":${with_member(input.encode(), "answers", answers)},\"toolUseID\":${json_str(tool_use)}}")
+}
+
+// Claude took a question back.
+fn claude_withdraw(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, request_id: str) needs { std.sys.Process, std.sys.Clock } {
+    let open = std.sync.Shared.with_mutex(state, { st =>
+        let perm = ""
+        let elic = ""
+        for item in st.acp.perms {
+            if item.session_id == session_id && item.rpc_id == request_id && !item.resolved {
+                perm = item.id.clone()
+            }
+        }
+        for item in st.acp.elics {
+            if item.session_id == session_id && item.rpc_id == request_id && !item.resolved {
+                elic = item.id.clone()
+            }
+        }
+        (perm, elic)
+    })
+    if !open.0.is_empty() {
+        let _ = resolve_permission(state, open.0, .None)
+    }
+    if !open.1.is_empty() {
+        let _ = resolve_elicitation(state, open.1, "cancel", "")
+    }
+}
+
+// --- pump ---
+
+fn claude_on_line(state: std.sync.Shared<std.sync.Mutex<State>>, mut slot: ClaudeSlot, line: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let doc = std.json.Value.parse(line) ?? return
+    let none = std.json.Value.Null
+    slot.used_ms = now_ms()
+    match v_str(doc, "type") {
+        "control_response" => {
+            let answer = doc.get_view("response") ?? return
+            if v_str(answer, "request_id") == slot.init_id && !slot.ready {
+                if v_str(answer, "subtype") == "error" {
+                    slot.api_error = v_str(answer, "error")
+                    return
+                }
+                slot.ready = true
+                claude_commands(state, slot.session_id, (answer.get_view("response") ?? none).get_view("commands") ?? none)
+                for waiting in slot.waiting {
+                    let _ = claude_send(state, slot, waiting)
+                }
+                slot.waiting = []
+            }
+        },
+        "control_request" => claude_on_request(state, mut slot, doc),
+        "system" => claude_on_system(state, mut slot, doc),
+        "stream_event" => {
+            if v_str(doc, "parent_tool_use_id").is_empty() {
+                claude_on_stream(state, mut slot, doc.get_view("event") ?? none)
+            }
+        },
+        "assistant" => claude_on_assistant(state, mut slot, doc),
+        "user" => claude_on_results(state, mut slot, doc),
+        "result" => claude_on_result(state, mut slot, doc),
+        "rate_limit_event" => {
+            slot.rate_reset = ju64(doc.get_view("rate_limit_info") ?? none, "resetsAt")
+        },
+        _ => (),
+    }
+}
+
+// Leave nothing "running" behind, then end the turn.
+fn claude_finish(state: std.sync.Shared<std.sync.Mutex<State>>, slot: ClaudeSlot, finish: TurnFinish, usage: ClaudeUsage) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let next = slot.clone()
+    let open = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<ToolCall> = []
+        if session_index(st, slot.session_id) is .Some(idx) {
+            for turn in st.sessions[idx].turns {
+                if turn.id == finish.turn_id {
+                    for tool in turn.tool_calls {
+                        if tool.status == "running" || tool.status == "waiting_permission" {
+                            out.push(tool.clone())
+                        }
+                    }
+                }
+            }
+        }
+        out
+    })
+    for tool in open {
+        let ended = tool.clone()
+        ended.status = "error"
+        ended.output = if finish.status == "canceled" { "Stopped" } else { "Did not finish" }
+        ended.finished_at = now
+        put_turn_tool(state, slot.session_id, finish.turn_id, ended)
+    }
+    next.subs = []
+    for item in slot.subs {
+        if item.background && finish.status == "done" {
+            next.subs.push(item.clone())
+        } else if turn_subagent(state, slot.session_id, item.turn_id, item.id) is .Some(sub) {
+            sub.status = "canceled"
+            sub.finished_at = now
+            put_turn_subagent(state, slot.session_id, item.turn_id, sub)
+        }
+    }
+    next.turn_id = ""
+    next.denied = []
+    next.finish = .None
+    next.used_ms = now
+    claude_put(state, next)
+    finish_turn_usage(state, finish, usage.input, usage.output, usage_total(usage))
+}
+
+// The CLI no longer has the conversation (other account, cleaned up):
+// begin a new one with a recap of this chat.
+fn claude_restart_lost(state: std.sync.Shared<std.sync.Mutex<State>>, slot: ClaudeSlot) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    claude_close(state, slot.session_id)
+    let session = find_session(state, slot.session_id) ?? return
+    std.sync.Shared.with_mutex(state, { mut st =>
+        if session_index(st, slot.session_id) is .Some(idx) {
+            st.sessions[idx].claude_session_id = ""
+        }
+    })
+    let prompt = std.sync.Shared.with_mutex(state, { st =>
+        let out = ""
+        for item in st.acp.pending {
+            if item.turn_id == slot.turn_id {
+                out = item.prompt.clone()
+            }
+        }
+        out
+    })
+    claude_start_turn(state, slot.session_id, slot.turn_id, "${build_handoff_summary(session, "session_resume_fallback")}\n\n## User request\n$prompt")
+}
+
+fn claude_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let ids = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<u64> = []
+        for slot in st.claude_slots {
+            out.push(slot.session_id)
+        }
+        out
+    })
+    let now = now_ms()
+    for id in ids {
+        let slot = claude_slot(state, id) ?? continue
+        let alive = proc_alive(state, slot.proc)
+        let text = proc_take_out(state, slot.proc)
+        if !text.is_empty() {
+            slot.tail.push(text)
+        }
+        let from: u64 = 0
+        let ended = false
+        while !ended {
+            let end = std.text.find_from(slot.tail, "\n", from) ?? break
+            let line = slot.tail[from..end].trim()
+            from = end + 1
+            if line.contains("\"control_cancel_request\"") {
+                claude_put(state, slot)
+                claude_withdraw(state, id, v_str(parsed(line), "request_id"))
+                slot = claude_slot(state, id) ?? slot
+                continue
+            }
+            claude_on_line(state, mut slot, line)
+            ended = slot.finish is .Some(_) || slot.lost
+        }
+        // Lines after the end of a turn wait for the next round: ending it
+        // may start another.
+        slot.tail = slot.tail[from..slot.tail.len()].clone()
+        if slot.lost {
+            claude_restart_lost(state, slot)
+            continue
+        }
+        if slot.finish is .Some(finish) {
+            claude_put(state, slot)
+            claude_finish(state, slot, finish.0, finish.1)
+            continue
+        }
+        claude_put(state, slot)
+        let late = !slot.ready && now > slot.started_ms + CLAUDE_START_MS
+        let stuck = slot.canceled && slot.cancel_deadline > 0 && now > slot.cancel_deadline
+        let refused = !slot.ready && !slot.api_error.is_empty()
+        if alive && !late && !stuck && !refused {
+            continue
+        }
+        let words = proc_take(state, slot.proc).1.trim()
+        if !slot.turn_id.is_empty() && !slot.answered && slot.resumed && missing_conversation("$words ${slot.api_error}") {
+            claude_restart_lost(state, slot)
+            continue
+        }
+        claude_close(state, id)
+        if slot.turn_id.is_empty() {
+            continue
+        }
+        let lines = words.lines()
+        let detail = if lines.len() > 0 { cap_text(lines[lines.len() - 1].trim(), 400) } else { "" }
+        let finish = TurnFinish { turn_id: slot.turn_id.clone(), status: "error", error_message: if refused { "Claude could not start: ${slot.api_error}" } else if late { "Claude could not start: Claude took too long to start." } else if !slot.ready { "Claude could not start: $detail" } else { "Claude stopped unexpectedly. $detail".trim() } }
+        if slot.canceled {
+            finish = TurnFinish { turn_id: slot.turn_id.clone(), status: "canceled", stop_reason: "cancelled" }
+        }
+        claude_finish(state, slot, finish, slot.usage)
+        // claude_finish stored the slot again; its process is gone.
+        claude_close(state, id)
+    }
+    claude_sweep(state, now)
+}
+
+fn claude_sweep(state: std.sync.Shared<std.sync.Mutex<State>>, now: u64) needs { std.sys.Process } {
+    let gone = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<u64> = []
+        let idle: Vec<(u64, u64)> = []
+        for slot in st.claude_slots {
+            let exists = session_index(st, slot.session_id) is .Some(_)
+            if !exists || (slot.turn_id.is_empty() && slot.background == 0 && now > slot.used_ms + CLAUDE_IDLE_MS) {
+                out.push(slot.session_id)
+            } else if slot.turn_id.is_empty() && slot.background == 0 {
+                idle.push((slot.used_ms, slot.session_id))
+            }
+        }
+        while idle.len() > CLAUDE_MAX_IDLE {
+            let oldest: u64 = 0
+            let i: u64 = 1
+            while i < idle.len() {
+                if idle[i].0 < idle[oldest].0 {
+                    oldest = i
+                }
+                i += 1
+            }
+            out.push(idle[oldest].1)
+            idle[oldest] = idle[idle.len() - 1]
+            idle = idle.slice(0, idle.len() - 1)
+        }
+        out
+    })
+    for id in gone {
+        claude_close(state, id)
+    }
+}
+
+test "claude tools" {
+    let edit = parsed("{\"file_path\":\"/w/a.txt\",\"old_string\":\"x\\ny\",\"new_string\":\"z\"}")
+    assert claude_tool_title("Edit", edit, "/w") == "Edit a.txt" && claude_tool_title("mcp__s__do_it", edit, "/w").starts_with("mcp__s__do_it")
+    assert claude_tool_title("mcp__s__do_it", parsed("{}"), "/w") == "s: do_it" && claude_tool_title("Bash", parsed("{\"command\":\"ls\"}"), "/w") == "ls"
+    assert claude_tool_diff("Edit", edit, std.json.Value.Null) == "--- a//w/a.txt\n+++ b//w/a.txt\n@@ -1 +1 @@\n-x\n-y\n+z"
+    assert claude_tool_diff("Edit", edit, parsed("{\"structuredPatch\":[{\"oldStart\":3,\"oldLines\":1,\"newStart\":3,\"newLines\":1,\"lines\":[\"-x\",\"+z\"]}]}")).ends_with("@@ -3,1 +3,1 @@\n-x\n+z")
+    assert claude_tool_diff("Read", edit, std.json.Value.Null).is_empty()
+    assert claude_mode_arg("turbo", true, true) == "default" && claude_mode_arg("auto", false, false) == "default" && claude_mode_name("acceptEdits") == "accept-edits"
+    assert usage_total(read_claude_usage(parsed("{\"input_tokens\":1,\"cache_creation_input_tokens\":2,\"cache_read_input_tokens\":3,\"output_tokens\":10,\"output_tokens_details\":{\"thinking_tokens\":4}}"))) == 16
+}
+
+test "claude questions and rules" {
+    let ask = parsed("{\"questions\":[{\"question\":\"Which?\",\"header\":\"H\",\"options\":[{\"label\":\"A\",\"description\":\"first\"},{\"label\":\"B\"}]},{\"question\":\"Many?\",\"multiSelect\":true,\"options\":[{\"label\":\"C\"},{\"label\":\"D\"}]}]}")
+    let fields = parsed(question_fields(ask))
+    assert fields.len() == 4 && question_fields(ask).contains("\"label\":\"A: first\"") && question_fields(ask).contains("\"multiSelect\":true")
+    assert question_answers(ask, parsed("{\"q0\":\"B\",\"q1\":[\"C\",\"D\"],\"q1_other\":\"E\"}")) == "{\"Which?\":\"B\",\"Many?\":\"C, D, E\"}"
+    assert question_answers(ask, parsed("{\"q0\":\"B\",\"q0_other\":\" own \"}")) == "{\"Which?\":\"own\"}" && question_answers(ask, parsed("{}")).is_empty()
+    let rules = session_rules("Bash", parsed("[{\"type\":\"setMode\",\"mode\":\"x\"},{\"type\":\"addRules\",\"destination\":\"localSettings\",\"behavior\":\"allow\"}]"))
+    assert rules == "[{\"type\":\"addRules\",\"behavior\":\"allow\",\"destination\":\"session\"}]" && session_rules("Bash", std.json.Value.Null).contains("\"toolName\":\"Bash\"")
+}
+
+test "claude prompt content" {
+    assert claude_content("hi", "[{\"type\":\"text\",\"text\":\"hi\"}]") == "\"hi\""
+    let mixed = claude_content("hi", "[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"resource_link\",\"uri\":\"file:///C:/a b.txt\"},{\"type\":\"image\",\"mimeType\":\"image/jpg\",\"data\":\"AA\"},{\"type\":\"image\",\"mimeType\":\"image/bmp\",\"data\":\"AA\"}]")
+    assert mixed.contains("image/jpeg") && mixed.contains("cannot read image/bmp") && mixed.contains("- C:/a b.txt")
+}

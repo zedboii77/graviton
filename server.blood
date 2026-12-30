@@ -90,6 +90,24 @@ pub struct SteerRec {
     delivered_at: u64 = 0
 }
 
+// A subagent shown under the turn that started it.
+@derive(std.Json, Eq, Show)
+pub struct SubRec {
+    id: str = ""
+    type_name: str = ""
+    role: str = ""
+    model: str = ""
+    status: str = "running"
+    conversation: str = ""
+    log_uri: str = ""
+    summary: str = ""
+    step: str = ""
+    error: str = ""
+    tools: u64 = 0
+    started_at: u64 = 0
+    finished_at: u64 = 0
+}
+
 @derive(std.Json, Eq, Show)
 pub struct Turn {
     id: str = ""
@@ -105,6 +123,7 @@ pub struct Turn {
     images: Vec<ImageRec> = []
     quotes: Vec<QuoteRec> = []
     steered: Vec<SteerRec> = []
+    subagents: Vec<SubRec> = []
     compaction_json: str = ""
     model: str = ""
     effort: str = ""
@@ -235,6 +254,12 @@ pub struct PermReq {
     deadline_ms: u64 = 0
     resolved: bool = false
     resolved_option: str = ""
+    // "" = agy | claude
+    agent: str = ""
+    // Claude's request, needed to answer it.
+    ask: str = ""
+    // A choice for the user, never approved automatically.
+    user_input: bool = false
 }
 
 @derive(Eq, Show)
@@ -252,6 +277,8 @@ pub struct ElicReq {
     created_at: u64 = 0
     deadline_ms: u64 = 0
     resolved: bool = false
+    agent: str = ""
+    ask: str = ""
 }
 
 @derive(Eq, Show)
@@ -376,9 +403,19 @@ pub struct State {
     claude_fast: bool = false
     claude_binary: str = ""
     claude_loaded: bool = false
-    claude_status_cache: str = ""
     claude_signin: ClaudeSigninSlot = ClaudeSigninSlot {}
-    claude_runs: Vec<ClaudeRun> = []
+    claude_slots: Vec<ClaudeSlot> = []
+    claude_probe: ClaudeProbe = ClaudeProbe {}
+    claude_check: ClaudeCheck = ClaudeCheck {}
+    claude_install: ClaudeInstall = ClaudeInstall {}
+    // Install the CLI when the next check does not find one.
+    claude_install_wanted: bool = false
+    // (session, turn, prompt) held until the running check is over.
+    claude_waiting: Vec<(u64, str, str)> = []
+    // Context windows seen, by model.
+    claude_windows: Vec<(str, u64)> = []
+    claude_booted: bool = false
+    is_root: Option<bool> = .None
     ssh_hosts: Vec<SshHostRec> = []
     ssh_loaded: bool = false
     secret_pending: Vec<SecretPending> = []
@@ -910,7 +947,11 @@ fn turn_json_mode(session_id: u64, turn: Turn, compact: bool) -> str {
     if !turn.compaction_json.is_empty() {
         out.push(",\"compaction\":${turn.compaction_json}")
     }
-    out.push(",\"toolCalls\":[$tools],\"subagents\":[]")
+    let subs: Vec<str> = []
+    for sub in turn.subagents {
+        subs.push(subagent_json(sub))
+    }
+    out.push(",\"toolCalls\":[$tools],\"subagents\":[${std.text.join(subs, ",")}]")
     if turn.steered.len() > 0 {
         out.push(",\"steeredMessages\":${steered_json(session_id, turn.steered, compact)}")
     }
@@ -973,6 +1014,9 @@ fn permission_json(perm: PermReq) -> str {
     }
     if !perm.diff_preview.is_empty() {
         out.push(",\"diffPreview\":${json_str(perm.diff_preview)}")
+    }
+    if perm.user_input {
+        out.push(",\"isUserInput\":true")
     }
     out.push(",\"options\":[$options],\"createdAt\":${perm.created_at}")
     if perm.resolved {
@@ -1045,8 +1089,9 @@ fn session_json_mode(cfg: Config, session: Session, perms: Vec<PermReq>, elics: 
         cwd = cfg.dir.clone()
     }
     let out = "{\"id\":\"${session.id}\""
-    if !acp_session.is_empty() {
-        out.push(",\"cliConversationId\":${json_str(acp_session)}")
+    let conversation = if session.claude_session_id.is_empty() { acp_session.clone() } else { session.claude_session_id.clone() }
+    if !conversation.is_empty() {
+        out.push(",\"cliConversationId\":${json_str(conversation)}")
     }
     if !session.provider.is_empty() {
         out.push(",\"provider\":${json_str(session.provider)}")
@@ -1415,6 +1460,7 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
         } else if !mode.is_empty() || !effort.is_empty() {
             apply_session_options(state, session_id, SessionOptions { effort: effort.clone(), mode: mode.clone(), prev_model: previous.0.clone(), prev_effort: previous.1.clone(), prev_mode: previous.2.clone() })
         }
+        claude_apply(state, session_id)
         let patch = "{\"updatedAt\":$now"
         if !title.is_empty() {
             patch.push(",\"title\":${json_str(title)}")
@@ -1450,7 +1496,7 @@ fn handle_session_item(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
     reply(200, body)
 }
 
-fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
+fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Env } {
     std.sync.Shared.with_mutex(state, { st =>
         let cfg = st.cfg.clone()
         let profile = profile_dir(cfg, st.active_profile)
@@ -1473,9 +1519,7 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str {
             out.push(",\"gcpLocation\":${json_str(gemini.location)}")
         }
         out.push(",\"openaiProvider\":${provider_json(st.custom)}")
-        if !st.claude_status_cache.is_empty() {
-            out.push(",\"claudeProvider\":${st.claude_status_cache}")
-        }
+        out.push(",\"claudeProvider\":${claude_status_of(st)}")
         if !st.subagents_config_json.is_empty() {
             out.push(",\"subagentBridge\":${st.subagents_config_json}")
         }
@@ -1877,21 +1921,26 @@ fn start_turn_payload(state: std.sync.Shared<std.sync.Mutex<State>>, session_id:
     }
     broadcast_ws(state, "{\"type\":\"turn:added\",\"sessionId\":\"$session_id\",\"turns\":[${turn_json_mode(session_id, info.1, true)},${turn_json_mode(session_id, info.2, true)}],\"status\":\"running\",\"numTurns\":${info.3}$title_part,\"updatedAt\":$now}")
     save_sessions(state)
-    let is_claude = std.sync.Shared.with_mutex(state, { st =>
+    run_pending(state, session_id, info.0, agent_prompt)
+    .Some(info.0)
+}
+
+// Start a turn that was just queued, on the agent it belongs to.
+fn run_pending(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64, turn_id: str, prompt: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let claude = std.sync.Shared.with_mutex(state, { st =>
         let found = false
         for pending in st.acp.pending {
-            if pending.turn_id == info.0 && pending.provider == "claude" {
+            if pending.turn_id == turn_id && pending.provider == "claude" {
                 found = true
             }
         }
         found
     })
-    if is_claude {
-        claude_start_turn(state, session_id, info.0.clone(), agent_prompt)
+    if claude {
+        claude_start_turn(state, session_id, turn_id, prompt)
     } else {
         activate_pending(state)
     }
-    .Some(info.0)
 }
 
 // Move queued prompts forward: one active prompt per Graviton session,
@@ -2275,7 +2324,10 @@ fn cancel_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -
         return true
     }
     if item.provider == "claude" {
-        claude_cancel_turn(state, item.turn_id.clone())
+        if claude_cancel_turn(state, session_id, item.turn_id) {
+            // The CLI says when it has stopped.
+            return true
+        }
         finish_turn(state, TurnFinish { turn_id: item.turn_id.clone(), status: "canceled", stop_reason: "cancelled", error_message: "" })
         return true
     }
@@ -2340,12 +2392,17 @@ fn resolve_permission(state: std.sync.Shared<std.sync.Mutex<State>>, perm_id: st
         return false
     }
     let perm = found ?? return false
+    if perm.agent == "claude" {
+        claude_answer_permission(state, perm, option_id ?? "")
+    }
     let answer = if option_id is .Some(oid) {
         "{\"jsonrpc\":\"2.0\",\"id\":${perm.rpc_id},\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${json_str(oid)}}}}\n"
     } else {
         "{\"jsonrpc\":\"2.0\",\"id\":${perm.rpc_id},\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n"
     }
-    acp_write_to(state, perm.session_id, answer)
+    if perm.agent != "claude" {
+        acp_write_to(state, perm.session_id, answer)
+    }
     broadcast_ws(state, "{\"type\":\"permission:resolved\",\"sessionId\":\"${perm.session_id}\",\"permissionId\":${json_str(perm.id)},\"optionId\":${json_str(option_id ?? "")}}")
     let patch = std.sync.Shared.with_mutex(state, { st =>
         let status = "running"
@@ -2399,7 +2456,11 @@ fn resolve_elicitation(state: std.sync.Shared<std.sync.Mutex<State>>, elic_id: s
     if action == "accept" && !content_json.is_empty() {
         content_part = ",\"content\":$content_json"
     }
-    acp_write_to(state, elic.session_id, "{\"jsonrpc\":\"2.0\",\"id\":${elic.rpc_id},\"result\":{\"action\":${json_str(action)}$content_part}}\n")
+    if elic.agent == "claude" {
+        claude_answer_question(state, elic, action, content_json)
+    } else {
+        acp_write_to(state, elic.session_id, "{\"jsonrpc\":\"2.0\",\"id\":${elic.rpc_id},\"result\":{\"action\":${json_str(action)}$content_part}}\n")
+    }
     broadcast_ws(state, "{\"type\":\"elicitation:resolved\",\"sessionId\":\"${elic.session_id}\",\"elicitationId\":${json_str(elic.id)},\"action\":${json_str(action)}}")
     let patch = std.sync.Shared.with_mutex(state, { st =>
         let status = "running"
@@ -3979,6 +4040,14 @@ fn flight_pull(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64, mu
     if record.kind == "mcp" {
         return mcp_pull(state, flight_id, mut out)
     }
+    if record.kind == "claude" || record.kind == "quota" {
+        if claude_checking(state) {
+            return http.PullStep.Wait
+        }
+        out.push_str(claude_checked_body(state, record.kind))
+        remove_flight(state, flight_id)
+        return http.PullStep.Done
+    }
     if record.kind == "chat" {
         if !record.done {
             return http.PullStep.Wait
@@ -4137,7 +4206,7 @@ fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.R
         12 => http.Outcome.Reply(handle_terminal(cfg, req)),
         13 => http.Outcome.Reply(handle_providers(state, req)),
         14 => http.Outcome.Reply(handle_providers(state, req)),
-        16 => http.Outcome.Reply(ws_quota(state)),
+        16 => handle_quota(state, req),
         17 => handle_session_item(state, req),
         18 => handle_session_item(state, req),
         19 => handle_session_item(state, req),
@@ -4189,10 +4258,10 @@ fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.R
         100 => http.Outcome.Reply(ws_handle_session_get(state, parse_id_text(qparam(req, "id")))),
         101 => http.Outcome.Reply(ws_session_rename(state, body_field_u64(req, "id"), body_field(req, "title"))),
         102 => http.Outcome.Reply(ws_session_delete(state, body_field_u64(req, "id"))),
-        103 => http.Outcome.Reply(ws_session_fork(state, body_field_u64(req, "id"), compact_requested(req))),
+        103 => http.Outcome.Reply(ws_session_fork(state, body_field_u64(req, "id"), req)),
         104 => http.Outcome.Reply(ws_sessions_search(state, req)),
         105 => http.Outcome.Reply(ws_session_export(state, parse_id_text(qparam(req, "id")), false)),
-        106 => http.Outcome.Reply(ws_session_fork(state, parse_id_text(req.param(0) ?? ""), compact_requested(req))),
+        106 => http.Outcome.Reply(ws_session_fork(state, parse_id_text(req.param(0) ?? ""), req)),
         107 => http.Outcome.Reply(ws_session_export(state, parse_id_text(req.param(0) ?? ""), true)),
         108 => http.Outcome.Reply(ws_files_create(cfg, req, true)),
         109 => http.Outcome.Reply(ws_files_rename(cfg, req)),
@@ -4221,14 +4290,14 @@ fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.R
         132 => http.Outcome.Reply(ws_google_login(state, req)),
         133 => http.Outcome.Reply(ws_profiles_list(state)),
         134 => http.Outcome.Reply(ws_profile_switch(state, body_field(req, "id"))),
-        135 => http.Outcome.Reply(ws_claude(state, req)),
+        135 => css_claude_status(state, req, rid),
         136 => http.Outcome.Reply(ws_providers_config(state, req)),
         137 => http.Outcome.Reply(ws_openai_chat(state, req)),
         138 => http.Outcome.Reply(ws_skills(state)),
         139 => http.Outcome.Reply(ws_mcp(state)),
         140 => http.Outcome.Reply(ws_skills(state)),
         141 => http.Outcome.Reply(ws_mcp(state)),
-        142 => http.Outcome.Reply(ws_quota(state)),
+        142 => handle_quota(state, req),
         143 => http.Outcome.Reply(ws_profiles_list(state)),
         144 => http.Outcome.Reply(ws_profile_create(state, req)),
         145 => http.Outcome.Reply(ws_profile_rename(state, req, req.param(0) ?? "")),
@@ -4239,23 +4308,23 @@ fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.R
         150 => http.Outcome.Reply(ws_google_login(state, req)),
         151 => http.Outcome.Reply(ws_google_submit(state, req)),
         152 => http.Outcome.Reply(ws_google_cancel(state)),
-        153 => http.Outcome.Reply(ws_claude(state, req)),
-        154 => http.Outcome.Reply(ws_claude(state, req)),
-        155 => http.Outcome.Reply(ws_claude(state, req)),
+        153 => css_claude_status(state, req, rid),
+        154 => css_claude_status(state, req, rid),
+        155 => css_claude_status(state, req, rid),
         156 => http.Outcome.Reply(ws_runtime_env(state, req)),
         157 => handle_runtime_env_post(state, req),
         158 => http.Outcome.Reply(ws_runtime_openai(state, req)),
         159 => http.Outcome.Reply(ws_runtime_openai(state, req)),
         160 => http.Outcome.Reply(ws_openai_models(state, req)),
         161 => http.Outcome.Reply(ws_providers_list(state)),
-        162 => http.Outcome.Reply(css_claude_install(state, req)),
-        163 => http.Outcome.Reply(css_claude_install_cancel(state, req)),
-        164 => http.Outcome.Reply(css_claude_account_create(state, req)),
-        165 => http.Outcome.Reply(css_claude_account_rename(state, req)),
-        166 => http.Outcome.Reply(css_claude_account_delete(state, req)),
-        167 => http.Outcome.Reply(css_claude_account_activate(state, req)),
-        168 => http.Outcome.Reply(css_claude_account_signout(state, req)),
-        169 => http.Outcome.Reply(css_claude_account_env(state, req)),
+        162 => css_claude_install(state, false),
+        163 => css_claude_install(state, true),
+        164 => css_claude_account_create(state, req),
+        165 => css_claude_account_rename(state, req),
+        166 => css_claude_account_delete(state, req),
+        167 => css_claude_account_activate(state, req),
+        168 => css_claude_account_signout(state, req),
+        169 => css_claude_account_env(state, req),
         170 => http.Outcome.Reply(css_claude_signin_status(state)),
         171 => http.Outcome.Reply(css_claude_signin_start(state, req)),
         172 => http.Outcome.Reply(css_claude_signin_submit(state, req)),

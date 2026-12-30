@@ -519,13 +519,14 @@ fn compaction_fallback_finish(state: std.sync.Shared<std.sync.Mutex<State>>, fin
         if session_index(st, item.session_id) is .Some(idx) {
             st.sessions[idx].status = "compacting"
             st.sessions[idx].compaction_paused = ""
+            st.sessions[idx].claude_session_id = ""
             st.sessions[idx].updated_at = now
         }
     })
     let reason = if is_compact_unsupported(finish.error_message) { "Native /compact unsupported" } else { "Native /compact failed" }
     broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"${item.session_id}\",\"level\":\"warning\",\"message\":${json_str("$reason (${finish.error_message}); retrying with bridge-trimmed history in a fresh session")}}")
     save_sessions(state)
-    activate_pending(state)
+    run_pending(state, item.session_id, item.turn_id, prompt)
     true
 }
 
@@ -621,11 +622,7 @@ fn retry_after_compaction(state: std.sync.Shared<std.sync.Mutex<State>>, session
     })
     save_sessions(state)
     broadcast_ws(state, "{\"type\":\"compaction:notice\",\"sessionId\":\"$session_id\",\"level\":\"info\",\"message\":\"Retrying your prompt after compaction\"}")
-    if provider == "claude" {
-        claude_start_turn(state, session_id, armed.2.clone(), agent_prompt)
-    } else {
-        activate_pending(state)
-    }
+    run_pending(state, session_id, armed.2, agent_prompt)
     true
 }
 

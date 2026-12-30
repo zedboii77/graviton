@@ -7,7 +7,7 @@ workspace. Verifies the mcpServers specs handed to agy, bearer auth,
 initialize/tools/list, rg_search/rg_files, ssh list/test/exec errors,
 blocking secret run/request cards answered via the WebUI API,
 subagent spawn/wait/inspect/board/message/kill, the worker recursion
-guard, Claude --mcp-config, and gzip static serving.
+guard, Claude tools, and gzip static serving.
 Run after `blood build -o ./graviton-blood`.
 """
 import gzip
@@ -299,7 +299,7 @@ def main():
         code, text, err = tool("graviton-subagents", "subagent_kill", {"name": "all"})
         check("subagent_kill all", not err and "killed" in text, text[:200])
 
-        # --- Claude gets --mcp-config ---
+        # --- Claude gets the tools, over stdin ---
         req("POST", "/api/claude", {"enabled": True})
         code, sess = req("POST", "/api/sessions",
                          {"title": "claude mcp", "model": "claude:sonnet", "provider": "claude"})
@@ -309,7 +309,8 @@ def main():
             req("GET", f"/api/sessions/{csid}")[1]))
         check("claude turn done", bool(done) and done["status"] == "idle", str(done)[:300])
         clog = open(claude_log).read() if os.path.exists(claude_log) else ""
-        check("claude --mcp-config passed", "--mcp-config" in clog, clog[:300])
+        check("claude gets the servers", '"graviton-ssh":{"type":"http"' in clog and "Bearer" in clog, clog[:300])
+        check("no token on a command line", all("Bearer" not in l for l in clog.splitlines() if l.startswith('{"args"')))
     finally:
         proc.terminate()
         try:

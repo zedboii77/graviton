@@ -443,7 +443,7 @@ fn subagents_status(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs 
     "{\"config\":$config,\"providerReady\":$ready,\"providerName\":\"agy (ACP)\"$issue,\"googleReady\":$ready,\"availableModels\":[]}"
 }
 
-fn handle_subagents_put(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+fn handle_subagents_put(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     load_runtime_settings(state)
     let current = std.json.Value.parse(subagents_config(state)) ?? std.json.Value.Null
     let patch = body_value(req)

@@ -1,0 +1,1226 @@
+namespace graviton_blood
+
+// The Claude CLI itself: finding it, checking its version and sign-in,
+// asking it for its models and plan limits, and installing it. Everything
+// here is a child process followed from the reactor tick, so a slow CLI
+// never holds up the server.
+
+@derive(Eq, Show)
+pub struct ClaudeProbe {
+    path: str = ""
+    version: str = ""
+    version_ok: bool = false
+    signed_in: bool = false
+    auth_label: str = ""
+    email: str = ""
+    issue: str = ""
+    // JSON list as the CLI gave it.
+    models: str = "[]"
+    // Group for the quota panel, "" without plan limits.
+    quota: str = ""
+    checked_at: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ClaudeCheck {
+    // "" = not running | version | auth | init | usage
+    stage: str = ""
+    found: Vec<str> = []
+    at: u64 = 0
+    proc: u64 = 0
+    tail: str = ""
+    deadline: u64 = 0
+    auth: str = "{}"
+    next: ClaudeProbe = ClaudeProbe {}
+    // Settings changed meanwhile: the answer may be about another account.
+    again: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ClaudeInstall {
+    phase: str = "idle"
+    version: str = ""
+    downloaded: u64 = 0
+    total: u64 = 0
+    error: str = ""
+    // "" = not running | latest | manifest | download | verify | setup | confirm
+    stage: str = ""
+    platform: str = ""
+    checksum: str = ""
+    proc: u64 = 0
+    attempt: u64 = 1
+    // Bytes on disk when this attempt began.
+    before: u64 = 0
+    retry_at: u64 = 0
+    deadline: u64 = 0
+}
+
+const CLAUDE_MIN: str = "2.1.327"
+const CLAUDE_RELEASES: str = "https://downloads.claude.ai/claude-code-releases"
+const CLAUDE_COMMAND_MS: u64 = 20000
+const CLAUDE_PROBE_MS: u64 = 30000
+const CLAUDE_USAGE_MS: u64 = 60000
+
+// --- finding the CLI ---
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? return false
+    if stat.kind == std.sys.FileKind.Symlink {
+        let real = std.sys.Fs.resolve(path) ?? return false
+        let target = std.sys.Fs.stat(real) ?? return false
+        return target.kind == std.sys.FileKind.File
+    }
+    stat.kind == std.sys.FileKind.File
+}
+
+fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? return 0
+    stat.len
+}
+
+// npm and WinGet put a `.cmd` launcher on PATH; the program behind it can
+// be started without cmd.exe and its quoting rules.
+fn claude_shim_target(shim: str) -> str needs { std.sys.Fs } {
+    let dir = parent_of(shim)
+    let options: Vec<str> = []
+    let text = slash_path(std.sys.Fs.read_text(shim) ?? "")
+    let mark = "\"%~dp0/"
+    let from: u64 = 0
+    while from < text.len() {
+        let at = std.text.find_from(text, mark, from) ?? break
+        let start = at + mark.len()
+        let end = std.text.find_from(text, "\"", start) ?? break
+        let target = text[start..end].clone()
+        if target.ends_with("claude-code/bin/claude.exe") || target.ends_with("claude-code/cli.js") {
+            options.push("$dir/$target")
+        }
+        from = end + 1
+    }
+    options.push("$dir/node_modules/@anthropic-ai/claude-code/bin/claude.exe")
+    options.push("$dir/node_modules/@anthropic-ai/claude-code/cli.js")
+    for file in options {
+        if is_file(file) {
+            return file.clone()
+        }
+    }
+    ""
+}
+
+fn claude_usable(file: str) -> str needs { std.sys.Fs } {
+    if !is_file(file) {
+        return ""
+    }
+    if on_windows() && (is_batch_file(file) || std.text.ascii_lower_str(file).ends_with(".ps1")) {
+        return claude_shim_target(file)
+    }
+    file.clone()
+}
+
+fn sub_dirs(root: str, prefix: str, rest: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(root) ?? return []
+    for entry in entries {
+        if entry.name.starts_with(prefix) {
+            names.push(entry.name.clone())
+        }
+    }
+    // Newest version first.
+    names.sort_by(|a, b| {
+        let x = parse_semver(a)
+        let y = parse_semver(b)
+        if x == y { std.text.cmp(b, a) } else if version_at_least(x, y) { std.Ordering.Less } else { std.Ordering.Greater }
+    })
+    let out: Vec<str> = []
+    for name in names {
+        out.push("$root/$name$rest")
+    }
+    out
+}
+
+// Where installers and package managers put it. A server started as a
+// service often lacks the user's own PATH.
+fn claude_known_dirs(home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = ["$home/.local/bin", "$home/.claude/local", "$home/.bun/bin", slash_path(std.sys.Env.var("PNPM_HOME") ?? "")]
+    if on_windows() {
+        let local = slash_path(std.sys.Env.var("LOCALAPPDATA") ?? "$home/AppData/Local")
+        let roaming = slash_path(std.sys.Env.var("APPDATA") ?? "$home/AppData/Roaming")
+        out.push("$roaming/npm")
+        out.push("$local/Microsoft/WinGet/Links")
+        for dir in sub_dirs("$local/Microsoft/WinGet/Packages", "Anthropic.ClaudeCode", "") {
+            out.push(dir.clone())
+        }
+        for dir in ["$local/pnpm", "$local/Volta/bin", "$home/scoop/shims"] {
+            out.push(dir.clone())
+        }
+        return out
+    }
+    for dir in [".npm-global/bin", ".volta/bin", ".local/share/pnpm", "Library/pnpm", ".local/share/mise/shims", ".asdf/shims"] {
+        out.push("$home/$dir")
+    }
+    for dir in sub_dirs("$home/.nvm/versions/node", "v", "/bin") {
+        out.push(dir.clone())
+    }
+    for dir in sub_dirs("$home/.local/share/fnm/node-versions", "v", "/installation/bin") {
+        out.push(dir.clone())
+    }
+    for dir in ["/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin", "/usr/local/bin", "/usr/bin", "/snap/bin"] {
+        out.push(dir.clone())
+    }
+    out
+}
+
+// Every Claude CLI here, the one a terminal would start first.
+fn claude_find(name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let home = home_dir()
+    let wanted = slash_path(name.trim())
+    if wanted.is_empty() {
+        wanted = "claude"
+    }
+    if wanted.contains("/") {
+        if wanted.starts_with("~/") {
+            wanted = "$home${wanted[1..wanted.len()]}"
+        }
+        let file = claude_usable(resolve_path(wanted) ?? wanted.clone())
+        return if file.is_empty() { [] } else { [file] }
+    }
+    let dirs: Vec<str> = []
+    for dir in (std.sys.Env.var("PATH") ?? "").split(if on_windows() { ";" } else { ":" }) {
+        dirs.push(slash_path(dir))
+    }
+    for dir in claude_known_dirs(home) {
+        dirs.push(dir.clone())
+    }
+    let names: Vec<str> = if on_windows() && !wanted.contains(".") { ["$wanted.exe", "$wanted.cmd"] } else { [wanted.clone()] }
+    let out: Vec<str> = []
+    let real: Vec<str> = []
+    for dir in dirs {
+        // Claude's desktop app is also called claude.exe.
+        if !is_absolute(dir) || (on_windows() && (dir.contains("/WindowsApps") || dir.contains("/AnthropicClaude"))) {
+            continue
+        }
+        for file in names {
+            let hit = claude_usable("$dir/$file")
+            if hit.is_empty() {
+                continue
+            }
+            // One installation is often reachable through several links.
+            let target = resolve_path(hit) ?? hit.clone()
+            if !list_has(real, target) {
+                real.push(target)
+                out.push(hit)
+            }
+        }
+    }
+    out
+}
+
+// An npm install may be a script, which needs Node.
+fn claude_command(program: str, args: Vec<str>) -> (str, Vec<str>) {
+    if program.ends_with(".js") || program.ends_with(".mjs") || program.ends_with(".cjs") {
+        let all: Vec<str> = [program.clone()]
+        for arg in args {
+            all.push(arg.clone())
+        }
+        return ("node", all)
+    }
+    (program.clone(), args.clone())
+}
+
+// The one in use: the checked one, else the first found.
+fn claude_program(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let known = std.sync.Shared.with_mutex(state, { st => (st.claude_probe.path.clone(), claude_binary(st.cfg, st.claude_binary)) })
+    if !known.0.is_empty() && is_file(known.0) {
+        return known.0
+    }
+    let found = claude_find(known.1)
+    if found.len() > 0 { found[0].clone() } else { "" }
+}
+
+fn claude_home(cfg: Config) -> str needs { std.sys.Env } {
+    let home = home_dir()
+    if home.is_empty() { cfg.dir.clone() } else { home }
+}
+
+// --- checking it ---
+
+fn claude_checking(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool {
+    std.sync.Shared.with_mutex(state, { st => !st.claude_check.stage.is_empty() })
+}
+
+fn claude_usable_now(st: State) -> bool {
+    st.claude_enabled && !st.claude_probe.path.is_empty() && st.claude_probe.version_ok && st.claude_probe.signed_in
+}
+
+fn claude_announce(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Env } {
+    broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
+}
+
+// Look at the CLI again. A check already running is repeated afterwards.
+fn claude_refresh(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let running = std.sync.Shared.with_mutex(state, { mut st =>
+        if st.claude_check.stage.is_empty() {
+            return false
+        }
+        st.claude_check.again = true
+        true
+    })
+    if !running {
+        claude_check_begin(state)
+        claude_announce(state)
+    }
+}
+
+fn claude_check_begin(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    let info = std.sync.Shared.with_mutex(state, { st => (claude_binary(st.cfg, st.claude_binary), st.claude_enabled) })
+    let check = ClaudeCheck { found: claude_find(info.0) }
+    if check.found.len() > 0 {
+        check.next.path = check.found[0].clone()
+    }
+    if !info.1 || check.found.len() == 0 {
+        // Turned off, nothing here starts a process.
+        check.next.issue = if info.1 { "The Claude CLI is not installed on this server yet." } else { "" }
+        claude_check_end(state, check)
+        return
+    }
+    claude_check_run(state, mut check, "version", ["--version"])
+}
+
+fn claude_check_run(state: std.sync.Shared<std.sync.Mutex<State>>, mut check: ClaudeCheck, stage: str, args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let info = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.claude_active.clone()) })
+    let program = if stage == "version" { check.found[check.at].clone() } else { check.next.path.clone() }
+    let command = claude_command(program, args)
+    let env = claude_spawn_env(state, info.0, info.1)
+    if stage == "init" {
+        env.push(("ENABLE_CLAUDEAI_MCP_SERVERS", "false"))
+    }
+    proc_kill(state, check.proc)
+    check.stage = stage.clone()
+    check.tail = ""
+    check.deadline = now_ms() + if stage == "init" { CLAUDE_PROBE_MS } else { CLAUDE_COMMAND_MS }
+    check.proc = proc_start(state, ProcSpec { program: command.0, args: command.1, cwd: claude_home(info.0), env: css_env(env), close_stdin: stage != "init" })
+    if stage == "init" {
+        // A health check must not run the user's hooks or MCP servers.
+        let _ = proc_write(state, check.proc, "{\"type\":\"control_request\",\"request_id\":\"check-1\",\"request\":{\"subtype\":\"initialize\",\"settings\":{\"disableAllHooks\":true},\"mcpServers\":{}}}\n")
+    }
+    let next = check.clone()
+    std.sync.Shared.with_mutex(state, { mut st => st.claude_check = next.clone() })
+}
+
+fn claude_check_end(state: std.sync.Shared<std.sync.Mutex<State>>, check: ClaudeCheck) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    proc_kill(state, check.proc)
+    let done = check.next.clone()
+    done.checked_at = now_ms()
+    let again = std.sync.Shared.with_mutex(state, { mut st =>
+        let again = st.claude_check.again
+        st.claude_check = ClaudeCheck {}
+        if !again {
+            st.claude_probe = done.clone()
+        }
+        again
+    })
+    if again {
+        claude_check_begin(state)
+        return
+    }
+    claude_announce(state)
+    // Turning Claude on is the request to have it.
+    let wanted = std.sync.Shared.with_mutex(state, { mut st =>
+        let wanted = st.claude_install_wanted
+        st.claude_install_wanted = false
+        wanted && st.claude_enabled && st.claude_probe.path.is_empty() && st.claude_binary.is_empty() && st.cfg.claude_bin == "claude"
+    })
+    if wanted {
+        claude_install_start(state)
+    }
+}
+
+pub fn claude_auth_label(status: std.json.Value, account: std.json.Value) -> str {
+    let provider = v_str(account, "apiProvider")
+    if provider.is_empty() {
+        provider = v_str(status, "apiProvider")
+    }
+    if !provider.is_empty() && provider != "firstParty" {
+        return match provider {
+            "bedrock" => "Amazon Bedrock",
+            "vertex" => "Google Vertex AI",
+            "foundry" => "Microsoft Foundry",
+            _ => "Cloud provider",
+        }
+    }
+    let plan = v_str(account, "subscriptionType")
+    if !plan.is_empty() {
+        return plan
+    }
+    plan = v_str(status, "subscriptionType")
+    if plan.is_empty() { "API key" } else { "Claude ${std.text.ascii_upper_str(plan[0..1].clone())}${plan[1..plan.len()]}" }
+}
+
+// Plan limits in the shape of the quota panel, "" without any.
+pub fn claude_quota_group(limits: std.json.Value) -> str {
+    let buckets: Vec<str> = []
+    claude_quota_bucket(mut buckets, "5h", "Session", "5h", limits.get_view("five_hour") ?? std.json.Value.Null)
+    claude_quota_bucket(mut buckets, "weekly", "Week", "weekly", limits.get_view("seven_day") ?? std.json.Value.Null)
+    let scoped = limits.get_view("model_scoped") ?? std.json.Value.Null
+    let i: u64 = 0
+    while i < scoped.len() {
+        if scoped.at_view(i) is .Some(item) {
+            let name = v_str(item, "display_name")
+            if !name.is_empty() {
+                claude_quota_bucket(mut buckets, "weekly-$name", "$name, week", "other", item)
+            }
+        }
+        i += 1
+    }
+    if buckets.len() == 0 { "" } else { "{\"name\":\"Claude account\",\"description\":\"Limits of the Claude plan in use\",\"buckets\":[${std.text.join(buckets, ",")}]}" }
+}
+
+fn claude_quota_bucket(mut out: Vec<str>, id: str, name: str, window: str, raw: std.json.Value) {
+    let used: f64 = 0.0
+    let field = raw.get_view("utilization_precise") ?? std.json.Value.Null
+    if field.as_f64() is .Some(precise) {
+        used = precise
+    } else {
+        used = (raw.get_view("utilization") ?? std.json.Value.Null).as_f64() ?? return
+    }
+    let left = 1.0 - used / 100.0
+    if left < 0.0 {
+        left = 0.0
+    } else if left > 1.0 {
+        left = 1.0
+    }
+    let line = "{\"id\":${json_str("claude-$id")},\"name\":${json_str(name)},\"window\":${json_str(window)},\"remainingFraction\":$left"
+    let reset = std.time.parse_rfc3339(v_str(raw, "resets_at")) ?? {
+        out.push("$line}")
+        return
+    }
+    out.push("$line,\"resetTime\":\"${std.time.format_rfc3339(reset)}\"}")
+}
+
+fn claude_check_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let check = std.sync.Shared.with_mutex(state, { st => st.claude_check.clone() })
+    if check.stage.is_empty() {
+        return
+    }
+    let alive = proc_alive(state, check.proc)
+    let late = now_ms() > check.deadline
+    if check.stage == "version" || check.stage == "auth" {
+        if alive && !late {
+            return
+        }
+        let text = proc_take(state, check.proc).0
+        if check.stage == "version" {
+            let seen = parse_semver(text)
+            let version = if seen.len() == 3 { "${seen[0]}.${seen[1]}.${seen[2]}" } else { "" }
+            let good = version_at_least(seen, parse_semver(CLAUDE_MIN))
+            // An old or broken copy may come before a good one.
+            if good || (!version.is_empty() && check.next.version.is_empty()) {
+                check.next.path = check.found[check.at].clone()
+                check.next.version = version
+                check.next.version_ok = good
+            }
+            if good {
+                claude_check_run(state, mut check, "auth", ["auth", "status", "--json"])
+            } else if check.at + 1 < check.found.len() {
+                check.at += 1
+                claude_check_run(state, mut check, "version", ["--version"])
+            } else {
+                check.next.issue = if check.next.version.is_empty() { "The Claude CLI did not answer. Install it again." } else { "Claude CLI ${check.next.version} is too old. Graviton needs $CLAUDE_MIN or newer." }
+                claude_check_end(state, check)
+            }
+            return
+        }
+        let auth = std.json.Value.parse(text.trim()) ?? std.json.Value.Null
+        check.auth = if auth.is_object() { auth.encode() } else { "{}" }
+        if !claude_auth_ok(state, auth) {
+            check.next.issue = "Sign in to Claude to use its models."
+            claude_check_end(state, check)
+            return
+        }
+        check.next.signed_in = true
+        check.next.auth_label = claude_auth_label(auth, std.json.Value.Null)
+        check.next.email = v_str(auth, "email")
+        claude_check_run(state, mut check, "init", ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--no-session-persistence", "--strict-mcp-config", "--setting-sources=user", "--await-initialize", "--initialize-fields=settings"])
+        return
+    }
+    check.tail.push(proc_take_out(state, check.proc))
+    let from: u64 = 0
+    while true {
+        let end = std.text.find_from(check.tail, "\n", from) ?? break
+        let doc = parsed(check.tail[from..end].clone())
+        from = end + 1
+        let answer = doc.get_view("response") ?? continue
+        let id = v_str(answer, "request_id")
+        let body = answer.get_view("response") ?? std.json.Value.Null
+        if id == "check-1" {
+            if v_str(answer, "subtype") != "success" {
+                check.next.issue = "Claude did not start: ${v_str(answer, "error")}"
+                claude_check_end(state, check)
+                return
+            }
+            let account = body.get_view("account") ?? std.json.Value.Null
+            check.next.auth_label = claude_auth_label(parsed(check.auth), account)
+            if !v_str(account, "email").is_empty() {
+                check.next.email = v_str(account, "email")
+            }
+            let models = body.get_view("models") ?? std.json.Value.Null
+            check.next.models = if models.is_array() { models.encode() } else { "[]" }
+            if models.len() == 0 {
+                check.next.issue = "Claude listed no models for this account."
+            }
+            check.stage = "usage"
+            let _ = proc_write(state, check.proc, "{\"type\":\"control_request\",\"request_id\":\"check-2\",\"request\":{\"subtype\":\"get_usage\",\"skip_behaviors\":true}}\n")
+        } else if id == "check-2" {
+            check.next.quota = claude_quota_group(body.get_view("rate_limits") ?? std.json.Value.Null)
+            claude_check_end(state, check)
+            return
+        }
+    }
+    check.tail = check.tail[from..check.tail.len()].clone()
+    if !alive || late {
+        // Limits are a nicety; an account without them is fine.
+        if check.stage == "init" {
+            let words = proc_take(state, check.proc).1.trim().lines()
+            check.next.issue = "Claude did not start: ${if late { "it took too long to answer" } else if words.len() > 0 { cap_text(words[words.len() - 1].trim(), 300) } else { "it stopped at once" }}"
+        }
+        claude_check_end(state, check)
+        return
+    }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let again = st.claude_check.again
+        st.claude_check = check.clone()
+        st.claude_check.again = again
+    })
+}
+
+fn claude_auth_ok(state: std.sync.Shared<std.sync.Mutex<State>>, auth: std.json.Value) -> bool needs { std.sys.Env } {
+    let provider = v_str(auth, "apiProvider")
+    if (v_bool(auth, "loggedIn") ?? false) || (!provider.is_empty() && provider != "firstParty") {
+        return true
+    }
+    let info = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.claude_active.clone()) })
+    let env = css_env(claude_spawn_env(state, info.0, info.1))
+    for name in ["ANTHROPIC_API_KEY=", "ANTHROPIC_AUTH_TOKEN=", "CLAUDE_CODE_OAUTH_TOKEN="] {
+        for item in env {
+            if item.starts_with(name) && item.len() > name.len() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Turns that waited for the check, and checks that waited for a reason.
+fn claude_waiting_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let info = std.sync.Shared.with_mutex(state, { mut st =>
+        let none: Vec<(u64, str, str)> = []
+        if !st.claude_check.stage.is_empty() || st.claude_waiting.len() == 0 {
+            return (none, false, "")
+        }
+        let taken = st.claude_waiting.clone()
+        st.claude_waiting = none
+        (taken, claude_usable_now(st), if st.claude_enabled { st.claude_probe.issue.clone() } else { "Claude is turned off." })
+    })
+    for item in info.0 {
+        if info.1 {
+            claude_begin_turn(state, item.0, item.1, item.2)
+        } else {
+            claude_fail_turn(state, item.1, "${if info.2.is_empty() { "Claude is not ready." } else { info.2.clone() }} Open Settings, Claude.")
+        }
+    }
+}
+
+// --- models ---
+
+fn claude_model_info(state: std.sync.Shared<std.sync.Mutex<State>>, model: str) -> std.json.Value {
+    let models = parsed(std.sync.Shared.with_mutex(state, { st => st.claude_probe.models.clone() }))
+    let i: u64 = 0
+    while i < models.len() {
+        if models.at_view(i) is .Some(item) {
+            if v_str(item, "value") == model {
+                return item.to_owned()
+            }
+        }
+        i += 1
+    }
+    std.json.Value.Null
+}
+
+// A model added by hand is unknown to the CLI's list; it takes any effort.
+pub fn claude_efforts(info: std.json.Value) -> Vec<str> {
+    let all: Vec<str> = ["low", "medium", "high", "xhigh", "max"]
+    if info.is_null() {
+        return all
+    }
+    if !(v_bool(info, "supportsEffort") ?? false) {
+        return []
+    }
+    let given = info.get_view("supportedEffortLevels") ?? return all
+    let named = string_items(given)
+    let out: Vec<str> = []
+    for effort in all {
+        if list_has(named, effort) {
+            out.push(effort.clone())
+        }
+    }
+    out
+}
+
+pub fn claude_effort_ok(info: std.json.Value, effort: str) -> bool {
+    list_has(claude_efforts(info), effort)
+}
+
+// The CLI only tells a model's context window after a turn on it.
+fn claude_note_window(state: std.sync.Shared<std.sync.Mutex<State>>, model: str, size: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let changed = std.sync.Shared.with_mutex(state, { mut st =>
+        let kept: Vec<(str, u64)> = []
+        let same = false
+        for item in st.claude_windows {
+            if item.0 != model {
+                kept.push(item.clone())
+            } else if item.1 == size {
+                same = true
+            }
+        }
+        if !same {
+            kept.push((model.clone(), size))
+            st.claude_windows = kept
+        }
+        !same
+    })
+    if changed {
+        save_claude(state)
+        claude_announce(state)
+    }
+}
+
+pub fn claude_models_list(models: std.json.Value, custom: Vec<str>, windows: Vec<(str, u64)>, label: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < models.len() + custom.len() {
+        let info = models.at_view(i) ?? std.json.Value.Null
+        let by_hand = i >= models.len()
+        let value = if by_hand { claude_model_arg(custom[i - models.len()]) } else { v_str(info, "value") }
+        i += 1
+        if value.is_empty() || list_has(seen, value) {
+            continue
+        }
+        let resolved = v_str(info, "resolvedModel")
+        if value == "default" {
+            // It repeats a model listed under its own name.
+            let twin = false
+            let j: u64 = 0
+            while j < models.len() {
+                if models.at_view(j) is .Some(other) {
+                    if v_str(other, "value") != "default" && v_str(other, "resolvedModel") == resolved {
+                        twin = true
+                    }
+                }
+                j += 1
+            }
+            if twin {
+                continue
+            }
+        }
+        seen.push(value.clone())
+        let upstream = if resolved.is_empty() { value.clone() } else { resolved }
+        let window: u64 = if has_any(upstream, ["haiku-4", "sonnet-4-5", "opus-4-5", "opus-4-1"]) { 200000 } else { 1000000 }
+        let source = "estimated"
+        for item in windows {
+            if item.0 == value {
+                window = item.1
+                source = "observed"
+            }
+        }
+        let efforts = claude_efforts(info)
+        let start = if list_has(efforts, "medium") || efforts.len() == 0 { "medium" } else { efforts[0].clone() }
+        let name = v_str(info, "displayName")
+        let about = v_str(info, "description")
+        out.push("{\"id\":${json_str("claude:$value")},\"label\":${json_str(if name.is_empty() { value.clone() } else { name })},\"family\":\"Claude\",\"provider\":\"claude\",\"providerName\":${json_str(label)},\"upstreamModelId\":${json_str(upstream)},\"contextWindow\":$window,\"contextWindowSource\":\"$source\",\"efforts\":${std.json.encode(efforts)},\"defaultEffort\":\"$start\",\"description\":${json_str(if by_hand { "Added by hand" } else if about.is_empty() { "Claude model" } else { about })},\"capabilities\":{\"reasoning\":true,\"vision\":true,\"tools\":true}${if by_hand { ",\"badge\":\"Custom\"" } else { "" }}}")
+    }
+    out
+}
+
+fn claude_ready(st: State) -> bool {
+    claude_usable_now(st) && st.claude_probe.models != "[]"
+}
+
+fn claude_models_json(st: State) -> str {
+    if !claude_ready(st) {
+        return ""
+    }
+    std.text.join(claude_models_list(parsed(st.claude_probe.models), st.claude_models, st.claude_windows, if st.claude_probe.auth_label.is_empty() { "Claude" } else { st.claude_probe.auth_label.clone() }), ",")
+}
+
+// --- status ---
+
+fn claude_install_json(install: ClaudeInstall) -> str {
+    let out = "{\"phase\":${json_str(install.phase)}"
+    put_str(mut out, "version", install.version)
+    if install.phase == "downloading" && install.total > 0 {
+        out.push(",\"downloadedBytes\":${install.downloaded},\"totalBytes\":${install.total}")
+    }
+    put_str(mut out, "error", install.error)
+    out.push("}")
+    out
+}
+
+fn claude_status_of(st: State) -> str needs { std.sys.Env } {
+    let p = st.claude_probe.clone()
+    let out = "{\"enabled\":${st.claude_enabled},\"ready\":${claude_ready(st)},\"installed\":${!p.path.is_empty()},\"checking\":${!st.claude_check.stage.is_empty()},\"binaryPath\":${json_str(st.claude_binary)}"
+    put_str(mut out, "resolvedPath", p.path)
+    put_str(mut out, "version", p.version)
+    out.push(",\"minVersion\":\"$CLAUDE_MIN\",\"versionOk\":${p.version_ok},\"signedIn\":${p.signed_in}")
+    put_str(mut out, "authLabel", p.auth_label)
+    put_str(mut out, "email", p.email)
+    put_str(mut out, "issue", p.issue)
+    let command = if on_windows() { "irm https://claude.ai/install.ps1 | iex" } else { "curl -fsSL https://claude.ai/install.sh | bash" }
+    out.push(",\"accounts\":${claude_accounts_list(st)},\"activeAccountId\":${json_str(st.claude_active)},\"customModels\":${std.json.encode(st.claude_models)},\"fastMode\":${st.claude_fast},\"modelCount\":${parsed(p.models).len()},\"installCommand\":\"$command\",\"install\":${claude_install_json(st.claude_install)}")
+    put_int(mut out, "checkedAt", p.checked_at)
+    out.push("}")
+    out
+}
+
+fn claude_status_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { std.sys.Env } {
+    std.sync.Shared.with_mutex(state, { st => claude_status_of(st) })
+}
+
+// The status once the running check is over, so a page never shows an old
+// one. `kind` is "claude" or "quota".
+fn claude_reply_checked(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !claude_checking(state) {
+        return reply(200, claude_checked_body(state, kind))
+    }
+    let flight = new_flight(state, 0, "", kind, 0)
+    http.Outcome.Pull { head: pull_head("application/json"), flight: http.FlightId.new(flight) }
+}
+
+fn claude_checked_body(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if kind == "quota" { quota_json(state) } else { claude_status_json(state) }
+}
+
+// Settings were changed: save, replace idle processes, look again.
+fn claude_changed(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    save_claude(state)
+    claude_close_idle(state)
+    claude_refresh(state)
+    claude_reply_checked(state, "claude")
+}
+
+fn handle_quota(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let force = qparam(req, "refresh")
+    let now = now_ms()
+    let stale = std.sync.Shared.with_mutex(state, { st => claude_ready(st) && (force == "1" || force == "true" || now > st.claude_probe.checked_at + CLAUDE_USAGE_MS) })
+    if stale {
+        claude_refresh(state)
+    }
+    claude_reply_checked(state, "quota")
+}
+
+// --- installing it ---
+//
+// The steps of Anthropic's own install script: latest version, manifest,
+// program, SHA-256, then the program's own `install` command.
+
+fn claude_download_dir(cfg: Config) -> str needs { std.sys.Env } {
+    "${css_data_dir(cfg)}/claude-download"
+}
+
+fn claude_download_file(cfg: Config) -> str needs { std.sys.Env } {
+    "${claude_download_dir(cfg)}/${if on_windows() { "claude.exe" } else { "claude" }}"
+}
+
+fn claude_install_state(state: std.sync.Shared<std.sync.Mutex<State>>) -> ClaudeInstall {
+    std.sync.Shared.with_mutex(state, { st => st.claude_install.clone() })
+}
+
+fn claude_install_put(state: std.sync.Shared<std.sync.Mutex<State>>, install: ClaudeInstall) {
+    std.sync.Shared.with_mutex(state, { mut st => st.claude_install = install.clone() })
+}
+
+pub fn claude_platform(system: str, machine: str, musl: bool) -> str {
+    let arch = match std.text.ascii_lower_str(machine) {
+        "x86_64" | "amd64" | "x64" => "x64",
+        "aarch64" | "arm64" => "arm64",
+        _ => return "",
+    }
+    if system == "linux" && musl { "linux-$arch-musl" } else { "$system-$arch" }
+}
+
+fn claude_this_platform() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if on_windows() {
+        let machine = std.sys.Env.var("PROCESSOR_ARCHITEW6432") ?? ""
+        return claude_platform("win32", if machine.is_empty() { std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? "" } else { machine }, false)
+    }
+    let machine = run_capture("uname", ["-m"], "", 5, []).stdout.trim()
+    let system = platform_name()
+    let musl = false
+    if system == "linux" {
+        musl = sub_dirs("/lib", "libc.musl-", "").len() > 0
+    } else if machine == "x86_64" && run_capture("sysctl", ["-n", "sysctl.proc_translated"], "", 5, []).stdout.trim() == "1" {
+        machine = "arm64"
+    }
+    claude_platform(system, machine, musl)
+}
+
+// Free bytes where the download goes; .None = unknown.
+fn claude_disk_free(dir: str) -> Option<u64> needs { std.sys.Process, std.sys.Env } {
+    if on_windows() {
+        let run = run_capture("fsutil", ["volume", "diskfree", dir[0..2].clone()], "", 5, [])
+        let lines = run.stdout.lines()
+        if !run.ok || run.code != 0 || lines.len() == 0 {
+            return .None
+        }
+        let at = std.text.find(lines[0], ":") ?? return .None
+        let digits = ""
+        for b in std.bytes.of_str(lines[0][at + 1..lines[0].len()].clone()) {
+            if b == 40 {
+                break
+            }
+            if b >= 48 && b <= 57 {
+                digits.push("${b - 48}")
+            }
+        }
+        return if digits.is_empty() { .None } else { .Some(parse_u64_or(digits, 0)) }
+    }
+    let lines = run_capture("df", ["-kP", dir.clone()], "", 5, []).stdout.lines()
+    if lines.len() < 2 {
+        return .None
+    }
+    let fields: Vec<str> = []
+    for part in lines[1].split(" ") {
+        if !part.is_empty() {
+            fields.push(part.clone())
+        }
+    }
+    if fields.len() < 6 { .None } else { .Some(parse_u64_or(fields[3], 0) * 1024) }
+}
+
+fn claude_fetch(state: std.sync.Shared<std.sync.Mutex<State>>, name: str, file: str, max: u64) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("GRAVITON_CLAUDE_RELEASES_URL") ?? CLAUDE_RELEASES
+    let args: Vec<str> = ["-q", "-fsSL", "--connect-timeout", "30", "-w", "\n%{http_code}"]
+    if base.starts_with("https:") {
+        args.push("--proto")
+        args.push("=https")
+    }
+    if file.is_empty() {
+        args.push("--max-time")
+        args.push("30")
+    } else {
+        // Nothing for 45 seconds: start again where it stopped.
+        for arg in ["-C", "-", "-o", file.clone(), "--speed-limit", "1", "--speed-time", "45", "--max-filesize", "$max"] {
+            args.push(arg.clone())
+        }
+    }
+    args.push("$base/$name")
+    proc_start(state, ProcSpec { program: curl_program(), args, env: css_env([]), close_stdin: true })
+}
+
+fn claude_install_start(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !claude_install_state(state).stage.is_empty() {
+        return
+    }
+    let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
+    let install = ClaudeInstall { phase: "downloading", stage: "latest", platform: claude_this_platform() }
+    let sudo = std.sys.Env.var("SUDO_USER") ?? ""
+    if install.platform.is_empty() {
+        claude_install_fail(state, install, "Claude is not available for this kind of server.")
+        return
+    }
+    if !sudo.is_empty() && sudo != "root" && claude_is_root(state) && (std.sys.Env.var("CLAUDE_INSTALL_ALLOW_SUDO") ?? "").is_empty() {
+        claude_install_fail(state, install, "Graviton runs under sudo, so Claude would end up in the wrong home folder. Start Graviton without sudo.")
+        return
+    }
+    // A server stopped halfway may have left hundreds of megabytes.
+    claude_install_clean(state)
+    let dir = claude_download_dir(cfg)
+    std.sys.Fs.make_dir_all(dir) ?? {
+        claude_install_fail(state, install, "Could not create the download folder.")
+        return
+    }
+    css_chmod(dir, "700")
+    install.proc = claude_fetch(state, "latest", "", 0)
+    claude_install_put(state, install)
+    claude_announce(state)
+}
+
+fn claude_install_clean(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir = claude_download_dir(std.sync.Shared.with_mutex(state, { st => st.cfg.clone() }))
+    let tries: u64 = 0
+    // Windows holds on to a program for a moment after it ends.
+    while tries < 10 && (std.sys.Fs.exists(dir) ?? false) {
+        std.sys.Fs.remove_tree(dir) ?? sleep_ms(100)
+        tries += 1
+    }
+}
+
+fn claude_install_fail(state: std.sync.Shared<std.sync.Mutex<State>>, install: ClaudeInstall, message: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    proc_kill(state, install.proc)
+    claude_install_clean(state)
+    claude_install_put(state, ClaudeInstall { phase: "error", error: message.clone() })
+    claude_announce(state)
+}
+
+fn claude_install_cancel(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let install = claude_install_state(state)
+    if install.stage.is_empty() {
+        return
+    }
+    proc_kill(state, install.proc)
+    claude_install_clean(state)
+    claude_install_put(state, ClaudeInstall { phase: "canceled" })
+    claude_announce(state)
+}
+
+// What a failed curl means, and whether trying again could help.
+pub fn claude_fetch_error(code: i64, http: str, saving: bool) -> (str, bool) {
+    let status = http.trim()
+    if code == 22 {
+        let final = status.starts_with("4") && status != "408" && status != "429"
+        return ("Anthropic's download service answered with an error ($status).", !final)
+    }
+    if code == 63 {
+        return ("The download is larger than Anthropic announced, so it was stopped.", false)
+    }
+    if code == 23 {
+        return ("The server's disk is full.", false)
+    }
+    if saving && code != 6 && code != 7 {
+        return ("The download was interrupted several times. Check the server's network connection and try again.", true)
+    }
+    ("Anthropic's download service could not be reached. Check the server's network connection.", true)
+}
+
+fn claude_install_request(state: std.sync.Shared<std.sync.Mutex<State>>, mut install: ClaudeInstall, cfg: Config) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    install.retry_at = 0
+    let file = claude_download_file(cfg)
+    if install.stage == "download" {
+        install.before = file_size(file)
+        install.proc = claude_fetch(state, "${install.version}/${install.platform}/${leaf_of(file)}", file, install.total)
+        return
+    }
+    install.proc = claude_fetch(state, if install.stage == "latest" { "latest" } else { "${install.version}/manifest.json" }, "", 0)
+}
+
+fn claude_install_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let install = claude_install_state(state)
+    if install.stage.is_empty() {
+        return
+    }
+    let info = std.sync.Shared.with_mutex(state, { st => (st.cfg.clone(), st.claude_check.stage.clone(), st.claude_probe.clone(), st.claude_enabled) })
+    let cfg = info.0
+    let now = now_ms()
+    let file = claude_download_file(cfg)
+    if install.stage == "confirm" {
+        if !info.1.is_empty() {
+            return
+        }
+        if info.2.path.is_empty() {
+            claude_install_fail(state, install, "Claude's installer finished, but the CLI was not found afterwards.")
+        } else if info.3 && !info.2.version_ok {
+            claude_install_fail(state, install, if info.2.issue.is_empty() { "The installed Claude CLI does not work." } else { info.2.issue.clone() })
+        } else {
+            claude_install_clean(state)
+            claude_install_put(state, ClaudeInstall { phase: "success", version: install.version.clone() })
+            claude_announce(state)
+        }
+        return
+    }
+    if install.retry_at > 0 {
+        if now >= install.retry_at {
+            claude_install_request(state, mut install, cfg)
+            claude_install_put(state, install)
+        }
+        return
+    }
+    let alive = proc_alive(state, install.proc)
+    if install.stage == "download" {
+        install.downloaded = std.num.min<u64>(file_size(file), install.total)
+    }
+    if alive {
+        if install.stage == "setup" && now > install.deadline {
+            claude_install_fail(state, install, "Claude's installer took too long and was stopped. Try again.")
+            return
+        }
+        claude_install_put(state, install)
+        return
+    }
+    let code = proc_code(state, install.proc)
+    let output = proc_take(state, install.proc)
+    proc_kill(state, install.proc)
+    if install.stage == "latest" || install.stage == "manifest" || install.stage == "download" {
+        let cut = std.text.rfind(output.0, "\n") ?? 0
+        let status = output.0[cut..output.0.len()].trim()
+        // 33 and 416: the server will not go on from the middle.
+        let restart = install.stage == "download" && (code == 33 || (code == 22 && status == "416"))
+        if restart {
+            std.sys.Fs.remove(file) ?? ()
+        }
+        let short = install.stage == "download" && code == 0 && install.downloaded < install.total
+        if code != 0 || short {
+            let why = if short { ("The download stopped before it was complete.", true) } else { claude_fetch_error(code, status, install.stage == "download") }
+            if install.downloaded > install.before {
+                // Slow but moving: it may take as many tries as it needs.
+                install.attempt = 1
+            }
+            if (!why.1 && !restart) || install.attempt >= 5 {
+                claude_install_fail(state, install, why.0)
+                return
+            }
+            install.retry_at = now + 1000 * install.attempt
+            install.attempt += 1
+            claude_install_put(state, install)
+            return
+        }
+        install.attempt = 1
+        let body = output.0[0..cut].clone()
+        if install.stage == "latest" {
+            install.version = body.trim()
+            if !claude_version_ok(install.version) {
+                claude_install_fail(state, install, "Anthropic's download service gave an unexpected answer. It may not be available in this region.")
+                return
+            }
+            install.stage = "manifest"
+        } else if install.stage == "manifest" {
+            let platforms = parsed(body).get_view("platforms") ?? std.json.Value.Null
+            let entry = platforms.get_view(install.platform) ?? std.json.Value.Null
+            install.checksum = v_str(entry, "checksum")
+            install.total = ju64(entry, "size")
+            if !hex_digest(install.checksum) || install.total == 0 {
+                claude_install_fail(state, install, "Anthropic offers no Claude ${install.version} for this kind of server (${install.platform}).")
+                return
+            }
+            // Once for the download, once for the installed copy.
+            if claude_disk_free(claude_download_dir(cfg)) is .Some(free) {
+                if free < install.total * 2 {
+                    claude_install_fail(state, install, "Not enough free disk space. Installing Claude needs about ${(install.total * 2 + 999999) / 1000000} MB.")
+                    return
+                }
+            }
+            install.stage = "download"
+        } else {
+            install.stage = "verify"
+            let program = if on_windows() { "certutil" } else if find_program("sha256sum").is_empty() { "shasum" } else { "sha256sum" }
+            let args: Vec<str> = if on_windows() { ["-hashfile", file.replace("/", "\\"), "SHA256"] } else if program == "shasum" { ["-a", "256", file.clone()] } else { [file.clone()] }
+            install.proc = proc_start(state, ProcSpec { program, args, env: css_env([]), close_stdin: true })
+            claude_install_put(state, install)
+            return
+        }
+        claude_install_request(state, mut install, cfg)
+        claude_install_put(state, install)
+        claude_announce(state)
+        return
+    }
+    if install.stage == "verify" {
+        let seen = false
+        for line in output.0.lines() {
+            // Older certutil prints the bytes apart.
+            let word = if on_windows() { line.replace(" ", "").trim() } else { cap_text(line.trim(), 64) }
+            if std.text.ascii_lower_str(word) == install.checksum {
+                seen = true
+            }
+        }
+        if !seen {
+            claude_install_fail(state, install, "The download does not match Anthropic's checksum, so it was deleted. Try again.")
+            return
+        }
+        css_chmod(file, "700")
+        install.stage = "setup"
+        install.phase = "installing"
+        install.deadline = now + 600000
+        install.proc = proc_start(state, ProcSpec { program: file, args: ["install"], cwd: claude_home(cfg), env: css_env([]), close_stdin: true })
+        if install.proc == 0 {
+            claude_install_fail(state, install, "Claude's installer could not be started.")
+            return
+        }
+        claude_install_put(state, install)
+        claude_announce(state)
+        return
+    }
+    if code != 0 {
+        if code == 137 {
+            claude_install_fail(state, install, "The system stopped Claude's installer, usually because memory ran out. It needs about 512 MB.")
+            return
+        }
+        let words: Vec<str> = []
+        for line in strip_ansi("${output.0}\n${output.1}").lines() {
+            if !line.trim().is_empty() {
+                words.push(line.trim())
+            }
+        }
+        let last = if words.len() > 3 { words.slice(words.len() - 3, words.len()) } else { words }
+        claude_install_fail(state, install, if last.len() > 0 { "Claude's installer failed: ${cap_text(std.text.join(last, " "), 300)}" } else { "Claude's installer failed (exit code $code)." })
+        return
+    }
+    install.stage = "confirm"
+    claude_install_put(state, install)
+    // The set location was missing or too old, or there was no need.
+    std.sync.Shared.with_mutex(state, { mut st => st.claude_binary = "" })
+    save_claude(state)
+    claude_close_idle(state)
+    claude_refresh(state)
+}
+
+pub fn claude_version_ok(text: str) -> bool {
+    let core = text.split("-")[0].clone()
+    let parts = core.split(".")
+    if parts.len() != 3 || text.len() > 64 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() || !all_digits(part) {
+            return false
+        }
+    }
+    for b in std.bytes.of_str(text) {
+        if !(css_is_alnum(b) || b == 45 || b == 46) {
+            return false
+        }
+    }
+    true
+}
+
+fn all_digits(text: str) -> bool {
+    for b in std.bytes.of_str(text) {
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn hex_digest(text: str) -> bool {
+    for b in std.bytes.of_str(text) {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+    }
+    text.len() == 64
+}
+
+pub fn strip_ansi(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < text.len() {
+        let at = std.text.find_from(text, "\u{1b}[", from) ?? break
+        out.push(text[from..at])
+        from = at + 2
+        while from < text.len() && (text.byte(from) < 64 || text.byte(from) > 126) {
+            from += 1
+        }
+        from += 1
+    }
+    if from < text.len() {
+        out.push(text[from..text.len()])
+    }
+    out
+}
+
+// --- routes ---
+
+fn css_claude_status(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, rid: u32) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    claude_boot(state)
+    if req.method() != http.Method.Post {
+        return reply(200, claude_status_json(state))
+    }
+    if rid == 155 {
+        claude_refresh(state)
+        return claude_reply_checked(state, "claude")
+    }
+    let path = body_field(req, "binaryPath").trim()
+    if !path.is_empty() && claude_find(path).len() == 0 {
+        return reply_error(400, "No Claude CLI was found at $path.")
+    }
+    let value = parsed(body_text(req))
+    let models: Vec<str> = []
+    if value.get_view("customModels") is .Some(list) {
+        let i: u64 = 0
+        while i < list.len() {
+            let name = (list.at_view(i) ?? std.json.Value.Null).as_str() ?? ""
+            if !claude_model_id_ok(name) {
+                return reply_error(400, "\"$name\" is not a valid model ID.")
+            }
+            if !list_has(models, name) {
+                models.push(name)
+            }
+            i += 1
+        }
+        if list.len() > 50 {
+            return reply_error(400, "Add at most 50 models.")
+        }
+    }
+    let off = std.sync.Shared.with_mutex(state, { mut st =>
+        if v_bool(value, "enabled") is .Some(on) {
+            st.claude_install_wanted = on && !st.claude_enabled
+            st.claude_enabled = on
+        }
+        st.claude_fast = v_bool(value, "fastMode") ?? st.claude_fast
+        if body_has(req, "binaryPath") {
+            st.claude_binary = path.clone()
+        }
+        if value.get_view("customModels") is .Some(_) {
+            st.claude_models = models
+        }
+        !st.claude_enabled
+    })
+    if off {
+        let _ = css_claude_signin_cancel(state)
+        claude_install_cancel(state)
+    }
+    claude_changed(state)
+}
+
+pub fn claude_model_id_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 || !css_is_alnum(name.byte(0)) {
+        return false
+    }
+    for b in std.bytes.of_str(name) {
+        // . _ : / @ [ ] -
+        if !(css_is_alnum(b) || b == 46 || b == 95 || b == 58 || b == 47 || b == 64 || b == 91 || b == 93 || b == 45) {
+            return false
+        }
+    }
+    true
+}
+
+fn css_claude_install(state: std.sync.Shared<std.sync.Mutex<State>>, cancel: bool) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    load_claude(state)
+    if cancel {
+        claude_install_cancel(state)
+        return reply(200, claude_status_json(state))
+    }
+    let given = std.sync.Shared.with_mutex(state, { st => if st.claude_binary.is_empty() { st.cfg.claude_bin.clone() } else { "claude" } })
+    if given != "claude" {
+        return reply_error(409, "Graviton was started with $given as the Claude CLI. Install it there, or start Graviton without that option.")
+    }
+    claude_install_start(state)
+    reply(200, claude_status_json(state))
+}
+
+test "claude models" {
+    let models = parsed("[{\"value\":\"default\",\"resolvedModel\":\"claude-opus-5-6\",\"displayName\":\"Default\"},{\"value\":\"opus\",\"resolvedModel\":\"claude-opus-5-6\",\"displayName\":\"Opus\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"high\",\"low\"]},{\"value\":\"haiku\",\"resolvedModel\":\"claude-haiku-4-5\",\"displayName\":\"Haiku\"}]")
+    let list = claude_models_list(models, ["my/model", "opus"], [("opus", 500000)], "API key")
+    assert list.len() == 3
+    assert list[0].contains("\"id\":\"claude:opus\"") && list[0].contains("\"efforts\":[\"low\",\"high\"],\"defaultEffort\":\"low\"") && list[0].contains("\"contextWindow\":500000,\"contextWindowSource\":\"observed\"")
+    assert list[1].contains("\"contextWindow\":200000") && list[1].contains("\"efforts\":[]")
+    assert list[2].contains("\"badge\":\"Custom\"") && list[2].contains("\"max\"")
+    assert claude_model_id_ok("a[1m]") && !claude_model_id_ok("-x") && !claude_model_id_ok("a b")
+}
+
+test "claude sign-in label and limits" {
+    let none = std.json.Value.Null
+    assert claude_auth_label(parsed("{\"apiProvider\":\"bedrock\"}"), none) == "Amazon Bedrock"
+    assert claude_auth_label(parsed("{\"subscriptionType\":\"team\"}"), none) == "Claude Team" && claude_auth_label(none, none) == "API key"
+    let group = claude_quota_group(parsed("{\"five_hour\":{\"utilization\":25,\"resets_at\":\"2026-12-31T10:00:00Z\"},\"seven_day\":null,\"model_scoped\":[{\"display_name\":\"Opus\",\"utilization_precise\":150}]}"))
+    assert group.contains("\"id\":\"claude-5h\"") && group.contains("\"remainingFraction\":0.75") && group.contains("2026-12-31T10:00:00") && group.contains("claude-weekly-Opus")
+    assert claude_quota_group(none).is_empty()
+}
+
+test "claude installer helpers" {
+    assert claude_platform("linux", "x86_64", true) == "linux-x64-musl" && claude_platform("win32", "AMD64", false) == "win32-x64" && claude_platform("linux", "riscv64", false).is_empty()
+    assert claude_version_ok("2.1.358") && claude_version_ok("2.1.0-beta.1") && !claude_version_ok("<html>") && !claude_version_ok("2.1")
+    assert !claude_fetch_error(22, "404", true).1 && claude_fetch_error(22, "503", true).1 && claude_fetch_error(22, "429", true).1
+    assert strip_ansi("\u{1b}[31mred\u{1b}[0m!") == "red!" && !hex_digest("ab")
+}

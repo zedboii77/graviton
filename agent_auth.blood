@@ -512,7 +512,7 @@ fn profiles_list_json(st: State) -> str {
     out
 }
 
-fn profiles_reply(state: std.sync.Shared<std.sync.Mutex<State>>, code: u16, head: str) -> http.Response {
+fn profiles_reply(state: std.sync.Shared<std.sync.Mutex<State>>, code: u16, head: str) -> http.Response needs { std.sys.Env } {
     let lists = std.sync.Shared.with_mutex(state, { st => (st.active_profile.clone(), profiles_list_json(st)) })
     json_response(code, "{$head\"activeProfileId\":${json_str(lists.0)},\"activeProfile\":${json_str(lists.0)},\"profiles\":${lists.1},\"runtime\":${runtime_json(state)}}")
 }
@@ -536,7 +536,7 @@ fn profile_name_issue(state: std.sync.Shared<std.sync.Mutex<State>>, id: str, na
     if taken { (409, "An account profile named \"$name\" already exists.") } else { (0, "") }
 }
 
-fn ws_profiles_list(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Fs } {
+fn ws_profiles_list(state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { std.sys.Env, std.sys.Fs } {
     load_providers(state)
     profiles_reply(state, 200, "")
 }
@@ -596,7 +596,7 @@ fn ws_profile_create(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
     profiles_reply(state, 201, "\"profile\":$made,")
 }
 
-fn ws_profile_rename(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, id: str) -> http.Response needs { std.sys.Fs } {
+fn ws_profile_rename(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, id: str) -> http.Response needs { std.sys.Env, std.sys.Fs } {
     load_providers(state)
     let rec = profile_find(state, id) ?? return error_response(404, "Account profile '$id' not found.")
     let name = clean_profile_name(body_field(req, "name"))

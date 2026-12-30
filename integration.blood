@@ -687,7 +687,7 @@ fn compaction_settings_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> st
     current
 }
 
-fn handle_compaction_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+fn handle_compaction_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Response needs { std.sys.Env, std.sys.Fs } {
     if req.method() == http.Method.Put {
         let merged = std.json.Value.parse(compaction_settings_json(state)) ?? std.json.Value.Null
         let patch = body_value(req)
@@ -904,12 +904,42 @@ fn handle_queue_delete(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.
     handle_session_snapshot(state, req)
 }
 
-fn handle_session_rewind(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+// End whatever runs in a chat, now rather than when the agent agrees.
+fn stop_session(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let _ = cancel_turn(state, session_id)
+    claude_close(state, session_id)
+    let left = std.sync.Shared.with_mutex(state, { st =>
+        let out: Vec<str> = []
+        for item in st.acp.pending {
+            if item.session_id == session_id {
+                out.push(item.turn_id.clone())
+            }
+        }
+        out
+    })
+    for id in left {
+        finish_turn(state, TurnFinish { turn_id: id.clone(), status: "canceled", stop_reason: "cancelled" })
+    }
+}
+
+fn handle_session_rewind(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     load_sessions(state)
     let session_id = parse_u64_or(req.param(0) ?? "", 0)
     let up_to = body_field(req, "upToTurnId")
     if up_to.is_empty() {
         return reply_error(400, "upToTurnId is required")
+    }
+    let known = find_session(state, session_id) ?? return reply_error(404, "Session or turn not found")
+    let cut = false
+    let at: u64 = 0
+    for turn in known.turns {
+        at += 1
+        if turn.id == up_to {
+            cut = at < known.turns.len()
+        }
+    }
+    if cut {
+        stop_session(state, session_id)
     }
     let now = now_ms()
     let found = std.sync.Shared.with_mutex(state, { mut st =>
@@ -942,9 +972,20 @@ fn handle_session_rewind(state: std.sync.Shared<std.sync.Mutex<State>>, req: htt
                     st.sessions[i].num_turns = user_turns
                     st.sessions[i].status = "idle"
                     st.sessions[i].updated_at = now
+                    if cut {
+                        // The agent still remembers what was taken back, so
+                        // it starts again from a recap.
+                        st.sessions[i].claude_session_id = ""
+                        st.sessions[i].context_used = 0
+                        st.sessions[i].handoff_seed = build_handoff_summary(st.sessions[i].clone(), "session_rewind")
+                        st.sessions[i].handoff_provider = if session_wants_bridge(st, st.sessions[i].clone()) { "openai" } else { session_provider(st.sessions[i].clone()) }
+                    }
                 }
             }
             i += 1
+        }
+        if ok && cut {
+            forget_agent_session(mut st, session_id)
         }
         ok
     })

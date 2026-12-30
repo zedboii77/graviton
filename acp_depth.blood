@@ -934,6 +934,7 @@ fn start_compaction_tier(state: std.sync.Shared<std.sync.Mutex<State>>, session_
                 trigger: trigger.clone(),
                 before_tokens: st.sessions[idx].context_used,
                 strategy: strategy.clone(),
+                provider: if session_provider(st.sessions[idx].clone()) == "claude" { "claude" } else { "" },
             })
             out = .Some((turn, st.sessions[idx].num_turns, prompt))
         }
@@ -949,9 +950,12 @@ fn start_compaction_tier(state: std.sync.Shared<std.sync.Mutex<State>>, session_
     if strategy == "bridge_trimmed_compact" {
         std.sync.Shared.with_mutex(state, { mut st =>
             forget_agent_session(mut st, session_id)
+            if session_index(st, session_id) is .Some(idx) {
+                st.sessions[idx].claude_session_id = ""
+            }
         })
     }
-    activate_pending(state)
+    run_pending(state, session_id, info.0.id, info.2)
     true
 }
 
@@ -1119,6 +1123,10 @@ fn handle_prompt_mode(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.R
     }
     let busy = session_busy(state, session_id)
     if mode == "steer" && busy && session.status == "running" {
+        if claude_steer_message(state, session, payload, now) {
+            let body = session_snapshot_json_mode(state, session_id, compact_requested(req)) ?? "{}"
+            return reply(200, body)
+        }
         // True mid-turn steer: concurrent session/prompt on the same ACP
         // session (original acp-driver semantics). If the agent rejects
         // it, handle_steer_rpc_response queues the message to run next.
