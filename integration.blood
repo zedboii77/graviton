@@ -313,6 +313,8 @@ fn handle_workspaces_browse(state: std.sync.Shared<std.sync.Mutex<State>>, req: 
         }
     }
     let entries = std.sys.Fs.list(resolved) ?? []
+    // Hidden folders last.
+    entries.sort_by() { a, b => folder_first(!a.name.starts_with("."), a.name, !b.name.starts_with("."), b.name) }
     let out = "{\"path\":${json_str(resolved)},\"parent\":"
     let parent = parent_of(resolved)
     if parent.is_empty() || parent == resolved {
@@ -331,7 +333,7 @@ fn handle_workspaces_browse(state: std.sync.Shared<std.sync.Mutex<State>>, req: 
         if entry.kind != std.sys.FileKind.Dir {
             continue
         }
-        if entry.hidden && !show_hidden {
+        if entry.name.starts_with(".") && !show_hidden {
             continue
         }
         let child = if resolved == "/" { "/${entry.name}" } else { "$resolved/${entry.name}" }
@@ -345,7 +347,7 @@ fn handle_workspaces_browse(state: std.sync.Shared<std.sync.Mutex<State>>, req: 
             out.push(",")
         }
         first = false
-        out.push("{\"name\":${json_str(entry.name)},\"path\":${json_str(child)},\"hidden\":${entry.hidden},\"isWorkspace\":$is_ws}")
+        out.push("{\"name\":${json_str(entry.name)},\"path\":${json_str(child)},\"hidden\":${entry.name.starts_with(".")},\"isWorkspace\":$is_ws}")
     }
     out.push("],\"alreadyAdded\":$already}")
     reply(200, out)

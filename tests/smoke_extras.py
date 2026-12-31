@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from urllib.parse import quote
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -278,6 +279,23 @@ def main_server():
         check("remembered secret needs no card", code == 201 and card["status"] == "running", card)
         got = wait_for(lambda: (lambda r: r if r.get("result") else None)(secret_result(s, card["id"])), 10) or {}
         check("time limit", got.get("result", {}).get("outcome") == "timeout" and got["result"]["exitCode"] is None, got)
+
+        # --- file lists: folders first, names as people sort them ---
+        for name in ("Zoo", "apps", ".cfg"):
+            os.makedirs(f"{ws}/order/{name}")
+        for name in ("b10.txt", "B2.txt", "a.txt", "_x"):
+            put(f"{ws}/order/{name}", "x")
+        want = [".cfg", "apps", "Zoo", "_x", "a.txt", "B2.txt", "b10.txt"]
+        if not WINDOWS:
+            os.symlink(f"{ws}/docs", f"{ws}/order/link")
+            os.symlink(TMP, f"{ws}/order/outside")
+            want.insert(2, "link")
+        rows = s.req("GET", "/api/files/list?path=order")[1]["entries"]
+        check("folders first, then by name", [e["name"] for e in rows] == want and all(e["type"] == ("directory" if i < len(want) - 4 else "file") for i, e in enumerate(rows)), rows)
+        tree = next(n for n in s.req("GET", "/api/files/tree")[1] if n["name"] == "order")
+        check("same in the tree", [n["name"] for n in tree["children"] if n["name"] not in ("link", "outside")] == [n for n in want if n != "link"], tree)
+        picks = s.req("GET", f"/api/workspaces/browse?showHidden=1&path={quote(ws)}/order")[1]["entries"]
+        check("folder picker by name, hidden last", [e["name"] for e in picks if e["name"] not in ("link", "outside")] == ["apps", "Zoo", ".cfg"], picks)
 
         # --- downloads ---
         code, head, data = s.raw("GET", "/api/files/download?path=docs")
