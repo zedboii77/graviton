@@ -1,10 +1,10 @@
-# Builds and tests on Linux and Windows. A tag blood-v<version> (the version
-# in main.blood) also publishes a release with both builds.
+# Runs only for a version bump: set VERSION in main.blood, commit, and push the
+# tag blood-v<version>. Builds and tests on Linux and Windows, then publishes a
+# release with both builds.
 name: build
 
 on:
   push:
-    branches: [feat/blood-rewrite]
     tags: ['blood-v*']
 
 permissions:
@@ -12,7 +12,6 @@ permissions:
 
 concurrency:
   group: ${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 env:
   BLOOD: 0.0.28
@@ -83,7 +82,7 @@ jobs:
       - name: Pack
         run: |
           version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' main.blood)
-          [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "blood-v$version" ]
+          [ "$GITHUB_REF_NAME" = "blood-v$version" ]
           dir=graviton-blood-$version-${{ matrix.name }}
           mkdir -p "$dir/scripts" "$dir/licenses" dist
           cp -R "graviton-blood$EXE" "bgrep$EXE" web-dist README.md PORTING.md LICENSE "$dir/"
@@ -104,7 +103,6 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
