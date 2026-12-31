@@ -1682,7 +1682,14 @@ fn runtime_json(state: std.sync.Shared<std.sync.Mutex<State>>) -> str needs { st
         out.push(",\"claudeProvider\":${claude_status_of(st)}")
         out.push(",\"subagentBridge\":${sub_config_json(read_sub_config(parsed(st.subagents_config_json)).0)}")
         if !installed {
-            out.push(",\"authHint\":${json_str("Antigravity CLI ('${cfg.agy_bin}') was not found. Install agy (>= 1.5.1) or pass --agy-bin <path> to its location.")}")
+            let hint = if st.update_job.step == "install" {
+                "Installing the Antigravity CLI (agy). This can take a few minutes."
+            } else if !st.updates.agy_error.is_empty() {
+                "The Antigravity CLI (agy) could not be installed: ${st.updates.agy_error}"
+            } else {
+                "Antigravity CLI ('${cfg.agy_bin}') was not found. Install agy (>= 1.5.1) or pass --agy-bin <path> to its location."
+            }
+            out.push(",\"authHint\":${json_str(hint)}")
         } else if !issue.is_empty() {
             out.push(",\"authHint\":${json_str(issue)}")
         } else if st.acp.auth_required {
@@ -4522,7 +4529,7 @@ fn remove_flight(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64) 
 // routing, baseline security headers on every
 // Reply after routing (original index.ts). Pull/Upgrade heads get the
 // same headers in pull_head / handle_ws_upgrade.
-fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, http.Client } {
+fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Outcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, http.Client } {
     let rid = req.route_id()
     if is_mutating(req) {
         let limit = body_limit_for(rid)
@@ -4541,7 +4548,7 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request
     }
 }
 
-fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, http.Client } {
+fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Outcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, http.Client } {
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })
     let rid = req.route_id()
     let path = request_path(req)
@@ -4844,7 +4851,7 @@ fn new_state(cfg: Config) -> std.sync.Shared<std.sync.Mutex<State>> {
 // The app layer: Exchange for HTTP/WS/SSE plus Ticker as the cooperative
 // pump (ACP child, WS sockets, deadlines, signal shutdown). main provides
 // it with a 25ms tick via serve_exchange_on.
-pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.Exchange, http.Ticker needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Signals, http.Client } {
+pub layer App.Live(move cfg: Config, move signals: std.sys.SignalWatcher): http.Exchange, http.Ticker needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Signals, http.Client } {
     let state: std.sync.Shared<std.sync.Mutex<State>> = new_state(cfg)
     let signal_box: std.sync.Shared<std.sync.Mutex<Option<std.sys.SignalWatcher>>> = new_signal_box(signals)
     defer shutdown_layer(move state, move signal_box)

@@ -45,12 +45,12 @@ def wait_for(fn, timeout=20):
 
 
 class Server:
-    def __init__(self, port, ws, data, env, program=SERVER):
+    def __init__(self, port, ws, data, env, program=SERVER, agy=("--agy-bin", MOCK_AGY)):
         self.port, self.data = port, data
         full = dict(os.environ)
         full.update(env)
         self.proc = subprocess.Popen(
-            [program, "--port", str(port), "--dir", ws, "--data-dir", data, "--agy-bin", MOCK_AGY,
+            [program, "--port", str(port), "--dir", ws, "--data-dir", data, *agy,
              "--claude-bin", MOCK_CLAUDE, "--web-dir", os.path.join(ROOT, "web-dist")],
             cwd=ROOT, env=full, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -462,8 +462,67 @@ def update_server():
         stub.shutdown()
 
 
+def install_server():
+    """A new machine without agy, and a stand-in for Google's installer."""
+    if WINDOWS:
+        return
+    home, tools = TMP + "/newhome", TMP + "/newtools"
+    os.makedirs(home)
+    os.makedirs(tools)
+    # Only these programs, so an agy of this machine is not found.
+    for name in ("bash", "sh", "env", "node", "curl", "cp", "mkdir", "chmod", "uname", "cat"):
+        if shutil.which(name):
+            os.symlink(shutil.which(name), f"{tools}/{name}")
+    script = {"text": "echo no room >&2; exit 1\n", "asked": 0}
+
+    class Installer(Manifest):
+        def do_GET(self):
+            script["asked"] += 1
+            body = script["text"].encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    stub = HTTPServer(("127.0.0.1", 0), Installer)
+    threading.Thread(target=stub.serve_forever, daemon=True).start()
+    env = {"PATH": tools, "HOME": home, "GRAVITON_AGY_INSTALL_URL": f"http://127.0.0.1:{stub.server_address[1]}/install.sh"}
+
+    def runtime(want):
+        return wait_for(lambda: (lambda r: r if want(r) else None)(s.req("GET", "/api/runtime")[1])) or s.req("GET", "/api/runtime")[1]
+
+    s = Server(3477, home, TMP + "/data3", {**env, "GRAVITON_AGY_INSTALL": "0"}, agy=())
+    try:
+        s.up()
+        time.sleep(1)
+        check("agy install can be switched off", script["asked"] == 0 and not s.req("GET", "/api/runtime")[1]["agyInstalled"], script)
+    finally:
+        s.stop()
+    s = Server(3477, home, TMP + "/data3", {**env, "GRAVITON_AGY_INSTALL": "1"}, agy=())
+    try:
+        s.up()
+        rt = runtime(lambda r: "no room" in r.get("authHint", ""))
+        check("failed agy install is explained", "no room" in rt.get("authHint", "") and not rt["agyInstalled"], rt.get("authHint"))
+        script["text"] = f'sleep 1\nmkdir -p "$HOME/.local/bin" && cp "{MOCK_AGY}" "$HOME/.local/bin/agy" && chmod +x "$HOME/.local/bin/agy"\n'
+        rt = s.req("POST", "/api/runtime/refresh", {})[1]
+        check("looking again tries again", "Installing" in rt.get("authHint", ""), rt.get("authHint"))
+        rt = runtime(lambda r: any(m["id"] == "mock-model" for m in r["availableModels"]))
+        check("agy installed and started", rt["agyInstalled"] and rt["agyPath"] == home + "/.local/bin/agy" and any(m["id"] == "mock-model" for m in rt["availableModels"]), rt)
+    finally:
+        s.stop()
+    asked = script["asked"]
+    s = Server(3477, home, TMP + "/data3", {**env, "GRAVITON_AGY_INSTALL": "1"}, agy=())
+    try:
+        s.up()
+        rt = runtime(lambda r: r["agyInstalled"])
+        check("found next time though not on PATH", rt["agyPath"] == home + "/.local/bin/agy" and script["asked"] == asked, rt["agyPath"])
+    finally:
+        s.stop()
+        stub.shutdown()
+
+
 def main():
-    jobs = [threading.Thread(target=fn) for fn in (guard(main_server), guard(update_server))]
+    jobs = [threading.Thread(target=fn) for fn in (guard(main_server), guard(update_server), guard(install_server))]
     for job in jobs:
         job.start()
     for job in jobs:

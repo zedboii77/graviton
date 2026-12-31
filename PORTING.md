@@ -19,6 +19,8 @@ tools in places.
   `GRAVITON_TELEMETRY_URL`. The original sends by default.
 - **Turbo mode stays with its chat.** The original also rewrites agy's
   shared settings file, which loosens every other chat on the account.
+- **A missing agy is installed** at the start with Google's installer, unless
+  `GRAVITON_AGY_INSTALL=0`; the original only shows the command.
 - **ssh/scp tools** only copy to and from the chat's project folder.
 - A model or effort the agent does not offer is refused (400) instead of
   stored.

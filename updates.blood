@@ -1,6 +1,6 @@
 namespace graviton_blood
 
-// Updates of agy (its own `agy update`) and of Graviton itself (pull the
+// Installing agy when it is missing, updates of agy (its own `agy update`) and of Graviton itself (pull the
 // git checkout it runs from, build, swap the program). One job runs at a
 // time, in steps, so chats go on meanwhile; automatic updates wait until
 // no chat is busy.
@@ -8,7 +8,7 @@ namespace graviton_blood
 pub struct UpdateJob {
     // "" = idle | check | agy | graviton
     kind: str = ""
-    // manifest | release | fetch | pull | build | agy
+    // manifest | release | fetch | pull | build | agy | install
     step: str = ""
     call: WebCall = WebCall {}
     proc: u64 = 0
@@ -257,6 +257,68 @@ fn update_begin(state: std.sync.Shared<std.sync.Mutex<State>>, kind: str, auto: 
     broadcast_updates(state)
 }
 
+const AGY_INSTALLER: str = "https://antigravity.google/cli/install"
+
+// Where Google's installer puts agy.
+fn agy_home_dir() -> str needs { std.sys.Env } {
+    if on_windows() {
+        let local = slash_path(std.sys.Env.var("LOCALAPPDATA") ?? "")
+        return if local.is_empty() { "${home_dir()}/AppData/Local/agy/bin" } else { "$local/agy/bin" }
+    }
+    "${home_dir()}/.local/bin"
+}
+
+// PATH with `dir` in it.
+pub fn path_with(path: str, dir: str, sep: str) -> str {
+    for item in path.split(sep) {
+        if slash_path(item) == dir {
+            return path.clone()
+        }
+    }
+    if path.is_empty() { dir.clone() } else { "$path$sep$dir" }
+}
+
+// Runs Google's own installer when there is no agy. It checks the download
+// and adds the folder to the PATH of new shells. A path the user named is
+// left to them.
+fn agy_install_start(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    probe_agy_installed(state, false)
+    let want = std.sync.Shared.with_mutex(state, { mut st =>
+        let go = st.cfg.agy_install && st.cfg.agy_bin == "agy" && !st.agy_installed && st.update_job.kind.is_empty()
+        if go {
+            st.updates.agy_error = ""
+            st.update_job = UpdateJob { kind: "agy" }
+        }
+        go
+    })
+    if !want {
+        return
+    }
+    std.sys.Stdio.eprintln("graviton: agy was not found, installing it")
+    let url = std.sys.Env.var("GRAVITON_AGY_INSTALL_URL") ?? "$AGY_INSTALLER.${if on_windows() { "ps1" } else { "sh" }}"
+    if on_windows() {
+        update_run(state, "install", "powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "irm '${url.replace("'", "''")}' | iex"], "", UPDATE_WAIT_MS)
+    } else {
+        // Fetched whole before it runs, so a cut connection runs nothing.
+        let script = "if command -v curl >/dev/null; then s=$$(curl -fsSL \"$$1\"); else s=$$(wget -qO- \"$$1\"); fi && [ -n \"$$s\" ] && printf '%s\\n' \"$$s\" | bash"
+        update_run(state, "install", "bash", ["-c", script, "agy-install", url], "", UPDATE_WAIT_MS)
+    }
+    broadcast_updates(state)
+}
+
+fn agy_install_end(state: std.sync.Shared<std.sync.Mutex<State>>, error: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    probe_agy_installed(state, true)
+    let bin = std.sync.Shared.with_mutex(state, { mut st =>
+        // The next tick starts it.
+        st.acp.probed = false
+        if st.agy_installed { st.cfg.agy_bin.clone() } else { "" }
+    })
+    let why = if !bin.is_empty() { "" } else if error.is_empty() { "The installer ended, but agy is not in ${agy_home_dir()}." } else { error.clone() }
+    std.sys.Stdio.eprintln(if why.is_empty() { "graviton: agy installed at $bin" } else { "graviton: agy could not be installed: $why" })
+    update_end(state, why)
+    broadcast_ws(state, "{\"type\":\"connected\",\"runtime\":${runtime_json(state)}}")
+}
+
 fn update_ask_manifest(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let url = agy_manifest_url()
     let call = if url.is_empty() { WebCall { ended: true, error: "Unsupported platform for automatic manifest lookup." } } else { web_start(state, WebReq { url, headers: [("Accept", "application/json"), ("User-Agent", WEB_AGENT)], timeout_s: 8 }) }
@@ -422,13 +484,14 @@ fn manifest_version(call: WebCall) -> (str, str) {
     ("", "The release server named no version.")
 }
 
-fn updates_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+fn updates_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     if std.sync.Shared.with_mutex(state, { st => st.arch.is_empty() }) {
         // First tick: saved settings decide whether to look for updates.
         load_runtime_settings(state)
         // Named like the original's telemetry does.
         let arch = machine_arch()
         std.sync.Shared.with_mutex(state, { mut st => st.arch = if arch == "amd64" { "x64" } else if arch.is_empty() { "unknown" } else { arch.clone() } })
+        agy_install_start(state)
     }
     let now = now_ms()
     let job = std.sync.Shared.with_mutex(state, { st => (st.update_job.kind.clone(), st.update_job.step.clone(), st.update_job.call.clone(), st.update_job.proc, st.update_job.until, st.update_job.root.clone(), st.updates.next_auto_ms, st.updates_settings_json.contains("true"), st.cfg.self_path.clone()) })
@@ -467,6 +530,10 @@ fn updates_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.F
         }
         return
     }
+    if job.3 == 0 && job.1 == "install" {
+        agy_install_end(state, "The installer could not be started.")
+        return
+    }
     if job.3 == 0 {
         update_end(state, "${if job.1 == "agy" { "agy" } else { job.1.clone() }} could not be started.")
         return
@@ -475,11 +542,17 @@ fn updates_pump(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.F
     if ended.0 == "timeout" || ended.1 != 0 {
         let why = if ended.3.trim().is_empty() { ended.2.trim().clone() } else { ended.3.trim().clone() }
         let from = if why.len() > 600 { why.floor_char_boundary(why.len() - 600) } else { 0 }
+        if job.1 == "install" {
+            agy_install_end(state, if ended.0 == "timeout" { "It took too long." } else { why[from..why.len()].clone() })
+            return
+        }
         let what = if job.1 == "agy" { "Failed to update Antigravity CLI" } else if job.1 == "build" { "The new version could not be built" } else { "git ${job.1} failed" }
         update_end(state, "$what: ${if ended.0 == "timeout" { "it took too long" } else { why[from..why.len()].clone() }}")
         return
     }
-    if job.1 == "fetch" {
+    if job.1 == "install" {
+        agy_install_end(state, "")
+    } else if job.1 == "fetch" {
         update_judge(state)
     } else if job.1 == "pull" {
         update_build(state, job.5)
@@ -553,6 +626,12 @@ fn handle_updates_apply(state: std.sync.Shared<std.sync.Mutex<State>>, req: http
     }
     update_begin(state, target, false)
     updates_reply(state)
+}
+
+test "path with a folder" {
+    assert path_with("/usr/bin:/bin", "/h/.local/bin", ":") == "/usr/bin:/bin:/h/.local/bin"
+    assert path_with("/h/.local/bin:/bin", "/h/.local/bin", ":") == "/h/.local/bin:/bin"
+    assert path_with("", "/h/.local/bin", ":") == "/h/.local/bin"
 }
 
 test "versions" {

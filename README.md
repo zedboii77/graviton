@@ -30,6 +30,12 @@ The Linux build runs on any distribution. The Windows build needs the
 [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), which
 most PCs have.
 
+On its first start Graviton installs `agy` when the server has none, with
+Google's own installer (Linux needs `bash`, and `curl` or `wget`). It goes into
+`~/.local/bin` (`%LOCALAPPDATA%\agy\bin` on Windows) and works right away;
+new shells find it on PATH too. Then sign in under Settings → Account. To
+install nothing, set `GRAVITON_AGY_INSTALL=0` or name your own with `--agy-bin`.
+
 ## Build it yourself
 
 Install Blood 0.0.28 first. Linux needs Clang 16 or newer:
@@ -95,6 +101,7 @@ page (`ui.blood`) so the API stays reachable.
 | `--ui-password <secret>` | `GRAVITON_PASSWORD` | _(none)_ |
 | `--ui-password-file <path>` | `GRAVITON_PASSWORD_FILE` | _(none)_ |
 | | `GRAVITON_MAX_UPLOAD_BYTES`, `GRAVITON_MAX_ZIP_BYTES` | 2 GB |
+| | `GRAVITON_AGY_INSTALL` | `1`; `0` never installs a missing `agy` |
 | | `GRAVITON_RG_BIN` | bundled `bgrep`, else `rg` |
 | | `GRAVITON_UPDATE_URL` | _(none; for installs without git)_ |
 | | `GRAVITON_TELEMETRY_URL` | _(none; telemetry is off)_ |

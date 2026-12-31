@@ -132,8 +132,8 @@ jobs:
           `.\graviton-blood.exe --dir C:\path\to\your\project`. It needs the
           [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), which most PCs have.
 
-          Then open http://127.0.0.1:3456. For AI chats, install and sign in to `agy` (1.5.1 or
-          newer) or the Claude CLI. The README in the download explains the options.
+          Then open http://127.0.0.1:3456. For AI chats, sign in to `agy` (installed on the
+          first start when missing) or the Claude CLI. The README in the download explains the options.
 
           Experimental: Blood itself is early pre-alpha and its crypto is unaudited.
           NOTES

@@ -1263,6 +1263,10 @@ fn terminal_env() -> Vec<str> needs { std.sys.Env } {
         if k == "graviton_password" || k == "graviton_password_file" || k == "force_color" || k == "clicolor_force" || k == "term" || k == "chere_invoking" || k == "msystem" {
             continue
         }
+        if k == "path" {
+            env.push("${pair.0}=${path_with(pair.1, agy_home_dir(), if on_windows() { ";" } else { ":" })}")
+            continue
+        }
         env.push("${pair.0}=${pair.1}")
     }
     env.push("FORCE_COLOR=1")

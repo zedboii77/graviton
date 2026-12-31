@@ -10,6 +10,8 @@ pub struct Config {
     dir: str = "."
     data_dir: str = ""
     agy_bin: str = "agy"
+    // Install agy at the start when it is missing.
+    agy_install: bool = true
     claude_bin: str = "claude"
     web_dir: str = "./web-dist"
     trust_proxy: bool = false
@@ -40,7 +42,7 @@ pub fn default_config() -> Config {
 }
 
 pub fn usage() -> str {
-    "Graviton (Blood) — Antigravity WebUI\n\nUsage: graviton-blood [options]\n\n  --port <number>          HTTP server port (default 3456, env GRAVITON_PORT)\n  --host <address>         Bind address (default 127.0.0.1, env GRAVITON_HOST)\n  --dir <path>             Workspace directory (default ., env GRAVITON_CWD)\n  --data-dir <path>        Data directory (default ~/.graviton-blood, env GRAVITON_DATA_DIR)\n  --agy-bin <path>         Path to the agy binary (env GRAVITON_AGY_BIN)\n  --claude-bin <path>      Path to the claude binary (env GRAVITON_CLAUDE_BIN)\n  --web-dir <path>         Built frontend dist to serve (default ./web-dist, env GRAVITON_WEB_DIR)\n  --ui-password <secret>   Password gate for the WebUI (prefer GRAVITON_PASSWORD)\n  --ui-password-file <p>   Read the WebUI password from a file\n  --terminal-pty           Accepted, has no effect (see PORTING.md)\n  env: GRAVITON_TRUST_PROXY=1 (honor X-Forwarded-For/-Proto), GRAVITON_COOKIE_SECURE=1,\n       GRAVITON_MAX_UPLOAD_BYTES, GRAVITON_MAX_ZIP_BYTES, GRAVITON_RG_BIN,\n       GRAVITON_UPDATE_URL (release-check JSON URL), GRAVITON_TELEMETRY_URL\n  -h, --help               Show this help\n  -V, --version            Show version\n"
+    "Graviton (Blood) — Antigravity WebUI\n\nUsage: graviton-blood [options]\n\n  --port <number>          HTTP server port (default 3456, env GRAVITON_PORT)\n  --host <address>         Bind address (default 127.0.0.1, env GRAVITON_HOST)\n  --dir <path>             Workspace directory (default ., env GRAVITON_CWD)\n  --data-dir <path>        Data directory (default ~/.graviton-blood, env GRAVITON_DATA_DIR)\n  --agy-bin <path>         Path to the agy binary (env GRAVITON_AGY_BIN)\n  --claude-bin <path>      Path to the claude binary (env GRAVITON_CLAUDE_BIN)\n  --web-dir <path>         Built frontend dist to serve (default ./web-dist, env GRAVITON_WEB_DIR)\n  --ui-password <secret>   Password gate for the WebUI (prefer GRAVITON_PASSWORD)\n  --ui-password-file <p>   Read the WebUI password from a file\n  --terminal-pty           Accepted, has no effect (see PORTING.md)\n  env: GRAVITON_TRUST_PROXY=1 (honor X-Forwarded-For/-Proto), GRAVITON_COOKIE_SECURE=1,\n       GRAVITON_MAX_UPLOAD_BYTES, GRAVITON_MAX_ZIP_BYTES, GRAVITON_RG_BIN,\n       GRAVITON_AGY_INSTALL=0 (do not install a missing agy),\n       GRAVITON_UPDATE_URL (release-check JSON URL), GRAVITON_TELEMETRY_URL\n  -h, --help               Show this help\n  -V, --version            Show version\n"
 }
 
 // Where chats, settings and keys go when no data folder was named: the
@@ -98,6 +100,8 @@ pub fn apply_env(move cfg: Config, pairs: Vec<(str, str)>) -> Config fails { Con
             cfg.data_dir = value.clone()
         } else if key == "GRAVITON_AGY_BIN" {
             cfg.agy_bin = value.clone()
+        } else if key == "GRAVITON_AGY_INSTALL" {
+            cfg.agy_install = !env_falsy(value)
         } else if key == "GRAVITON_CLAUDE_BIN" {
             cfg.claude_bin = value.clone()
         } else if key == "GRAVITON_WEB_DIR" || key == "GRAVITON_STATIC_DIR" {
@@ -235,6 +239,7 @@ test "config args and env" {
     assert cfg2.agy_bin == "/opt/agy"
     assert cfg2.web_dir == "/srv/dist"
     assert default_config().web_dir == "./web-dist"
+    assert default_config().agy_install && !apply_env(default_config(), [("GRAVITON_AGY_INSTALL", "0")])?.agy_install
 }
 
 test "data folder defaults to the home folder" {

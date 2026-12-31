@@ -568,24 +568,33 @@ fn probe_agy_installed(state: std.sync.Shared<std.sync.Mutex<State>>, force: boo
     let installed = snapshot.2 > 0
     if !installed {
         installed = !find_program(bin).is_empty()
+        if !installed && bin == "agy" {
+            // A service often lacks the user's own PATH.
+            bin = find_program("${agy_home_dir()}/agy")
+            installed = !bin.is_empty()
+        }
     }
     std.sync.Shared.with_mutex(state, { mut st =>
+        if installed && st.cfg.agy_bin == "agy" {
+            st.cfg.agy_bin = bin.clone()
+        }
         st.agy_installed = installed
         st.agy_probed = true
     })
 }
 
-fn handle_runtime(state: std.sync.Shared<std.sync.Mutex<State>>, refresh: bool) -> http.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+fn handle_runtime(state: std.sync.Shared<std.sync.Mutex<State>>, refresh: bool) -> http.Outcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     load_providers(state)
     load_workspaces(state)
     probe_agy_installed(state, refresh)
     if refresh {
         agent_restart(state)
+        agy_install_start(state)
     }
     reply(200, runtime_json(state))
 }
 
-fn handle_runtime_agy(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+fn handle_runtime_agy(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let bin = body_field(req, "agyBin").trim()
     if !bin.is_empty() {
         let found = launchable(bin)
