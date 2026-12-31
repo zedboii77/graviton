@@ -2,8 +2,7 @@
 
 The server of Graviton v0.11.0 (commit `ee8f69a`) rewritten in Blood. The
 React UI is the original, unchanged (`web/`, built into `web-dist/`).
-`CONTRACT.md` lists what that UI expects from the server. This file says
-where the two servers differ, how the port is built, and what was checked.
+This file says where the two servers differ, how the port is built, and what was checked.
 
 ## Coverage
 
@@ -68,7 +67,9 @@ One thread owns everything: HTTP, WebSockets, agents and terminals.
 - Child processes are `ProcSlot`s on pipes (`proc.blood`), the same on
   every system. Web requests go through the system's `curl` as such a child
   (`webcall.blood`), so TLS is the system's.
-- State is JSON files in `--data-dir`, written whole and atomically.
+- State is JSON files in the data folder (`~/.graviton-blood` unless
+  `--data-dir` says otherwise; the original uses `~/.graviton`), written
+  whole and atomically.
 
 | File | What |
 | --- | --- |

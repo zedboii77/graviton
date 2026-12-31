@@ -608,7 +608,7 @@ fn arm_provider_handoff(state: std.sync.Shared<std.sync.Mutex<State>>, session_i
 }
 
 // --- extensions: install / enable / disable (settings persistence) ---
-// CONTRACT.md only requires GET skills/mcp; these write routes are the
+// The UI only requires GET skills/mcp; these write routes are the
 // backend depth behind them. Enable/disable overrides persist to
 // <data-dir>/extensions.json and are applied by ws_skills/ws_mcp.
 // Installs land in the workspace (.gemini/skills/<slug>/SKILL.md,

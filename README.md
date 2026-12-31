@@ -6,8 +6,8 @@ in the [Blood](https://github.com/anomalyco/blood) programming language.
 
 **Keep the UI, rewrite the backend.** The original React frontend is kept
 as-is (source in [`web/`](web/), built in [`web-dist/`](web-dist/)) and
-served by the Blood server, which implements everything it expects
-([CONTRACT.md](CONTRACT.md)). [PORTING.md](PORTING.md) lists the few
+served by the Blood server, which implements everything it expects.
+[PORTING.md](PORTING.md) lists the few
 deliberate differences and what has and has not been checked.
 Made for Windows and Linux; macOS is untested.
 
@@ -34,14 +34,14 @@ git clone -b feat/blood-rewrite https://github.com/zedboii77/graviton.git gravit
 cd graviton-blood
 blood build -o ./graviton-blood
 scripts/build-search.sh              # optional: bundled code search (else `rg`)
-./graviton-blood --port 3456 --dir /path/to/your/project --data-dir ./data
+./graviton-blood --port 3456 --dir /path/to/your/project
 # open http://127.0.0.1:3456
 ```
 
 Or run without building a binary first:
 
 ```sh
-blood run -- --port 3456 --dir /path/to/your/project --data-dir ./data
+blood run -- --port 3456 --dir /path/to/your/project
 ```
 
 It works with `agy`, with the Claude CLI (it can install it), or with any
@@ -73,7 +73,7 @@ page (`ui.blood`) so the API stays reachable.
 | `--port <number>` | `GRAVITON_PORT` | `3456` |
 | `--host <address>` | `GRAVITON_HOST` | `127.0.0.1` |
 | `--dir <path>` | `GRAVITON_CWD` | `.` |
-| `--data-dir <path>` | `GRAVITON_DATA_DIR` | _(none, see below)_ |
+| `--data-dir <path>` | `GRAVITON_DATA_DIR` | `~/.graviton-blood` |
 | `--web-dir <path>` | `GRAVITON_WEB_DIR` | `./web-dist` |
 | `--agy-bin <path>` | `GRAVITON_AGY_BIN` | `agy` |
 | `--claude-bin <path>` | `GRAVITON_CLAUDE_BIN` | `claude` |
@@ -84,10 +84,11 @@ page (`ui.blood`) so the API stays reachable.
 | | `GRAVITON_UPDATE_URL` | _(none; for installs without git)_ |
 | | `GRAVITON_TELEMETRY_URL` | _(none; telemetry is off)_ |
 
-**Always set `--data-dir`.** Without it chats and settings are gone when
-the server stops, while sign-ins, keys and saved secrets land in a
-`.graviton-blood` folder in the project or the folder the server was
-started from. Never commit that folder.
+Chats, settings, sign-ins, keys and saved secrets are kept in the data
+folder: `.graviton-blood` in your home folder (`%USERPROFILE%` on Windows)
+unless `--data-dir` names another. Give each server its own folder when you
+run more than one at a time. If you point it inside a project, never commit
+that folder.
 
 Binding a non-loopback host without a password is refused. The WebUI
 logs in with a cookie session (`POST /api/auth/login`); API clients may
@@ -96,7 +97,7 @@ instead send `x-graviton-password: <secret>` or
 only. Other provider keys, SSH logins and saved secrets are stored
 unencrypted in the data folder, readable only by you (on Windows by whoever
 may open that folder); none is ever sent back to the browser. Auth sessions
-persist across restarts when `--data-dir` is set (only token hashes, in a 0600
+persist across restarts (only token hashes, in a 0600
 `auth-sessions.json`; 7 d absolute / 24 h idle expiry), as do per-IP
 login lockouts.
 

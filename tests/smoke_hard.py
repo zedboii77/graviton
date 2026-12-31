@@ -49,13 +49,16 @@ def req(method, path, body=None, headers=None, raw=None):
     return resp.status, parsed, {k.lower(): v for k, v in resp.getheaders()}, data
 
 
-def start(data_dir, ws_dir):
+def start(data_dir, ws_dir, home=None):
     env = dict(os.environ)
+    if home:
+        env["HOME"] = env["USERPROFILE"] = home
+        env.pop("GRAVITON_DATA_DIR", None)
     env["GRAVITON_TRUST_PROXY"] = "1"
     env["TMPDIR"] = tmp_base("hard")
     proc = subprocess.Popen(
         [SERVER, "--port", "3479",
-         "--dir", ws_dir, "--data-dir", data_dir,
+         "--dir", ws_dir, *(["--data-dir", data_dir] if data_dir else []),
          "--web-dir", os.path.join(ROOT, "web-dist"),
          "--agy-bin", MOCK_AGY,
          "--ui-password", PASSWORD],
@@ -265,6 +268,35 @@ def main():
         check("revocation survives restart", body.get("authenticated") is False, str(body))
     finally:
         stop(proc)
+
+    # --- no --data-dir: everything goes to the home folder ---
+    home = os.path.join(tmp, "home")
+    home_ws = os.path.join(tmp, "home-ws")
+    os.makedirs(home)
+    os.makedirs(home_ws)
+    bearer = {"Authorization": f"Bearer {PASSWORD}"}
+    in_root = os.path.exists(os.path.join(ROOT, ".graviton-blood"))
+    try:
+        proc = start(None, home_ws, home)
+        try:
+            status, made, _, _ = req("POST", "/api/sessions", {"title": "kept at home"}, bearer)
+            check("chat made without --data-dir", status in (200, 201), str(made))
+            time.sleep(1)
+        finally:
+            stop(proc)
+        check("chats are in the home folder",
+              os.path.isfile(os.path.join(home, ".graviton-blood", "sessions.json")))
+        proc = start(None, home_ws, home)
+        try:
+            _, listed, _, _ = req("GET", "/api/sessions", headers=bearer)
+            check("chat survives a restart without --data-dir",
+                  any(x["title"] == "kept at home" for x in listed), str(listed))
+        finally:
+            stop(proc)
+        check("nothing written in the project", os.listdir(home_ws) == [], str(os.listdir(home_ws)))
+        check("nothing written where the server started",
+              os.path.exists(os.path.join(ROOT, ".graviton-blood")) == in_root)
+    finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
     print("FAILURES:", fails if fails else "none")

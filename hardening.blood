@@ -202,7 +202,7 @@ fn auth_revoke_token(state: std.sync.Shared<std.sync.Mutex<State>>, token: str) 
     save_auth(state)
 }
 
-// --- body limits (CONTRACT.md section 1, original index.ts) ---
+// --- body limits (original index.ts) ---
 
 // 0 = no JSON cap (raw upload routes carry their own handler caps).
 pub fn body_limit_for(rid: u32) -> u64 {

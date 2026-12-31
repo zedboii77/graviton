@@ -1,7 +1,7 @@
 namespace graviton_blood
 
 // The original React frontend is kept
-// (vendored in web-dist/, see CONTRACT.md) and this file plus the merged
+// (vendored in web-dist/) and this file plus the merged
 // server/workspace code implement its backend contract: static/PWA
 // serving, boot routes (runtime/workspaces/cli-settings/secrets/stats),
 // per-workspace notes, settings files and the WS terminal binding.
@@ -46,7 +46,7 @@ fn is_mutating(req: http.Request) -> bool {
     method == http.Method.Post || method == http.Method.Put || method == http.Method.Patch || method == http.Method.Delete
 }
 
-// --- Static / PWA serving (CONTRACT.md section 3) ---
+// --- Static / PWA serving (what the UI expects) ---
 
 fn static_not_found() -> http.Response {
     http.Response.text(404, "not found")
@@ -402,7 +402,7 @@ fn workspace_cwd(state: std.sync.Shared<std.sync.Mutex<State>>, workspace_id: st
     })
 }
 
-// --- Per-workspace notes (CONTRACT.md 6.5) ---
+// --- Per-workspace notes ---
 
 fn ws_notes_path(cfg: Config) -> str {
     if cfg.data_dir.is_empty() {

@@ -4469,7 +4469,7 @@ fn remove_flight(state: std.sync.Shared<std.sync.Mutex<State>>, flight_id: u64) 
 // --- Dispatch ---
 
 // Hardening wrapper: body-size caps + JSON content-type rule before
-// routing (CONTRACT.md section 1), baseline security headers on every
+// routing, baseline security headers on every
 // Reply after routing (original index.ts). Pull/Upgrade heads get the
 // same headers in pull_head / handle_ws_upgrade.
 fn dispatch(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, http.Client } {

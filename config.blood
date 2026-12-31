@@ -40,7 +40,19 @@ pub fn default_config() -> Config {
 }
 
 pub fn usage() -> str {
-    "Graviton (Blood) — Antigravity WebUI\n\nUsage: graviton-blood [options]\n\n  --port <number>          HTTP server port (default 3456, env GRAVITON_PORT)\n  --host <address>         Bind address (default 127.0.0.1, env GRAVITON_HOST)\n  --dir <path>             Workspace directory (default ., env GRAVITON_CWD)\n  --data-dir <path>        Data directory; set it to keep chats (env GRAVITON_DATA_DIR)\n  --agy-bin <path>         Path to the agy binary (env GRAVITON_AGY_BIN)\n  --claude-bin <path>      Path to the claude binary (env GRAVITON_CLAUDE_BIN)\n  --web-dir <path>         Built frontend dist to serve (default ./web-dist, env GRAVITON_WEB_DIR)\n  --ui-password <secret>   Password gate for the WebUI (prefer GRAVITON_PASSWORD)\n  --ui-password-file <p>   Read the WebUI password from a file\n  --terminal-pty           Accepted, has no effect (see PORTING.md)\n  env: GRAVITON_TRUST_PROXY=1 (honor X-Forwarded-For/-Proto), GRAVITON_COOKIE_SECURE=1,\n       GRAVITON_MAX_UPLOAD_BYTES, GRAVITON_MAX_ZIP_BYTES, GRAVITON_RG_BIN,\n       GRAVITON_UPDATE_URL (release-check JSON URL), GRAVITON_TELEMETRY_URL\n  -h, --help               Show this help\n  -V, --version            Show version\n"
+    "Graviton (Blood) — Antigravity WebUI\n\nUsage: graviton-blood [options]\n\n  --port <number>          HTTP server port (default 3456, env GRAVITON_PORT)\n  --host <address>         Bind address (default 127.0.0.1, env GRAVITON_HOST)\n  --dir <path>             Workspace directory (default ., env GRAVITON_CWD)\n  --data-dir <path>        Data directory (default ~/.graviton-blood, env GRAVITON_DATA_DIR)\n  --agy-bin <path>         Path to the agy binary (env GRAVITON_AGY_BIN)\n  --claude-bin <path>      Path to the claude binary (env GRAVITON_CLAUDE_BIN)\n  --web-dir <path>         Built frontend dist to serve (default ./web-dist, env GRAVITON_WEB_DIR)\n  --ui-password <secret>   Password gate for the WebUI (prefer GRAVITON_PASSWORD)\n  --ui-password-file <p>   Read the WebUI password from a file\n  --terminal-pty           Accepted, has no effect (see PORTING.md)\n  env: GRAVITON_TRUST_PROXY=1 (honor X-Forwarded-For/-Proto), GRAVITON_COOKIE_SECURE=1,\n       GRAVITON_MAX_UPLOAD_BYTES, GRAVITON_MAX_ZIP_BYTES, GRAVITON_RG_BIN,\n       GRAVITON_UPDATE_URL (release-check JSON URL), GRAVITON_TELEMETRY_URL\n  -h, --help               Show this help\n  -V, --version            Show version\n"
+}
+
+// Where chats, settings and keys go when no data folder was named: the
+// user's home, never the project. "" when the home folder is unknown.
+pub fn default_data_dir(home: str) -> str {
+    if home.trim().is_empty() {
+        return ""
+    }
+    if home.ends_with("/") {
+        return "${home}.graviton-blood"
+    }
+    "$home/.graviton-blood"
 }
 
 pub fn env_truthy(value: str) -> bool {
@@ -223,6 +235,12 @@ test "config args and env" {
     assert cfg2.agy_bin == "/opt/agy"
     assert cfg2.web_dir == "/srv/dist"
     assert default_config().web_dir == "./web-dist"
+}
+
+test "data folder defaults to the home folder" {
+    assert default_data_dir("C:/Users/me") == "C:/Users/me/.graviton-blood"
+    assert default_data_dir("/") == "/.graviton-blood"
+    assert default_data_dir("") == ""
 }
 
 test "config rejects bad input" {

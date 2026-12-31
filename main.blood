@@ -52,8 +52,16 @@ fn run() -> u8 needs { std.sys.Host, http.Client } fails { std.sys.IoError, http
         std.sys.Stdio.eprintln("graviton: $message")
         return 2
     } }
-    if !cfg.data_dir.is_empty() {
-        std.sys.Fs.make_dir_all(cfg.data_dir) ?? ()
+    if cfg.data_dir.is_empty() {
+        cfg.data_dir = default_data_dir(home_dir())
+    }
+    if cfg.data_dir.is_empty() {
+        std.sys.Stdio.eprintln("graviton: cannot find your home folder; set --data-dir")
+        return 2
+    }
+    std.sys.Fs.make_dir_all(cfg.data_dir) ?? {
+        std.sys.Stdio.eprintln("graviton: cannot create the data folder ${cfg.data_dir}")
+        return 2
     }
     if cfg.terminal_pty {
         // The pty package needs an allow_ffi grant in package.blood,
