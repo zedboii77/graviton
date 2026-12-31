@@ -1,6 +1,6 @@
 Package {
     name: "graviton_blood"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "graviton_blood.main"
     toolchain: "0.0.28"
     deps: [

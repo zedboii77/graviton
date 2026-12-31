@@ -4,7 +4,7 @@ namespace graviton_blood
 // rewritten in Blood. Runs without agy installed; agent features light up
 // when `agy acp` answers the initialize handshake.
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 pub fn main() -> u8 {
     provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
