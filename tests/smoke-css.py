@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave-2 B smoke: Claude accounts/sign-in/chat, SSH hosts, secrets.
+"""Claude accounts/sign-in/chat, SSH hosts, secrets.
 
 Starts ./graviton-blood on port 3466 with tests/mock-claude.js as the
 Claude CLI, a password, and a temp data dir under ~/workspace/.tmp-css.

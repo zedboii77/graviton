@@ -1,6 +1,6 @@
 namespace graviton_blood
 
-// Wave-3 depth: worktrees of swarm workers,
+// Worktrees of swarm workers,
 // compaction fallback tiers (native /compact -> bridge-trimmed history ->
 // deterministic session handoff), context-overflow recovery with one
 // retry, pre-turn compaction guard, provider-switch recap carry-over

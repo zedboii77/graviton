@@ -1,9 +1,9 @@
 namespace graviton_blood
 
-// Wave-2 workstream B: Claude accounts / sign-in / chat, SSH hosts, secrets.
+// Claude accounts and sign-in, SSH hosts, secrets.
 // Semantics mirrored from the read-only original (claude-provider.ts,
 // claude-signin.ts, claude-cli.ts, ssh-host-service.ts, secret-service.ts,
-// builtin-mcp-http.ts, secret-mcp-shim.mjs). See PORTING.md for gaps.
+// builtin-mcp-http.ts, secret-mcp-shim.mjs).
 //
 // Secret handling: env values / SSH passwords+passphrases / saved secrets
 // are persisted only in 0600 files under the data dir (chmod via argv

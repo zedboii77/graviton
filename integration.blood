@@ -1,6 +1,6 @@
 namespace graviton_blood
 
-// Kept-UI integration workstream: the original React frontend is kept
+// The original React frontend is kept
 // (vendored in web-dist/, see CONTRACT.md) and this file plus the merged
 // server/workspace code implement its backend contract: static/PWA
 // serving, boot routes (runtime/workspaces/cli-settings/secrets/stats),
@@ -138,7 +138,7 @@ fn serve_index(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Config, req: 
     if serve_static_file(state, cfg, req, "index.html") is .Some(response) {
         return http.Outcome.Reply(response)
     }
-    // No vendored dist: embedded fallback page from the first slice.
+    // No vendored dist: embedded fallback page.
     let body = if req.method() == http.Method.Head { "" } else { index_html() }
     http.Outcome.Reply(http.Response.text(200, body)
         .with_content_type("text/html; charset=utf-8")
@@ -771,7 +771,7 @@ fn handle_files_stat(cfg: Config, req: http.Request) -> http.Response needs { st
     json_response(200, entry)
 }
 
-// --- Session misc (queue delete, rewind, snapshot, swarm stub) ---
+// --- Session misc (queue delete, rewind, snapshot) ---
 
 fn handle_session_snapshot(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
     load_sessions(state)

@@ -1,17 +1,7 @@
 namespace graviton_blood
 
-// Workspace-depth workstream: session persistence/depth, file manager,
-// git, persistent terminal shells, providers/profiles/sign-in, quota, and
-// the skills/MCP inspector.
-//
-// NOTE: this file is workspace_depth.blood, not workspace.blood — Blood
-// reserves that filename for the workspace manifest (Workspace { ... }),
-// so a source file with that name does not parse.
-//
-// Routes serve two contracts at once: the brief's /api/sessions/*,
-// /api/files/*, /api/providers/* shapes, and the original React frontend's
-// routes (packages/web/src/lib/api.ts, files-api.ts) since Master kept the
-// original UI and only the backend is rewritten. See PORTING.md mapping.
+// Stored sessions, file manager, git, terminal shells, provider profiles
+// and Google sign-in. (Not named workspace.blood: Blood reserves that.)
 
 @derive(std.Json, Eq, Show)
 pub struct ProviderConfig {
@@ -1154,20 +1144,8 @@ fn ws_git_diff(cfg: Config, req: http.Request) -> http.Response needs { std.sys.
 }
 
 // --- persistent terminal shells ---
-// The pty package requires FFI (allow_ffi) approval, so no real PTY.
-// Instead each session is a persistent `sh` process: stdin is a FIFO the
-// shell itself holds open read-write on fd 3 (so writers can come and go
-// without EOF), stdout+stderr append to a log file. cwd, env and shell
-// state persist across inputs; interactive line-based programs work.
-// No TTY: no job control, no ANSI cursor addressing, output is whatever
-// the program writes when not attached to a terminal.
-
-fn term_base_dir(cfg: Config) -> str {
-    if cfg.data_dir.is_empty() {
-        return "${cfg.dir}/.graviton-blood/terminals"
-    }
-    "${cfg.data_dir}/terminals"
-}
+// Each is a persistent shell on pipes: folder, variables and shell state
+// last across inputs. There is no TTY, so no job control or cursor moves.
 
 // A persistent shell for the HTTP terminal routes.
 fn create_terminal_slot(state: std.sync.Shared<std.sync.Mutex<State>>, cwd: str) -> Option<TermSlot> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {

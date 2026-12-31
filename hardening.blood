@@ -1,16 +1,7 @@
 namespace graviton_blood
 
-// Wave-3 hardening: real gzip (std.compress encoder + stored fallback),
-// persisted auth sessions + per-IP lockout (hashes only, 0600 file),
-// body-limit table + security headers matching the original server
-// (packages/server/src/index.ts), and seeded fuzz/property tests.
-//
-// PTY note: the Blood `pty` package is tagged [ffi]; using it requires
-// `Dep { name: "pty", source: .Blood, allow_ffi: true }` in
-// package.blood. That grant is NOT enabled here (it needs Master's
-// explicit approval beyond the Blood install approval). The
-// --terminal-pty flag is parsed and reported, but the terminal stays
-// on FIFO shells until that grant is approved and the dep is added.
+// Compression, stored sign-in sessions and login lockouts (hashes only),
+// body limits and security headers, plus randomized tests of path checks.
 
 pub const AUTH_ABSOLUTE_MS: u64 = 604800000
 pub const AUTH_IDLE_MS: u64 = 86400000

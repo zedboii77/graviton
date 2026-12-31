@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end smoke for the ACP/streaming workstream.
+"""End-to-end test of agy chats and streaming.
 
 Starts ./graviton-blood on port 3461 with tests/mock-agy.sh and a password,
 then exercises both client contracts:

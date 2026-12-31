@@ -4,13 +4,13 @@ namespace graviton_blood
 // graviton-search / graviton-ssh / graviton-secrets / graviton-subagents
 // served by this same process at POST /mcp/{server}/s-{sessionId},
 // bearer-token authenticated (per-process token, handed only to the
-// agent subprocess via ACP session/new mcpServers or Claude
-// --mcp-config). HTTP specs are sent when agy advertises
+// agent subprocess via ACP session/new mcpServers or Claude's
+// initialize message). HTTP specs are sent when agy advertises
 // agentCapabilities.mcpCapabilities.http (agy 1.6+); older agy gets
 // stdio specs spawning this same binary as `mcp-shim <server>`
 // (depth3.blood), forwarding to the HTTP endpoint with a token env.
 //
-// Deviations from the original, honestly: one session-scoped URL shape
+// Differs from the original: one session-scoped URL shape
 // for all four servers (original: cwd-scoped search/ssh on a separate
 // loopback-only ephemeral listener; here the endpoint shares the main
 // port and relies on the bearer token), search paths are contained to
@@ -112,7 +112,7 @@ fn mcp_specs_json(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64
     out
 }
 
-// Claude --mcp-config file body (original: same specs minus search,
+// The servers for Claude's initialize message (original: same specs minus search,
 // Claude has its own ripgrep).
 fn mcp_claude_config_json(state: std.sync.Shared<std.sync.Mutex<State>>, session_id: u64) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let cfg = std.sync.Shared.with_mutex(state, { st => st.cfg.clone() })

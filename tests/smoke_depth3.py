@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave-3 depth smoke: worktree isolation, board.jsonl ingestion,
+"""Worktree isolation,
 compaction tiers (bridge/handoff), overflow recovery + retry, pre-turn
 guard, provider-switch handoff, extensions install/toggle, cli-tools,
 stdio MCP shim (direct + session/new specs for pre-1.6 agy).

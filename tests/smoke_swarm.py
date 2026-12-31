@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave-2 smoke: swarm/subagents, updates, telemetry, resources, gzip.
+"""Swarm/subagents, update settings, telemetry, resources, gzip.
 
 Starts ./graviton-blood on port 3467 with tests/mock-agy.sh, no password,
 trust-proxy on (per-IP buckets + Secure cookie), update URL pointing at a

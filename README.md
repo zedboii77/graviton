@@ -17,14 +17,22 @@ Made for Windows and Linux; macOS is untested.
 
 ## Quick start
 
+Install Blood 0.0.28 first. Linux needs Clang 16 or newer:
+
 ```sh
-# Install Blood (https://blood-lang.org)
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
+```
 
-blood check                # typecheck
-blood test                 # unit tests
-blood build -o ./graviton-blood      # graviton-blood.exe on Windows
+Windows needs the Visual Studio C++ Build Tools and Blood's
+[Windows installer](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md).
+Run the commands below in Git Bash and write `graviton-blood.exe` for
+`graviton-blood`.
+
+```sh
+git clone -b feat/blood-rewrite https://github.com/zedboii77/graviton.git graviton-blood
+cd graviton-blood
+blood build -o ./graviton-blood
 scripts/build-search.sh              # optional: bundled code search (else `rg`)
 ./graviton-blood --port 3456 --dir /path/to/your/project --data-dir ./data
 # open http://127.0.0.1:3456
@@ -40,9 +48,11 @@ It works with `agy`, with the Claude CLI (it can install it), or with any
 OpenAI-compatible provider through `agy`. Files, terminal and notes need
 none of them.
 
-The end-to-end suites use scripted agents and need Python and Node:
+Tests: the unit tests, then the end-to-end suites, which use scripted
+agents and need Python 3, Node and a built server:
 
 ```sh
+blood test
 for t in tests/smoke*.py; do python3 $t || break; done
 ```
 
@@ -63,7 +73,7 @@ page (`ui.blood`) so the API stays reachable.
 | `--port <number>` | `GRAVITON_PORT` | `3456` |
 | `--host <address>` | `GRAVITON_HOST` | `127.0.0.1` |
 | `--dir <path>` | `GRAVITON_CWD` | `.` |
-| `--data-dir <path>` | `GRAVITON_DATA_DIR` | _(in-memory only)_ |
+| `--data-dir <path>` | `GRAVITON_DATA_DIR` | _(none, see below)_ |
 | `--web-dir <path>` | `GRAVITON_WEB_DIR` | `./web-dist` |
 | `--agy-bin <path>` | `GRAVITON_AGY_BIN` | `agy` |
 | `--claude-bin <path>` | `GRAVITON_CLAUDE_BIN` | `claude` |
@@ -74,13 +84,19 @@ page (`ui.blood`) so the API stays reachable.
 | | `GRAVITON_UPDATE_URL` | _(none; for installs without git)_ |
 | | `GRAVITON_TELEMETRY_URL` | _(none; telemetry is off)_ |
 
+**Always set `--data-dir`.** Without it chats and settings are gone when
+the server stops, while sign-ins, keys and saved secrets land in a
+`.graviton-blood` folder in the project or the folder the server was
+started from. Never commit that folder.
+
 Binding a non-loopback host without a password is refused. The WebUI
 logs in with a cookie session (`POST /api/auth/login`); API clients may
 instead send `x-graviton-password: <secret>` or
 `Authorization: Bearer <secret>`. The Gemini API key is kept in memory
-only; other provider keys, SSH and saved secrets are files only you can
-read in the data folder, and none is ever sent back. Auth sessions persist across
-restarts when `--data-dir` is set (only token hashes, in a 0600
+only. Other provider keys, SSH logins and saved secrets are stored
+unencrypted in the data folder, readable only by you (on Windows by whoever
+may open that folder); none is ever sent back to the browser. Auth sessions
+persist across restarts when `--data-dir` is set (only token hashes, in a 0600
 `auth-sessions.json`; 7 d absolute / 24 h idle expiry), as do per-IP
 login lockouts.
 

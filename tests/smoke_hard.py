@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave-3 hardening smoke: real gzip ratio, persisted auth sessions +
+"""Hardening: real gzip ratio, persisted auth sessions +
 lockout across restart, body limits / 413 shape / 415, security
 headers, Secure cookie via trust-proxy, perf sanity (100 sessions /
 1000 messages seeded, static + sessions-list timings).

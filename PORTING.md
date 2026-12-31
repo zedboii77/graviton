@@ -39,15 +39,17 @@ tools in places.
   `blood build`. Only a systemd service is restarted by itself.
 
 `--terminal-pty` is accepted but does nothing: the original has no PTY
-either, and Blood's `pty` package needs an FFI grant nobody has approved.
+either, and Blood's `pty` package needs an FFI grant that is not given.
 
 ## Checked
 
 - `blood test`, and the suites in `tests/` against scripted agents.
-- Live on Windows with agy 1.6.5 and Claude Code, both against an
-  OpenAI/Anthropic-compatible endpoint: chats, tools, approvals, questions,
-  plans, steering, cancel, resume, forks, compaction, workers in worktrees,
-  extra folders, skills, usage.
+- Live on Windows, against an endpoint that speaks both the OpenAI and the
+  Anthropic API:
+  - Claude Code: chats, tools, approvals, questions, plans, steering, cancel,
+    resume after a restart, forks, compaction, subagents, extra folders.
+  - agy 1.6.5 with a custom provider: chats, tools, turbo mode, workers in
+    worktrees, reopening a conversation, extra folders, skills, usage.
 
 Not checked: a signed-in Google account (models, quota, sign-in), the UI in
 a browser, search services that need a key, installing Claude for real,
@@ -83,6 +85,9 @@ One thread owns everything: HTTP, WebSockets, agents and terminals.
 ## Ground rules
 
 - The original repository is read-only reference.
+- Never install npm packages in `web/`: `blood build` refuses the links they
+  bring. `scripts/build-web.sh` works in `web/.build` for that reason.
+- `web-dist/` is generated; change `web/` and rebuild.
 - The toolchain is pinned in `package.blood`; upgrade with
   `blood rewrite --to X.Y.Z`.
 - A feature counts as ported when a test drives it over HTTP.

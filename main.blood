@@ -57,7 +57,7 @@ fn run() -> u8 needs { std.sys.Host, http.Client } fails { std.sys.IoError, http
     }
     if cfg.terminal_pty {
         // The pty package needs an allow_ffi grant in package.blood,
-        // which is deliberately not enabled (needs Master's explicit
+        // which is deliberately not enabled (it needs the owner's
         // approval). See PORTING.md.
         std.sys.Stdio.eprintln("graviton: --terminal-pty requested but the pty FFI grant is not enabled; each command runs on pipes, as in the original")
     }

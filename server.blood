@@ -173,7 +173,7 @@ pub struct Session {
     auto_compaction: str = ""
     auto_compaction_threshold: u64 = 0
     compaction_paused: str = ""
-    // Wave-3: handoff seed (compaction tier-3 / provider switch),
+    // Handoff seed (compaction tier-3 / provider switch),
     // last provider for switch detection, armed overflow retry.
     handoff_seed: str = ""
     handoff_provider: str = ""
@@ -423,7 +423,7 @@ pub struct State {
     signin: SigninSlot = SigninSlot {}
     claude_enabled: bool = false
     claude_models: Vec<str> = []
-    // Wave-2 B (css.blood): Claude accounts/sign-in/chat, SSH hosts, secrets.
+    // css.blood: Claude accounts/sign-in/chat, SSH hosts, secrets.
     claude_accounts: Vec<ClaudeAccount> = []
     claude_active: str = "default"
     claude_env: Vec<ClaudeEnvVar> = []
@@ -457,7 +457,7 @@ pub struct State {
     next_flight: u64 = 1
     ws: Vec<WsConn> = []
     next_ws: u64 = 1
-    // Wave-3 hardening: persisted auth sessions (hashes only) +
+    // Persisted auth sessions (hashes only) +
     // in-memory gzip cache for static text assets (key -> bytes).
     auth_sessions: Vec<AuthSessionRec> = []
     auth_loaded: bool = false
@@ -489,7 +489,7 @@ pub struct State {
     ws_terms: Vec<WsTerm> = []
     auth_failures: u64 = 0
     auth_lockout_until_ms: u64 = 0
-    // Wave-2: swarm/subagents, updates, telemetry, metrics, per-IP auth.
+    // Swarm/subagents, updates, telemetry, metrics, per-IP auth.
     swarm_workers: Vec<SwarmWorkerRec> = []
     swarm_messages: Vec<SwarmMsgRec> = []
     swarm_loaded: bool = false
@@ -524,7 +524,7 @@ pub struct State {
     downloads: Vec<DownloadSlot> = []
     // Set by a tool that started a remote command instead of answering.
     mcp_started: Option<McpWaitRec> = .None
-    // Wave-3 depth (depth3.blood).
+    // depth3.blood
     ext_loaded: bool = false
     ext_disabled_skills: Vec<str> = []
     ext_disabled_mcp: Vec<str> = []
@@ -2262,7 +2262,7 @@ fn finish_turn(state: std.sync.Shared<std.sync.Mutex<State>>, finish: TurnFinish
 }
 
 fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: TurnFinish, in_tokens: u64, out_tokens: u64, total_tokens: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    // Wave-3: a failed compaction tier falls through to the next tier
+    // A failed compaction tier falls through to the next tier
     // instead of finishing (native -> bridge-trimmed -> handoff).
     if compaction_fallback_finish(state, finish) {
         return
@@ -3928,7 +3928,7 @@ fn handle_ws_message(state: std.sync.Shared<std.sync.Mutex<State>>, conn_id: u64
         return
     }
     if kind == "terminal:exec" {
-        // Persistent FIFO shell per terminalId (workspace-depth terminal);
+        // A shell per terminalId, on pipes;
         // output/exit stream from terminal_pump on the reactor tick.
         ws_terminal_exec(state, conn_id, jstr(value, "terminalId"), jstr(value, "cwd"), jstr(value, "command"))
         return
