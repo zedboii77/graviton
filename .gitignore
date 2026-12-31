@@ -16,3 +16,4 @@ __pycache__/
 /web/**/node_modules/
 /web/packages/*/dist/
 *.old
+/.graviton-blood/
