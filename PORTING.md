@@ -50,10 +50,10 @@ either, and Blood's `pty` package needs an FFI grant that is not given.
   - agy 1.6.5 with a custom provider: chats, tools, turbo mode, workers in
     worktrees, reopening a conversation, extra folders, skills, usage.
 
-Not checked: a signed-in Google account (models, quota, sign-in), the UI in
+Not checked: signing in to Google from the UI, the UI in
 a browser, search services that need a key, installing Claude for real,
-updating a real agy, and running on Linux since the process layer changed
-(it does compile for Linux).
+updating a real agy, and the test suites on Linux (a static build does run
+there, with a real agy signed in to Google).
 
 ## How it works
 

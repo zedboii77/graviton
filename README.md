@@ -90,6 +90,10 @@ unless `--data-dir` names another. Give each server its own folder when you
 run more than one at a time. If you point it inside a project, never commit
 that folder.
 
+Coming from the original Graviton? Stop it, then copy its chats, projects,
+settings and sign-ins with
+`python3 scripts/import-original.py --dir /path/to/your/project`.
+
 Binding a non-loopback host without a password is refused. The WebUI
 logs in with a cookie session (`POST /api/auth/login`); API clients may
 instead send `x-graviton-password: <secret>` or
