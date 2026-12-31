@@ -6,6 +6,9 @@
 //   "permission"   tool_call + session/request_permission; echoes the decision
 //   "elicit"       elicitation/create (form); echoes the answer
 //   "slow"         one delta, then waits for session/cancel -> cancelled
+//   "[long work]"  like agy: another prompt ends this one early (usage 10/1)
+//                  and is answered 700 ms later; "[long work] ask" first asks
+//                  for permission and refuses other prompts meanwhile
 //   "crash"        exits mid-prompt (restart-on-crash smoke)
 //   "bigcontext"   usage_update at 90% (auto-compaction trigger)
 //   "overflow-once" first prompt per session errors context-overflow
@@ -75,6 +78,8 @@ const configOptionsFor = (st) => ([
 ]);
 const slowPrompts = new Map(); // sessionId -> { promptId, timer } (multi-session swarm)
 let overflowDone = false;
+const longWork = new Map(); // sessionId -> { promptId, asking, timer }
+const HANDED = { inputTokens: 10, outputTokens: 1, totalTokens: 11 };
 
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (!line.trim()) return;
@@ -87,6 +92,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     log({ kind: 'client-response', id: msg.id, result: msg.result, error: msg.error });
     const { promptId, sessionId } = pendingPermission;
     pendingPermission = null;
+    if (longWork.has(sessionId)) {
+      longWork.get(sessionId).asking = false;
+      chunk(sessionId, 'agent_message_chunk', 'allowed ');
+      return;
+    }
     const outcome = (msg.result && msg.result.outcome) || {};
     const allowed = outcome.outcome === 'selected' && String(outcome.optionId || '').startsWith('allow');
     update(sessionId, {
@@ -207,6 +217,33 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       const imageBlocks = blocks.filter((b) => b.type === 'image');
       const linkBlocks = blocks.filter((b) => b.type === 'resource_link');
       const resourceBlocks = blocks.filter((b) => b.type === 'resource');
+      const work = longWork.get(sessionId);
+      if (work && work.asking) {
+        send({ id: msg.id, error: { code: -32603, message: 'session is waiting for a permission' } });
+        break;
+      }
+      if (work || text.includes('[long work]')) {
+        if (work) {
+          clearTimeout(work.timer);
+          send({ id: work.promptId, result: { stopReason: 'end_turn', usage: HANDED } });
+        } else {
+          chunk(sessionId, 'agent_message_chunk', 'working ');
+        }
+        const now = { promptId: msg.id, asking: text.includes('[long work] ask') };
+        now.timer = work && setTimeout(() => {
+          longWork.delete(sessionId);
+          chunk(sessionId, 'agent_message_chunk', `answer to: ${text}`);
+          send({ id: msg.id, result: { stopReason: 'end_turn', usage: HANDED } });
+        }, 700);
+        longWork.set(sessionId, now);
+        if (now.asking) {
+          pendingPermission = { reqId: '779', promptId: msg.id, sessionId };
+          send({ id: '779', method: 'session/request_permission', params: { sessionId,
+            toolCall: { toolCallId: 'mock-perm-2', kind: 'execute', title: 'Run', rawInput: { CommandLine: 'echo' } },
+            options: [{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' }] } });
+        }
+        break;
+      }
       if (text.includes('[edit then overflow]')) {
         update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'mock-of-1', kind: 'edit', title: 'Edit', status: 'completed' });
         send({ id: msg.id, error: { code: -32000, message: 'prompt is too long: 215432 tokens > 200000 maximum' } });

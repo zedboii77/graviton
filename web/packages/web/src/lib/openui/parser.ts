@@ -725,6 +725,8 @@ function resolveExpr(
       }
       const target = statements.get(expr.name);
       if (!target) {
+        // Models write these for an argument they leave out.
+        if (expr.name === 'undefined' || expr.name === 'None') return null;
         if (!streaming) {
           errors.push(`Undefined name: ${expr.name}`);
         }

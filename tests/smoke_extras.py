@@ -195,6 +195,7 @@ def main_server():
         check("plugin and profile servers", found.get("kit-tool", {}).get("commandOrUrl") == "kit --serve" and found["kit-tool"]["pluginName"] == "Kit" and found["files"]["source"] == "profile" and b"hide-me" not in raw, found)
 
         # --- changed folders reopen the conversation ---
+        time.sleep(0.2)  # agy restarts for the new servers once it is quiet
         s.req("PATCH", f"/api/sessions/{sid}", {"additionalDirectories": [TMP + "/two"]})
         s.ask(sid, "again")
         check("changed folders reach the same conversation", [p.get("additionalDirectories") for p in rpcs(log, "session/resume")][-1:] == [[TMP + "/two"]], rpcs(log, "session/resume"))
@@ -203,14 +204,58 @@ def main_server():
             spawns = [json.loads(line) for line in f if '"spawn"' in line]
         check("agy restarted for the new servers", len(spawns) == 2, len(spawns))
 
+        # --- steering: agy ends the first request early and answers under the next ---
+        def chat(prompt):
+            ident = s.req("POST", "/api/sessions", {})[1]["id"]
+            s.req("POST", f"/api/sessions/{ident}/prompt", {"prompt": prompt})
+            return ident
+
+        def look(ident):
+            return s.req("GET", f"/api/sessions/{ident}")[1]
+
+        def steer(ident, text):
+            return s.req("POST", f"/api/sessions/{ident}/steer", {"prompt": text})[1]
+        one = chat("[long work]")
+        wait_for(lambda: "working" in look(one)["turns"][-1]["content"])
+        steer(one, "go left")
+        time.sleep(0.35)
+        mid = look(one)
+        check("still answering after a steer", mid["status"] == "running" and mid["turns"][-1]["steeredMessages"][0]["status"] == "delivered", mid["turns"][-1])
+        steer(one, "go right")
+        end = s.idle(one)
+        last = end["turns"][-1]
+        check("steered answer kept in the same turn", len(end["turns"]) == 2 and last["status"] == "done" and last["content"] == "working answer to: go right" and [m["status"] for m in last["steeredMessages"]] == ["delivered"] * 2, last)
+        check("usage of all requests", last["usage"]["totalTokens"] == 33 and end["cumulativeUsage"]["totalTokens"] == 33, last["usage"])
+
+        two = chat("[long work] ask")
+        ask = wait_for(lambda: look(two)["pendingPermissions"])
+        held = steer(two, "after the question")
+        time.sleep(0.4)
+        held = look(two)
+        check("steer waits for the answer", held["status"] == "waiting_permission" and held["turns"][-1]["steeredMessages"][0]["status"] == "pending_permission" and not held["queuedPrompts"], held["turns"][-1])
+        s.req("POST", f"/api/sessions/{two}/permissions/{ask[0]['id']}", {"optionId": "allow_once"})
+        last = s.idle(two)["turns"][-1]
+        check("then goes into the same turn", last["content"] == "working allowed answer to: after the question" and last["steeredMessages"][0]["status"] == "delivered", last)
+
+        three = chat("permission please")
+        ask = wait_for(lambda: look(three)["pendingPermissions"])
+        steer(three, "too late")
+        s.req("POST", f"/api/sessions/{three}/permissions/{ask[0]['id']}", {"optionId": "allow_once"})
+        end = wait_for(lambda: (lambda x: x if x["status"] == "idle" and "Hello from mock" in x["turns"][-1]["content"] else None)(look(three)), 8)
+        texts = [t["content"] for t in (end or look(three))["turns"] if t["role"] == "user"]
+        kept = [m["content"] for t in look(three)["turns"] for m in t.get("steeredMessages", [])]
+        check("a steer is answered once even when the turn ends first", end and texts + kept == ["permission please", "too late"], (texts, kept))
+        for ident in (one, two, three):
+            s.req("DELETE", f"/api/sessions/{ident}")
+
         # --- statistics ---
         st = s.req("GET", "/api/stats")[1]
         today = time.strftime("%Y-%m-%d", time.gmtime())
         check("14 days, today last", len(st["byDay"]) == 14 and st["byDay"][-1]["date"] == today and st["byDay"][-1]["turns"] >= 2, st["byDay"][-2:])
-        check("by model and project", {m["model"] for m in st["byModel"]} >= {"fam-1", "mock-model"} and st["byWorkspace"][0]["sessions"] == 2, st)
+        check("by model and project", {m["model"] for m in st["byModel"]} >= {"fam-1", "mock-model"} and st["byWorkspace"][0]["sessions"] == 5, st)
         s.req("DELETE", f"/api/sessions/{sid}")
         after = s.req("GET", "/api/stats")[1]
-        check("deleted chat still counted", after["deletedSessions"] == 2 and after["activeSessions"] == 0 and after["totalTokens"] == st["totalTokens"] and after["totalTurns"] == st["totalTurns"], after)
+        check("deleted chat still counted", after["deletedSessions"] == st["deletedSessions"] + 1 and after["activeSessions"] == st["activeSessions"] - 1 and after["totalTokens"] == st["totalTokens"] and after["totalTurns"] == st["totalTurns"], after)
 
         # --- a long secret command holds up nobody ---
         body = {"kind": "run", "sessionId": "x", "program": NODE, "args": ["-e", "setTimeout(()=>{console.log('got '+process.env.TOK);process.exit(3)},2500)"], "reason": "test", "inputs": [{"env": "TOK", "label": "Token"}], "timeoutMs": 60000}
@@ -270,7 +315,7 @@ def main_server():
         s.up()
         seen = wait_for(lambda: next((m for m in s.req("GET", "/api/runtime")[1]["availableModels"] if m["id"] == "fam-1" and m["contextWindowSource"] == "observed"), None))
         check("context size survives a restart", seen and seen["contextWindow"] == 100000, seen)
-        check("deleted chat's numbers survive a restart", s.req("GET", "/api/stats")[1]["deletedSessions"] == 2)
+        check("deleted chat's numbers survive a restart", s.req("GET", "/api/stats")[1]["deletedSessions"] == 5)
     finally:
         s.stop()
 

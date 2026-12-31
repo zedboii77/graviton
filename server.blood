@@ -206,6 +206,17 @@ pub struct PendingPrompt {
     // native_acp | bridge_trimmed_compact | session_handoff (compact)
     strategy: str = ""
     overflow_retried: bool = false
+    // Used by requests of this turn that already ended.
+    spent: RpcUsage = RpcUsage {}
+}
+
+@derive(Eq, Show)
+pub struct RpcUsage {
+    input: u64 = 0
+    output: u64 = 0
+    thinking: u64 = 0
+    cache: u64 = 0
+    total: u64 = 0
 }
 
 // In-flight concurrent session/prompt used for mid-turn steering.
@@ -220,6 +231,9 @@ pub struct SteerRpc {
     attachments: Vec<str> = []
     images: Vec<ImageRec> = []
     quotes: Vec<QuoteRec> = []
+    // When it was sent, or for a staged one when it may be sent.
+    at_ms: u64 = 0
+    delivered: bool = false
 }
 
 // In-flight session/set_mode | set_model | set_config_option; on an ACP
@@ -374,6 +388,8 @@ pub struct AcpState {
     perms: Vec<PermReq> = []
     elics: Vec<ElicReq> = []
     steer_rpcs: Vec<SteerRpc> = []
+    // Waiting for a permission or question to be answered.
+    staged_steers: Vec<SteerRpc> = []
     config_rpcs: Vec<ConfigRpc> = []
     // Model/mode discovery captured from ACP session/new, config_option_update.
     models_json: str = "[]"
@@ -2261,7 +2277,29 @@ fn finish_turn(state: std.sync.Shared<std.sync.Mutex<State>>, finish: TurnFinish
     finish_turn_usage(state, finish, 0, 0, 0)
 }
 
+// The usage given is the last request's; earlier ones of the turn are added.
 fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: TurnFinish, in_tokens: u64, out_tokens: u64, total_tokens: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let spent = std.sync.Shared.with_mutex(state, { st =>
+        let out = RpcUsage {}
+        for item in st.acp.pending {
+            if item.turn_id == finish.turn_id {
+                out = item.spent.clone()
+            }
+        }
+        out
+    })
+    let all = TurnFinish {
+        turn_id: finish.turn_id.clone(),
+        status: finish.status.clone(),
+        stop_reason: finish.stop_reason.clone(),
+        error_message: finish.error_message.clone(),
+        thinking_tokens: finish.thinking_tokens + spent.thinking,
+        cache_tokens: finish.cache_tokens + spent.cache,
+    }
+    finish_turn_total(state, all, in_tokens + spent.input, out_tokens + spent.output, total_tokens + spent.total)
+}
+
+fn finish_turn_total(state: std.sync.Shared<std.sync.Mutex<State>>, finish: TurnFinish, in_tokens: u64, out_tokens: u64, total_tokens: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     // A failed compaction tier falls through to the next tier
     // instead of finishing (native -> bridge-trimmed -> handoff).
     if compaction_fallback_finish(state, finish) {
@@ -2297,6 +2335,7 @@ fn finish_turn_usage(state: std.sync.Shared<std.sync.Mutex<State>>, finish: Turn
                 session_status = if other.kind == "compact" { "compacting" } else { "running" }
             }
         }
+        steers_after_turn(mut st, item.session_id, turn_id, status == "done")
         let turn_snapshot: Option<Turn> = .None
         let cumulative = usage_json(0, 0, 0)
         if session_index(st, item.session_id) is .Some(idx) {
@@ -3642,7 +3681,7 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
         return
     }
     // concurrent steer session/prompt response?
-    if handle_steer_rpc_response(state, rpc_id, msg.is_error, jobj(value, "result") ?? std.json.Value.Null) {
+    if handle_steer_rpc_response(state, rpc_id, msg.is_error, value) {
         return
     }
     // session/prompt response?
@@ -3656,41 +3695,51 @@ fn process_acp_line(state: std.sync.Shared<std.sync.Mutex<State>>, line: str) ne
         out
     })
     if pending is .Some(item) {
-        if msg.is_error {
-            let message = "agy acp returned an error"
-            if jobj(value, "error") is .Some(err) {
-                let detail = jstr(err, "message")
-                if !detail.is_empty() {
-                    message = detail
-                }
-            }
-            finish_turn(state, TurnFinish { turn_id: item.turn_id.clone(), status: "error", stop_reason: "", error_message: message.clone() })
+        let result = jobj(value, "result") ?? value.clone()
+        if turn_goes_on(state, item.turn_id, if msg.is_error { RpcUsage {} } else { rpc_usage(result) }, !msg.is_error) {
             return
         }
-        let result = jobj(value, "result") ?? value.clone()
-        let stop_reason = jstr(result, "stopReason")
-        let in_tokens: u64 = 0
-        let out_tokens: u64 = 0
-        let total_tokens: u64 = 0
-        let think_tokens: u64 = 0
-        let cache_tokens: u64 = 0
-        if jobj(result, "usage") is .Some(usage) {
-            in_tokens = ju64(usage, "inputTokens")
-            out_tokens = ju64(usage, "outputTokens")
-            think_tokens = ju64(usage, "thinkingTokens") + ju64(usage, "thoughtTokens")
-            cache_tokens = ju64(usage, "cacheReadTokens") + ju64(usage, "cachedReadTokens")
-            total_tokens = ju64(usage, "totalTokens")
-            if total_tokens == 0 {
-                total_tokens = in_tokens + out_tokens
-            }
+        if msg.is_error {
+            finish_turn(state, TurnFinish { turn_id: item.turn_id.clone(), status: "error", stop_reason: "", error_message: rpc_error_text(value) })
+            return
         }
-        if stop_reason == "cancelled" || item.stage == "cancelling" {
-            finish_turn_usage(state, TurnFinish { turn_id: item.turn_id.clone(), status: "canceled", stop_reason: "cancelled", thinking_tokens: think_tokens, cache_tokens }, in_tokens, out_tokens, total_tokens)
-        } else if turn_overflow(state, item) is .Some(message) {
-            finish_turn(state, TurnFinish { turn_id: item.turn_id.clone(), status: "error", error_message: message.clone() })
-        } else {
-            finish_turn_usage(state, TurnFinish { turn_id: item.turn_id.clone(), status: "done", stop_reason: if stop_reason.is_empty() { "end_turn" } else { stop_reason.clone() }, thinking_tokens: think_tokens, cache_tokens }, in_tokens, out_tokens, total_tokens)
+        settle_turn(state, item, result)
+    }
+}
+
+fn rpc_error_text(value: std.json.Value) -> str {
+    let detail = ""
+    if jobj(value, "error") is .Some(err) {
+        detail = jstr(err, "message")
+    }
+    if detail.is_empty() { "agy acp returned an error" } else { detail }
+}
+
+fn rpc_usage(result: std.json.Value) -> RpcUsage {
+    let out = RpcUsage {}
+    if jobj(result, "usage") is .Some(usage) {
+        out.input = ju64(usage, "inputTokens")
+        out.output = ju64(usage, "outputTokens")
+        out.thinking = ju64(usage, "thinkingTokens") + ju64(usage, "thoughtTokens")
+        out.cache = ju64(usage, "cacheReadTokens") + ju64(usage, "cachedReadTokens")
+        out.total = ju64(usage, "totalTokens")
+        if out.total == 0 {
+            out.total = out.input + out.output
         }
+    }
+    out
+}
+
+// The last open request of a turn succeeded: the turn is over.
+fn settle_turn(state: std.sync.Shared<std.sync.Mutex<State>>, item: PendingPrompt, result: std.json.Value) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let stop_reason = jstr(result, "stopReason")
+    let used = rpc_usage(result)
+    if stop_reason == "cancelled" || item.stage == "cancelling" {
+        finish_turn_usage(state, TurnFinish { turn_id: item.turn_id.clone(), status: "canceled", stop_reason: "cancelled", thinking_tokens: used.thinking, cache_tokens: used.cache }, used.input, used.output, used.total)
+    } else if turn_overflow(state, item) is .Some(message) {
+        finish_turn(state, TurnFinish { turn_id: item.turn_id.clone(), status: "error", error_message: message.clone() })
+    } else {
+        finish_turn_usage(state, TurnFinish { turn_id: item.turn_id.clone(), status: "done", stop_reason: if stop_reason.is_empty() { "end_turn" } else { stop_reason.clone() }, thinking_tokens: used.thinking, cache_tokens: used.cache }, used.input, used.output, used.total)
     }
 }
 
@@ -3763,6 +3812,7 @@ fn check_timeouts(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys
     for pending in expired_cancels {
         finish_turn(state, TurnFinish { turn_id: pending.turn_id.clone(), status: "canceled", stop_reason: "cancelled", error_message: "" })
     }
+    pump_steers(state, now)
     drain_all_queues(state)
 }
 

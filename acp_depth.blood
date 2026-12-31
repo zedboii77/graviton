@@ -586,45 +586,104 @@ fn handle_config_rpc_response(state: std.sync.Shared<std.sync.Mutex<State>>, rpc
 
 // --- Steer (concurrent session/prompt, like the original acp-driver) ---
 
-fn handle_steer_rpc_response(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_id: u64, is_error: bool, result: std.json.Value) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let found = std.sync.Shared.with_mutex(state, { mut st =>
-        let out: Option<SteerRpc> = .None
+// agy ends a request early when another one arrives in the same turn, and
+// goes on working under the newer one. So a turn is over when its last open
+// request ends; the usage of the others is added up.
+
+// Called when the turn's first request ended. True = steering requests are
+// still open. `handed` = agy took them over.
+fn turn_goes_on(state: std.sync.Shared<std.sync.Mutex<State>>, turn_id: str, used: RpcUsage, handed: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let open = std.sync.Shared.with_mutex(state, { mut st =>
+        let out: Vec<SteerRpc> = []
+        for item in st.acp.steer_rpcs {
+            if item.turn_id == turn_id {
+                out.push(item.clone())
+            }
+        }
+        if !out.is_empty() {
+            let i: u64 = 0
+            while i < st.acp.pending.len() {
+                if st.acp.pending[i].turn_id == turn_id {
+                    st.acp.pending[i].rpc_id = 0
+                }
+                i += 1
+            }
+            turn_spend(mut st, turn_id, used)
+        }
+        out
+    })
+    if handed {
+        for item in open {
+            steer_delivered(state, item)
+        }
+    }
+    !open.is_empty()
+}
+
+fn turn_spend(mut st: State, turn_id: str, used: RpcUsage) {
+    let i: u64 = 0
+    while i < st.acp.pending.len() {
+        if st.acp.pending[i].turn_id == turn_id {
+            st.acp.pending[i].spent.input += used.input
+            st.acp.pending[i].spent.output += used.output
+            st.acp.pending[i].spent.thinking += used.thinking
+            st.acp.pending[i].spent.cache += used.cache
+            st.acp.pending[i].spent.total += used.total
+        }
+        i += 1
+    }
+}
+
+fn handle_steer_rpc_response(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_id: u64, is_error: bool, value: std.json.Value) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    // The request, its turn, and whether other requests of it are open.
+    let info = std.sync.Shared.with_mutex(state, { mut st =>
+        let found: Option<SteerRpc> = .None
         let kept: Vec<SteerRpc> = []
         for item in st.acp.steer_rpcs {
             if item.rpc_id == rpc_id {
-                out = .Some(item.clone())
+                found = .Some(item.clone())
             } else {
                 kept.push(item.clone())
             }
         }
-        st.acp.steer_rpcs = kept
-        out
-    })
-    if found is .None {
-        return false
-    }
-    let item = found ?? return false
-    let now = now_ms()
-    if is_error {
-        // Agent does not accept concurrent prompts: drop the staged steer
-        // record and queue the message to run next (documented fallback).
-        std.sync.Shared.with_mutex(state, { mut st =>
-            if session_index(st, item.session_id) is .Some(idx) {
-                let t: u64 = 0
-                while t < st.sessions[idx].turns.len() {
-                    if st.sessions[idx].turns[t].id == item.turn_id {
-                        let kept: Vec<SteerRec> = []
-                        for steer in st.sessions[idx].turns[t].steered {
-                            if steer.id != item.steer_id {
-                                kept.push(steer.clone())
-                            }
-                        }
-                        st.sessions[idx].turns[t].steered = kept
-                    }
-                    t += 1
+        st.acp.steer_rpcs = kept.clone()
+        let turn: Option<PendingPrompt> = .None
+        let open = false
+        if found is .Some(mine) {
+            for item in kept {
+                open = open || item.turn_id == mine.turn_id
+            }
+            for item in st.acp.pending {
+                if item.turn_id == mine.turn_id {
+                    open = open || item.rpc_id > 0
+                    turn = .Some(item.clone())
                 }
             }
-        })
+        }
+        (found, turn, open)
+    })
+    let item = info.0 ?? return false
+    let turn = info.1 ?? return true
+    if is_error {
+        let message = rpc_error_text(value)
+        if !info.2 {
+            finish_turn(state, TurnFinish { turn_id: item.turn_id.clone(), status: "error", error_message: message })
+            return true
+        }
+        if steer_must_wait(message) {
+            std.sync.Shared.with_mutex(state, { mut st =>
+                let again = item.clone()
+                again.at_ms = now_ms() + 500
+                let line: Vec<SteerRpc> = [again]
+                for other in st.acp.staged_steers {
+                    line.push(other.clone())
+                }
+                st.acp.staged_steers = line
+            })
+            return true
+        }
+        // The agent takes no second message now: it runs next instead.
+        std.sync.Shared.with_mutex(state, { mut st => drop_steer(mut st, item) })
         enqueue_payload(state, item.session_id, PromptPayload {
             prompt: item.prompt.clone(),
             attachments: item.attachments.clone(),
@@ -635,38 +694,103 @@ fn handle_steer_rpc_response(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_
         drain_queue(state, item.session_id)
         return true
     }
-    let in_tokens: u64 = 0
-    let out_tokens: u64 = 0
-    let think_tokens: u64 = 0
-    let cache_tokens: u64 = 0
-    let total_tokens: u64 = 0
-    if jobj(result, "usage") is .Some(usage) {
-        in_tokens = ju64(usage, "inputTokens")
-        out_tokens = ju64(usage, "outputTokens")
-        think_tokens = ju64(usage, "thinkingTokens")
-        cache_tokens = ju64(usage, "cacheReadTokens")
-        total_tokens = ju64(usage, "totalTokens")
-        if total_tokens == 0 {
-            total_tokens = in_tokens + out_tokens
+    steer_delivered(state, item)
+    let result = jobj(value, "result") ?? std.json.Value.Null
+    if info.2 {
+        let open = std.sync.Shared.with_mutex(state, { mut st =>
+            turn_spend(mut st, item.turn_id, rpc_usage(result))
+            let out: Vec<SteerRpc> = []
+            for other in st.acp.steer_rpcs {
+                if other.turn_id == item.turn_id {
+                    out.push(other.clone())
+                }
+            }
+            out
+        })
+        for other in open {
+            steer_delivered(state, other)
+        }
+        return true
+    }
+    settle_turn(state, turn, result)
+    true
+}
+
+fn steer_must_wait(message: str) -> bool {
+    let text = std.text.ascii_lower_str(message)
+    text.contains("waiting for a permission") || text.contains("question answer") || text.contains("pending permission") || text.contains("elicitation")
+}
+
+// Remove a steering message from the turn it was shown in.
+fn drop_steer(mut st: State, item: SteerRpc) {
+    let idx = session_index(st, item.session_id) ?? return
+    let t: u64 = 0
+    while t < st.sessions[idx].turns.len() {
+        if st.sessions[idx].turns[t].id == item.turn_id {
+            let kept: Vec<SteerRec> = []
+            for steer in st.sessions[idx].turns[t].steered {
+                if steer.id != item.steer_id {
+                    kept.push(steer.clone())
+                }
+            }
+            st.sessions[idx].turns[t].steered = kept
+        }
+        t += 1
+    }
+}
+
+// The turn is over. Messages still waiting run next when it went well.
+fn steers_after_turn(mut st: State, session_id: u64, turn_id: str, done: bool) {
+    let sent: Vec<SteerRpc> = []
+    for item in st.acp.steer_rpcs {
+        if item.turn_id != turn_id {
+            sent.push(item.clone())
         }
     }
-    let steered = std.sync.Shared.with_mutex(state, { mut st =>
+    st.acp.steer_rpcs = sent
+    let left: Vec<SteerRpc> = []
+    let next: Vec<QueuedRec> = []
+    for item in st.acp.staged_steers {
+        if item.turn_id != turn_id {
+            left.push(item.clone())
+        } else {
+            drop_steer(mut st, item)
+            next.push(QueuedRec { id: item.steer_id.clone(), prompt: item.prompt.clone(), attachments: item.attachments.clone(), images: item.images.clone(), quotes: item.quotes.clone(), created_at: item.at_ms })
+        }
+    }
+    st.acp.staged_steers = left
+    if done && !next.is_empty() {
+        if session_index(st, session_id) is .Some(idx) {
+            for item in st.sessions[idx].queued {
+                next.push(item.clone())
+            }
+            st.sessions[idx].queued = next
+        }
+    }
+}
+
+// Show a steering message as delivered, once.
+fn steer_delivered(state: std.sync.Shared<std.sync.Mutex<State>>, item: SteerRpc) needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let changed = std.sync.Shared.with_mutex(state, { mut st =>
+        let i: u64 = 0
+        while i < st.acp.steer_rpcs.len() {
+            if st.acp.steer_rpcs[i].steer_id == item.steer_id {
+                st.acp.steer_rpcs[i].delivered = true
+            }
+            i += 1
+        }
         let out: Option<SteerRec> = .None
         if session_index(st, item.session_id) is .Some(idx) {
-            st.sessions[idx].in_tokens += in_tokens
-            st.sessions[idx].out_tokens += out_tokens
-            st.sessions[idx].think_tokens += think_tokens
-            st.sessions[idx].cache_tokens += cache_tokens
-            st.sessions[idx].total_tokens += total_tokens
-            st.sessions[idx].updated_at = now
             let t: u64 = 0
             while t < st.sessions[idx].turns.len() {
                 if st.sessions[idx].turns[t].id == item.turn_id {
                     let s: u64 = 0
                     while s < st.sessions[idx].turns[t].steered.len() {
-                        if st.sessions[idx].turns[t].steered[s].id == item.steer_id {
+                        if st.sessions[idx].turns[t].steered[s].id == item.steer_id && st.sessions[idx].turns[t].steered[s].status != "delivered" {
                             st.sessions[idx].turns[t].steered[s].status = "delivered"
                             st.sessions[idx].turns[t].steered[s].delivered_at = now
+                            st.sessions[idx].updated_at = now
                             out = .Some(st.sessions[idx].turns[t].steered[s].clone())
                         }
                         s += 1
@@ -677,14 +801,81 @@ fn handle_steer_rpc_response(state: std.sync.Shared<std.sync.Mutex<State>>, rpc_
         }
         out
     })
-    save_sessions(state)
-    if steered is .Some(record) {
-        let list: Vec<SteerRec> = [record]
-        let one = steered_json(item.session_id, list, true)
-        let inner = one[1..one.len() - 1].clone()
-        broadcast_ws(state, "{\"type\":\"turn:steered\",\"sessionId\":\"${item.session_id}\",\"turnId\":${json_str(item.turn_id)},\"steeredMessage\":$inner,\"updatedAt\":$now}")
+    if changed is .Some(record) {
+        save_sessions(state)
+        show_steer(state, item, record, now)
     }
-    true
+}
+
+fn show_steer(state: std.sync.Shared<std.sync.Mutex<State>>, item: SteerRpc, record: SteerRec, now: u64) {
+    let one = steered_json(item.session_id, [record.clone()], true)
+    broadcast_ws(state, "{\"type\":\"turn:steered\",\"sessionId\":\"${item.session_id}\",\"turnId\":${json_str(item.turn_id)},\"steeredMessage\":${one[1..one.len() - 1]},\"updatedAt\":$now}")
+}
+
+const STEER_ACK_MS: u64 = 250
+
+// Every tick: a message the agent did not refuse counts as delivered, and
+// waiting ones go out, in order, once the turn runs again.
+fn pump_steers(state: std.sync.Shared<std.sync.Mutex<State>>, now: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let work = std.sync.Shared.with_mutex(state, { mut st =>
+        let taken: Vec<SteerRpc> = []
+        let ready: Vec<SteerRpc> = []
+        if st.acp.steer_rpcs.is_empty() && st.acp.staged_steers.is_empty() {
+            return (taken, ready)
+        }
+        let unsure: Vec<u64> = []
+        for item in st.acp.steer_rpcs {
+            if !item.delivered {
+                if now >= item.at_ms + STEER_ACK_MS {
+                    taken.push(item.clone())
+                } else {
+                    unsure.push(item.session_id)
+                }
+            }
+        }
+        let left: Vec<SteerRpc> = []
+        for item in st.acp.staged_steers {
+            let go = now >= item.at_ms
+            for id in unsure {
+                go = go && id != item.session_id
+            }
+            if active_pending_for(st, item.session_id) is .Some(turn) {
+                go = go && turn.turn_id == item.turn_id && turn.stage == "running"
+            } else {
+                go = false
+            }
+            if session_index(st, item.session_id) is .Some(idx) {
+                go = go && st.sessions[idx].status == "running"
+            }
+            // Those behind it wait for this one.
+            unsure.push(item.session_id)
+            if go {
+                ready.push(item.clone())
+            } else {
+                left.push(item.clone())
+            }
+        }
+        st.acp.staged_steers = left
+        (taken, ready)
+    })
+    for item in work.0 {
+        steer_delivered(state, item)
+    }
+    for item in work.1 {
+        send_steer(state, item, now)
+    }
+}
+
+fn send_steer(state: std.sync.Shared<std.sync.Mutex<State>>, item: SteerRpc, now: u64) needs { std.sys.Process } {
+    let rpc = next_rpc_id(state)
+    let acp_session = std.sync.Shared.with_mutex(state, { mut st =>
+        let sent = item.clone()
+        sent.rpc_id = rpc
+        sent.at_ms = now
+        st.acp.steer_rpcs.push(sent)
+        session_map_get(st.acp.session_map, item.session_id) ?? ""
+    })
+    let _sent = acp_write_to(state, item.session_id, acp_request(rpc, "session/prompt", "{\"sessionId\":${json_str(acp_session)},\"prompt\":${item.blocks_json}}"))
 }
 
 // --- Compaction ---
@@ -1041,64 +1232,57 @@ fn steer_turn(state: std.sync.Shared<std.sync.Mutex<State>>, session: Session, p
         return true
     }
     let session_id = session.id
-    // True mid-turn steer: concurrent session/prompt on the same ACP
-    // session (original acp-driver semantics). If the agent rejects
-    // it, handle_steer_rpc_response queues the message to run next.
-    let active = std.sync.Shared.with_mutex(state, { st => active_pending_for(st, session_id) })
-    let acp_session = std.sync.Shared.with_mutex(state, { st => session_map_get(st.acp.session_map, session_id) ?? "" })
-    if active is .Some(pending) && !acp_session.is_empty() {
-        let cwd = if session.cwd.is_empty() {
-            std.sync.Shared.with_mutex(state, { st => st.cfg.dir.clone() })
-        } else {
-            session.cwd.clone()
-        }
-        let blocks = prompt_blocks_json(cwd, payload)
-        let steer = std.sync.Shared.with_mutex(state, { mut st =>
-            let record = SteerRec {
-                id: "steer-${st.next_turn}",
-                content: payload.prompt.clone(),
-                attachments: payload.attachments.clone(),
-                images: payload.images.clone(),
-                quotes: payload.quotes.clone(),
-                created_at: now,
-                status: "pending_permission",
-            }
-            st.next_turn += 1
-            if session_index(st, session_id) is .Some(idx) {
-                let t: u64 = 0
-                while t < st.sessions[idx].turns.len() {
-                    if st.sessions[idx].turns[t].id == pending.turn_id {
-                        st.sessions[idx].turns[t].steered.push(record.clone())
-                    }
-                    t += 1
-                }
-                st.sessions[idx].updated_at = now
-            }
-            record
-        })
-        let rpc = next_rpc_id(state)
-        std.sync.Shared.with_mutex(state, { mut st =>
-            st.acp.steer_rpcs.push(SteerRpc {
-                rpc_id: rpc,
-                session_id,
-                turn_id: pending.turn_id.clone(),
-                steer_id: steer.id.clone(),
-                prompt: payload.prompt.clone(),
-                blocks_json: blocks.clone(),
-                attachments: payload.attachments.clone(),
-                images: payload.images.clone(),
-                quotes: payload.quotes.clone(),
-            })
-        })
-        save_sessions(state)
-        let list: Vec<SteerRec> = [steer]
-        let one = steered_json(session_id, list, true)
-        let inner = one[1..one.len() - 1].clone()
-        broadcast_ws(state, "{\"type\":\"turn:steered\",\"sessionId\":\"$session_id\",\"turnId\":${json_str(pending.turn_id)},\"steeredMessage\":$inner,\"updatedAt\":$now}")
-        acp_write_to(state, session_id, acp_request(rpc, "session/prompt", "{\"sessionId\":${json_str(acp_session)},\"prompt\":$blocks}"))
-        return true
+    // As in the original: a second session/prompt in the same ACP session.
+    // While the agent cannot take it, it is shown and waits (pump_steers).
+    let pending = std.sync.Shared.with_mutex(state, { st => active_pending_for(st, session_id) }) ?? return false
+    if pending.stage == "cancelling" || pending.kind == "compact" {
+        return false
     }
-    false
+    let cwd = if session.cwd.is_empty() {
+        std.sync.Shared.with_mutex(state, { st => st.cfg.dir.clone() })
+    } else {
+        session.cwd.clone()
+    }
+    let blocks = prompt_blocks_json(cwd, payload)
+    let made = std.sync.Shared.with_mutex(state, { mut st =>
+        let record = SteerRec {
+            id: "steer-${st.next_turn}",
+            content: payload.prompt.clone(),
+            attachments: payload.attachments.clone(),
+            images: payload.images.clone(),
+            quotes: payload.quotes.clone(),
+            created_at: now,
+            status: "pending_permission",
+        }
+        st.next_turn += 1
+        if session_index(st, session_id) is .Some(idx) {
+            let t: u64 = 0
+            while t < st.sessions[idx].turns.len() {
+                if st.sessions[idx].turns[t].id == pending.turn_id {
+                    st.sessions[idx].turns[t].steered.push(record.clone())
+                }
+                t += 1
+            }
+            st.sessions[idx].updated_at = now
+        }
+        let item = SteerRpc {
+            session_id,
+            turn_id: pending.turn_id.clone(),
+            steer_id: record.id.clone(),
+            prompt: payload.prompt.clone(),
+            blocks_json: blocks.clone(),
+            attachments: payload.attachments.clone(),
+            images: payload.images.clone(),
+            quotes: payload.quotes.clone(),
+            at_ms: now,
+        }
+        st.acp.staged_steers.push(item.clone())
+        (item, record)
+    })
+    save_sessions(state)
+    show_steer(state, made.0, made.1, now)
+    pump_steers(state, now)
+    true
 }
 
 // --- Prompt / queue / steer entry point ---
@@ -1119,7 +1303,7 @@ fn handle_prompt_mode(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.R
         return reply_error(400, "Prompt cannot be empty")
     }
     let busy = session_busy(state, session_id)
-    if mode == "steer" && busy && session.status == "running" {
+    if mode == "steer" && busy && (session.status == "running" || session.status == "waiting_permission") {
         if steer_turn(state, session, payload, now) {
             let body = session_snapshot_json_mode(state, session_id, compact_requested(req)) ?? "{}"
             return reply(200, body)
@@ -1130,10 +1314,8 @@ fn handle_prompt_mode(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.R
         return reply(200, body)
     }
     if busy || session.queued.len() > 0 {
-        // prompt/queue/steer while a turn (or compaction, or a permission
-        // wait) is active: true queue, drained on turn finish. Steer
-        // during waiting_permission/compacting also lands here, matching
-        // the original's stage-behind behavior.
+        // prompt/queue while a turn is active, or steer during a
+        // compaction: true queue, drained on turn finish.
         enqueue_payload(state, session_id, payload)
         drain_queue(state, session_id)
     } else {
