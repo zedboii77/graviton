@@ -46,6 +46,9 @@ CLAUDE_CONFIG = tempfile.mkdtemp(prefix="claude-", dir=tmp_base("config"))
 CLAUDE_SIGNED_IN = os.path.join(CLAUDE_CONFIG, ".mock-signed-in")
 open(CLAUDE_SIGNED_IN, "w").close()
 os.environ["CLAUDE_CONFIG_DIR"] = CLAUDE_CONFIG
+# These switch telemetry off, which one suite checks being on.
+for _name in ("CI", "DO_NOT_TRACK", "GRAVITON_TELEMETRY"):
+    os.environ.pop(_name, None)
 for _name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
     os.environ.pop(_name, None)
 atexit.register(shutil.rmtree, CLAUDE_CONFIG, ignore_errors=True)
