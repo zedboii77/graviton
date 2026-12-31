@@ -326,6 +326,15 @@ def main_server():
         code, head, data = s.raw("GET", "/api/runtime", headers={"Accept-Encoding": "gzip"})
         plain = s.raw("GET", "/api/runtime")[2]
         check("large JSON compressed", head.get("content-encoding") == "gzip" and json.loads(gzip.decompress(data)).keys() == json.loads(plain).keys() and len(data) < len(plain) / 2, head)
+
+        # --- the startup folder's project can be removed ---
+        first = s.req("GET", "/api/workspaces")[1]
+        code, other = s.req("POST", "/api/workspaces", {"path": ws + "/docs"})
+        check("second project", [w["id"] for w in first] == ["default"] and code == 201 and other["id"] != "default", (first, other))
+        code, _ = s.req("DELETE", "/api/workspaces/default")
+        check("default project removed", code == 200 and [w["id"] for w in s.req("GET", "/api/workspaces")[1]] == [other["id"]], code)
+        check("removing it twice is not found", s.req("DELETE", "/api/workspaces/default")[0] == 404)
+        check("its folder stays", os.path.isfile(ws + "/docs/a.txt"))
     finally:
         s.stop()
     s = Server(3475, ws, TMP + "/data", {"MOCK_AGY_MODELS": "variants"})
@@ -334,6 +343,13 @@ def main_server():
         seen = wait_for(lambda: next((m for m in s.req("GET", "/api/runtime")[1]["availableModels"] if m["id"] == "fam-1" and m["contextWindowSource"] == "observed"), None))
         check("context size survives a restart", seen and seen["contextWindow"] == 100000, seen)
         check("deleted chat's numbers survive a restart", s.req("GET", "/api/stats")[1]["deletedSessions"] == 5)
+        left = s.req("GET", "/api/workspaces")[1]
+        check("removed project stays removed after a restart", [w["path"] for w in left] == [other["path"]], left)
+        code, back = s.req("POST", "/api/workspaces", {"path": ws})
+        check("added again it keeps its id", code == 201 and back["id"] == "default", back)
+        for w in (back, other):
+            s.req("DELETE", f"/api/workspaces/{w['id']}")
+        check("the last project can go too", s.req("GET", "/api/workspaces")[1] == [] and s.req("GET", "/api/files/list?path=docs")[0] == 200)
     finally:
         s.stop()
 

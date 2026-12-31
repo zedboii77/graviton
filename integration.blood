@@ -188,13 +188,8 @@ fn load_workspaces(state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sy
     let root = resolve_path(cfg.dir) ?? cfg.dir.clone()
     std.sync.Shared.with_mutex(state, { mut st =>
         if !st.workspaces_loaded {
-            let has_default = false
-            for item in loaded {
-                if item.id == "default" {
-                    has_default = true
-                }
-            }
-            if !has_default {
+            // Only an empty list gets the startup folder: it can be removed.
+            if loaded.is_empty() {
                 st.workspaces.push(WorkspaceRec { id: "default", name: leaf_of(root), path: root.clone(), added_at: 0 })
             }
             for item in loaded {
@@ -236,14 +231,21 @@ fn handle_workspaces(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
         }
         let name = body_field(req, "name").trim()
         let now = now_ms()
+        let dir = std.sync.Shared.with_mutex(state, { st => st.cfg.dir.clone() })
+        let root = resolve_path(dir) ?? dir.clone()
         let made = std.sync.Shared.with_mutex(state, { mut st =>
+            // The startup folder gets its old id back, and with it its chats and notes.
+            let is_default = resolved == root
             for item in st.workspaces {
                 if item.path == resolved {
                     return item.clone()
                 }
+                if item.id == "default" {
+                    is_default = false
+                }
             }
             let rec = WorkspaceRec {
-                id: "ws-${st.workspaces.len()}-$now",
+                id: if is_default { "default" } else { "ws-${st.workspaces.len()}-$now" },
                 name: if name.is_empty() { leaf_of(resolved) } else { name.clone() },
                 path: resolved.clone(),
                 added_at: now,
@@ -271,9 +273,6 @@ fn handle_workspaces(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Re
 fn handle_workspace_delete(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> http.Outcome needs { std.sys.Fs } {
     load_workspaces(state)
     let id = req.param(0) ?? ""
-    if id == "default" {
-        return reply_error(400, "cannot delete the default workspace")
-    }
     let found = std.sync.Shared.with_mutex(state, { mut st =>
         let kept: Vec<WorkspaceRec> = []
         let hit = false
