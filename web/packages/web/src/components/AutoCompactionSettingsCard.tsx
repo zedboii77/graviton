@@ -55,8 +55,8 @@ export function isCompactionDraftDirty(
     draft.preserveWorkContext !== saved.preserveWorkContext ||
     draft.applyToSubagents !== saved.applyToSubagents ||
     (draft.customInstructions ?? '') !== (saved.customInstructions ?? '') ||
-    parsedMax !== saved.maxContextTokens ||
-    parsedOaiPct !== saved.openaiThresholdPercent
+    parsedMax !== (saved.maxContextTokens ?? undefined) ||
+    parsedOaiPct !== (saved.openaiThresholdPercent ?? undefined)
   );
 }
 
