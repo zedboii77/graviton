@@ -680,15 +680,13 @@ fn ws_files_list(cfg: Config, req: http.Request) -> http.Response needs { std.sy
         if !clean.is_empty() {
             child = "$clean/${entry.name}"
         }
-        let stat = std.sys.Fs.stat("$target/${entry.name}") ?? continue
-        // `stat` follows links: a link to a folder is a folder.
+        let symlink = entry.kind == std.sys.FileKind.Symlink
+        // A link is what it points to. Broken ones, and those that leave the
+        // project and cannot be opened, are not shown.
+        let real = if symlink { resolve_under(cfg, child) ?? continue } else { "$target/${entry.name}" }
+        let stat = std.sys.Fs.stat(real) ?? continue
         let folder = stat.kind == std.sys.FileKind.Dir
         let kind = if folder { "directory" } else { "file" }
-        let symlink = entry.kind == std.sys.FileKind.Symlink
-        // Links that leave the project cannot be opened: not shown.
-        if symlink && resolve_under(cfg, child) is .None {
-            continue
-        }
         rows.push((folder, entry.name.clone(), "{\"name\":${json_str(entry.name)},\"path\":${json_str(child)},\"type\":\"$kind\",\"kind\":${json_str(kind_name(entry.kind))},\"size\":${if folder { 0 } else { stat.len }},\"mtimeMs\":${mtime_ms(stat)},\"hidden\":${entry.name.starts_with(".")},\"symlink\":$symlink}"))
     }
     rows.sort_by() { a, b => folder_first(a.0, a.1, b.0, b.1) }

@@ -291,7 +291,7 @@ def main_server():
             os.symlink(TMP, f"{ws}/order/outside")
             want.insert(2, "link")
         rows = s.req("GET", "/api/files/list?path=order")[1]["entries"]
-        check("folders first, then by name", [e["name"] for e in rows] == want and all(e["type"] == ("directory" if i < len(want) - 4 else "file") for i, e in enumerate(rows)), rows)
+        check("folders first, then by name", [e["name"] for e in rows] == want and all(e["type"] == ("directory" if i < len(want) - 4 else "file") for i, e in enumerate(rows)) and all(e["symlink"] == (e["name"] == "link") for e in rows), rows)
         tree = next(n for n in s.req("GET", "/api/files/tree")[1] if n["name"] == "order")
         check("same in the tree", [n["name"] for n in tree["children"] if n["name"] not in ("link", "outside")] == [n for n in want if n != "link"], tree)
         picks = s.req("GET", f"/api/workspaces/browse?showHidden=1&path={quote(ws)}/order")[1]["entries"]

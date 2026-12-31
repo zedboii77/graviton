@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
-from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base  # noqa: E402
+from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base, agent_ready  # noqa: E402
 BASE = ("127.0.0.1", 3467)
 fails = []
 telemetry_hits = []
@@ -119,6 +119,7 @@ def main():
         check("parent session", s == 201 and pid, str(parent)[:200])
 
         # subagent settings PUT persisted shape
+        agent_ready(lambda path: req("GET", path)[1])
         s, cfg, _, _ = req("PUT", "/api/runtime/subagents",
                            {"enabled": True, "defaultModel": "mock-model",
                             "maxConcurrent": 8, "defaultWorkspace": "inherit", "presets": [

@@ -17,7 +17,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
-from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base  # noqa: E402
+from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base, agent_ready  # noqa: E402
 fails = []
 
 
@@ -105,6 +105,7 @@ def main():
         # --- worktree isolation ---
         s, parent = req(3469, "POST", "/api/sessions", {"title": "coord", "cwd": ws})
         pid = parent["id"]
+        agent_ready(lambda path: req(3469, "GET", path)[1])
         s, conf = req(3469, "PUT", "/api/runtime/subagents", {"enabled": True, "defaultModel": "mock-model"})
         check("subagents on", s == 200 and conf["config"]["defaultWorkspace"] == "worktree", str(conf)[:300])
         s, spawned = req(3469, "POST", f"/api/sessions/{pid}/swarm/workers",

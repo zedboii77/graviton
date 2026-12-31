@@ -73,8 +73,10 @@ jobs:
           failed=
           for t in tests/smoke*.py; do
             echo "::group::$t"
-            timeout 180 python "$t" || failed="$failed $t"
+            timeout 180 python "$t" > out.txt 2>&1 || failed="$failed $t"
+            cat out.txt
             echo "::endgroup::"
+            grep -E '^FAIL |Error: ' out.txt | cut -c1-600 | sed "s|^|::error::$t |" || true
           done
           [ -z "$failed" ] || { echo "::error::failed:$failed"; exit 1; }
 

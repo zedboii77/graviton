@@ -24,7 +24,7 @@ import urllib.error
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
-from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base  # noqa: E402
+from platform_paths import MOCK_AGY, MOCK_CLAUDE, SERVER, WINDOWS, private_file, tmp_base, agent_ready  # noqa: E402
 TMP = tmp_base("integration2-mcp-smoke")
 PORT = 3468
 BASE = f"http://127.0.0.1:{PORT}"
@@ -106,6 +106,7 @@ def main():
         check("server up", bool(wait_for(lambda: req("GET", "/api/health", auth=False)[0] == 200)))
         code, _, body = raw("GET", "/", headers={"Accept-Encoding": "gzip"})
         check("index gzip", code == 200 and gzip.decompress(body).find(b"<") >= 0)
+        agent_ready(lambda path: req("GET", path)[1])
         req("PUT", "/api/runtime/subagents", {"enabled": True, "defaultModel": "mock-model", "defaultWorkspace": "inherit"})
         code, sess = req("POST", "/api/sessions", {"title": "mcp parent"})
         sid = sess["id"]

@@ -4,6 +4,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WINDOWS = os.name == "nt"
@@ -23,6 +24,13 @@ def tmp_base(name):
     path = os.path.join(tempfile.gettempdir(), "graviton-blood-tests", name)
     os.makedirs(path, exist_ok=True)
     return path
+
+
+def agent_ready(get):
+    """Wait until agy has told the server its models; `get` asks a path."""
+    end = time.time() + 30
+    while time.time() < end and not get("/api/runtime/subagents").get("googleReady"):
+        time.sleep(0.05)
 
 
 def private_file(path):
