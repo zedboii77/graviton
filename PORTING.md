@@ -37,7 +37,9 @@ tools in places.
   downloads over 4 MB carry no `Content-Length` (HEAD does).
 - Uploads cannot be resumed after a server restart.
 - Updating Graviton pulls the git checkout the program lies in and runs
-  `blood build`. Only a systemd service is restarted by itself.
+  `blood build`; a download fetches the newest `blood-v*` release instead.
+  Either waits up to 10 minutes for running chats. Only a systemd service is
+  restarted by itself.
 
 `--terminal-pty` is accepted but does nothing: the original has no PTY
 either, and Blood's `pty` package needs an FFI grant that is not given.

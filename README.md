@@ -36,6 +36,14 @@ Google's own installer (Linux needs `bash`, and `curl` or `wget`). It goes into
 new shells find it on PATH too. Then sign in under Settings → Account. To
 install nothing, set `GRAVITON_AGY_INSTALL=0` or name your own with `--agy-bin`.
 
+A downloaded Graviton looks for a newer release a minute after it starts and
+every 6 hours, and says so under Settings → System and updates. **Update** there
+downloads it, checks its SHA-256 checksum, waits until no chat is running and
+swaps the program, `bgrep` and `web-dist`; the old ones stay in `.update-old`.
+A systemd service then restarts by itself (as another user than root it needs
+passwordless `sudo`); otherwise start Graviton again. The same page can switch on
+automatic updates. Graviton must be allowed to write to its own folder.
+
 ## Build it yourself
 
 Install Blood 0.0.28 first. Linux needs Clang 16 or newer:
@@ -103,7 +111,7 @@ page (`ui.blood`) so the API stays reachable.
 | | `GRAVITON_MAX_UPLOAD_BYTES`, `GRAVITON_MAX_ZIP_BYTES` | 2 GB |
 | | `GRAVITON_AGY_INSTALL` | `1`; `0` never installs a missing `agy` |
 | | `GRAVITON_RG_BIN` | bundled `bgrep`, else `rg` |
-| | `GRAVITON_UPDATE_URL` | _(none; for installs without git)_ |
+| | `GRAVITON_UPDATE_URL` | this repository's releases; `off` never looks (downloads only) |
 | | `GRAVITON_TELEMETRY_URL` | _(none; telemetry is off)_ |
 
 Chats, settings, sign-ins, keys and saved secrets are kept in the data

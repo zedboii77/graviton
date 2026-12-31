@@ -41,6 +41,9 @@ def private_file(path):
 # Never the real update server.
 os.environ.setdefault("GRAVITON_AGY_MANIFEST_URL", "http://127.0.0.1:9/manifests")
 
+# Never the real release list.
+os.environ.setdefault("GRAVITON_UPDATE_URL", "off")
+
 # Never install the real agy.
 os.environ.setdefault("GRAVITON_AGY_INSTALL", "0")
 

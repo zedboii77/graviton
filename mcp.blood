@@ -633,7 +633,7 @@ fn handle_mcp(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request, 
         if protocol.is_empty() {
             protocol = "2025-11-25"
         }
-        return reply(200, mcp_result(rpc_id_json, "{\"protocolVersion\":${json_str(protocol)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":${json_str(server)},\"version\":\"0.1.0\"}}"))
+        return reply(200, mcp_result(rpc_id_json, "{\"protocolVersion\":${json_str(protocol)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":${json_str(server)},\"version\":\"$VERSION\"}}"))
     }
     if method == "ping" {
         return reply(200, mcp_result(rpc_id_json, "{}"))

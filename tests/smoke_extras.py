@@ -5,6 +5,7 @@ compressed JSON and updates (agy's and Graviton's own, in a throwaway
 checkout with a stand-in compiler).
 """
 import gzip
+import hashlib
 import http.client
 import io
 import json
@@ -12,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -45,13 +47,13 @@ def wait_for(fn, timeout=20):
 
 
 class Server:
-    def __init__(self, port, ws, data, env, program=SERVER, agy=("--agy-bin", MOCK_AGY)):
+    def __init__(self, port, ws, data, env, program=SERVER, agy=("--agy-bin", MOCK_AGY), web=os.path.join(ROOT, "web-dist")):
         self.port, self.data = port, data
         full = dict(os.environ)
         full.update(env)
         self.proc = subprocess.Popen(
             [program, "--port", str(port), "--dir", ws, "--data-dir", data, *agy,
-             "--claude-bin", MOCK_CLAUDE, "--web-dir", os.path.join(ROOT, "web-dist")],
+             "--claude-bin", MOCK_CLAUDE, "--web-dir", web],
             cwd=ROOT, env=full, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def raw(self, method, path, body=None, headers=None, timeout=40):
@@ -521,8 +523,114 @@ def install_server():
         stub.shutdown()
 
 
+def release_server():
+    """A downloaded Graviton, outside any checkout, and its releases."""
+    feed = {"tags": ["v9.9.9", "blood-v0.9.0", "blood-v0.10.0", "blood-v1.0.0-rc1"], "files": {}}
+
+    class Feed(Manifest):
+        def do_GET(self):
+            if self.path.endswith(".atom"):
+                links = "".join(f'<entry><link href="https://github.com/x/y/releases/tag/{t}"/></entry>' for t in feed["tags"])
+                body = f'<?xml version="1.0"?><feed>{links}</feed>'.encode()
+            else:
+                body = feed["files"].get(self.path)
+            self.send_response(404 if body is None else 200)
+            self.send_header("Content-Length", str(len(body or b"")))
+            self.end_headers()
+            self.wfile.write(body or b"")
+
+    stub = HTTPServer(("127.0.0.1", 0), Feed)
+    threading.Thread(target=stub.serve_forever, daemon=True).start()
+    here = os.path.realpath(TMP) + "/download"
+    os.makedirs(here + "/web-dist")
+    name = os.path.basename(SERVER)
+    exe = os.path.join(here, name)
+    shutil.copy2(SERVER, exe)
+    for path, text in (("web-dist/index.html", "old page"), ("bgrep" + name[len("graviton-blood"):], "old search")):
+        with open(f"{here}/{path}", "w") as f:
+            f.write(text)
+    env = {"GRAVITON_UPDATE_URL": f"http://127.0.0.1:{stub.server_address[1]}/releases.atom"}
+    s = Server(3478, here, TMP + "/data4", env, exe)
+
+    def ask(what, body):
+        return s.req("POST", f"/api/runtime/updates/{what}", body)[1]["graviton"]
+
+    def read(path):
+        with open(f"{here}/{path}") as f:
+            return f.read()
+
+    def release(says="0.10.0", wrong_sum=False):
+        """A release whose program is a script that only knows its version."""
+        top, out = "graviton-blood-0.10.0-linux-x86_64", io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz") as tar:
+            for path, text in (("graviton-blood", f"#!/bin/sh\necho graviton-blood {says}\n"), ("bgrep", "new search"), ("web-dist/index.html", "new page")):
+                info = tarfile.TarInfo(f"{top}/{path}")
+                info.size, info.mode = len(text), 0o755
+                tar.addfile(info, io.BytesIO(text.encode()))
+        digest = "0" * 64 if wrong_sum else hashlib.sha256(out.getvalue()).hexdigest()
+        base = "/releases/download/blood-v0.10.0/"
+        feed["files"] = {base + top + ".tar.gz": out.getvalue(), base + "SHA256SUMS.txt": f"{digest}  {top}.tar.gz\n".encode()}
+
+    try:
+        s.up()
+        g = ask("check", {})
+        check("files kept apart are not replaced", g.get("latestVersion") == "0.10.0" and g["updateAvailable"] and not g["canUpdate"] and "Download" in g.get("cannotUpdateReason", ""), g)
+        check("and applying says why", "web-dist" in s.req("POST", "/api/runtime/updates/apply", {"target": "graviton"})[1].get("error", ""))
+        s.stop()
+        s = Server(3478, here, TMP + "/data4", env, exe, web=here + "/web-dist")
+        s.up()
+        # Windows learns the program's own path a moment after the start.
+        g = wait_for(lambda: (lambda r: r if r["canUpdate"] else None)(ask("check", {}))) or ask("check", {})
+        check("newer release detected", g["source"] == "package" and g.get("latestVersion") == "0.10.0" and g["updateAvailable"] and g["canUpdate"] and "cannotUpdateReason" not in g, g)
+        feed["tags"] = ["blood-v0.0.1"]
+        g = ask("check", {})
+        check("older release is no update", not g["updateAvailable"] and "cannotUpdateReason" not in g and not g.get("error"), g)
+        feed["tags"] = ["v9.9.9"]
+        g = ask("check", {})
+        check("the original's releases do not count", not g["updateAvailable"] and "names no version" in g.get("error", ""), g)
+        feed["tags"] = ["blood-v0.10.0"]
+        if WINDOWS:
+            return
+
+        def untouched():
+            with open(exe, "rb") as a, open(SERVER, "rb") as b:
+                same = a.read() == b.read()
+            return same and read("bgrep") == "old search" and read("web-dist/index.html") == "old page" and not os.path.exists(here + "/.update-new")
+
+        want = {"target": "graviton"}
+        g = ask("apply", want)
+        check("missing download is reported", "could not be downloaded" in g.get("error", "") and untouched(), g)
+        release(wrong_sum=True)
+        g = ask("apply", want)
+        check("wrong checksum is refused", "checksum" in g.get("error", "") and untouched(), g)
+        release(says="0.3.0")
+        g = ask("apply", want)
+        check("wrong version is refused", "is not version" in g.get("error", "") and untouched(), g)
+
+        release()
+        sid = s.req("POST", "/api/sessions", {})[1]["id"]
+        s.req("POST", f"/api/sessions/{sid}/prompt", {"prompt": "slow please"})
+        check("chat is running", wait_for(lambda: s.req("GET", f"/api/sessions/{sid}")[1]["status"] == "running"))
+        answer = {}
+        job = threading.Thread(target=lambda: answer.update(ask("apply", want)))
+        job.start()
+        time.sleep(3)
+        g = s.req("GET", "/api/runtime/updates")[1]["graviton"]
+        check("a running chat is waited for", g["updating"] and job.is_alive() and read("web-dist/index.html") == "old page", g)
+        s.req("POST", f"/api/sessions/{sid}/cancel", {})
+        job.join(30)
+        check("release installed", answer.get("lastUpdatedAt") and not answer.get("error") and not answer["updateAvailable"] and not answer["restarting"], answer)
+        out = subprocess.run([exe, "--version"], capture_output=True, text=True).stdout
+        check("program, search and page swapped", "0.10.0" in out and read("bgrep") == "new search" and read("web-dist/index.html") == "new page", out)
+        check("old files kept aside, download removed", read(".update-old/web-dist/index.html") == "old page" and os.path.exists(here + "/.update-old/graviton-blood") and not os.path.exists(here + "/.update-new"), os.listdir(here))
+        check("still serving after the swap", s.req("GET", "/api/health")[0] == 200)
+    finally:
+        s.stop()
+        stub.shutdown()
+
+
 def main():
-    jobs = [threading.Thread(target=fn) for fn in (guard(main_server), guard(update_server), guard(install_server))]
+    jobs = [threading.Thread(target=fn) for fn in (guard(main_server), guard(update_server), guard(install_server), guard(release_server))]
     for job in jobs:
         job.start()
     for job in jobs:

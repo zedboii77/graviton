@@ -726,6 +726,8 @@ fn handle_updates_settings(state: std.sync.Shared<std.sync.Mutex<State>>, req: h
     }
     std.sync.Shared.with_mutex(state, { mut st =>
         st.updates_settings_json = "{\"autoUpdateAgy\":$auto_agy,\"autoUpdateGraviton\":$auto_graviton}"
+        // Look a minute from now.
+        st.updates.next_auto_ms = 0
     })
     save_runtime_settings(state)
     broadcast_updates(state)

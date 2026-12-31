@@ -4564,7 +4564,7 @@ fn dispatch_inner(state: std.sync.Shared<std.sync.Mutex<State>>, mut req: http.R
         return reply(200, "{\"name\":\"Graviton\",\"short_name\":\"Graviton\",\"display\":\"standalone\",\"start_url\":\"/\"}")
     }
     if rid == 1 {
-        return reply(200, "{\"ok\":true,\"service\":\"graviton-blood\",\"version\":\"0.1.0\"}")
+        return reply(200, "{\"ok\":true,\"service\":\"graviton-blood\",\"version\":\"$VERSION\"}")
     }
     if http.unmatched_response(req) is .Some(answer) {
         if req.method() == http.Method.Options {

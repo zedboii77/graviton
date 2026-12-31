@@ -7,6 +7,7 @@ is enough for agy to open a conversation and list its models.
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,19 @@ def runtime_until(pred, seconds=20):
 def settings(rt):
     with open(rt["settingsPath"], encoding="utf8") as f:
         return json.load(f)
+
+
+def wait_port_free():
+    """A killed server's listening socket can outlive it by some milliseconds."""
+    for _ in range(100):
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", 3471))
+                return
+            except OSError:
+                time.sleep(0.05)
+    raise SystemExit("port 3471 stayed in use")
 
 
 def start(tmp):
@@ -123,6 +137,7 @@ def main():
               and settings(rt)["auth"]["type"] == "agent-platform", str(settings(rt)))
         proc.kill()
         proc.wait()
+        wait_port_free()
         proc = start(tmp)
         rt = req("GET", "/api/runtime")[1]
         check("method survives a restart", rt["authMethod"] == "agent-platform" and rt["gcpProject"] == "my-proj")
