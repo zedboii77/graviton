@@ -15,7 +15,22 @@ Made for Windows and Linux; macOS is untested.
 > compatibility before 1.0, and its crypto/TLS are unaudited. Treat this
 > as an experimental port, not a production replacement — yet.
 
-## Quick start
+## Download
+
+Ready builds for 64-bit Linux and Windows are on the
+[releases page](https://github.com/zedboii77/graviton/releases) (the ones
+named `blood-v…`). Unpack one and start it from its folder:
+
+```sh
+./graviton-blood --dir /path/to/your/project
+# open http://127.0.0.1:3456
+```
+
+The Linux build runs on any distribution. The Windows build needs the
+[Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), which
+most PCs have.
+
+## Build it yourself
 
 Install Blood 0.0.28 first. Linux needs Clang 16 or newer:
 

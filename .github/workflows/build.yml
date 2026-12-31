@@ -1,0 +1,141 @@
+# Builds and tests on Linux and Windows. A tag blood-v<version> (the version
+# in main.blood) also publishes a release with both builds.
+name: build
+
+on:
+  push:
+    branches: [feat/blood-rewrite]
+    tags: ['blood-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+env:
+  BLOOD: 0.0.28
+  # Any 64-bit PC, not only the kind this runs on.
+  BLOOD_CPU: x86-64
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, name: linux-x86_64 }
+          - { os: windows-2022, name: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+
+      - name: Blood (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy musl-tools ripgrep
+          curl -fsSLo install.sh "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh"
+          sh install.sh --version "$BLOOD"
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "TARGET=--target x86_64-unknown-linux-musl" >> "$GITHUB_ENV"
+      - name: Blood (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD/tools/install/install.ps1" -OutFile install.ps1
+          ./install.ps1 -Version $env:BLOOD
+          Remove-Item install.ps1
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+          "EXE=.exe" >> $env:GITHUB_ENV
+
+      - name: Build
+        run: |
+          blood build --release $TARGET -o "graviton-blood$EXE"
+          git clone -q --depth 1 --branch "v$BLOOD" -c core.symlinks=false https://github.com/anomalyco/blood.git "$RUNNER_TEMP/blood"
+          out=$PWD
+          [ -z "$EXE" ] || out=$(cygpath -m "$PWD")
+          (cd "$RUNNER_TEMP/blood" && blood build --release $TARGET bgrep.main -o "$out/bgrep$EXE")
+
+      - name: Test
+        run: |
+          blood test
+          failed=
+          for t in tests/smoke*.py; do
+            echo "::group::$t"
+            timeout 180 python "$t" || failed="$failed $t"
+            echo "::endgroup::"
+          done
+          [ -z "$failed" ] || { echo "::error::failed:$failed"; exit 1; }
+
+      - name: Pack
+        run: |
+          version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' main.blood)
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "blood-v$version" ]
+          dir=graviton-blood-$version-${{ matrix.name }}
+          mkdir -p "$dir/scripts" "$dir/licenses" dist
+          cp -R "graviton-blood$EXE" "bgrep$EXE" web-dist README.md PORTING.md LICENSE "$dir/"
+          cp scripts/import-original.py "$dir/scripts/"
+          for f in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+            cp "$RUNNER_TEMP/blood/$f" "$dir/licenses/blood-$f"
+          done
+          if [ -n "$EXE" ]; then
+            7z a -bso0 "dist/$dir.zip" "$dir"
+          else
+            cp /usr/share/doc/musl-dev/copyright "$dir/licenses/musl-copyright.txt"
+            tar --owner=0 --group=0 -czf "dist/$dir.tar.gz" "$dir"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum graviton-blood-* > SHA256SUMS.txt
+          cat > ../notes.md <<'NOTES'
+          Graviton rewritten in Blood, with the same web UI. One program: no Node, no database.
+
+          **Linux** (64-bit, any distribution)
+
+          ```sh
+          tar xzf graviton-blood-*-linux-x86_64.tar.gz
+          cd graviton-blood-*-linux-x86_64
+          ./graviton-blood --dir /path/to/your/project
+          ```
+
+          **Windows** (64-bit): unpack the zip, open a terminal in the folder and run
+          `.\graviton-blood.exe --dir C:\path\to\your\project`. It needs the
+          [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), which most PCs have.
+
+          Then open http://127.0.0.1:3456. For AI chats, install and sign in to `agy` (1.5.1 or
+          newer) or the Claude CLI. The README in the download explains the options.
+
+          Experimental: Blood itself is early pre-alpha and its crypto is unaudited.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease \
+            --title "Graviton (Blood) ${GITHUB_REF_NAME#blood-v}" --notes-file ../notes.md *
