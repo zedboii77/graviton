@@ -29,7 +29,7 @@ def tmp_base(name):
 def agent_ready(get):
     """Wait until agy has told the server its models; `get` asks a path."""
     end = time.time() + 30
-    while time.time() < end and not get("/api/runtime/subagents").get("googleReady"):
+    while time.time() < end and not any(m["id"] == "mock-model" for m in get("/api/runtime/subagents")["availableModels"]):
         time.sleep(0.05)
 
 
